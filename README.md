@@ -1,0 +1,62 @@
+# Qiao 本地多 Agent 工作台
+
+Qiao 用 Rust 把一个本地 Git 项目交给多个 Agent 协作。默认管线由 AGY 做规划，Claude Code 和 Codex 并行改代码，Qiao 负责组合提交、运行测试并保留日志，最后由 AGY 汇报。AGY 通过通用 MCP 插件接单。编译、派单和测试都可在没有 hcom 和 Magpie 服务的环境中进行。
+
+## 构建
+
+需要 Rust、Cargo 和 Git。首发目标为 macOS。原生模型任务使用操作者已配置的 CLI 和额度，自动化测试只使用本地测试进程和临时仓库。
+
+```sh
+cargo build --locked
+cargo test --locked --workspace
+./target/debug/qiao doctor
+```
+
+`doctor` 输出能找到的原生可执行文件。支持用 `QIAO_CODEX_BIN`、`QIAO_CLAUDE_BIN` 指定绝对路径。CLI 的登录状态和模型可用性在实际派单时验证。桌面端单独构建，见[桌面使用说明](apps/desktop/README.md)。
+
+## 先接一项任务
+
+在 Qiao 仓库下运行以下命令，将数据库路径换成自己要使用的位置。将相同的数据库路径和角色名填入插件。让 AGY 使用一次 `qiao-work` 技能后，第二条命令会显示本次回答。[插件安装与其他 MCP 宿主的配置](docs/plugin.md)
+
+```sh
+./target/debug/qiao --db /absolute/path/demo.sqlite submit --agent agy "请给服务状态页写两条验收条件"
+./target/debug/qiao --db /absolute/path/demo.sqlite status
+```
+
+## 运行一个协作项目
+
+下面的 `PROJECT` 是已有首个提交的目标仓库。运行数据库和各个临时工作目录放在目标仓库之外。每次新管线使用一个新数据库。示例里的测试命令适用于 Rust 项目，请换成目标项目自己的集成测试。
+
+```sh
+QIAO="$PWD/target/debug/qiao"
+PROJECT=/absolute/path/to/project
+RUN_DIR="$(mktemp -d)"
+DB="$RUN_DIR/run.sqlite"
+
+"$QIAO" --db "$DB" pipeline --file examples/team.json --project "$PROJECT" "实现服务状态页"
+"$QIAO" --db "$DB" drive --project "$PROJECT" --work-dir "$RUN_DIR/work" --wait 120 -- cargo test --offline
+```
+
+将插件指向上面创建的 `DB`。在 AGY 会话里调用 `qiao-work` 领取规划任务。两个开发节点会从同一个 Git 提交开始，集成节点会在第三个工作目录运行指定测试。集成完成后，再调用一次技能，领取汇报任务。等待外部角色时，等待时间到后返回退出码 2。全部节点完成时退出码为 0。可使用相同参数重新运行 `drive`。成功的节点已经保存在数据库里。
+
+```sh
+"$QIAO" --db "$DB" status
+"$QIAO" --db "$DB" attempts 2
+```
+
+未指定数据库路径时，Qiao 在当前仓库的 Git 管理目录中使用 `qiao/run.sqlite`，在仓库外使用当前目录的 `.qiao/run.sqlite`。跨进程和桌面插件推荐传入同一个绝对路径。
+
+默认模板提交时会返回节点名称与编号的对应表。在集成节点结果中查看 `commit`、`diffstat`、`check_log`。用 `git diff <基线> <候选提交>` 查看完整改动。确认后执行下面的命令，编号与完整提交号取自本次运行。
+
+```sh
+"$QIAO" --db "$DB" approve --project "$PROJECT" --task <集成节点编号> --expect <完整候选提交号>
+```
+
+## 失败时如何继续
+
+- `status <编号>` 显示失败节点和原因。修正原因后，使用 `retry <编号>`，再运行同一条 `drive` 命令。旧结果可以用 `attempts <编号>` 查看。
+- 如果驱动进程中断，已领取的工作会保留。确认旧工作进程已经停止后，可以使用 `retry <编号> --abandon-claim`。重新分配后旧凭据失效。
+- Git 或测试失败时，保留工作目录与已有日志供检查。合入要求当前目标分支、基线、候选提交和测试记录一致，并且用户工作区干净。
+- 数据库和工作目录属于运行保留物，直到操作者自行清理。终端中的 `drive` 负责执行原生节点，退出后可重启。其他 Agent 会话由其 MCP 宿主主动领取任务。
+
+[真实运行验收记录](docs/acceptance.md) · [施工方案](docs/implementation-plan.md) · [示例管线](examples/team.json) · [源码复用与许可](docs/upstream.md)
