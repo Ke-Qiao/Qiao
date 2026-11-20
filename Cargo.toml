@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/core", "crates/agents", "crates/mcp", "crates/cli"]
+default-members = ["crates/cli"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt", "time"] }
+tempfile = "3"

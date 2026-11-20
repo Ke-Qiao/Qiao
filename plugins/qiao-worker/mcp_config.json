@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "inbox": {
+      "command": "${QIAO_BINARY}",
+      "args": ["--db", "${QIAO_DATABASE}", "mcp", "--agent", "${QIAO_AGENT}"],
+      "variables": [
+        {
+          "name": "QIAO_BINARY",
+          "title": "Qiao executable",
+          "description": "Absolute path to the installed qiao executable."
+        },
+        {
+          "name": "QIAO_DATABASE",
+          "title": "Inbox database",
+          "description": "Absolute path to the SQLite database used by your Qiao dispatcher."
+        },
+        {
+          "name": "QIAO_AGENT",
+          "title": "Worker identity",
+          "description": "Exact inbox recipient, for example agy."
+        }
+      ]
+    }
+  }
+}

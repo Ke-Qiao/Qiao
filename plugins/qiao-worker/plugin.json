@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "qiao-worker",
+  "displayName": "Qiao Worker",
+  "version": "0.1.0",
+  "description": "Pick up an assigned task from a local Qiao inbox and return a result to the pipeline.",
+  "suggestedPrompts": ["Use qiao-work to handle my next Qiao task."]
+}
