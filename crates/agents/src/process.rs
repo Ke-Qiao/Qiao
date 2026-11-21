@@ -106,6 +106,15 @@ fn failure_hint(stdout: &[u8], stderr: &[u8]) -> &'static str {
         "check the CLI sign-in"
     } else if has(&["unknown option", "unexpected argument"]) {
         "check the installed CLI version and supported options"
+    } else if has(&[
+        "payment required",
+        "http 402",
+        "api error: 402",
+        "insufficient credit",
+        "insufficient organization credit",
+        "credit balance is too low",
+    ]) {
+        "check the configured model provider's billing or credit balance"
     } else if has(&["rate limit", "quota"]) {
         "check the configured model's quota"
     } else {
@@ -122,6 +131,17 @@ mod tests {
         assert_eq!(
             failure_hint(br#"{"result":"Not logged in. Please run /login"}"#, b""),
             "check the CLI sign-in"
+        );
+    }
+
+    #[test]
+    fn provider_billing_errors_give_a_hint_without_repeating_account_details() {
+        assert_eq!(
+            failure_hint(
+                b"",
+                b"API Error: 402 - insufficient organization credit balance (private account)"
+            ),
+            "check the configured model provider's billing or credit balance"
         );
     }
 

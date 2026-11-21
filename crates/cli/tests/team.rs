@@ -46,12 +46,29 @@ fn team_pipeline_keeps_main_untouched_until_exact_tested_commit_is_approved() ->
     let artifacts = dir.path().join("workers");
     let claude = dir.path().join("claude");
     let codex = dir.path().join("codex");
+    // Each native invocation must enter before the other can finish its first assignment.
+    let rendezvous = dir.path().join("rendezvous");
+    script(
+        &rendezvous,
+        r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+touch "$1.entered"
+for _ in $(seq 1 200); do
+    if test -f "$2.entered"; then exit 0; fi
+    sleep 0.05
+done
+echo "Timed out waiting for $2 to enter" >&2
+exit 1
+"#,
+    )?;
     script(
         &claude,
         r#"#!/bin/sh
 set -eu
 input=$(cat)
 case "$input" in *contract-42*) ;; *) exit 3;; esac
+"$QIAO_TEST_RENDEZVOUS" claude codex
 case "$input" in *"add revision marker"*) test -f page; echo yes > reviewed;; esac
 echo ok > page
 echo '{"type":"result","is_error":false,"subtype":"success","result":"Created page"}'
@@ -64,6 +81,7 @@ set -eu
 if [ "$1" = mcp ]; then echo '[]'; exit 0; fi
 input=$(cat)
 case "$input" in *contract-42*) ;; *) exit 3;; esac
+"$QIAO_TEST_RENDEZVOUS" codex claude
 echo ok > api
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Created api"}}'
 echo '{"type":"turn.completed"}'
@@ -73,6 +91,7 @@ echo '{"type":"turn.completed"}'
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_qiao"));
         cmd.arg("--db")
             .arg(&db)
+            .env("QIAO_TEST_RENDEZVOUS", &rendezvous)
             .env("QIAO_CLAUDE_BIN", &claude)
             .env("QIAO_CODEX_BIN", &codex);
         cmd
@@ -149,6 +168,14 @@ echo '{"type":"turn.completed"}'
     let frontend = ids["frontend"].as_i64().unwrap();
     let reviewed_node = review(frontend)?;
     assert_eq!(reviewed_node["attempt"], 1);
+    let backend = review(ids["backend"].as_i64().unwrap())?;
+    let candidate = old["commit"].as_str().unwrap();
+    for (node, file) in [(&reviewed_node, "page"), (&backend, "api")] {
+        let commit = node["commit"].as_str().unwrap();
+        assert_eq!(git(&["show", "-s", "--format=%P", commit])?, base);
+        assert_eq!(git(&["diff", "--name-only", &base, commit])?, file);
+        git(&["merge-base", "--is-ancestor", commit, candidate])?;
+    }
     output(cli().args([
         "revise",
         &frontend.to_string(),

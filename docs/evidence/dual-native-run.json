@@ -1,0 +1,218 @@
+{
+  "date": "2026-11-21",
+  "agents": {
+    "agy": "1.5.13",
+    "claude": "2.1.326",
+    "codex": "0.171.0-alpha.13"
+  },
+  "dispatch_roles": [
+    "codex",
+    "claude"
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "agent": "agy",
+      "status": "completed"
+    },
+    {
+      "id": 2,
+      "agent": "integrator",
+      "status": "completed"
+    },
+    {
+      "id": 3,
+      "agent": "agy",
+      "status": "completed"
+    },
+    {
+      "id": 4,
+      "agent": "codex",
+      "status": "completed"
+    },
+    {
+      "id": 5,
+      "agent": "claude",
+      "status": "completed"
+    }
+  ],
+  "edges": [
+    {
+      "from": 1,
+      "to": 2
+    },
+    {
+      "from": 1,
+      "to": 4
+    },
+    {
+      "from": 1,
+      "to": 5
+    },
+    {
+      "from": 2,
+      "to": 3
+    },
+    {
+      "from": 4,
+      "to": 2
+    },
+    {
+      "from": 5,
+      "to": 2
+    }
+  ],
+  "driver_observation": {
+    "started": "2026-11-21T15:13:10.685+00:00",
+    "driver_pid": 44971,
+    "observed_native_processes": {
+      "claude": {
+        "pid": 45047,
+        "first": "2026-11-21T15:13:11.691+00:00",
+        "last": "2026-11-21T15:13:20.239+00:00"
+      },
+      "codex": {
+        "pid": 45098,
+        "first": "2026-11-21T15:13:12.661+00:00",
+        "last": "2026-11-21T15:14:03.170+00:00"
+      }
+    },
+    "simultaneous_samples": 32,
+    "first_overlap": "2026-11-21T15:13:12.661+00:00",
+    "last_overlap": "2026-11-21T15:13:20.239+00:00"
+  },
+  "claude_gateway": {
+    "client": "claude",
+    "requested_model": "botcf/claude-sonnet-4-6",
+    "served_model": "claude-sonnet-4-6",
+    "http_200_at": [
+      "2026-11-21T23:13:11+08:00",
+      "2026-11-21T23:13:14+08:00",
+      "2026-11-21T23:13:16+08:00"
+    ]
+  },
+  "commits": {
+    "base": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+    "candidate": "967f716ddf924eb07147f92d75e83c3f4cc390a0",
+    "claude": "0ce38fb7f6961c188b66d53bac17efd25a0b72b2",
+    "codex": "8a73627f990c1f7a2a0ab05b338364da66e0b635"
+  },
+  "audit_events": [
+    {
+      "seq": 1,
+      "task_id": 1,
+      "kind": "task_created",
+      "status": "queued",
+      "timestamp": "2026-11-21T15:11:05.678Z"
+    },
+    {
+      "seq": 2,
+      "task_id": 2,
+      "kind": "task_created",
+      "status": "queued",
+      "timestamp": "2026-11-21T15:11:05.678Z"
+    },
+    {
+      "seq": 3,
+      "task_id": 3,
+      "kind": "task_created",
+      "status": "queued",
+      "timestamp": "2026-11-21T15:11:05.678Z"
+    },
+    {
+      "seq": 4,
+      "task_id": 1,
+      "kind": "task_status",
+      "status": "claimed",
+      "timestamp": "2026-11-21T15:11:58.163Z"
+    },
+    {
+      "seq": 5,
+      "task_id": 4,
+      "kind": "task_created",
+      "status": "queued",
+      "timestamp": "2026-11-21T15:12:19.705Z"
+    },
+    {
+      "seq": 6,
+      "task_id": 5,
+      "kind": "task_created",
+      "status": "queued",
+      "timestamp": "2026-11-21T15:12:19.705Z"
+    },
+    {
+      "seq": 7,
+      "task_id": 1,
+      "kind": "task_status",
+      "status": "completed",
+      "timestamp": "2026-11-21T15:12:19.705Z"
+    },
+    {
+      "seq": 8,
+      "task_id": 5,
+      "kind": "task_status",
+      "status": "claimed",
+      "timestamp": "2026-11-21T15:13:10.716Z"
+    },
+    {
+      "seq": 9,
+      "task_id": 4,
+      "kind": "task_status",
+      "status": "claimed",
+      "timestamp": "2026-11-21T15:13:10.717Z"
+    },
+    {
+      "seq": 10,
+      "task_id": 5,
+      "kind": "task_status",
+      "status": "completed",
+      "timestamp": "2026-11-21T15:13:20.422Z"
+    },
+    {
+      "seq": 11,
+      "task_id": 4,
+      "kind": "task_status",
+      "status": "completed",
+      "timestamp": "2026-11-21T15:14:03.479Z"
+    },
+    {
+      "seq": 12,
+      "task_id": 2,
+      "kind": "task_status",
+      "status": "claimed",
+      "timestamp": "2026-11-21T15:14:03.480Z"
+    },
+    {
+      "seq": 13,
+      "task_id": 2,
+      "kind": "task_status",
+      "status": "completed",
+      "timestamp": "2026-11-21T15:14:05.263Z"
+    },
+    {
+      "seq": 14,
+      "task_id": 3,
+      "kind": "task_status",
+      "status": "claimed",
+      "timestamp": "2026-11-21T15:14:46.533Z"
+    },
+    {
+      "seq": 15,
+      "task_id": 3,
+      "kind": "task_status",
+      "status": "completed",
+      "timestamp": "2026-11-21T15:15:09.090Z"
+    },
+    {
+      "seq": 16,
+      "task_id": 2,
+      "kind": "review_approved",
+      "status": "approved",
+      "timestamp": "2026-11-21T15:15:44.690Z"
+    }
+  ],
+  "approval": {
+    "task_id": 2,
+    "commit": "967f716ddf924eb07147f92d75e83c3f4cc390a0"
+  }
+}
