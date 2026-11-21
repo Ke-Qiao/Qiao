@@ -50,6 +50,15 @@ Qiao 使用官方 Rust MCP SDK 处理 stdio 通信和协议协商。宿主关闭
 
 ## 已验证的接入范围
 
+外部 MCP 会话的模型由宿主选择。使用仓库内的 AGY ACP 验收客户端时，可先仅协商会话，读取宿主公布的模型选项和当前项。这个查询不领取任务，也不发起模型回合。
+
+```sh
+python3 scripts/agy_worker.py --agy "$AGY_CLI" --project "$PROJECT" \
+  --gemini-dir "$AGY_PROFILE" --list-models
+```
+
+在处理规划或汇报任务的调用中，可加 `--model "$AGY_MODEL_ID"`。客户端会对照本次会话的目录，收到 AGY 的选择回执后再发起模型回合。其他 MCP 宿主按各自的模型选择机制操作。
+
 - Google 官方 AGY CLI 1.5.13 在临时目录对本仓库插件运行了 `plugin validate --strict --json`。它识别出一个 MCP 服务和一项技能，报告零错误、零警告。
 - 在隔离测试项目中，真实 AGY CLI 会话通过 ACP 的 `session/new` 显式加载本地 stdio 服务。它自行发现两个工具，一次模型回合领取并完成一项任务。Qiao 查询到最终状态为 `completed`，结果精确为 `QIAO_OK`。
 - Rust 进程测试覆盖使用 `initialize` 的 2025-11-25 客户端和使用 `server/discover` 的 2026-07-28 客户端。可运行 `cargo test -p qiao --test mcp_stdio` 复查。

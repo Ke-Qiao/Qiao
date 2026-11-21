@@ -9,6 +9,7 @@ pub(super) async fn command(
     binary: &Path,
     project: &Path,
     edit: bool,
+    model: Option<&str>,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<Command> {
     // External MCP tools run outside the model's shell sandbox. Disable each configured name.
@@ -60,6 +61,9 @@ pub(super) async fn command(
             "cannot safely disable an invalid Codex MCP server name"
         );
         cmd.args(["-c", &format!("mcp_servers.{}.enabled=false", server.name)]);
+    }
+    if let Some(model) = model {
+        cmd.args(["--model", model]);
     }
     cmd.arg("-");
     Ok(cmd)

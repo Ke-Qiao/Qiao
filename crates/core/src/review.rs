@@ -395,6 +395,7 @@ mod tests {
     fn migration_keeps_the_existing_journal_and_never_invents_an_approval() -> Result<()> {
         let (tmp, db, _) = fixture()?;
         let previous = db.latest_event_seq()?;
+        db.conn.execute_batch(crate::models::V3_SCHEMA)?;
         db.conn.execute_batch(
             "DROP TRIGGER qiao_dispatch_claim; DROP TRIGGER qiao_dispatch_completion;
              DROP TABLE qiao_dispatch; DROP TABLE qiao_approval; PRAGMA user_version=1;",

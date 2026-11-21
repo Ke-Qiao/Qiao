@@ -1,6 +1,7 @@
 mod claude;
 mod codex;
 mod discovery;
+pub mod models;
 mod process;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +26,18 @@ pub fn run_cancellable(
     project: &Path,
     instruction: &str,
     edit: bool,
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<String> {
+    run_cancellable_with_model(agent, project, instruction, edit, None, cancel)
+}
+
+/// An explicit model is scoped to this invocation. None keeps the host's selection.
+pub fn run_cancellable_with_model(
+    agent: &str,
+    project: &Path,
+    instruction: &str,
+    edit: bool,
+    model: Option<&str>,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<String> {
     process::check_cancel(cancel)?;
@@ -52,7 +65,15 @@ pub fn run_cancellable(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(execute(agent, &binary, project, instruction, edit, cancel))
+    runtime.block_on(execute(
+        agent,
+        &binary,
+        project,
+        instruction,
+        edit,
+        model,
+        cancel,
+    ))
 }
 
 async fn execute(
@@ -61,11 +82,15 @@ async fn execute(
     project: &Path,
     instruction: &str,
     edit: bool,
+    model: Option<&str>,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<String> {
+    if let Some(id) = model {
+        models::validate_model_id(id)?;
+    }
     let mut cmd = match agent {
-        "codex" => codex::command(binary, project, edit, cancel).await?,
-        "claude" => claude::command(binary, edit),
+        "codex" => codex::command(binary, project, edit, model, cancel).await?,
+        "claude" => claude::command(binary, edit, model),
         _ => bail!("unknown native agent: {agent}"),
     };
     let output = process::invoke(&mut cmd, project, instruction.as_bytes(), LIMIT, cancel)
@@ -111,6 +136,7 @@ fi
                 tmp.path(),
                 "inspect",
                 false,
+                None,
                 &|| Ok(tmp.path().join("inventory-started").is_file()),
             ))
             .unwrap_err();
@@ -130,7 +156,8 @@ fi
             r#"#!/bin/sh
 set -eu
 case "$1" in
-  mcp) printf '[{"name":"calendar-demo"}]\n'; exit ;;
+  mcp) for arg in "$@"; do test "$arg" != "--model"; done
+       printf '[{"name":"calendar-demo"}]\n'; exit ;;
   exec) result='{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}
 {"type":"turn.completed"}' ;;
   -p) result='{"type":"result","subtype":"success","is_error":false,"result":"ok"}' ;;
@@ -150,11 +177,18 @@ printf "%s\n" "$result"
         for agent in ["codex", "claude"] {
             for edit in [false, true] {
                 let prompt = "-h\nDo not treat `quotes` as shell syntax";
+                let selected = edit.then_some("test-provider/model:latest");
                 assert_eq!(
                     runtime
-                        .block_on(execute(agent, &binary, home.path(), prompt, edit, &|| Ok(
-                            false
-                        )))
+                        .block_on(execute(
+                            agent,
+                            &binary,
+                            home.path(),
+                            prompt,
+                            edit,
+                            selected,
+                            &|| Ok(false)
+                        ))
                         .unwrap(),
                     "ok"
                 );
@@ -164,6 +198,15 @@ printf "%s\n" "$result"
                 );
                 let args = fs::read_to_string(home.path().join("observed")).unwrap();
                 let args: Vec<_> = args.lines().collect();
+                let model_args: Vec<_> = args
+                    .windows(2)
+                    .filter(|args| args[0] == "--model")
+                    .map(|args| args[1])
+                    .collect();
+                assert_eq!(model_args, selected.as_slice());
+                if agent == "codex" {
+                    assert_eq!(args.last(), Some(&"-"));
+                }
                 let required = match (agent, edit) {
                     ("codex", false) => {
                         vec!["read-only", "mcp_servers.calendar-demo.enabled=false"]

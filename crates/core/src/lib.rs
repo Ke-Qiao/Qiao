@@ -1,6 +1,7 @@
 mod dispatch;
 pub mod events;
 pub mod inbox;
+pub mod models;
 pub mod pipeline;
 pub mod retry;
 pub mod review;

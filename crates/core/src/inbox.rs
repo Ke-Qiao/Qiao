@@ -28,7 +28,15 @@ pub struct Inbox {
 }
 
 const APP_ID: i32 = i32::from_be_bytes(*b"QIAO");
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
+const NEXT_READY_TASK: &str =
+    "SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result FROM inbox_tasks t
+     WHERE t.agent=?1 AND t.status='queued'
+     AND NOT EXISTS (SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)
+     AND NOT EXISTS (
+         SELECT 1 FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
+         WHERE d.child_id=t.id AND p.status<>'completed'
+     ) ORDER BY t.id LIMIT 1";
 
 fn schema_version(db: &Connection) -> Result<(i32, i32)> {
     Ok(db.query_row(
@@ -81,11 +89,14 @@ impl Inbox {
             tx.commit()?;
             return Ok(Self { conn: db });
         }
-        if matches!(version, 1 | 2) && app_id == APP_ID {
+        if (1..SCHEMA_VERSION).contains(&version) && app_id == APP_ID {
             if version == 1 {
                 crate::review::migrate(&tx)?;
             }
-            crate::dispatch::migrate(&tx)?;
+            if version < 3 {
+                crate::dispatch::migrate(&tx)?;
+            }
+            crate::models::migrate(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(Self { conn: db });
@@ -132,6 +143,7 @@ impl Inbox {
         crate::events::migrate(&tx)?;
         crate::review::migrate(&tx)?;
         crate::dispatch::migrate(&tx)?;
+        crate::models::migrate(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn: db })
@@ -150,6 +162,12 @@ impl Inbox {
         ).optional()?.context("cannot append a standalone task to a submitted pipeline")
     }
 
+    /// Check readiness without claiming a task or changing its attempt.
+    pub fn has_ready_task(&self, agent: &str) -> Result<bool> {
+        validate_agent(agent)?;
+        Ok(self.conn.prepare(NEXT_READY_TASK)?.exists([agent])?)
+    }
+
     /// Takes the oldest queued task for this agent and returns its receipt once.
     pub fn claim(&mut self, agent: &str) -> Result<Option<Task>> {
         validate_agent(agent)?;
@@ -158,16 +176,7 @@ impl Inbox {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         loop {
             let ready = tx
-                .query_row(
-                    "SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result
-             FROM inbox_tasks t WHERE t.agent=?1 AND t.status='queued'
-             AND NOT EXISTS (
-                 SELECT 1 FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
-                 WHERE d.child_id=t.id AND p.status<>'completed'
-             ) ORDER BY t.id LIMIT 1",
-                    [agent],
-                    task_from_row,
-                )
+                .query_row(NEXT_READY_TASK, [agent], task_from_row)
                 .optional()?;
             let Some(mut task) = ready else {
                 tx.commit()?;
@@ -176,8 +185,8 @@ impl Inbox {
             let mut bytes = [0_u8; 32];
             File::open("/dev/urandom")?.read_exact(&mut bytes)?;
             let mut token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            // V2 issued only lowercase hex. The dispatch trigger recognizes this marker.
-            token.replace_range(..1, "D");
+            // V2 used lowercase hex; V3 used D + lowercase. Triggers protect newer handoffs.
+            token.replace_range(..2, "DB");
             match crate::pipeline::with_inputs(&tx, task.id, &task.instruction) {
                 Ok(instruction) => task.instruction = instruction,
                 Err(error) if error.is::<crate::pipeline::InputTooLarge>() => {

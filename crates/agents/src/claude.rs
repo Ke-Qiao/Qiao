@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::path::Path;
 use tokio::process::Command;
 
-pub(super) fn command(binary: &Path, edit: bool) -> Command {
+pub(super) fn command(binary: &Path, edit: bool, model: Option<&str>) -> Command {
     let mut cmd = Command::new(binary);
     cmd.args([
         "-p",
@@ -23,6 +23,9 @@ pub(super) fn command(binary: &Path, edit: bool) -> Command {
             "Read,Glob,Grep"
         },
     ]);
+    if let Some(model) = model {
+        cmd.args(["--model", model]);
+    }
     cmd
 }
 

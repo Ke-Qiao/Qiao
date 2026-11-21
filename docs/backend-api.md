@@ -22,6 +22,10 @@
 | --- | --- | --- |
 | `doctor` | 无 | 本机原生 CLI 的标识和可执行路径 |
 | `inventory` | 无 | 本机工具、运行绑定的 `project`、执行器 `driver` 及逐角色的任务和 MCP 会话。选择尚未创建的数据库时，可先查看本机工具 |
+| `models` | `agent` | 该 Agent 当前可选的模型或路由名，返回 `{agent,source,models}`。可在创建运行前调用 |
+| `model_policy` | 无 | 返回 `require_choice` 和 `awaiting`。后者列出等待选择的任务，每项含 `task_id`、`agent`、`attempt` |
+| `set_model_policy` | 布尔 `require_choice` | 更新本次运行的选模方式并返回当前策略。设为 true 后，未选择的原生任务等待用户决定 |
+| `select_model` | `task`、`expected_attempt`，以及 `model` 或 `default_model:true` 二选一 | 为尚未被领取的编码尝试指定模型或明确使用原生默认值；成功返回该任务 |
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
 | `submit` | `pipeline`、`request`（需求文字）、`project`（有原生节点或允许派出原生节点时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
@@ -31,8 +35,8 @@
 | `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval`。边为 `{"from":1,"to":2}`，编号与任务表一致 |
 | `events` | `after`（非负游标）、`limit`（1–1000） | 返回按序递增的事件页及 `next_cursor`。没有新事件时游标保持原值 |
 | `cancel` | 无 | 首次取消返回 `{"changed":true}`，重复取消返回 false。取消整次运行，已完成产物可继续查看 |
-| `attempts` | `task` | 当前和历史尝试的编号、状态和结果。编号从 1 开始 |
-| `retry` | `task`、可选布尔 `abandon_claim` | 重试失败节点。仅在已确认旧执行者停止后，才可显式回收未交回的领取凭据 |
+| `attempts` | `task` | 当前和历史尝试的编号、状态、结果及 `requested_model`、`model_selected`。编号从 1 开始 |
+| `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`abandon_claim` | 重排一个失败任务。换模型或显式改回默认值时须提供失败尝试的编号。省略选模字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback` | 退回一个已完成的开发节点及受影响的后续节点。从已有代码继续修改，保留其他分支和所有旧尝试 |
 | `approve` | `project`、集成任务的 `task`、`expect` | 使用审查回复中的完整提交号批准快进合入，成功返回 `{"approved":"<完整提交号>"}` |
@@ -47,6 +51,25 @@
 | `executable`、`desktop_app` | 找到的本机 CLI 路径与 macOS 应用路径。各字段独立，缺失时为 `null`。非标准路径的 AGY CLI 可用 `QIAO_AGY_BIN` 指定 |
 | `tasks` | 选中运行分给此角色的任务编号和持久化状态，例如 `{"id":4,"status":"claimed"}`。领取状态在执行者意外断开后也会保留 |
 | `sessions` | 这一运行中完成握手且连接仍存活的 MCP 宿主。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |
+
+## 在任务执行时选择模型
+
+管线模板只定义角色及依赖。自动模式沿用原生 CLI 的默认模型。希望在 AGY 派单后再选模型时，在启动执行器前发送 `{"op":"set_model_policy","require_choice":true}`。后台会继续处理外部规划；新发布的原生任务会出现在 `model_policy.awaiting`。这里也可能列出尚在等待上游结果的任务，选择会保留到它实际可运行时。
+
+前端对每个任务用其 `agent` 查询 `models`，从该回复构建选择器，并提供“使用 Agent 默认模型”。例如，用户为任务 5 选择目录中的一个 ID 后，发送 `{"op":"select_model","task":5,"expected_attempt":1,"model":"<所选 ID>"}`。使用默认项则把 `model` 换为 `"default_model":true`。执行器运行时会接收新选择；已经领取的工作保留本次决定。
+
+| 目录来源 | 使用方式 |
+| --- | --- |
+| `claude_cli`、`codex_cli` | 使用本机原生 CLI 公布的可见选项。Claude 使用初始化控制消息，Codex 使用原生模型目录 |
+| `magpie` | 给控制客户端与执行器设置 `QIAO_MAGPIE_BIN` 为本机 Magpie CLI 的绝对路径。按当前 Agent 读取其可见模型和路由组。推理仍使用该原生 CLI 已配置的提供方 |
+| `operator` | 使用绝对路径 `QIAO_MODEL_CATALOG` 指向 JSON，如 `{"claude":["sonnet"],"codex":["my-coding-model"]}`。该来源与 `QIAO_MAGPIE_BIN` 二选一 |
+| `cli_default`、`host` | 对应原生 CLI 缺失或由外部 MCP 宿主管理。AGY 的 ACP 客户端支持在自己的会话列出和选择宿主公布的模型。[AGY 使用方法](plugin.md) |
+
+提交选择和启动工作时都会复核所选 ID 属于该 Agent 的当前目录。后台进程继承启动时的环境，客户端与后台应使用相同的目录来源和原生提供方配置。路由组的实际响应模型、授权状态和余额由提供方决定。
+
+某一边失败时，显示它的 `attempts`，让用户保留、改选模型或改回默认值。换模型重试可以直接发送 `{"op":"retry","task":5,"expected_attempt":1,"model":"<新选 ID>"}`。失败历史、重排和新选择在一个事务中保存。若后台已结束，使用原来的数据库、工作目录及测试命令再次 `start`。运行中的执行器会观察到重试；其余成功任务保留原提交。客户端可根据 `model_selected` 区分显式默认值和没有记录的旧尝试。记录的 `requested_model` 是用户请求的 ID，实际响应模型需从宿主或提供方另行确认。
+
+如果一个 Agent 在另一个选好模型前就失败，仍可给后者选模型。只要该任务自己的依赖都已完成，就能在同一运行启动它。集成节点继续等待两个分支都成功。
 
 ## 按需求派出子任务
 
@@ -71,7 +94,7 @@
 
 前端收到新的 `task_created` 事件后重新读取 `snapshot`，用其中的 `edges` 更新画布。原来的后继现在同时等待规划节点和所有新任务。批准集成提交、退回单个编码节点和恢复连接沿用现有操作。
 
-本地控制协议仍是 v1，数据库格式为 v3。新版可以只读打开旧数据库，首次写入时进行迁移并保留原领取凭据。升级前已连接的 MCP 服务仍可交付普通任务。如果它收到动态派单版本错误，宿主应重启该 MCP 服务并指向新版 `qiao`。直接读取 SQLite 的桌面客户端需要使用新版 `qiao-core`；通过控制协议接入的客户端继续使用 v1。
+本地控制协议仍是 v1，数据库格式为 v4。新版可以只读打开旧数据库，首次写入时会迁移并保留原领取凭据。旧尝试缺失的选模信息按未知处理。升级前已连接的 MCP 服务仍可交付普通任务；使用动态派单或模型选择的新能力时应使用新版执行器。直接读取 SQLite 的桌面客户端需要使用新版 `qiao-core`。
 
 ## 状态与重连
 

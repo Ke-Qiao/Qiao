@@ -23,6 +23,20 @@ struct Request {
 enum Operation {
     Doctor,
     Inventory,
+    Models {
+        agent: String,
+    },
+    ModelPolicy,
+    SetModelPolicy {
+        require_choice: bool,
+    },
+    SelectModel {
+        task: i64,
+        expected_attempt: u32,
+        model: Option<String>,
+        #[serde(default)]
+        default_model: bool,
+    },
     Validate {
         pipeline: Pipeline,
     },
@@ -56,6 +70,10 @@ enum Operation {
         task: i64,
         #[serde(default)]
         abandon_claim: bool,
+        expected_attempt: Option<u32>,
+        model: Option<String>,
+        #[serde(default)]
+        default_model: bool,
     },
     Review {
         task: i64,
@@ -76,6 +94,25 @@ fn dispatch(db: &Path, op: Operation) -> Result<Value> {
     Ok(match op {
         Operation::Doctor => to_value(qiao_agents::discover())?,
         Operation::Inventory => to_value(inventory::inspect(db)?)?,
+        Operation::Models { agent } => to_value(qiao_agents::models::catalog(&agent)?)?,
+        Operation::ModelPolicy => to_value(Inbox::open_read_only(db)?.model_policy()?)?,
+        Operation::SetModelPolicy { require_choice } => {
+            let mut inbox = backend::existing(db)?;
+            inbox.set_model_policy(require_choice)?;
+            to_value(inbox.model_policy()?)?
+        }
+        Operation::SelectModel {
+            task,
+            expected_attempt,
+            model,
+            default_model,
+        } => to_value(backend::select_model(
+            db,
+            task,
+            expected_attempt,
+            model.as_deref(),
+            default_model,
+        )?)?,
         Operation::Validate { pipeline } => {
             pipeline.validate()?;
             json!({"valid": true})
@@ -110,7 +147,17 @@ fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::Retry {
             task,
             abandon_claim,
-        } => to_value(backend::existing(db)?.retry(task, abandon_claim)?)?,
+            expected_attempt,
+            model,
+            default_model,
+        } => to_value(backend::retry(
+            db,
+            task,
+            abandon_claim,
+            expected_attempt,
+            model.as_deref(),
+            default_model,
+        )?)?,
         Operation::Review { task } => to_value(backend::review(db, task)?)?,
         Operation::Revise {
             task,

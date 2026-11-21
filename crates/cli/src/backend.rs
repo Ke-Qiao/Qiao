@@ -1,11 +1,54 @@
 use crate::{background, git, project_for, runner};
 use anyhow::{Context, Result, ensure};
+use qiao_core::retry::ModelChoice;
 use qiao_core::{Inbox, Task, pipeline::Pipeline};
 use std::{collections::BTreeMap, path::Path};
 
 pub fn existing(db: &Path) -> Result<Inbox> {
     ensure!(db.is_file(), "select an existing run database");
     Inbox::open(db)
+}
+
+pub fn select_model(
+    db: &Path,
+    task: i64,
+    expected_attempt: u32,
+    model: Option<&str>,
+    default_model: bool,
+) -> Result<Task> {
+    ensure!(
+        model.is_some() != default_model,
+        "select one model or the native default"
+    );
+    let mut inbox = existing(db)?;
+    if let Some(model) = model {
+        qiao_agents::models::ensure_available(&inbox.get(task)?.agent, model)?;
+    }
+    inbox.select_model(task, expected_attempt, model)
+}
+
+pub fn retry(
+    db: &Path,
+    task: i64,
+    abandon_claim: bool,
+    expected_attempt: Option<u32>,
+    model: Option<&str>,
+    default_model: bool,
+) -> Result<Task> {
+    ensure!(
+        model.is_none() || !default_model,
+        "select one model or the native default"
+    );
+    let mut inbox = existing(db)?;
+    let choice = match model {
+        Some(model) => {
+            qiao_agents::models::ensure_available(&inbox.get(task)?.agent, model)?;
+            ModelChoice::Set(model)
+        }
+        None if default_model => ModelChoice::Default,
+        None => ModelChoice::Inherit,
+    };
+    inbox.retry_with_model(task, abandon_claim, expected_attempt, choice)
 }
 
 pub fn submit(
@@ -30,10 +73,20 @@ pub fn start(
 ) -> Result<background::DriverStatus> {
     let inbox = existing(db)?;
     let project = project_for(&inbox, path)?;
-    ensure!(
-        matches!(inbox.snapshot()?.status, "pending" | "running"),
-        "run is not ready to start; inspect its status"
-    );
+    let snapshot = inbox.snapshot()?;
+    if snapshot.status == "failed" {
+        if !runner::has_ready_work(&inbox, check)? {
+            if let Some(task) = snapshot.tasks.iter().find(|t| t.status == "failed") {
+                return Err(runner::failed_task(task));
+            }
+            anyhow::bail!("run has blocked tasks; inspect 'qiao status'");
+        }
+    } else {
+        ensure!(
+            matches!(snapshot.status, "pending" | "running"),
+            "run is not ready to start; inspect its status"
+        );
+    }
     let dir = runner::prepare(&inbox, &project, dir, check)?;
     background::start(db, &project.root, &dir, check)
 }

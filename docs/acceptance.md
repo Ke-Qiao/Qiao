@@ -1,5 +1,7 @@
 # 真实 Agent 验收记录
 
+在原失败运行库中，Codex 保留了第一次的提交，Claude 换模型重试后通过了集成测试，AGY 交回了完整候选提交号。另一次从手动选模开始的真实运行记录了两次 Claude 尝试各自的路由。[单边失败重试验收](failed-branch-retry.md)
+
 完整的双编码节点验收已通过，包含真实进程重叠时间、单边失败对照、合并后通过的测试和可离线复验的 Git 历史。[AGY 同时派单给 Claude Code 和 Codex](dual-agent-acceptance.md)
 
 2026-11-21，在 macOS 临时 Git 仓库中，Qiao 完成了四个节点，并将实际通过测试的提交快进合入临时仓库的 `main`。起始文件 `STATUS.txt` 的内容是 `PENDING`，最终内容恰好是两个字节 `4f 4b`，即 `OK`，末尾没有换行。

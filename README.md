@@ -55,12 +55,15 @@ DB="$RUN_DIR/run.sqlite"
 
 ## 失败时如何继续
 
-- `status <编号>` 显示失败节点和原因。修正原因后，使用 `retry <编号>`，再运行同一条 `start` 命令。旧结果可以用 `attempts <编号>` 查看。
+- `status <编号>` 显示失败原因。同一运行中只需重试失败的任务。另一边的提交会保留，集成节点等两边都成功后再运行。若后台已经结束，再执行原来的 `start` 命令。
+- 想换模型时，先用 `qiao models claude` 或 `qiao models codex` 查看对应 Agent 的选项。从 `attempts` 读取失败尝试编号，例如 `qiao --db "$DB" retry 5 --expected-attempt 1 --model "$CHOSEN_MODEL"`。用 `--default-model` 可以改回原生默认值。
 - 如果驱动进程中断，已领取的工作会保留。确认旧工作进程已经停止后，可以使用 `retry <编号> --abandon-claim`。重新分配后旧凭据失效。
 - Git 或测试失败时，保留工作目录与已有日志供检查。合入要求当前目标分支、基线、候选提交和测试记录一致，并且用户工作区干净。
 - 数据库和工作目录属于运行保留物，直到操作者自行清理。运行 `cancel` 可取消尚未完成的工作。`drive` 仍可在前台执行，与后台执行器相互排他。其他 Agent 会话由其 MCP 宿主主动领取任务。
 
 客户端通过本地 JSON 协议提交、启动、查询、退回和批准，接口示例见[后端接口 v1](docs/backend-api.md)。
+
+**运行时选模型。** 如果想等 AGY 拆完任务再决定用什么模型，提交管线后先运行 `qiao --db "$DB" model-policy manual`，再启动后台。用 `model-policy` 查看待选任务，然后执行 `select-model <任务编号> --expected-attempt <尝试编号> --model "$CHOSEN_MODEL"`。使用 Magpie 模型组时，可将控制客户端和执行器的 `QIAO_MAGPIE_BIN` 指向已有 Magpie CLI。每个 Agent 获取各自的可见选项。[接口与目录来源](docs/backend-api.md) · [真实单边重试验收](docs/failed-branch-retry.md)
 
 希望由 AGY 根据需求决定派给谁时，将提交命令的模板换成 `examples/dispatch.json`。例如，纯后端修复可以只生成一个 Codex 任务。用 `snapshot` 查看新节点和依赖，用 `inventory` 查看当前运行的任务、已连接的 MCP 宿主和本机工具。[动态派单示例](examples/dispatch.json)
 

@@ -35,6 +35,24 @@ enum Action {
     Doctor,
     /// Show installed tools and the sessions and task states visible in this run.
     Inventory,
+    /// List models offered to this agent in the current environment.
+    Models { agent: String },
+    /// Inspect the run policy or choose whether native workers wait for an operator decision.
+    ModelPolicy { mode: Option<ChoiceMode> },
+    /// Choose a model (or the native default) before a coding attempt is claimed.
+    SelectModel {
+        task: i64,
+        #[arg(long)]
+        expected_attempt: u32,
+        #[arg(
+            long,
+            conflicts_with = "default_model",
+            required_unless_present = "default_model"
+        )]
+        model: Option<String>,
+        #[arg(long)]
+        default_model: bool,
+    },
     /// Enqueue one task for a native worker or an MCP role.
     Submit {
         #[arg(long)]
@@ -59,6 +77,12 @@ enum Action {
         /// Reclaim a stranded task after verifying its old worker has stopped.
         #[arg(long)]
         abandon_claim: bool,
+        #[arg(long)]
+        expected_attempt: Option<u32>,
+        #[arg(long, conflicts_with = "default_model", requires = "expected_attempt")]
+        model: Option<String>,
+        #[arg(long, requires = "expected_attempt")]
+        default_model: bool,
     },
     /// Start the stdio MCP server bound to one role.
     Mcp {
@@ -138,6 +162,12 @@ enum Action {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ChoiceMode {
+    Automatic,
+    Manual,
+}
+
 #[derive(clap::Args)]
 struct RunOptions {
     #[arg(long)]
@@ -173,6 +203,29 @@ fn main() -> Result<ExitCode> {
     match command {
         Action::Doctor => print_json(&qiao_agents::discover()),
         Action::Inventory => print_json(&inventory::inspect(&db)?),
+        Action::Models { agent } => print_json(&qiao_agents::models::catalog(&agent)?),
+        Action::ModelPolicy { mode } => {
+            let policy = if let Some(mode) = mode {
+                let mut inbox = backend::existing(&db)?;
+                inbox.set_model_policy(matches!(mode, ChoiceMode::Manual))?;
+                inbox.model_policy()?
+            } else {
+                Inbox::open_read_only(&db)?.model_policy()?
+            };
+            print_json(&policy)
+        }
+        Action::SelectModel {
+            task,
+            expected_attempt,
+            model,
+            default_model,
+        } => print_json(&backend::select_model(
+            &db,
+            task,
+            expected_attempt,
+            model.as_deref(),
+            default_model,
+        )?),
         Action::Mcp { agent } => {
             ensure!(
                 !matches!(agent.as_str(), "codex" | "claude" | "integrator"),
@@ -208,9 +261,20 @@ fn main() -> Result<ExitCode> {
                 print_json(&inbox.list()?)
             }
         }
-        Action::Retry { id, abandon_claim } => {
-            print_json(&backend::existing(&db)?.retry(id, abandon_claim)?)
-        }
+        Action::Retry {
+            id,
+            abandon_claim,
+            expected_attempt,
+            model,
+            default_model,
+        } => print_json(&backend::retry(
+            &db,
+            id,
+            abandon_claim,
+            expected_attempt,
+            model.as_deref(),
+            default_model,
+        )?),
         Action::Attempts { id } => print_json(&Inbox::open_read_only(&db)?.attempts(id)?),
         Action::Work {
             agent,
@@ -258,7 +322,9 @@ fn main() -> Result<ExitCode> {
             )?;
             print_json(&Inbox::open_read_only(&db)?.list()?)?;
             if !complete {
-                eprintln!("Waiting for an external worker. Re-run drive to continue.");
+                eprintln!(
+                    "Waiting for an external worker or a model decision. Re-run drive to continue."
+                );
             }
             return Ok(if complete {
                 ExitCode::SUCCESS

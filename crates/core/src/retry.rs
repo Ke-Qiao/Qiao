@@ -8,6 +8,15 @@ pub struct Attempt {
     pub number: u32,
     pub status: String,
     pub result: Option<String>,
+    pub requested_model: Option<String>,
+    pub model_selected: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum ModelChoice<'a> {
+    Inherit,
+    Default,
+    Set(&'a str),
 }
 
 impl Inbox {
@@ -30,34 +39,76 @@ impl Inbox {
 
     /// Includes the current attempt. Historical records never contain receipts.
     pub fn attempts(&self, id: i64) -> Result<Vec<Attempt>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT number,status,result FROM qiao_attempts WHERE task_id=?1
-             UNION ALL SELECT (SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1), status, result
-             FROM inbox_tasks WHERE id=?1 ORDER BY number",
-        )?;
-        let attempts = stmt
+        let tx = self.conn.unchecked_transaction()?;
+        let history =
+            "WITH history AS (SELECT number,status,result FROM qiao_attempts WHERE task_id=?1
+            UNION ALL SELECT (SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1), status, result
+            FROM inbox_tasks WHERE id=?1)";
+        let query = if crate::models::has_choices(&tx)? {
+            format!("{history} SELECT h.number,h.status,h.result,m.model,m.task_id IS NOT NULL FROM history h
+                 LEFT JOIN qiao_model_choices m ON m.task_id=?1 AND m.attempt=h.number ORDER BY h.number")
+        } else if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_attempts')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            format!("{history} SELECT number,status,result,NULL,0 FROM history ORDER BY number")
+        } else {
+            "SELECT 1,status,result,NULL,0 FROM inbox_tasks WHERE id=?1".into()
+        };
+        let attempts = tx
+            .prepare(&query)?
             .query_map([id], |r| {
                 Ok(Attempt {
                     number: r.get(0)?,
                     status: r.get(1)?,
                     result: r.get(2)?,
+                    requested_model: r.get(3)?,
+                    model_selected: r.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         ensure!(!attempts.is_empty(), "unknown task id");
+        tx.commit()?;
         Ok(attempts)
     }
 
     /// Requeues a failed task. Abandoning a stranded claim requires an explicit
     /// operator decision because the original host may still be doing work.
     pub fn retry(&mut self, id: i64, abandon_claim: bool) -> Result<Task> {
+        self.retry_with_model(id, abandon_claim, None, ModelChoice::Inherit)
+    }
+
+    pub fn retry_with_model(
+        &mut self,
+        id: i64,
+        abandon_claim: bool,
+        expected_attempt: Option<u32>,
+        choice: ModelChoice<'_>,
+    ) -> Result<Task> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let status: String =
-            tx.query_row("SELECT status FROM inbox_tasks WHERE id=?1", [id], |r| {
-                r.get(0)
-            })?;
+        let (status, agent, attempt): (String, String, u32) = tx.query_row(
+            "SELECT status,agent,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)
+             FROM inbox_tasks WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        ensure!(
+            expected_attempt.is_none_or(|n| n == attempt),
+            "retry refers to a stale attempt"
+        );
+        if !matches!(choice, ModelChoice::Inherit) {
+            ensure!(
+                expected_attempt.is_some(),
+                "selecting a retry model requires the expected attempt"
+            );
+            ensure!(
+                matches!(agent.as_str(), "claude" | "codex"),
+                "model selection requires a native coding task"
+            );
+        }
         ensure!(
             status == "failed" || (status == "claimed" && abandon_claim),
             "retry requires a failed task or explicit abandonment of a claimed task"
@@ -79,6 +130,13 @@ impl Inbox {
             "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
             [id],
         )?;
+        match choice {
+            ModelChoice::Set(model) => {
+                crate::models::write_choice(&tx, id, attempt + 1, Some(model))?
+            }
+            ModelChoice::Default => crate::models::write_choice(&tx, id, attempt + 1, None)?,
+            ModelChoice::Inherit => {}
+        }
         refresh_blocked(&tx, id)?;
         let task = tx.query_row(
             "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",

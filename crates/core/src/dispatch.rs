@@ -358,6 +358,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("db");
         let db = Inbox::open(&path)?;
+        db.conn.execute_batch(crate::models::V3_SCHEMA)?;
         db.conn.execute_batch(V2_SCHEMA)?;
         // This connection remains open through the migration, as a v2 MCP server could.
         let legacy = db.conn;
@@ -451,6 +452,7 @@ mod tests {
         let path = tmp.path().join("legacy");
         let db = Inbox::open(&path)?;
         let pending = db.enqueue("agy", "static planning")?;
+        db.conn.execute_batch(crate::models::V3_SCHEMA)?;
         db.conn.execute_batch(V2_SCHEMA)?;
         let receipt = "b".repeat(64);
         db.conn.execute(

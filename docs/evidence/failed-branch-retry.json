@@ -1,0 +1,461 @@
+{
+  "scenario": "resume the original failed run after upgrading from schema v3 to v4",
+  "same_database_file": true,
+  "same_project_and_base": true,
+  "baseline": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+  "cursor_before_retry": 13,
+  "before": [
+    {
+      "id": 1,
+      "role": "agy",
+      "state": "completed"
+    },
+    {
+      "id": 2,
+      "role": "integrator",
+      "state": "blocked"
+    },
+    {
+      "id": 3,
+      "role": "agy",
+      "state": "blocked"
+    },
+    {
+      "id": 4,
+      "role": "codex",
+      "state": "completed"
+    },
+    {
+      "id": 5,
+      "role": "claude",
+      "state": "failed"
+    }
+  ],
+  "after": [
+    {
+      "id": 1,
+      "agent": "agy",
+      "status": "completed"
+    },
+    {
+      "id": 2,
+      "agent": "integrator",
+      "status": "completed"
+    },
+    {
+      "id": 3,
+      "agent": "agy",
+      "status": "completed"
+    },
+    {
+      "id": 4,
+      "agent": "codex",
+      "status": "completed"
+    },
+    {
+      "id": 5,
+      "agent": "claude",
+      "status": "completed"
+    }
+  ],
+  "codex_commit_before": "8fc5141c86c20aadde923ecbe9a8c35370119a23",
+  "codex_commit_after": "8fc5141c86c20aadde923ecbe9a8c35370119a23",
+  "claude_repair_commit": "b5432b6f6f12fa09433f1e22c52e6d872983b8f9",
+  "integrated_candidate": "55d442fe75c39c502465a8cf7af16798e64f9a90",
+  "candidate_parents": [
+    "8fc5141c86c20aadde923ecbe9a8c35370119a23",
+    "b5432b6f6f12fa09433f1e22c52e6d872983b8f9"
+  ],
+  "attempts": {
+    "claude": [
+      {
+        "number": 1,
+        "status": "failed",
+        "model_selected": false,
+        "requested_model": null
+      },
+      {
+        "number": 2,
+        "status": "completed",
+        "model_selected": true,
+        "requested_model": "botcf/claude-sonnet-4-6"
+      }
+    ],
+    "codex": [
+      {
+        "number": 1,
+        "status": "completed",
+        "model_selected": false,
+        "requested_model": null
+      }
+    ]
+  },
+  "original_parallel_workers": {
+    "started": "2026-11-21T15:10:11.497+00:00",
+    "driver_pid": 43665,
+    "observed_native_processes": {
+      "claude": {
+        "pid": 43741,
+        "first": "2026-11-21T15:10:12.262+00:00",
+        "last": "2026-11-21T15:10:13.467+00:00"
+      },
+      "codex": {
+        "pid": 43787,
+        "first": "2026-11-21T15:10:13.232+00:00",
+        "last": "2026-11-21T15:10:53.293+00:00"
+      }
+    },
+    "simultaneous_samples": 2,
+    "first_overlap": "2026-11-21T15:10:13.232+00:00",
+    "last_overlap": "2026-11-21T15:10:13.467+00:00"
+  },
+  "recovery_workers": {
+    "claude": {
+      "pid": 71691,
+      "first": "2026-11-21T15:35:08.955+00:00",
+      "last": "2026-11-21T15:35:20.408+00:00"
+    }
+  },
+  "model_source": "agent-scoped Magpie catalog",
+  "recovery_model_responses": [
+    {
+      "time": "2026-11-21T23:35:17+08:00",
+      "agent": "claude",
+      "requested_model": "botcf/claude-sonnet-4-6",
+      "served_model": "claude-sonnet-4-6",
+      "status": "200"
+    },
+    {
+      "time": "2026-11-21T23:35:12+08:00",
+      "agent": "claude",
+      "requested_model": "botcf/claude-sonnet-4-6",
+      "served_model": "claude-sonnet-4-6",
+      "status": "200"
+    },
+    {
+      "time": "2026-11-21T23:35:09+08:00",
+      "agent": "claude",
+      "requested_model": "botcf/claude-sonnet-4-6",
+      "served_model": "claude-sonnet-4-6",
+      "status": "200"
+    }
+  ],
+  "agy_report_model": {
+    "source": "session_models",
+    "count": 27,
+    "selected": "gemini-4-neon-high"
+  },
+  "worktrees_before": [
+    "4-codex-1",
+    "5-claude-1"
+  ],
+  "worktrees_after": [
+    "2-integration-1",
+    "4-codex-1",
+    "5-claude-1",
+    "5-claude-2"
+  ],
+  "events_since_retry": [
+    {
+      "kind": "task_status",
+      "seq": 14,
+      "status": "queued",
+      "task_id": 5,
+      "timestamp": "2026-11-21T15:34:40.153Z"
+    },
+    {
+      "kind": "model_selected",
+      "seq": 15,
+      "status": "queued",
+      "task_id": 5,
+      "timestamp": "2026-11-21T15:34:40.153Z"
+    },
+    {
+      "kind": "task_status",
+      "seq": 16,
+      "status": "queued",
+      "task_id": 2,
+      "timestamp": "2026-11-21T15:34:40.153Z"
+    },
+    {
+      "kind": "task_status",
+      "seq": 17,
+      "status": "queued",
+      "task_id": 3,
+      "timestamp": "2026-11-21T15:34:40.153Z"
+    },
+    {
+      "kind": "task_status",
+      "seq": 18,
+      "status": "claimed",
+      "task_id": 5,
+      "timestamp": "2026-11-21T15:35:08.206Z"
+    },
+    {
+      "kind": "task_status",
+      "seq": 19,
+      "status": "completed",
+      "task_id": 5,
+      "timestamp": "2026-11-21T15:35:20.824Z"
+    },
+    {
+      "kind": "task_status",
+      "seq": 20,
+      "status": "claimed",
+      "task_id": 2,
+      "timestamp": "2026-11-21T15:35:20.824Z"
+    },
+    {
+      "kind": "task_status",
+      "seq": 21,
+      "status": "completed",
+      "task_id": 2,
+      "timestamp": "2026-11-21T15:35:22.509Z"
+    },
+    {
+      "kind": "task_status",
+      "seq": 22,
+      "status": "claimed",
+      "task_id": 3,
+      "timestamp": "2026-11-21T15:36:03.683Z"
+    },
+    {
+      "kind": "task_status",
+      "seq": 23,
+      "status": "completed",
+      "task_id": 3,
+      "timestamp": "2026-11-21T15:36:19.849Z"
+    },
+    {
+      "kind": "review_approved",
+      "seq": 24,
+      "status": "approved",
+      "task_id": 2,
+      "timestamp": "2026-11-21T15:37:41.917Z"
+    }
+  ],
+  "approval": {
+    "commit": "55d442fe75c39c502465a8cf7af16798e64f9a90",
+    "task_id": 2
+  },
+  "fixture_bundle_sha256": "760cc5babfeda2410254398c9c98d884694a2e80cfbb652624af326855c75dfd",
+  "agy_report": {
+    "reported_commit": "55d442fe75c39c502465a8cf7af16798e64f9a90",
+    "reported_files": [
+      "src/body.rs",
+      "src/status.rs"
+    ],
+    "reported_test_passed": true
+  },
+  "fresh_manual_run": {
+    "schema": 4,
+    "same_database": true,
+    "after_plan": {
+      "require_choice": true,
+      "awaiting": [
+        {
+          "task_id": 4,
+          "agent": "claude",
+          "attempt": 1
+        },
+        {
+          "task_id": 5,
+          "agent": "codex",
+          "attempt": 1
+        }
+      ]
+    },
+    "available": {
+      "agent": "claude",
+      "source": "magpie",
+      "verified_members": [
+        "x6/anthropic/claude-fable-5-2-discount",
+        "botcf/claude-sonnet-4-6"
+      ]
+    },
+    "partial": {
+      "integrator": "blocked",
+      "claude": "failed",
+      "codex": "completed"
+    },
+    "codex_commit_before": "27f6074dbd69b5eaab90e64c5750d2f02ba9442e",
+    "codex_commit_after": "27f6074dbd69b5eaab90e64c5750d2f02ba9442e",
+    "codex_after": [
+      {
+        "number": 1,
+        "status": "completed",
+        "requested_model": null,
+        "model_selected": true
+      }
+    ],
+    "claude_after": [
+      {
+        "number": 1,
+        "status": "failed",
+        "requested_model": "x6/anthropic/claude-fable-5-2-discount",
+        "model_selected": true
+      },
+      {
+        "number": 2,
+        "status": "completed",
+        "requested_model": "botcf/claude-sonnet-4-6",
+        "model_selected": true
+      }
+    ],
+    "candidate": "0c4be4c6411e3b882048e2e4cee98b618cdb145e",
+    "candidate_parents": [
+      "fcd3292326612889ba2ed0d8111badf7e09fea8a",
+      "27f6074dbd69b5eaab90e64c5750d2f02ba9442e"
+    ],
+    "checks": {
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline"
+      ],
+      "test": "http_response_contract",
+      "passed": true
+    },
+    "model_responses": [
+      {
+        "time": "2026-11-21T23:41:00+08:00",
+        "agent": "claude",
+        "requested_model": "botcf/claude-sonnet-4-6",
+        "served_model": "claude-sonnet-4-6",
+        "status": "200"
+      },
+      {
+        "time": "2026-11-21T23:40:57+08:00",
+        "agent": "claude",
+        "requested_model": "botcf/claude-sonnet-4-6",
+        "served_model": "claude-sonnet-4-6",
+        "status": "200"
+      },
+      {
+        "time": "2026-11-21T23:40:54+08:00",
+        "agent": "claude",
+        "requested_model": "botcf/claude-sonnet-4-6",
+        "served_model": "claude-sonnet-4-6",
+        "status": "200"
+      },
+      {
+        "time": "2026-11-21T23:40:06+08:00",
+        "agent": "claude",
+        "requested_model": "x6/anthropic/claude-fable-5-2-discount",
+        "served_model": "",
+        "status": "402"
+      }
+    ],
+    "agy_report": {
+      "reported_commit": "0c4be4c6411e3b882048e2e4cee98b618cdb145e",
+      "reported_files": [
+        "src/body.rs",
+        "src/status.rs"
+      ],
+      "reported_test_passed": true
+    },
+    "approval": {
+      "task": 2,
+      "commit": "0c4be4c6411e3b882048e2e4cee98b618cdb145e",
+      "verified_head": true
+    },
+    "worker_events": [
+      {
+        "seq": 9,
+        "task_id": 5,
+        "kind": "model_selected",
+        "status": "queued",
+        "timestamp": "2026-11-21T15:40:05.591Z"
+      },
+      {
+        "seq": 10,
+        "task_id": 5,
+        "kind": "task_status",
+        "status": "claimed",
+        "timestamp": "2026-11-21T15:40:05.654Z"
+      },
+      {
+        "seq": 11,
+        "task_id": 4,
+        "kind": "model_selected",
+        "status": "queued",
+        "timestamp": "2026-11-21T15:40:05.939Z"
+      },
+      {
+        "seq": 12,
+        "task_id": 4,
+        "kind": "task_status",
+        "status": "claimed",
+        "timestamp": "2026-11-21T15:40:05.966Z"
+      },
+      {
+        "seq": 13,
+        "task_id": 4,
+        "kind": "task_status",
+        "status": "failed",
+        "timestamp": "2026-11-21T15:40:07.914Z"
+      },
+      {
+        "seq": 16,
+        "task_id": 5,
+        "kind": "task_status",
+        "status": "completed",
+        "timestamp": "2026-11-21T15:40:53.176Z"
+      },
+      {
+        "seq": 17,
+        "task_id": 4,
+        "kind": "task_status",
+        "status": "queued",
+        "timestamp": "2026-11-21T15:40:53.614Z"
+      },
+      {
+        "seq": 18,
+        "task_id": 4,
+        "kind": "model_selected",
+        "status": "queued",
+        "timestamp": "2026-11-21T15:40:53.614Z"
+      },
+      {
+        "seq": 21,
+        "task_id": 4,
+        "kind": "task_status",
+        "status": "claimed",
+        "timestamp": "2026-11-21T15:40:53.681Z"
+      },
+      {
+        "seq": 22,
+        "task_id": 4,
+        "kind": "task_status",
+        "status": "completed",
+        "timestamp": "2026-11-21T15:41:03.817Z"
+      }
+    ]
+  },
+  "codex_named_model_probe": {
+    "agent": "codex",
+    "catalog": "magpie",
+    "listed": true,
+    "mode": "native read-only",
+    "exit_code": 0,
+    "attempts": [
+      {
+        "number": 1,
+        "status": "completed",
+        "result": "QIAO-CODEX-NAMED-7316",
+        "requested_model": "codex/gpt-6.2-astra",
+        "model_selected": true
+      }
+    ],
+    "requests": [
+      {
+        "time": "2026-11-21T23:45:20+08:00",
+        "agent": "codex",
+        "requested_model": "codex/gpt-6.2-astra",
+        "served_model": "gpt-6.2-astra",
+        "status": "200"
+      }
+    ]
+  }
+}
