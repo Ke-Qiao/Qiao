@@ -166,6 +166,7 @@ mod tests {
         let mut db = Inbox::open(&path)?;
         assert!(!db.cancel_run()?);
         assert!(db.is_cancelled()?);
+        assert!(!db.snapshot()?.can_enqueue);
         assert!(db.claim("w")?.is_none());
         assert!(db.enqueue("w", "new").is_err());
         assert!(db.finish(active, &active_receipt, "late").is_err());

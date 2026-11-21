@@ -193,13 +193,16 @@ impl Inbox {
         Ok(ids)
     }
 
-    pub fn project(&self) -> Result<Option<Project>> {
-        let exists: bool = self.conn.query_row(
+    pub(crate) fn has_pipeline(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='qiao_project' AND type='table')",
             [],
             |r| r.get(0),
-        )?;
-        if !exists {
+        )?)
+    }
+
+    pub fn project(&self) -> Result<Option<Project>> {
+        if !self.has_pipeline()? {
             return Ok(None);
         }
         Ok(self
@@ -329,10 +332,12 @@ mod tests {
         let path = dir.path().join("db");
         let mut db = Inbox::open(&path)?;
         let graph = flow(json!([{"id":"plan","agent":"agy","instruction":"plan"}]));
+        assert!(db.snapshot()?.can_enqueue);
         db.submit_pipeline(&graph, "plan service", None)?;
         drop(db);
         let db = Inbox::open(&path)?;
         assert!(db.project()?.is_none());
+        assert!(!db.snapshot()?.can_enqueue);
         assert!(db.enqueue("codex", "unrelated work").is_err());
         assert_eq!(db.list()?.len(), 1);
         Ok(())

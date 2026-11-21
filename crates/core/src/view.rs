@@ -17,6 +17,7 @@ pub struct Snapshot {
     pub status: &'static str,
     pub cursor: i64,
     pub approval: Option<crate::review::Approval>,
+    pub can_enqueue: bool,
 }
 
 pub struct TaskState {
@@ -75,6 +76,10 @@ impl Inbox {
         };
         let project = self.project()?;
         let approval = self.approval()?;
+        let can_enqueue = status != "cancelled"
+            && project.is_none()
+            && edges.is_empty()
+            && !self.has_pipeline()?;
         tx.commit()?;
         Ok(Snapshot {
             project,
@@ -83,6 +88,7 @@ impl Inbox {
             status,
             cursor,
             approval,
+            can_enqueue,
         })
     }
 }
