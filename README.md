@@ -12,7 +12,7 @@ cargo test --locked --workspace
 ./target/debug/qiao doctor
 ```
 
-`doctor` 输出能找到的原生可执行文件。支持用 `QIAO_CODEX_BIN`、`QIAO_CLAUDE_BIN` 指定绝对路径。CLI 的登录状态和模型可用性在实际派单时验证。桌面端单独构建，见[桌面使用说明](apps/desktop/README.md)。
+`doctor` 输出能找到的原生可执行文件。支持用 `QIAO_CODEX_BIN`、`QIAO_CLAUDE_BIN` 指定绝对路径。CLI 的登录状态和模型可用性在实际派单时验证。macOS 原生客户端单独构建，见[macOS 客户端说明](apps/macos/README.md)。
 
 ## 先接一项任务
 

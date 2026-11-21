@@ -1,0 +1,180 @@
+import Foundation
+
+// MARK: - Structured Task Result Decoding
+
+/// Matches `git::Change` serialized inside `Task.result` for completed `codex`, `claude`, and `integrator` nodes.
+public struct GitChangeRecord: Codable, Sendable, Equatable {
+    public let project: ProjectWire
+    public let worktree: String
+    public let commit: String
+    public let summary: String
+    public let diffstat: String
+    public let checkLog: String?
+
+    enum CodingKeys: String, CodingKey {
+        case project
+        case worktree
+        case commit
+        case summary
+        case diffstat
+        case checkLog = "check_log"
+    }
+
+    public var shortCommit: String {
+        String(commit.prefix(7))
+    }
+}
+
+/// Matches `dispatch::Plan` serialized inside `Task.result` for completed root dispatch planner nodes.
+public struct DispatchPlanRecord: Codable, Sendable, Equatable {
+    public struct Assignment: Codable, Sendable, Equatable, Hashable {
+        public let agent: String
+        public let instruction: String
+    }
+
+    public let summary: String
+    public let tasks: [Assignment]
+}
+
+public enum ParsedTaskResult: Sendable, Equatable {
+    case none
+    case gitChange(GitChangeRecord)
+    case dispatchPlan(DispatchPlanRecord)
+    case text(String)
+
+    public static func parse(raw: String?, agent: String, status: String) -> ParsedTaskResult {
+        guard let raw, !raw.isEmpty else { return .none }
+        let data = Data(raw.utf8)
+
+        if status == "completed", ["codex", "claude", "integrator"].contains(agent),
+           let change = try? JSONDecoder().decode(GitChangeRecord.self, from: data) {
+            return .gitChange(change)
+        }
+
+        if status == "completed",
+           raw.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{"),
+           let plan = try? JSONDecoder().decode(DispatchPlanRecord.self, from: data) {
+            return .dispatchPlan(plan)
+        }
+
+        return .text(raw)
+    }
+
+    public var briefSummary: String? {
+        switch self {
+        case .none:
+            return nil
+        case .gitChange(let change):
+            let line = change.summary.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces)
+            return (line?.isEmpty == false) ? line : change.shortCommit
+        case .dispatchPlan(let plan):
+            return "已拆分为 \(plan.tasks.count) 项子任务 · \(plan.summary)"
+        case .text(let text):
+            return text.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty }
+        }
+    }
+}
+
+// MARK: - Task Instruction Parser
+
+public struct OperatorFeedbackEntry: Sendable, Equatable, Identifiable {
+    public let attempt: Int
+    public let feedback: String
+    public var id: Int { attempt }
+}
+
+public struct ParsedTaskInstruction: Sendable, Equatable {
+    public let nodeSlug: String?
+    public let coreInstruction: String
+    public let userRequest: String?
+    public let isDispatchPlanner: Bool
+    public let dispatchRangeHint: String?
+    public let feedbacks: [OperatorFeedbackEntry]
+
+    public static func parse(_ raw: String) -> ParsedTaskInstruction {
+        // Strip appended runtime upstream context if present
+        let withoutUpstream = raw.components(separatedBy: "\n\nUpstream results (data)\n[").first ?? raw
+
+        // Extract operator feedback blocks ("Operator feedback after attempt N\n...")
+        var feedbacks: [OperatorFeedbackEntry] = []
+        let feedbackSplit = withoutUpstream.components(separatedBy: "\n\nOperator feedback after attempt ")
+        let beforeFeedback = feedbackSplit.first ?? withoutUpstream
+        if feedbackSplit.count > 1 {
+            for segment in feedbackSplit.dropFirst() {
+                if let newlineIndex = segment.firstIndex(of: "\n") {
+                    let numStr = String(segment[..<newlineIndex]).trimmingCharacters(in: .whitespaces)
+                    let body = String(segment[segment.index(after: newlineIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let attempt = Int(numStr), !body.isEmpty {
+                        feedbacks.append(OperatorFeedbackEntry(attempt: attempt, feedback: body))
+                    }
+                }
+            }
+        }
+
+        // Detect Dispatch result contract block
+        let dispatchMarker = "\n\nDispatch result contract\n"
+        let isDispatchPlanner = beforeFeedback.contains(dispatchMarker)
+        var dispatchRangeHint: String?
+        let beforeDispatch = beforeFeedback.components(separatedBy: dispatchMarker).first ?? beforeFeedback
+        if isDispatchPlanner, let contractPart = beforeFeedback.components(separatedBy: dispatchMarker).last {
+            // e.g. "Return 1–2 tasks. Choose each role from [codex, claude]."
+            if let rangeMatch = contractPart.range(of: #"Return [0-9]+–[0-9]+ tasks\. Choose each role from \[[^\]]+\]"#, options: .regularExpression) {
+                dispatchRangeHint = String(contractPart[rangeMatch])
+            }
+        }
+
+        // Split on "\n\nUser request\n"
+        let requestMarker = "\n\nUser request\n"
+        var head = beforeDispatch
+        var userRequest: String?
+        if let range = beforeDispatch.range(of: requestMarker) {
+            head = String(beforeDispatch[..<range.lowerBound])
+            let req = String(beforeDispatch[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !req.isEmpty {
+                userRequest = req
+            }
+        }
+
+        // Check leading "Task [<slug>]\n"
+        var nodeSlug: String?
+        var coreInstruction = head.trimmingCharacters(in: .whitespacesAndNewlines)
+        if head.hasPrefix("Task ["), let closeBracket = head.firstIndex(of: "]") {
+            let slugStart = head.index(head.startIndex, offsetBy: "Task [".count)
+            let slug = String(head[slugStart..<closeBracket])
+            if !slug.isEmpty {
+                nodeSlug = slug
+            }
+            let afterBracket = head.index(after: closeBracket)
+            coreInstruction = String(head[afterBracket...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        return ParsedTaskInstruction(
+            nodeSlug: nodeSlug,
+            coreInstruction: coreInstruction,
+            userRequest: userRequest,
+            isDispatchPlanner: isDispatchPlanner,
+            dispatchRangeHint: dispatchRangeHint,
+            feedbacks: feedbacks
+        )
+    }
+
+    public var displayTitle: String {
+        let firstLine = coreInstruction
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? coreInstruction
+        if let nodeSlug {
+            return "\(nodeSlug)"
+        }
+        return String(firstLine.prefix(42))
+    }
+
+    public var displaySubtitle: String {
+        coreInstruction
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? ""
+    }
+}

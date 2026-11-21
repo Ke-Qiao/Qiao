@@ -1,0 +1,479 @@
+import Foundation
+
+// MARK: - Request Payloads (Strict snake_case & deny_unknown_fields matching api.rs)
+
+private struct SimpleOpPayload: Encodable, Sendable {
+    let op: String
+}
+
+private struct ModelsOpPayload: Encodable, Sendable {
+    let op = "models"
+    let agent: String
+}
+
+private struct SetModelPolicyOpPayload: Encodable, Sendable {
+    let op = "set_model_policy"
+    let requireChoice: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op
+        case requireChoice = "require_choice"
+    }
+}
+
+private struct SelectModelOpPayload: Encodable, Sendable {
+    let op = "select_model"
+    let task: Int64
+    let expectedAttempt: UInt32
+    let model: String?
+    let defaultModel: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op
+        case task
+        case expectedAttempt = "expected_attempt"
+        case model
+        case defaultModel = "default_model"
+    }
+}
+
+private struct ValidateOpPayload: Encodable, Sendable {
+    let op = "validate"
+    let pipeline: PipelineWire
+}
+
+private struct SubmitOpPayload: Encodable, Sendable {
+    let op = "submit"
+    let pipeline: PipelineWire
+    let request: String
+    let project: String?
+}
+
+private struct EnqueueOpPayload: Encodable, Sendable {
+    let op = "enqueue"
+    let agent: String
+    let instruction: String
+}
+
+private struct EventsOpPayload: Encodable, Sendable {
+    let op = "events"
+    let after: Int64
+    let limit: Int
+}
+
+private struct StartOpPayload: Encodable, Sendable {
+    let op = "start"
+    let project: String
+    let workDir: String
+    let check: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case op
+        case project
+        case workDir = "work_dir"
+        case check
+    }
+}
+
+private struct TaskOpPayload: Encodable, Sendable {
+    let op: String
+    let task: Int64
+}
+
+private struct RetryOpPayload: Encodable, Sendable {
+    let op = "retry"
+    let task: Int64
+    let abandonClaim: Bool
+    let expectedAttempt: UInt32?
+    let model: String?
+    let defaultModel: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op
+        case task
+        case abandonClaim = "abandon_claim"
+        case expectedAttempt = "expected_attempt"
+        case model
+        case defaultModel = "default_model"
+    }
+}
+
+private struct ReviseOpPayload: Encodable, Sendable {
+    let op = "revise"
+    let task: Int64
+    let expectedAttempt: UInt32
+    let feedback: String
+    let model: String?
+    let defaultModel: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op
+        case task
+        case expectedAttempt = "expected_attempt"
+        case feedback
+        case model
+        case defaultModel = "default_model"
+    }
+}
+
+private struct ApproveOpPayload: Encodable, Sendable {
+    let op = "approve"
+    let project: String
+    let task: Int64
+    let expect: String
+}
+
+private struct WireRequestEnvelope<Payload: Encodable>: Encodable {
+    let v: UInt32 = 1
+    let id: UInt64
+    let request: Payload
+}
+
+private struct WireReplyHeader: Decodable {
+    let id: UInt64?
+}
+
+private struct WireReplyEnvelope<ResultValue: Decodable>: Decodable {
+    struct WireErrorBody: Decodable {
+        let code: String
+        let message: String
+    }
+
+    let v: UInt32
+    let id: UInt64?
+    let result: ResultValue?
+    let error: WireErrorBody?
+}
+
+// MARK: - QiaoIPCClient Actor
+
+/// Thread-safe JSON-Lines v1 IPC client bound to one Qiao run database (`qiao --db <path> api`).
+/// Closing or dropping this client never stops a detached background driver started via `start` or `resume`.
+public actor QiaoIPCClient {
+    public static let maxFrameBytes = 2 * 1024 * 1024
+
+    public let executableURL: URL
+    public let databaseURL: URL
+
+    private var process: Process?
+    private var stdinHandle: FileHandle?
+    private var nextRequestID: UInt64 = 1
+    private var pendingContinuations: [UInt64: CheckedContinuation<Data, any Error>] = [:]
+    private var pendingOrder: [UInt64] = []
+    private var stderrTail: String = ""
+
+    public init(executableURL: URL, databaseURL: URL) {
+        self.executableURL = executableURL
+        self.databaseURL = databaseURL
+    }
+
+    public func close() {
+        try? stdinHandle?.close()
+        stdinHandle = nil
+        if let process, process.isRunning {
+            process.terminate()
+        }
+        process = nil
+        failAllPending(with: QiaoAPIError(code: "connection_closed", message: "本地 API 连接已关闭"))
+    }
+
+    // MARK: - All 22 Backend Operations (Schema v4 / API v1)
+
+    public func doctor() async throws -> [DiscoveredAgentWire] {
+        try await call(SimpleOpPayload(op: "doctor"))
+    }
+
+    public func inventory() async throws -> InventoryWire {
+        try await call(SimpleOpPayload(op: "inventory"))
+    }
+
+    public func models(agent: String) async throws -> ModelCatalogWire {
+        try await call(ModelsOpPayload(agent: agent))
+    }
+
+    public func modelPolicy() async throws -> ModelPolicyWire {
+        try await call(SimpleOpPayload(op: "model_policy"))
+    }
+
+    @discardableResult
+    public func setModelPolicy(requireChoice: Bool) async throws -> ModelPolicyWire {
+        try await call(SetModelPolicyOpPayload(requireChoice: requireChoice))
+    }
+
+    @discardableResult
+    public func selectModel(
+        task: Int64,
+        expectedAttempt: UInt32,
+        choice: ModelSelectionChoice
+    ) async throws -> TaskWire {
+        let (model, defaultModel) = Self.encodeChoice(choice)
+        return try await call(
+            SelectModelOpPayload(
+                task: task,
+                expectedAttempt: expectedAttempt,
+                model: model,
+                defaultModel: defaultModel
+            )
+        )
+    }
+
+    public func sessions() async throws -> [MCPSessionWire] {
+        try await call(SimpleOpPayload(op: "sessions"))
+    }
+
+    @discardableResult
+    public func validate(pipeline: PipelineWire) async throws -> Bool {
+        let res: ValidateResponseWire = try await call(ValidateOpPayload(pipeline: pipeline))
+        return res.valid
+    }
+
+    public func submit(
+        pipeline: PipelineWire,
+        request: String,
+        projectPath: String?
+    ) async throws -> [String: Int64] {
+        try await call(SubmitOpPayload(pipeline: pipeline, request: request, project: projectPath))
+    }
+
+    public func enqueue(agent: String, instruction: String) async throws -> TaskWire {
+        try await call(EnqueueOpPayload(agent: agent, instruction: instruction))
+    }
+
+    public func snapshot() async throws -> SnapshotWire {
+        try await call(SimpleOpPayload(op: "snapshot"))
+    }
+
+    public func events(after cursor: Int64, limit: Int = 200) async throws -> EventsPageWire {
+        let clamped = max(1, min(1000, limit))
+        return try await call(EventsOpPayload(after: max(0, cursor), limit: clamped))
+    }
+
+    public func driver() async throws -> DriverStatusWire {
+        try await call(SimpleOpPayload(op: "driver"))
+    }
+
+    public func start(projectPath: String, workDirPath: String, check: [String]) async throws -> DriverStatusWire {
+        try await call(StartOpPayload(project: projectPath, workDir: workDirPath, check: check))
+    }
+
+    public func runConfig() async throws -> RunConfigWire? {
+        try await callOptional(SimpleOpPayload(op: "run_config"))
+    }
+
+    public func resume() async throws -> DriverStatusWire {
+        try await call(SimpleOpPayload(op: "resume"))
+    }
+
+    public func cancel() async throws -> Bool {
+        let res: CancelResponseWire = try await call(SimpleOpPayload(op: "cancel"))
+        return res.changed
+    }
+
+    public func attempts(task: Int64) async throws -> [AttemptWire] {
+        try await call(TaskOpPayload(op: "attempts", task: task))
+    }
+
+    public func retry(
+        task: Int64,
+        abandonClaim: Bool = false,
+        expectedAttempt: UInt32? = nil,
+        choice: ModelSelectionChoice = .inherit
+    ) async throws -> TaskWire {
+        let (model, defaultModel) = Self.encodeChoice(choice)
+        return try await call(
+            RetryOpPayload(
+                task: task,
+                abandonClaim: abandonClaim,
+                expectedAttempt: expectedAttempt,
+                model: model,
+                defaultModel: defaultModel
+            )
+        )
+    }
+
+    public func review(task: Int64) async throws -> ReviewWire {
+        try await call(TaskOpPayload(op: "review", task: task))
+    }
+
+    public func revise(
+        task: Int64,
+        expectedAttempt: UInt32,
+        feedback: String,
+        choice: ModelSelectionChoice = .inherit
+    ) async throws -> TaskWire {
+        let (model, defaultModel) = Self.encodeChoice(choice)
+        return try await call(
+            ReviseOpPayload(
+                task: task,
+                expectedAttempt: expectedAttempt,
+                feedback: feedback,
+                model: model,
+                defaultModel: defaultModel
+            )
+        )
+    }
+
+    @discardableResult
+    public func approve(projectPath: String, task: Int64, expectCommit: String) async throws -> String {
+        let res: ApproveResponseWire = try await call(
+            ApproveOpPayload(project: projectPath, task: task, expect: expectCommit)
+        )
+        return res.approved
+    }
+
+    private static func encodeChoice(_ choice: ModelSelectionChoice) -> (String?, Bool) {
+        switch choice {
+        case .inherit:
+            return (nil, false)
+        case .nativeDefault:
+            return (nil, true)
+        case .specific(let id):
+            return (id, false)
+        }
+    }
+
+    // MARK: - Connection & Framing Mechanics
+
+    private func call<Payload: Encodable & Sendable, ResultValue: Decodable & Sendable>(
+        _ payload: Payload
+    ) async throws -> ResultValue {
+        guard let value: ResultValue = try await callOptional(payload) else {
+            throw QiaoAPIError(code: "empty_result", message: "后端回复未包含有效数据")
+        }
+        return value
+    }
+
+    private func callOptional<Payload: Encodable & Sendable, ResultValue: Decodable & Sendable>(
+        _ payload: Payload
+    ) async throws -> ResultValue? {
+        try ensureRunningProcess()
+
+        let requestID = nextRequestID
+        nextRequestID += 1
+
+        let envelope = WireRequestEnvelope(id: requestID, request: payload)
+        var frameData = try JSONEncoder().encode(envelope)
+        frameData.append(0x0A)
+
+        guard frameData.count <= Self.maxFrameBytes else {
+            throw QiaoAPIError(code: "frame_too_large", message: "请求内容超出 2 MiB 协议限制")
+        }
+
+        let responseLineData: Data = try await withCheckedThrowingContinuation { continuation in
+            pendingContinuations[requestID] = continuation
+            pendingOrder.append(requestID)
+            do {
+                guard let stdinHandle else {
+                    throw QiaoAPIError(code: "broken_pipe", message: "API 标准输入管道不可用")
+                }
+                try stdinHandle.write(contentsOf: frameData)
+            } catch {
+                pendingContinuations.removeValue(forKey: requestID)
+                pendingOrder.removeAll { $0 == requestID }
+                continuation.resume(throwing: error)
+            }
+        }
+
+        let decoded = try JSONDecoder().decode(WireReplyEnvelope<ResultValue>.self, from: responseLineData)
+        if let err = decoded.error {
+            throw QiaoAPIError(code: err.code, message: err.message)
+        }
+        return decoded.result
+    }
+
+    private func ensureRunningProcess() throws {
+        if let process, process.isRunning, stdinHandle != nil {
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = executableURL
+        proc.arguments = ["--db", databaseURL.path(percentEncoded: false), "api"]
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        stderrTail = ""
+        try proc.run()
+
+        self.process = proc
+        self.stdinHandle = inPipe.fileHandleForWriting
+
+        let stdoutReadHandle = outPipe.fileHandleForReading
+        let stderrReadHandle = errPipe.fileHandleForReading
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while true {
+                let chunk = stderrReadHandle.availableData
+                if chunk.isEmpty { break }
+                if let text = String(data: chunk, encoding: .utf8) {
+                    Task { await self?.appendStderr(text) }
+                }
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var buffer = Data()
+            while true {
+                let chunk = stdoutReadHandle.availableData
+                if chunk.isEmpty {
+                    break
+                }
+                buffer.append(chunk)
+                while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+                    let lineData = Data(buffer[..<newlineIndex])
+                    buffer.removeSubrange(...newlineIndex)
+                    if !lineData.isEmpty {
+                        Task { await self?.deliverInboundLine(lineData) }
+                    }
+                }
+            }
+            Task { await self?.handleStdoutEOF() }
+        }
+    }
+
+    private func appendStderr(_ chunk: String) {
+        stderrTail.append(chunk)
+        if stderrTail.count > 4096 {
+            stderrTail = String(stderrTail.suffix(4096))
+        }
+    }
+
+    private func deliverInboundLine(_ lineData: Data) {
+        let matchedID: UInt64?
+        if let header = try? JSONDecoder().decode(WireReplyHeader.self, from: lineData),
+           let id = header.id {
+            matchedID = id
+        } else {
+            matchedID = pendingOrder.first
+        }
+
+        guard let targetID = matchedID,
+              let continuation = pendingContinuations.removeValue(forKey: targetID) else {
+            return
+        }
+        pendingOrder.removeAll { $0 == targetID }
+        continuation.resume(returning: lineData)
+    }
+
+    private func handleStdoutEOF() {
+        process = nil
+        stdinHandle = nil
+        let detail = stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg = detail.isEmpty ? "Qiao 本地 API 进程已退出" : "Qiao 本地 API 异常退出：\(detail)"
+        failAllPending(with: QiaoAPIError(code: "process_exited", message: msg))
+    }
+
+    private func failAllPending(with error: any Error) {
+        let continuations = pendingContinuations.values
+        pendingContinuations.removeAll()
+        pendingOrder.removeAll()
+        for continuation in continuations {
+            continuation.resume(throwing: error)
+        }
+    }
+}
