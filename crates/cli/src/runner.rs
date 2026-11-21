@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
-const LOCAL_ROLES: [&str; 3] = ["codex", "claude", "integrator"];
+fn local_roles(check: &[String]) -> impl Iterator<Item = &'static str> {
+    ["codex", "claude"]
+        .into_iter()
+        .chain((!check.is_empty()).then_some("integrator"))
+}
 
 pub(super) fn has_ready_work(inbox: &Inbox, check: &[String]) -> Result<bool> {
-    for role in LOCAL_ROLES {
-        if (role != "integrator" || !check.is_empty()) && inbox.has_ready_task(role)? {
+    for role in local_roles(check) {
+        if inbox.has_ready_task(role)? {
             return Ok(true);
         }
     }
@@ -256,7 +260,7 @@ pub(super) fn drive(
             // Process database events even while another native process is working.
             let seq = reader.latest_event_seq()?;
             let mut changed = last_seq != Some(seq);
-            for role in LOCAL_ROLES {
+            for role in local_roles(check) {
                 if active.get(role).is_some_and(|worker| worker.is_finished()) {
                     let task = active
                         .remove(role)
@@ -276,8 +280,8 @@ pub(super) fn drive(
                     return Ok(true);
                 }
                 // Each claim enforces its own dependencies. A failed branch may have a ready sibling.
-                for role in LOCAL_ROLES {
-                    if active.contains_key(role) || (role == "integrator" && check.is_empty()) {
+                for role in local_roles(check) {
+                    if active.contains_key(role) {
                         continue;
                     }
                     let mut worker_db = Inbox::open(db)?;
@@ -309,7 +313,11 @@ pub(super) fn drive(
                 }
                 if active.is_empty() && reader.latest_event_seq()? == seq {
                     if let Some(failed) = tasks.iter().find(|t| t.status == "failed") {
-                        return Err(failed_task(&reader.get(failed.id)?));
+                        let task = reader.get(failed.id)?;
+                        if task.status == "failed" {
+                            return Err(failed_task(&task));
+                        }
+                        continue;
                     }
                     if tasks.iter().any(|t| t.status == "blocked") {
                         bail!("run has blocked tasks; inspect 'qiao status'");
