@@ -110,9 +110,22 @@ pub(super) fn classify(
         .collect();
     let mut related: BTreeSet<_> = known.iter().copied().collect();
     related.insert(root);
+    // The native CLI starts a new session. Its descendants can create another
+    // session but cannot join one with a member born before the CLI.
+    let older_sessions: BTreeSet<_> = rows
+        .iter()
+        .filter(|r| r.instance.generation < root.generation)
+        .filter_map(|r| r.session)
+        .collect();
+    let in_older_session = |r: &Row| r.session.is_some_and(|sid| older_sessions.contains(&sid));
     // A PID alone never links an orphan to an earlier instance of its parent.
     let mut children = BTreeMap::<ProcessInstance, Vec<ProcessInstance>>::new();
     for row in rows {
+        if in_older_session(row) {
+            // PID and /proc start ticks may both collide on fast reuse.
+            related.remove(&row.instance);
+            continue;
+        }
         if let Some(parent) = by_pid.get(&row.parent)
             && parent.generation <= row.instance.generation
         {
@@ -131,20 +144,13 @@ pub(super) fn classify(
         live: vec![],
         unresolved: vec![],
     };
-    // setsid() can only create a new session; no process can join another
-    // existing session. A pre-task member proves its session is unrelated.
-    let older_sessions: BTreeSet<_> = rows
-        .iter()
-        .filter(|r| r.instance.generation < root.generation)
-        .filter_map(|r| r.session)
-        .collect();
     for row in rows
         .iter()
         .filter(|r| !r.zombie && r.instance.generation >= root.generation)
     {
         if related.contains(&row.instance) {
             result.live.push(row.instance);
-        } else if !row.session.is_some_and(|sid| older_sessions.contains(&sid)) {
+        } else if !in_older_session(row) {
             // PPID may be an arbitrary subreaper; /proc cannot identify the birth
             // parent after adoption. A later-born process can therefore remain ambiguous.
             result.unresolved.push(row.instance);
@@ -156,6 +162,15 @@ pub(super) fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(pid: u32, generation: u64, parent: u64, session: u32) -> Row {
+        Row {
+            instance: ProcessInstance { pid, generation },
+            parent,
+            session: Some(session),
+            zombie: false,
+        }
+    }
 
     #[test]
     fn proc_stat_uses_start_ticks_and_tolerates_non_utf8_names() -> Result<()> {
@@ -178,12 +193,6 @@ mod tests {
             pid: 3,
             generation: 11,
         };
-        let row = |pid, generation, parent, session| Row {
-            instance: ProcessInstance { pid, generation },
-            parent,
-            session: Some(session),
-            zombie: false,
-        };
         let rows = [
             row(2, 20, 1, 9), // recycled PID inside an older session
             row(3, 11, 1, 3), // known child with a detached session
@@ -196,5 +205,30 @@ mod tests {
         let result = classify(root, &[known], &rows);
         assert_eq!(result.live, [known, rows[3].instance]);
         assert_eq!(result.unresolved, [rows[6].instance]);
+    }
+
+    #[test]
+    fn a_recycled_pid_in_an_older_session_does_not_hold_the_retry() {
+        let root = row(20, 10, 9, 20).instance;
+        let detached = row(21, 10, 1, 21);
+        let controller = row(9, 1, 1, 9);
+        for birth in [10, 11] {
+            let replacement = row(root.pid, birth, 9, 9);
+            let result = classify(
+                root,
+                &[detached.instance],
+                &[controller, replacement, detached],
+            );
+            assert_eq!(result.live, [detached.instance]);
+            assert!(result.unresolved.is_empty());
+            let result = classify(root, &[detached.instance], &[controller, replacement]);
+            assert!(result.live.is_empty() && result.unresolved.is_empty());
+        }
+        // An orphan in a new session might still descend from the old task.
+        let uncertain = row(root.pid, 11, 1, root.pid);
+        assert_eq!(
+            classify(root, &[], &[controller, uncertain]).unresolved,
+            [uncertain.instance]
+        );
     }
 }

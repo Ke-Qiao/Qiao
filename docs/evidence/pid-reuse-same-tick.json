@@ -1,0 +1,50 @@
+{
+  "scenario": "Linux kernel observation of two independent processes receiving the same PID and start tick",
+  "runtime": {
+    "image": "rust:1.95-bookworm",
+    "pid_namespace": "private; the probe verified its own PID was 1",
+    "network": "none",
+    "root_filesystem": "read-only",
+    "probe_mount": "read-only",
+    "pids_limit": 8,
+    "cap_drop": "ALL",
+    "cap_add": "CHECKPOINT_RESTORE",
+    "no_new_privileges": true,
+    "seccomp": "Docker default profile with clone3 enabled for this probe"
+  },
+  "measurement": {
+    "pid": "return values from fork, waitpid and clone3",
+    "sid": "getsid",
+    "start_ticks": "field 22 of /proc/<pid>/stat",
+    "clock_ticks_per_second": "sysconf(_SC_CLK_TCK)"
+  },
+  "sequence": [
+    "The original child started a separate session, announced readiness and waited for the controller.",
+    "The controller measured the original, requested its exit and reaped it with waitpid.",
+    "The controller requested the freed PID with clone3 set_tid. The replacement stayed in the controller's existing session.",
+    "The replacement answered a pipe ping after its PID, SID and start tick were measured. The controller requested its exit and reaped it."
+  ],
+  "observation": {
+    "trial": 1,
+    "clock_ticks_per_second": 100,
+    "controller": {
+      "pid": 1,
+      "sid": 1,
+      "start_ticks": 53985422
+    },
+    "original": {
+      "pid": 6,
+      "sid": 6,
+      "start_ticks": 53985429,
+      "wait_status": 0
+    },
+    "replacement": {
+      "pid": 6,
+      "sid": 1,
+      "start_ticks": 53985429,
+      "answered_ping": true,
+      "wait_status": 0
+    }
+  },
+  "probe_stdout_sha256": "a7fdf75e2bd8f09292d0e3cf39b31f21f485b8a63479572f1c044c938b1a3951"
+}

@@ -1,0 +1,380 @@
+{
+  "scenario": "Real Linux PID reuse in the original AGY-dispatched run",
+  "release_sha256": "7d6e87e8fad97eca68037a5404209e22b98e41c8320e7be4f497035804c6d2d3",
+  "started_at": "2026-11-21T19:35:08.620036+00:00",
+  "base": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+  "setup": {
+    "planner_and_reporter": "Antigravity CLI via ACP and role-scoped Qiao MCP",
+    "workers": "Native Linux Claude Code and Codex",
+    "observed_parallel_native_samples": 50,
+    "native_worker_paths": [
+      "/tools/claude/claude",
+      "/tools/codex/bin/codex"
+    ],
+    "attempt_models": [
+      {
+        "task": 4,
+        "attempt": 1,
+        "requested": "botcf/claude-sonnet-4-6"
+      },
+      {
+        "task": 5,
+        "attempt": 1,
+        "requested": "codex/gpt-6.2-astra"
+      },
+      {
+        "task": 5,
+        "attempt": 2,
+        "requested": "codex/gpt-6.2-astra"
+      }
+    ],
+    "fault_injection": "Official Linux Codex code-mode-host launched by the real Codex CLI. In this isolated run its entry point first changed its own Unix session, then execed the unmodified official companion under the same PID. The genuine helper was paused for the controlled fault window. The official Codex executable and its workspace sandbox were unmodified.",
+    "pid_allocator": "Linux clone3 set_tid inside the private PID namespace after the original CLI exited"
+  },
+  "checkpoint": {
+    "driver": {
+      "pid": 658,
+      "generation": 54034825,
+      "ppid": 1,
+      "sid": 658,
+      "pgid": 658,
+      "state": "S",
+      "exe": "qiao"
+    },
+    "worker": {
+      "pid": 665,
+      "generation": 54034826,
+      "ppid": 658,
+      "sid": 658,
+      "pgid": 658,
+      "state": "S",
+      "exe": "qiao"
+    },
+    "codex": {
+      "pid": 706,
+      "generation": 54034841,
+      "ppid": 665,
+      "sid": 706,
+      "pgid": 706,
+      "state": "S",
+      "exe": "codex"
+    },
+    "companion": {
+      "pid": 811,
+      "generation": 54035315,
+      "ppid": 706,
+      "sid": 811,
+      "pgid": 811,
+      "state": "S",
+      "exe": "codex-code-mode-host"
+    },
+    "frozen_claim": {
+      "cursor": 12,
+      "claude_commit": "7046d1800dfce2c95d865a890eff63561fe05769",
+      "codex_state": "claimed",
+      "codex_result": null,
+      "first_leases": {
+        "4": 1,
+        "5": 1
+      },
+      "trees": [
+        "4-claude-1",
+        "5-codex-1"
+      ]
+    }
+  },
+  "wip": {
+    "worktree": "5-codex-1",
+    "head": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+    "untouched_after_retry_and_integration": true,
+    "status": "M src/status.rs",
+    "diff_against_base": "diff --git a/src/status.rs b/src/status.rs\nindex f7f150e..60aae52 100644\n--- a/src/status.rs\n+++ b/src/status.rs\n@@ -1 +1,7 @@\n-pub fn code(_healthy: bool) -> u16 { 0 }\n+pub fn code(_healthy: bool) -> u16 {\n+    if _healthy {\n+        200\n+    } else {\n+        0\n+    }\n+}\n",
+    "diff_sha256": "c233eeea53f9b01cc3c6cc13c28a8744e89d3f0d49b792b1e690441a1397d813",
+    "source_sha256": "614af5689207eb4bfd11196431b1eeb9b9f47e0d692137324cacaf50c3c647c7",
+    "verified_codes_for_healthy_and_unhealthy": [
+      200,
+      0
+    ]
+  },
+  "retry_command_args": [
+    "retry",
+    "5",
+    "--expected-attempt",
+    "1",
+    "--abandon-claim"
+  ],
+  "while_original_alive": {
+    "at": "2026-11-21T19:35:27.747755+00:00",
+    "error": "Error: retry refused: original native process or descendant still alive (PID 706, generation 54034841); the task retains its claim",
+    "cursor": 12,
+    "unchanged": true
+  },
+  "reused_pid_while_child_alive": {
+    "at": "2026-11-21T19:35:28.332174+00:00",
+    "reaped_original": true,
+    "old_native": {
+      "pid": 706,
+      "generation": 54034841
+    },
+    "replacement": {
+      "pid": 706,
+      "start_ticks": 54036748,
+      "ppid": 623,
+      "pgid": 623,
+      "sid": 623
+    },
+    "replacement_parent": {
+      "pid": 623,
+      "start_ticks": 54021920,
+      "sid": 623
+    },
+    "old_child_now": {
+      "pid": 811,
+      "generation": 54035315,
+      "ppid": 1,
+      "sid": 811,
+      "pgid": 811,
+      "state": "T",
+      "exe": "codex-code-mode-host"
+    },
+    "error": "Error: retry refused: original native process or descendant still alive (PID 811, generation 54035315); the task retains its claim",
+    "cursor": 12,
+    "unchanged": true
+  },
+  "after_old_tree_exit": {
+    "at": "2026-11-21T19:35:29.023338+00:00",
+    "original_tree_checked_by_pid_and_start_ticks": true,
+    "same_attempt_requeued": {
+      "seq": 13,
+      "task": 5,
+      "event": "task_status",
+      "status": "queued"
+    },
+    "guard_cleared": true,
+    "resumed_driver": 889
+  },
+  "replacement_liveness": {
+    "same_pid_start_ticks_and_session_through_report": true,
+    "heartbeats": {
+      "pid_occupied": 2,
+      "before_child_exit": 4,
+      "after_old_tree_stopped": 9,
+      "retry_accepted": 10,
+      "integration_passed": 564,
+      "report_completed": 1078
+    },
+    "handled_signal_names": [
+      "SIGTERM",
+      "SIGINT",
+      "SIGHUP",
+      "SIGUSR1",
+      "SIGUSR2"
+    ],
+    "handled_signal_count": 0,
+    "voluntary_exit": {
+      "pid": 706,
+      "start_ticks": 54036748,
+      "heartbeat": 1099,
+      "signal_count": 0,
+      "operator_done": true
+    },
+    "reaped": {
+      "pid": 706,
+      "exited": true,
+      "status": 0
+    },
+    "independent_observation": {
+      "first_heartbeat": 1,
+      "last_heartbeat": 1099,
+      "distinct_samples": 1099,
+      "max_observer_gap_seconds": 0.1288,
+      "first_at": "2026-11-21T19:35:28.005206+00:00",
+      "last_at": "2026-11-21T19:37:22.339674+00:00"
+    }
+  },
+  "integration": {
+    "at": "2026-11-21T19:36:26.798216+00:00",
+    "candidate": "657ffdd5d0088f2fdcf9ce0edc553e64ee02e629",
+    "claude_commit": "7046d1800dfce2c95d865a890eff63561fe05769",
+    "codex_retry_commit": "003bef113e78dab5398ec63eb2c87bbc35574043",
+    "parents": [
+      "7046d1800dfce2c95d865a890eff63561fe05769",
+      "003bef113e78dab5398ec63eb2c87bbc35574043"
+    ],
+    "check": "http_response_contract ... ok"
+  },
+  "run": {
+    "same_database_inode": true,
+    "final_status": "completed",
+    "cursor": 19,
+    "attempt_counts": {
+      "1": 1,
+      "2": 1,
+      "3": 1,
+      "4": 1,
+      "5": 2
+    },
+    "source_head": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+    "approval": null,
+    "native_attempts": [
+      {
+        "task": 4,
+        "attempt": 1,
+        "worktree": "4-claude-1",
+        "worker_pid": 666,
+        "native_pid": 676
+      },
+      {
+        "task": 5,
+        "attempt": 1,
+        "worktree": "5-codex-1",
+        "worker_pid": 665,
+        "native_pid": 706
+      },
+      {
+        "task": 5,
+        "attempt": 2,
+        "worktree": "5-codex-2",
+        "worker_pid": 895,
+        "native_pid": 926
+      }
+    ],
+    "events": [
+      {
+        "seq": 1,
+        "task": 1,
+        "event": "task_created",
+        "status": "queued"
+      },
+      {
+        "seq": 2,
+        "task": 2,
+        "event": "task_created",
+        "status": "queued"
+      },
+      {
+        "seq": 3,
+        "task": 3,
+        "event": "task_created",
+        "status": "queued"
+      },
+      {
+        "seq": 4,
+        "task": 1,
+        "event": "task_status",
+        "status": "claimed"
+      },
+      {
+        "seq": 5,
+        "task": 4,
+        "event": "task_created",
+        "status": "queued"
+      },
+      {
+        "seq": 6,
+        "task": 5,
+        "event": "task_created",
+        "status": "queued"
+      },
+      {
+        "seq": 7,
+        "task": 1,
+        "event": "task_status",
+        "status": "completed"
+      },
+      {
+        "seq": 8,
+        "task": 4,
+        "event": "model_selected",
+        "status": "queued"
+      },
+      {
+        "seq": 9,
+        "task": 5,
+        "event": "model_selected",
+        "status": "queued"
+      },
+      {
+        "seq": 10,
+        "task": 5,
+        "event": "task_status",
+        "status": "claimed"
+      },
+      {
+        "seq": 11,
+        "task": 4,
+        "event": "task_status",
+        "status": "claimed"
+      },
+      {
+        "seq": 12,
+        "task": 4,
+        "event": "task_status",
+        "status": "completed"
+      },
+      {
+        "seq": 13,
+        "task": 5,
+        "event": "task_status",
+        "status": "queued"
+      },
+      {
+        "seq": 14,
+        "task": 5,
+        "event": "task_status",
+        "status": "claimed"
+      },
+      {
+        "seq": 15,
+        "task": 5,
+        "event": "task_status",
+        "status": "completed"
+      },
+      {
+        "seq": 16,
+        "task": 2,
+        "event": "task_status",
+        "status": "claimed"
+      },
+      {
+        "seq": 17,
+        "task": 2,
+        "event": "task_status",
+        "status": "completed"
+      },
+      {
+        "seq": 18,
+        "task": 3,
+        "event": "task_status",
+        "status": "claimed"
+      },
+      {
+        "seq": 19,
+        "task": 3,
+        "event": "task_status",
+        "status": "completed"
+      }
+    ]
+  },
+  "agy_report": {
+    "task": 3,
+    "text": "### Tested Changes\nCombined parallel worker edits limited to the two requested Rust source files (preserving public signatures and leaving tests, Cargo files, and other files untouched):\n- `src/body.rs` (Claude): updated `label(true)` -> `ready` and `label(false)` -> `unavailable` (`8 +++++++-`).\n- `src/status.rs` (Codex): updated `code(true)` -> `200` and `code(false)` -> `503` (`4 +++-`).\n- Diffstat: `2 files changed, 10 insertions(+), 2 deletions(-)`.\n\n### Check Result\n- **Status:** Passed (`Combined worker changes passed the operator check`).\n- **Check log:** `<run>/project/.git/worktrees/2-integration-1/qiao-check.log`\n\n### Candidate Commit\n- **Candidate commit:** `657ffdd5d0088f2fdcf9ce0edc553e64ee02e629`\n- **Base commit:** `08dafe0ebd09a2df901e0d2f8429b0b5b422318f`\n- **Branch:** `refs/heads/pid-reuse-demo`\n- **Integration worktree:** `<run>/work2/2-integration-1`\n- **Project root:** `<run>/project`",
+    "candidate": "657ffdd5d0088f2fdcf9ce0edc553e64ee02e629"
+  },
+  "bundle": {
+    "file": "linux-pid-reuse.bundle",
+    "sha256": "d081b24bbfed4bab575d9de77a83f05a4f314d1e8918f8d96a39803f3e15f0c4",
+    "refs": {
+      "run-base": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+      "preserved-claude": "7046d1800dfce2c95d865a890eff63561fe05769",
+      "recovered-candidate": "657ffdd5d0088f2fdcf9ce0edc553e64ee02e629"
+    },
+    "offline_command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline"
+    ],
+    "passed_test": "http_response_contract"
+  }
+}
