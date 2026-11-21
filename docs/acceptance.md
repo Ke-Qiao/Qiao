@@ -11,6 +11,8 @@
 
 四项任务在 SQLite 中均为 `completed`。批准前，源仓库的 `main` 仍在基线提交 `6328d4ca0b4c5610c98119597af97661ee4afdc6`。核对 diff、测试日志和汇报后，用集成任务 3 及完整候选提交号执行了 `qiao approve`。批准后，`main` 与候选提交均为 `39c05770fdfbff310c20bc5fc51e369e692476ce`，源工作区干净，再次读取文件仍为 `4f4b`。
 
+本机签名的 Qiao.app 已通过 macOS 的严格签名校验。在桌面窗口用“打开数据库”选择本次运行的 SQLite 文件，界面显示“4 / 4 已完成”，依次列出 AGY 规划、Codex 编码、本地集成和 AGY 汇报。
+
 ## 复现方法
 
 1. 在一次性目录初始化 Git 仓库，向 `STATUS.txt` 写入 `PENDING`，创建基线提交。为本次运行选择单独的 SQLite 路径和在仓库外的 worktree 目录。
