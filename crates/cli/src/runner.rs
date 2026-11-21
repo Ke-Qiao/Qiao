@@ -1,9 +1,12 @@
-use crate::git;
+use crate::{background, git};
 use anyhow::{Context, Result, bail, ensure};
 use qiao_core::{Inbox, Task, pipeline::Project};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
@@ -32,11 +35,15 @@ pub(super) fn failed_task(task: &Task) -> anyhow::Error {
 }
 
 fn execute_claim(
+    db_path: &Path,
     inbox: &mut Inbox,
     agent: &str,
     work: impl FnOnce(&Inbox, &Task) -> Result<String>,
 ) -> Result<Option<Task>> {
-    let Some(task) = inbox.claim(agent)? else {
+    let Some((task, _guard)) = inbox.claim_with_guard(agent, |id| {
+        background::try_task_guard(db_path, id)?.context("task already has a local worker")
+    })?
+    else {
         return Ok(None);
     };
     let outcome = work(inbox, &task);
@@ -69,6 +76,7 @@ fn resolve_claim(inbox: &mut Inbox, task: &Task, outcome: Result<String>) -> Res
 }
 
 pub(super) fn native(
+    db_path: &Path,
     inbox: &mut Inbox,
     agent: &str,
     project: &Project,
@@ -78,7 +86,7 @@ pub(super) fn native(
         matches!(agent, "claude" | "codex"),
         "use an MCP host for role {agent}"
     );
-    execute_claim(inbox, agent, |db, task| {
+    execute_claim(db_path, inbox, agent, |db, task| {
         native_output(db, task, project, target)
     })
 }
@@ -148,6 +156,7 @@ fn native_output(
 }
 
 pub(super) fn integrate(
+    db_path: &Path,
     inbox: &mut Inbox,
     project: &Project,
     target: impl FnOnce(i64, u32) -> PathBuf,
@@ -157,7 +166,7 @@ pub(super) fn integrate(
         !check.is_empty(),
         "provide an integration test command after --"
     );
-    execute_claim(inbox, "integrator", |db, task| {
+    execute_claim(db_path, inbox, "integrator", |db, task| {
         integration_output(db, task, project, target, check)
     })
 }
@@ -243,6 +252,115 @@ pub(super) fn prepare(
     work_directory(dir, &project.root)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkerSettings {
+    database: (u64, u64),
+    project: Project,
+    work_dir: PathBuf,
+    check: Vec<String>,
+}
+
+fn database_identity(db: &Path) -> Result<(u64, u64)> {
+    let meta = fs::symlink_metadata(db)?;
+    ensure!(meta.is_file(), "expected a regular run database");
+    Ok((meta.dev(), meta.ino()))
+}
+
+// The helper owns the entire claim. Losing the scheduler before the helper has read
+// its settings leaves the attempt queued; losing it after the claim leaves a working owner.
+pub(super) fn run_attempt(db: &Path, role: &str, id: i64, attempt: u32) -> Result<()> {
+    let options: WorkerSettings = serde_json::from_reader(io::stdin().lock())?;
+    execute_attempt(db, role, id, attempt, &options)
+}
+
+fn execute_attempt(
+    db: &Path,
+    role: &str,
+    id: i64,
+    attempt: u32,
+    options: &WorkerSettings,
+) -> Result<()> {
+    ensure!(
+        local_roles(&options.check).any(|r| r == role),
+        "invalid local worker role"
+    );
+    ensure!(
+        database_identity(db)? == options.database,
+        "worker database was replaced"
+    );
+    let mut inbox = crate::backend::existing(db)?;
+    let Some(_guard) = background::try_task_guard(db, id)? else {
+        return Ok(());
+    };
+    ensure!(
+        database_identity(db)? == options.database,
+        "worker database was replaced"
+    );
+    ensure!(
+        inbox
+            .project()?
+            .is_none_or(|pinned| pinned == options.project),
+        "worker settings do not match the run's project"
+    );
+    let Some(task) = inbox.claim_attempt(role, id, attempt)? else {
+        return Ok(());
+    };
+    let dir = &options.work_dir;
+    let outcome = if role == "integrator" {
+        integration_output(
+            &inbox,
+            &task,
+            &options.project,
+            |id, n| dir.join(format!("{id}-integration-{n}")),
+            &options.check,
+        )
+    } else {
+        native_output(&inbox, &task, &options.project, |id, n| {
+            Some(dir.join(format!("{id}-{role}-{n}")))
+        })
+    };
+    let task = resolve_claim(&mut inbox, &task, outcome)?;
+    eprintln!("{}: {} {}", task.id, task.agent, task.status);
+    Ok(())
+}
+
+fn run_background_attempt(
+    db: &Path,
+    role: &str,
+    id: i64,
+    attempt: u32,
+    settings: &WorkerSettings,
+) -> Result<()> {
+    let encoded = serde_json::to_vec(settings)?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--db")
+        .arg(db)
+        .arg("__run-attempt")
+        .arg(role)
+        .arg(id.to_string())
+        .arg(attempt.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(background::worker_log(db)?)
+        .spawn()
+        .context("launch task worker")?;
+    let sent = child
+        .stdin
+        .take()
+        .expect("piped worker input")
+        .write_all(&encoded);
+    if let Err(error) = sent {
+        child.wait()?;
+        return Err(error).context("send task worker settings");
+    }
+    let status = child.wait()?;
+    ensure!(
+        status.success(),
+        "worker for task {id} ({role}) attempt {attempt} exited with {status}; inspect the driver log"
+    );
+    Ok(())
+}
+
 pub(super) fn drive(
     db: &Path,
     project: &Project,
@@ -250,10 +368,21 @@ pub(super) fn drive(
     wait: Option<Duration>,
     check: &[String],
 ) -> Result<bool> {
+    let database = database_identity(db)?;
     let reader = Inbox::open(db)?;
-    let dir = prepare(&reader, project, dir, check)?;
+    ensure!(
+        database_identity(db)? == database,
+        "run database was replaced during startup"
+    );
+    let settings = WorkerSettings {
+        database,
+        project: project.clone(),
+        work_dir: prepare(&reader, project, dir, check)?,
+        check: check.to_owned(),
+    };
     thread::scope(|scope| {
-        let mut active = BTreeMap::<&str, ScopedJoinHandle<'_, Result<Task>>>::new();
+        let mut active = BTreeMap::<&str, ScopedJoinHandle<'_, Result<()>>>::new();
+        let mut other_claims = Vec::new();
         let mut last_seq = None;
         let mut idle_since = Instant::now();
         loop {
@@ -262,12 +391,11 @@ pub(super) fn drive(
             let mut changed = last_seq != Some(seq);
             for role in local_roles(check) {
                 if active.get(role).is_some_and(|worker| worker.is_finished()) {
-                    let task = active
+                    active
                         .remove(role)
                         .unwrap()
                         .join()
                         .map_err(|_| anyhow::anyhow!("{role} worker panicked"))??;
-                    eprintln!("{}: {} {}", task.id, task.agent, task.status);
                     changed = true;
                     idle_since = Instant::now();
                 }
@@ -276,6 +404,17 @@ pub(super) fn drive(
                 last_seq = Some(seq);
                 ensure!(!reader.is_cancelled()?, "run cancelled");
                 let (_, tasks) = reader.inventory_tasks()?;
+                other_claims.clear();
+                other_claims.extend(
+                    tasks
+                        .iter()
+                        .filter(|t| {
+                            t.status == "claimed"
+                                && matches!(t.agent.as_str(), "claude" | "codex" | "integrator")
+                                && !active.contains_key(t.agent.as_str())
+                        })
+                        .map(|t| t.id),
+                );
                 if active.is_empty() && tasks.iter().all(|t| t.status == "completed") {
                     return Ok(true);
                 }
@@ -284,34 +423,23 @@ pub(super) fn drive(
                     if active.contains_key(role) {
                         continue;
                     }
-                    let mut worker_db = Inbox::open(db)?;
-                    let Some(task) = worker_db.claim(role)? else {
+                    let Some((id, attempt)) = reader.ready_attempt(role)? else {
                         continue;
                     };
-                    let directory = &dir;
+                    let settings = &settings;
                     active.insert(
                         role,
                         scope.spawn(move || {
-                            let output = if role == "integrator" {
-                                integration_output(
-                                    &worker_db,
-                                    &task,
-                                    project,
-                                    |id, attempt| {
-                                        directory.join(format!("{id}-integration-{attempt}"))
-                                    },
-                                    check,
-                                )
+                            if wait.is_none() {
+                                run_background_attempt(db, role, id, attempt, settings)
                             } else {
-                                native_output(&worker_db, &task, project, |id, attempt| {
-                                    Some(directory.join(format!("{id}-{role}-{attempt}")))
-                                })
-                            };
-                            resolve_claim(&mut worker_db, &task, output)
+                                execute_attempt(db, role, id, attempt, settings)
+                            }
                         }),
                     );
                 }
-                if active.is_empty() && reader.latest_event_seq()? == seq {
+                if active.is_empty() && other_claims.is_empty() && reader.latest_event_seq()? == seq
+                {
                     if let Some(failed) = tasks.iter().find(|t| t.status == "failed") {
                         let task = reader.get(failed.id)?;
                         if task.status == "failed" {
@@ -325,10 +453,49 @@ pub(super) fn drive(
                 }
                 continue;
             }
+            // A previous scheduler may have left a healthy worker. Its lock and its
+            // SQLite result are authoritative even though it is not our child.
+            for &id in &other_claims {
+                if let Some(_guard) = background::try_task_guard(db, id)? {
+                    ensure!(
+                        reader.get(id)?.status != "claimed",
+                        "task {id} is claimed without a managed worker; verify the original executor stopped before using retry --abandon-claim"
+                    );
+                }
+            }
             if active.is_empty() && wait.is_some_and(|limit| idle_since.elapsed() >= limit) {
                 return Ok(false);
             }
             thread::sleep(Duration::from_millis(100));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_worker_cannot_claim_from_a_replacement_database() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = tmp.path().join("run.sqlite");
+        drop(Inbox::open(&db)?);
+        let settings = WorkerSettings {
+            database: database_identity(&db)?,
+            project: Project {
+                root: tmp.path().into(),
+                base: "0".repeat(40),
+                branch: None,
+            },
+            work_dir: tmp.path().join("trees"),
+            check: vec!["false".into()],
+        };
+        fs::rename(&db, tmp.path().join("previous.sqlite"))?;
+        let inbox = Inbox::open(&db)?;
+        let id = inbox.enqueue("integrator", "different run")?.id;
+        let err = execute_attempt(&db, "integrator", id, 1, &settings).unwrap_err();
+        assert!(err.to_string().contains("database was replaced"));
+        assert_eq!(inbox.get(id)?.status, "queued");
+        Ok(())
+    }
 }

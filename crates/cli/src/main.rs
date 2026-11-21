@@ -164,6 +164,12 @@ enum Action {
         #[command(flatten)]
         options: RunOptions,
     },
+    #[command(name = "__run-attempt", hide = true)]
+    RunAttempt {
+        agent: String,
+        task: i64,
+        attempt: u32,
+    },
     /// Fast-forward the reviewed project to a tested integration commit.
     Approve {
         #[arg(long)]
@@ -302,9 +308,13 @@ fn main() -> Result<ExitCode> {
                 "provide --worktree for a coding pipeline or run drive"
             );
             let project = project_for(&inbox, &project)?;
-            print_json(&runner::native(&mut inbox, &agent, &project, |_, _| {
-                worktree
-            })?)
+            print_json(&runner::native(
+                &db,
+                &mut inbox,
+                &agent,
+                &project,
+                |_, _| worktree,
+            )?)
         }
         Action::Integrate {
             project,
@@ -314,6 +324,7 @@ fn main() -> Result<ExitCode> {
             let mut inbox = Inbox::open(&db)?;
             let project = project_for(&inbox, &project)?;
             print_json(&runner::integrate(
+                &db,
                 &mut inbox,
                 &project,
                 |_, _| worktree,
@@ -361,6 +372,11 @@ fn main() -> Result<ExitCode> {
             let project = project_for(&backend::existing(&db)?, &options.project)?;
             runner::drive(&db, &project, &options.work_dir, None, &options.check).map(|_| ())
         }),
+        Action::RunAttempt {
+            agent,
+            task,
+            attempt,
+        } => runner::run_attempt(&db, &agent, task, attempt),
         Action::Cancel => {
             print_json(&serde_json::json!({"changed": backend::existing(&db)?.cancel_run()?}))
         }

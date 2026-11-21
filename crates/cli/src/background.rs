@@ -111,6 +111,34 @@ fn private_file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     Ok(file)
 }
 
+/// The worker holds this lock from before its SQLite claim through delivery of the result.
+/// A coordinator can disappear without releasing the worker's ownership.
+pub(crate) fn try_task_guard(db: &Path, task: i64) -> Result<Option<File>> {
+    ensure!(task > 0, "task id must be positive");
+    let dir = directory(db)?;
+    private_dir(&dir, true)?;
+    let meta = fs::symlink_metadata(db)?;
+    let name = format!("task-{:x}-{:x}-{task}.lock", meta.dev(), meta.ino());
+    let file = private_file(
+        &dir.join(name),
+        OpenOptions::new().read(true).write(true).create(true),
+    )?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+pub(crate) fn worker_log(db: &Path) -> Result<File> {
+    let dir = directory(db)?;
+    private_dir(&dir, true)?;
+    Ok(private_file(
+        &dir.join("driver.log"),
+        OpenOptions::new().append(true).create(true),
+    )?)
+}
+
 // Serialize the short handoff between a resume caller and a driver entering or leaving its run loop.
 fn handoff_lock(dir: &Path) -> Result<File> {
     let lock = OpenOptions::new()

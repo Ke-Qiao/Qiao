@@ -30,13 +30,34 @@ pub struct Inbox {
 const APP_ID: i32 = i32::from_be_bytes(*b"QIAO");
 const SCHEMA_VERSION: i32 = 4;
 const NEXT_READY_TASK: &str =
-    "SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result FROM inbox_tasks t
+    "SELECT t.id,(SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id) FROM inbox_tasks t
      WHERE t.agent=?1 AND t.status='queued'
+     AND (NOT ?2 OR NOT EXISTS (
+         SELECT 1 FROM inbox_tasks current WHERE current.agent=t.agent AND current.status='claimed'
+     ))
      AND NOT EXISTS (SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)
      AND NOT EXISTS (
          SELECT 1 FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
          WHERE d.child_id=t.id AND p.status<>'completed'
      ) ORDER BY t.id LIMIT 1";
+
+fn next_ready(conn: &Connection, agent: &str, one_per_role: bool) -> Result<Option<(i64, u32)>> {
+    Ok(conn
+        .query_row(NEXT_READY_TASK, params![agent, one_per_role], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?)
+}
+
+fn read_task(conn: &Connection, id: i64) -> Result<Task> {
+    conn.query_row(
+        "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",
+        [id],
+        task_from_row,
+    )
+    .optional()?
+    .context("unknown task id")
+}
 
 fn schema_version(db: &Connection) -> Result<(i32, i32)> {
     Ok(db.query_row(
@@ -165,23 +186,57 @@ impl Inbox {
     /// Check readiness without claiming a task or changing its attempt.
     pub fn has_ready_task(&self, agent: &str) -> Result<bool> {
         validate_agent(agent)?;
-        Ok(self.conn.prepare(NEXT_READY_TASK)?.exists([agent])?)
+        Ok(next_ready(&self.conn, agent, false)?.is_some())
+    }
+
+    /// Identifies one dispatchable attempt without passing a prompt or receipt to the scheduler.
+    pub fn ready_attempt(&self, agent: &str) -> Result<Option<(i64, u32)>> {
+        validate_agent(agent)?;
+        next_ready(&self.conn, agent, true)
+    }
+
+    /// A delayed worker may claim only the offered attempt, with one active local worker per role.
+    pub fn claim_attempt(&mut self, agent: &str, id: i64, attempt: u32) -> Result<Option<Task>> {
+        ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
+        Ok(self
+            .claim_ready(agent, Some((id, attempt)), |_| Ok(()))?
+            .map(|(task, ())| task))
     }
 
     /// Takes the oldest queued task for this agent and returns its receipt once.
     pub fn claim(&mut self, agent: &str) -> Result<Option<Task>> {
+        Ok(self
+            .claim_with_guard(agent, |_| Ok(()))?
+            .map(|(task, ())| task))
+    }
+
+    /// Acquire a nonblocking owner guard before publishing a direct worker's claim.
+    pub fn claim_with_guard<G>(
+        &mut self,
+        agent: &str,
+        guard: impl FnMut(i64) -> Result<G>,
+    ) -> Result<Option<(Task, G)>> {
+        self.claim_ready(agent, None, guard)
+    }
+
+    fn claim_ready<G>(
+        &mut self,
+        agent: &str,
+        expected: Option<(i64, u32)>,
+        mut guard: impl FnMut(i64) -> Result<G>,
+    ) -> Result<Option<(Task, G)>> {
         validate_agent(agent)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         loop {
-            let ready = tx
-                .query_row(NEXT_READY_TASK, [agent], task_from_row)
-                .optional()?;
-            let Some(mut task) = ready else {
+            let ready = next_ready(&tx, agent, expected.is_some())?;
+            let Some((id, _)) = ready.filter(|&key| expected.is_none_or(|pinned| pinned == key))
+            else {
                 tx.commit()?;
                 return Ok(None);
             };
+            let mut task = read_task(&tx, id)?;
             let mut bytes = [0_u8; 32];
             File::open("/dev/urandom")?.read_exact(&mut bytes)?;
             let mut token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -199,6 +254,7 @@ impl Inbox {
                 }
                 Err(error) => return Err(error),
             }
+            let owner = guard(id)?;
             tx.execute(
                 "UPDATE inbox_tasks SET status='claimed',token=?2 WHERE id=?1",
                 params![task.id, token],
@@ -206,7 +262,7 @@ impl Inbox {
             tx.commit()?;
             task.status = "claimed".into();
             task.token = Some(token);
-            return Ok(Some(task));
+            return Ok(Some((task, owner)));
         }
     }
 
@@ -255,14 +311,7 @@ impl Inbox {
     /// Public status never includes the claim receipt.
     pub fn get(&self, id: i64) -> Result<Task> {
         ensure!(id > 0, "task id must be positive");
-        self.conn
-            .query_row(
-                "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",
-                [id],
-                task_from_row,
-            )
-            .optional()?
-            .context("unknown task id")
+        read_task(&self.conn, id)
     }
 
     /// Opens an existing Qiao run for viewing, without creating or migrating it.
@@ -486,6 +535,32 @@ mod tests {
         inbox.finish(large, &receipt, &"a".repeat(1024 * 1024))?;
         assert_eq!(inbox.claim("two")?.unwrap().id, independent);
         assert_eq!(inbox.get(child)?.status, "failed");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_worker_cannot_take_a_sibling_or_a_later_attempt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("run.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let first = db.enqueue("codex", "first")?.id;
+        let second = db.enqueue("codex", "second")?.id;
+        let mut delayed = Inbox::open(&path)?;
+        assert_eq!(delayed.ready_attempt("codex")?, Some((first, 1)));
+        assert!(delayed.claim_attempt("codex", second, 1)?.is_none());
+        let claim = db.claim_attempt("codex", first, 1)?.unwrap();
+        assert!(delayed.ready_attempt("codex")?.is_none());
+        assert!(delayed.claim_attempt("codex", first, 1)?.is_none());
+        assert!(delayed.claim_attempt("codex", second, 1)?.is_none());
+        db.fail(first, claim.token.as_deref().unwrap(), "failed")?;
+        db.retry(first, false)?;
+        let cursor = db.latest_event_seq()?;
+        assert!(delayed.claim_attempt("codex", first, 1)?.is_none());
+        assert_eq!(db.latest_event_seq()?, cursor);
+        let claim = db.claim_attempt("codex", first, 2)?.unwrap();
+        db.finish(first, claim.token.as_deref().unwrap(), "done")?;
+        assert!(delayed.claim_attempt("codex", first, 2)?.is_none());
+        assert_eq!(delayed.ready_attempt("codex")?, Some((second, 1)));
         Ok(())
     }
 

@@ -1,0 +1,309 @@
+{
+  "bundle_sha256": "e3d1c9973216a4b6b9b9422744aeb53812cd937d57532b6886268a4f3a7eb363",
+  "runs": [
+    {
+      "bundle_ref": "resume-while-running",
+      "source_baseline": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+      "native_overlap_observations": 78,
+      "native_pids": {
+        "claude": 19052,
+        "codex": 19181
+      },
+      "cut": {
+        "at": "2026-11-21T16:23:16.736+00:00",
+        "signal": "SIGKILL",
+        "signalled_pids": [
+          18896
+        ],
+        "claude_commit": "c1da284e8013032657b536b1e9cb1e7307ab6ac5",
+        "codex_attempt": 1,
+        "codex_worker_pid": 18929
+      },
+      "after_signal": {
+        "original_task_owner_pid_alive": true,
+        "driver_state": "interrupted",
+        "original_worker_pid_alive": true,
+        "time": "2026-11-21T16:23:16.808+00:00",
+        "task_status": "claimed"
+      },
+      "resume": {
+        "pid": 25114,
+        "at": "2026-11-21T16:23:16.853+00:00",
+        "original_worker_pid_alive": true,
+        "in_flight_task_status": "claimed",
+        "args": [
+          "--db",
+          "<original run>",
+          "resume"
+        ],
+        "repeated_resume_pid": 25114,
+        "original_task_owner_pid_alive": true
+      },
+      "same_database_file": true,
+      "attempt_count": {
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 1
+      },
+      "coding_tasks": {
+        "claude": {
+          "id": 4,
+          "model": "botcf/claude-sonnet-4-6",
+          "commit": "c1da284e8013032657b536b1e9cb1e7307ab6ac5"
+        },
+        "codex": {
+          "id": 5,
+          "model": "codex/gpt-6.2-astra",
+          "commit": "2636043374afe3327aaddbad0caa8698382a1c39"
+        }
+      },
+      "status_events": [
+        {
+          "seq": 5,
+          "task_id": 1,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:18:14.532Z"
+        },
+        {
+          "seq": 8,
+          "task_id": 1,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:18:28.575Z"
+        },
+        {
+          "seq": 11,
+          "task_id": 5,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:23:02.318Z"
+        },
+        {
+          "seq": 12,
+          "task_id": 4,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:23:02.319Z"
+        },
+        {
+          "seq": 13,
+          "task_id": 4,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:23:16.571Z"
+        },
+        {
+          "seq": 14,
+          "task_id": 5,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:24:08.925Z"
+        },
+        {
+          "seq": 15,
+          "task_id": 2,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:24:08.962Z"
+        },
+        {
+          "seq": 16,
+          "task_id": 2,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:24:10.263Z"
+        },
+        {
+          "seq": 17,
+          "task_id": 3,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:24:42.956Z"
+        },
+        {
+          "seq": 18,
+          "task_id": 3,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:25:02.749Z"
+        }
+      ],
+      "worktrees": [
+        "2-integration-1",
+        "4-claude-1",
+        "5-codex-1"
+      ],
+      "integration": {
+        "commit": "fdafdee0ddbcb1297651a81adccfe90ace800a72",
+        "parents": [
+          "c1da284e8013032657b536b1e9cb1e7307ab6ac5",
+          "2636043374afe3327aaddbad0caa8698382a1c39"
+        ],
+        "command": [
+          "cargo",
+          "test",
+          "--locked",
+          "--offline"
+        ],
+        "passed_test": "http_response_contract"
+      },
+      "agy_report": "## Tested Changes\n- `src/body.rs` (`4 +++-`): Updated to return `\"ready\"` or `\"unavailable\"` while keeping existing signatures and tests.\n- `src/status.rs` (`8 +++++++-`): Updated to return `200` when healthy and `503` when unavailable while keeping existing signatures and tests.\n- Total diffstat: `2 files changed, 10 insertions(+), 2 deletions(-)`\n\n## Check Result\n- Status: Passed (`Combined worker changes passed the operator check`)\n- Check log: `<run>/project/.git/worktrees/2-integration-1/qiao-check.log`\n\n## Candidate Commit\n- Commit: `fdafdee0ddbcb1297651a81adccfe90ace800a72`\n- Base: `08dafe0ebd09a2df901e0d2f8429b0b5b422318f`\n- Branch: `refs/heads/live-crash`\n- Integration worktree: `<run>/work/2-integration-1`",
+      "run_status": "completed",
+      "approval": null
+    },
+    {
+      "bundle_ref": "resume-after-delivery",
+      "source_baseline": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+      "native_overlap_observations": 166,
+      "native_pids": {
+        "claude": 61000,
+        "codex": 61077
+      },
+      "cut": {
+        "at": "2026-11-21T16:29:41.201+00:00",
+        "signal": "SIGKILL",
+        "signalled_pids": [
+          60925
+        ],
+        "claude_commit": "50a380f38f75463bb5b0c3fbd6899ee2803a36e8",
+        "codex_attempt": 1,
+        "codex_worker_pid": 60958
+      },
+      "after_signal": {
+        "original_task_owner_pid_alive": true,
+        "driver_state": "interrupted",
+        "original_worker_pid_alive": true,
+        "time": "2026-11-21T16:29:41.272+00:00",
+        "task_status": "claimed"
+      },
+      "before_resume": {
+        "at": "2026-11-21T16:30:16.379+00:00",
+        "driver_state": "interrupted",
+        "cursor": 14,
+        "integrator_status": "queued",
+        "worktrees": [
+          "4-claude-1",
+          "5-codex-1"
+        ],
+        "outage_worker_completion_event": {
+          "seq": 14,
+          "task_id": 5,
+          "kind": "task_status",
+          "status": "completed",
+          "timestamp": "2026-11-21T16:30:16.248Z"
+        }
+      },
+      "release_binary_sha256": "69cd6092f5f5547c4c3fa9a7bac6eefd6aefa2bce9f98fa5a7c740d62660108d",
+      "resume": {
+        "pid": 82003,
+        "at": "2026-11-21T16:30:16.438+00:00",
+        "original_worker_pid_alive": false,
+        "in_flight_task_status": "completed",
+        "args": [
+          "--db",
+          "<original run>",
+          "resume"
+        ],
+        "repeated_resume_pid": 82003,
+        "original_task_owner_pid_alive": false
+      },
+      "same_database_file": true,
+      "attempt_count": {
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 1
+      },
+      "coding_tasks": {
+        "claude": {
+          "id": 4,
+          "model": "botcf/claude-sonnet-4-6",
+          "commit": "50a380f38f75463bb5b0c3fbd6899ee2803a36e8"
+        },
+        "codex": {
+          "id": 5,
+          "model": "codex/gpt-6.2-astra",
+          "commit": "8908e13a62ac56d30cb9187c9a3de72b8347b201"
+        }
+      },
+      "status_events": [
+        {
+          "seq": 5,
+          "task_id": 1,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:26:40.260Z"
+        },
+        {
+          "seq": 8,
+          "task_id": 1,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:26:57.233Z"
+        },
+        {
+          "seq": 11,
+          "task_id": 4,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:29:13.205Z"
+        },
+        {
+          "seq": 12,
+          "task_id": 5,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:29:13.207Z"
+        },
+        {
+          "seq": 13,
+          "task_id": 4,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:29:41.051Z"
+        },
+        {
+          "seq": 14,
+          "task_id": 5,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:30:16.248Z"
+        },
+        {
+          "seq": 15,
+          "task_id": 2,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:30:16.468Z"
+        },
+        {
+          "seq": 16,
+          "task_id": 2,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:30:17.749Z"
+        },
+        {
+          "seq": 17,
+          "task_id": 3,
+          "status": "claimed",
+          "timestamp": "2026-11-21T16:30:39.623Z"
+        },
+        {
+          "seq": 18,
+          "task_id": 3,
+          "status": "completed",
+          "timestamp": "2026-11-21T16:31:00.920Z"
+        }
+      ],
+      "worktrees": [
+        "2-integration-1",
+        "4-claude-1",
+        "5-codex-1"
+      ],
+      "integration": {
+        "commit": "fa3eb0aa4865895618171100d0995a3735113b3b",
+        "parents": [
+          "50a380f38f75463bb5b0c3fbd6899ee2803a36e8",
+          "8908e13a62ac56d30cb9187c9a3de72b8347b201"
+        ],
+        "command": [
+          "cargo",
+          "test",
+          "--locked",
+          "--offline"
+        ],
+        "passed_test": "http_response_contract"
+      },
+      "agy_report": "Integration Report\n\nTested Changes (2 files changed, 10 insertions(+), 2 deletions(-)):\n- src/body.rs (4 +++-): Updated to return \"ready\" when healthy and \"unavailable\" otherwise (Claude).\n- src/status.rs (8 +++++++-): Updated to return 200 when healthy and 503 otherwise (Codex).\n- Public API and original tests preserved.\n\nCheck & Contract Result:\n- Status: PASSED — Combined worker changes passed the operator check and contract.\n- Check log: <run>/project/.git/worktrees/2-integration-1/qiao-check.log\n\nCandidate Commit:\n- Commit: fa3eb0aa4865895618171100d0995a3735113b3b\n- Base: 08dafe0ebd09a2df901e0d2f8429b0b5b422318f\n- Branch: refs/heads/offline-driver\n- Integration worktree: <run>/work/2-integration-1",
+      "run_status": "completed",
+      "approval": null
+    }
+  ]
+}

@@ -57,7 +57,30 @@ pub fn retry(
 ) -> Result<Task> {
     let mut inbox = existing(db)?;
     let choice = model_choice(&inbox, task, model, default_model)?;
+    let _guard = if abandon_claim && is_local(&inbox.get(task)?.agent) {
+        Some(background::try_task_guard(db, task)?.context(
+            "the local worker still owns this task; resume the run to collect its result",
+        )?)
+    } else {
+        None
+    };
     inbox.retry_with_model(task, abandon_claim, expected_attempt, choice)
+}
+
+fn is_local(agent: &str) -> bool {
+    matches!(agent, "claude" | "codex" | "integrator")
+}
+
+fn has_claimed_worker(db: &Path, tasks: &[Task]) -> Result<bool> {
+    for task in tasks {
+        if task.status == "claimed"
+            && is_local(&task.agent)
+            && background::try_task_guard(db, task.id)?.is_none()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn submit(
@@ -94,7 +117,9 @@ fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background:
     let project = project_for(&inbox, &options.project)?;
     let snapshot = inbox.snapshot()?;
     if snapshot.status == "failed" {
-        if !runner::has_ready_work(&inbox, &options.check)? {
+        if !runner::has_ready_work(&inbox, &options.check)?
+            && !has_claimed_worker(db, &snapshot.tasks)?
+        {
             if let Some(task) = snapshot.tasks.iter().find(|t| t.status == "failed") {
                 return Err(runner::failed_task(task));
             }
