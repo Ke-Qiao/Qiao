@@ -1,5 +1,7 @@
 # 真实 Agent 验收记录
 
+后台和工作进程都已退出时，对同一单发起了三次重试。前两次分别遇到存活的原生 Codex 和脱离原会话的子进程，后端两次拒绝。全部退出后第三次成功，Claude 保留原提交，集成测试通过，AGY 已汇报。[存活子进程阻止重派的验收](native-retry-guard.md)
+
 在 Claude 已提交、Codex 留下部分实现后，终止了后台和在途工作的整个进程树。从原库恢复时，先核对旧提交与进程退出情况，再只重试 Codex。Claude 的原提交参与最终集成，测试通过，AGY 已汇报。[后台和在途工作同时中断的验收](lost-worker-recovery.md)
 
 在 Claude 已提交、Codex 仍在执行时，对 Qiao 后台发送了 `SIGKILL`。分别验证了立即恢复、在途任务先自行交付再恢复两种时机。两轮均在各自原库完成集成测试，AGY 通过 MCP 汇报了对应的 Git 提交。[后台意外退出恢复验收](driver-crash-recovery.md)

@@ -1,4 +1,4 @@
-use crate::{background, git};
+use crate::{background, git, process_tree};
 use anyhow::{Context, Result, bail, ensure};
 use qiao_core::{Inbox, Task, pipeline::Project};
 use std::collections::BTreeMap;
@@ -112,7 +112,22 @@ fn native_output(
             edit,
             model.as_deref(),
             &cancel,
-            &|pid| inbox.record_native_process(task.id, token, cwd, pid),
+            &|pid| {
+                let root = process_tree::identify_native(pid)?
+                    .context("native process exited before its launch could be recorded")?;
+                inbox.record_tracked_launch(
+                    task.id,
+                    token,
+                    cwd,
+                    qiao_core::retry::NativeLineage {
+                        root,
+                        boot: process_tree::boot_id()?,
+                        host: process_tree::host_id()?,
+                        observer: process_tree::observer_id()?,
+                        descendants: Vec::new(),
+                    },
+                )
+            },
         )
     };
     if let Some(path) = target(task.id, inbox.claimed_attempt_number(task.id, token)?) {

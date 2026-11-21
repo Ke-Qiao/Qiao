@@ -3,6 +3,7 @@ mod backend;
 mod background;
 mod git;
 mod inventory;
+mod process_tree;
 mod runner;
 
 use anyhow::{Context, Result, ensure};

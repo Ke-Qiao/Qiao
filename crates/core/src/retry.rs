@@ -1,7 +1,7 @@
 use crate::{Inbox, Task};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{TransactionBehavior, params};
-use serde::Serialize;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Serialize)]
@@ -9,6 +9,27 @@ pub struct NativeProcess {
     pub cwd: String,
     pub worker_pid: u32,
     pub native_pid: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct ProcessInstance {
+    pub pid: u32,
+    pub generation: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct NativeLineage {
+    pub host: String,
+    pub boot: String,
+    #[serde(default)]
+    pub observer: String,
+    pub root: ProcessInstance,
+    pub descendants: Vec<ProcessInstance>,
+}
+
+pub struct ProcessCheck {
+    pub observed: Vec<ProcessInstance>,
+    pub refusal: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -48,6 +69,34 @@ impl Inbox {
         cwd: &Path,
         native_pid: u32,
     ) -> Result<()> {
+        self.record_launch(id, token, cwd, native_pid, None)
+    }
+
+    pub fn record_tracked_launch(
+        &self,
+        id: i64,
+        token: &str,
+        cwd: &Path,
+        lineage: NativeLineage,
+    ) -> Result<()> {
+        ensure!(
+            !lineage.boot.is_empty()
+                && !lineage.host.is_empty()
+                && !lineage.observer.is_empty()
+                && lineage.root.generation != 0,
+            "missing native process identity"
+        );
+        self.record_launch(id, token, cwd, lineage.root.pid, Some(lineage))
+    }
+
+    fn record_launch(
+        &self,
+        id: i64,
+        token: &str,
+        cwd: &Path,
+        native_pid: u32,
+        lineage: Option<NativeLineage>,
+    ) -> Result<()> {
         ensure!(
             cwd.is_absolute() && native_pid > 0,
             "invalid native process details"
@@ -68,6 +117,25 @@ impl Inbox {
             params![id, token, cwd.to_str().context("expected a UTF-8 working directory")?, std::process::id(), native_pid],
         )?;
         ensure!(recorded == 1, "task no longer owns this native attempt");
+        if let Some(lineage) = lineage {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS qiao_native_guards (
+                    task_id INTEGER NOT NULL, attempt INTEGER NOT NULL, lineage TEXT NOT NULL,
+                    cleared INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(task_id,attempt),
+                    FOREIGN KEY(task_id,attempt) REFERENCES qiao_native_processes(task_id,attempt)
+                 );
+                 CREATE TRIGGER IF NOT EXISTS qiao_checked_abandon BEFORE INSERT ON qiao_attempts
+                 WHEN NEW.status='abandoned' AND EXISTS (
+                    SELECT 1 FROM qiao_native_guards WHERE task_id=NEW.task_id AND attempt=NEW.number AND cleared=0
+                 ) BEGIN SELECT RAISE(ABORT,'native process check required before abandoning this attempt'); END;"
+            )?;
+            tx.execute(
+                "INSERT INTO qiao_native_guards(task_id,attempt,lineage)
+                        VALUES(?1,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?2)",
+                params![id, serde_json::to_string(&lineage)?],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -156,6 +224,19 @@ impl Inbox {
         expected_attempt: Option<u32>,
         choice: ModelChoice<'_>,
     ) -> Result<Task> {
+        self.retry_with_process_check(id, abandon_claim, expected_attempt, choice, |_| {
+            anyhow::bail!("native process check required; use the local Qiao backend")
+        })
+    }
+
+    pub fn retry_with_process_check(
+        &mut self,
+        id: i64,
+        abandon_claim: bool,
+        expected_attempt: Option<u32>,
+        choice: ModelChoice<'_>,
+        check: impl FnOnce(&NativeLineage) -> Result<ProcessCheck>,
+    ) -> Result<Task> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -183,6 +264,43 @@ impl Inbox {
             status == "failed" || (status == "claimed" && abandon_claim),
             "retry requires a failed task or explicit abandonment of a claimed task"
         );
+        if status == "claimed" && matches!(agent.as_str(), "claude" | "codex") {
+            let has_guards: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_native_guards')", [], |r| r.get(0))?;
+            let json: Option<String> = if has_guards {
+                tx.query_row(
+                    "SELECT lineage FROM qiao_native_guards WHERE task_id=?1 AND attempt=?2",
+                    params![id, attempt],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            let mut lineage: NativeLineage = serde_json::from_str(&json.context(
+                "cannot verify this native attempt: no boot-scoped launch identity is recorded; the claim is retained"
+            )?)?;
+            let check = check(&lineage)?;
+            if let Some(reason) = check.refusal {
+                let before = lineage.descendants.len();
+                lineage
+                    .descendants
+                    .extend(check.observed.into_iter().filter(|p| *p != lineage.root));
+                lineage.descendants.sort_unstable();
+                lineage.descendants.dedup();
+                if lineage.descendants.len() != before {
+                    tx.execute(
+                        "UPDATE qiao_native_guards SET lineage=?3 WHERE task_id=?1 AND attempt=?2",
+                        params![id, attempt, serde_json::to_string(&lineage)?],
+                    )?;
+                }
+                tx.commit()?;
+                anyhow::bail!("{reason}");
+            }
+            tx.execute(
+                "UPDATE qiao_native_guards SET cleared=1 WHERE task_id=?1 AND attempt=?2",
+                params![id, attempt],
+            )?;
+        }
         tx.execute(
             "INSERT INTO qiao_attempts(task_id,number,status,result)
              SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?2,result
@@ -242,13 +360,61 @@ mod tests {
         assert!(db.attempts(id)?[0].native_process.is_none());
         let first = db.claim("codex")?.unwrap().token.unwrap();
         let cursor = db.latest_event_seq()?;
-        db.record_native_process(id, &first, dir.path(), 123)?;
+        let root = ProcessInstance {
+            pid: 123,
+            generation: 789,
+        };
+        db.record_tracked_launch(
+            id,
+            &first,
+            dir.path(),
+            NativeLineage {
+                root,
+                boot: "boot".into(),
+                host: "host".into(),
+                observer: "observer".into(),
+                descendants: Vec::new(),
+            },
+        )?;
         assert!(
             db.record_native_process(id, &first, dir.path(), 456)
                 .is_err()
         );
         assert_eq!(db.latest_event_seq()?, cursor);
-        db.retry_with_model(id, true, Some(1), ModelChoice::Inherit)?;
+        let child = ProcessInstance {
+            pid: 456,
+            generation: 790,
+        };
+        assert!(
+            db.retry_with_model(id, true, Some(1), ModelChoice::Inherit)
+                .is_err()
+        );
+        assert!(
+            db.retry_with_process_check(id, true, Some(1), ModelChoice::Inherit, |lineage| {
+                assert_eq!(lineage.root, root);
+                Ok(ProcessCheck {
+                    observed: vec![child],
+                    refusal: Some("still alive".into()),
+                })
+            })
+            .is_err()
+        );
+        assert!(
+            db.conn
+                .execute(
+                    "INSERT INTO qiao_attempts(task_id,number,status) VALUES(?1,1,'abandoned')",
+                    [id]
+                )
+                .is_err()
+        );
+        assert_eq!(db.latest_event_seq()?, cursor);
+        db.retry_with_process_check(id, true, Some(1), ModelChoice::Inherit, |lineage| {
+            assert_eq!(lineage.descendants, [child]);
+            Ok(ProcessCheck {
+                observed: Vec::new(),
+                refusal: None,
+            })
+        })?;
         let second = db.claim("codex")?.unwrap().token.unwrap();
         assert!(
             db.record_native_process(id, &first, dir.path(), 456)

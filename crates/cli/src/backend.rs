@@ -1,6 +1,6 @@
-use crate::{RunOptions, background, git, project_for, runner};
+use crate::{RunOptions, background, git, process_tree, project_for, runner};
 use anyhow::{Context, Result, ensure};
-use qiao_core::retry::ModelChoice;
+use qiao_core::retry::{ModelChoice, NativeLineage, ProcessCheck};
 use qiao_core::{Inbox, Task, pipeline::Pipeline};
 use std::{collections::BTreeMap, path::Path};
 
@@ -64,7 +64,53 @@ pub fn retry(
     } else {
         None
     };
-    inbox.retry_with_model(task, abandon_claim, expected_attempt, choice)
+    inbox.retry_with_process_check(
+        task,
+        abandon_claim,
+        expected_attempt,
+        choice,
+        check_native_processes,
+    )
+}
+
+fn check_native_processes(lineage: &NativeLineage) -> Result<ProcessCheck> {
+    ensure!(
+        process_tree::host_id()? == lineage.host,
+        "cannot verify a native attempt launched on another host"
+    );
+    if process_tree::boot_id()? != lineage.boot {
+        return Ok(ProcessCheck {
+            observed: Vec::new(),
+            refusal: None,
+        });
+    }
+    ensure!(
+        process_tree::observer_id()? == lineage.observer,
+        "cannot verify this attempt from a different user or process namespace"
+    );
+    let inspection = process_tree::inspect(lineage.root, &lineage.descendants)?;
+    let refusal = if let Some(process) = inspection
+        .live
+        .iter()
+        .find(|p| **p == lineage.root)
+        .or(inspection.live.first())
+    {
+        Some(format!(
+            "retry refused: original native process or descendant still alive (PID {}, generation {}); the task retains its claim",
+            process.pid, process.generation
+        ))
+    } else {
+        inspection.unresolved.first().map(|p| {
+            format!(
+                "retry refused: cannot exclude a live descendant (PID {}, generation {}); the task retains its claim",
+                p.pid, p.generation
+            )
+        })
+    };
+    Ok(ProcessCheck {
+        observed: inspection.live,
+        refusal,
+    })
 }
 
 fn is_local(agent: &str) -> bool {
@@ -197,4 +243,30 @@ pub fn approve(db: &Path, path: &Path, id: i64, expect: &str) -> Result<()> {
         git::ensure_included(&project, expect, &workers)?;
         git::approve(&project, &change, expect)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qiao_core::retry::ProcessInstance;
+
+    #[test]
+    fn proves_a_previous_boot_only_on_the_original_host() -> Result<()> {
+        let mut launch = NativeLineage {
+            host: "different-host".into(),
+            boot: "previous-boot".into(),
+            observer: "different-observer".into(),
+            root: ProcessInstance {
+                pid: 1,
+                generation: 1,
+            },
+            descendants: vec![],
+        };
+        assert!(check_native_processes(&launch).is_err());
+        launch.host = process_tree::host_id()?;
+        assert!(check_native_processes(&launch)?.refusal.is_none());
+        launch.boot = process_tree::boot_id()?;
+        assert!(check_native_processes(&launch).is_err());
+        Ok(())
+    }
 }

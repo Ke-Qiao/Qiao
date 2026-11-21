@@ -34,8 +34,23 @@ pub(crate) async fn invoke(
     on_start: Option<&dyn Fn(u32) -> Result<()>>,
 ) -> Result<Vec<u8>> {
     check_cancel(cancel)?;
+    // A native task starts its own session on Linux, so recovery can rule out
+    // processes in pre-existing sessions even after the original parent dies.
+    #[cfg(target_os = "linux")]
+    if on_start.is_some() {
+        // setsid is async-signal-safe and also makes the task its process-group leader.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid().map_err(std::io::Error::from)?;
+                Ok(())
+            });
+        }
+    } else {
+        cmd.process_group(0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    cmd.process_group(0);
     cmd.current_dir(cwd)
-        .process_group(0)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

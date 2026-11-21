@@ -57,7 +57,7 @@ DB="$RUN_DIR/run.sqlite"
 
 - `status <编号>` 显示失败原因。同一运行中只需重试失败的任务。另一边的提交会保留，集成节点等两边都成功后再运行。重排后执行 `qiao --db "$DB" resume`，后台会沿用上次的工作目录和测试命令。若后台仍在执行，这条命令返回当前进程。
 - 想换模型时，先用 `qiao models claude` 或 `qiao models codex` 查看对应 Agent 的选项。从 `attempts` 读取失败尝试编号，例如 `qiao --db "$DB" retry 5 --expected-attempt 1 --model "$CHOSEN_MODEL"`。用 `--default-model` 可以改回原生默认值。
-- 如果 `driver` 显示 `interrupted`，对原数据库执行 `qiao --db "$DB" resume`，仍在工作的 Agent 可以交回原任务。若后台提示任务已失去执行者，先用 `attempts <编号>` 找到当次工作目录和进程，核对 Git 现场和旧进程的退出情况。确认后执行 `retry <编号> --abandon-claim --expected-attempt <已核对的尝试编号>` 再 `resume`。成功一侧保留原提交。[仅后台退出](docs/driver-crash-recovery.md) · [后台和工作进程均退出](docs/lost-worker-recovery.md)
+- 如果 `driver` 显示 `interrupted`，对原库执行 `qiao --db "$DB" resume`。若提示任务失去执行者，用 `attempts <编号>` 找到旧工作目录，核对 Git 现场。决定重做时执行 `retry <编号> --abandon-claim --expected-attempt <尝试编号>`。后端会核对原生 CLI 和子进程。旧进程仍在运行或身份无法核实时，原领取继续有效。重试获准后再 `resume`，成功一侧保留原提交。[仅后台退出](docs/driver-crash-recovery.md) · [核对半成品](docs/lost-worker-recovery.md) · [存活子进程阻止重派](docs/native-retry-guard.md)
 - Git 或测试失败时，保留工作目录与已有日志供检查。合入要求当前目标分支、基线、候选提交和测试记录一致，并且用户工作区干净。
 - 数据库和工作目录属于运行保留物，直到操作者自行清理。运行 `cancel` 可取消尚未完成的工作。`drive` 仍可在前台执行，与后台执行器相互排他。其他 Agent 会话由其 MCP 宿主主动领取任务。
 
