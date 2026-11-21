@@ -1,5 +1,7 @@
 # 真实 Agent 验收记录
 
+在 Claude 已提交、Codex 留下部分实现后，终止了后台和在途工作的整个进程树。从原库恢复时，先核对旧提交与进程退出情况，再只重试 Codex。Claude 的原提交参与最终集成，测试通过，AGY 已汇报。[后台和在途工作同时中断的验收](lost-worker-recovery.md)
+
 在 Claude 已提交、Codex 仍在执行时，对 Qiao 后台发送了 `SIGKILL`。分别验证了立即恢复、在途任务先自行交付再恢复两种时机。两轮均在各自原库完成集成测试，AGY 通过 MCP 汇报了对应的 Git 提交。[后台意外退出恢复验收](driver-crash-recovery.md)
 
 同一运行先后退回了 Claude 和 Codex。两次都从项目外仅凭原数据库恢复，未被退回的一侧保留原提交。三次集成均通过，AGY 汇报了三个正确的候选提交号。[定向返工与恢复验收](resumed-revisions.md)

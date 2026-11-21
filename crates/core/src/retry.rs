@@ -1,7 +1,15 @@
 use crate::{Inbox, Task};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{TransactionBehavior, params};
 use serde::Serialize;
+use std::path::Path;
+
+#[derive(Serialize)]
+pub struct NativeProcess {
+    pub cwd: String,
+    pub worker_pid: u32,
+    pub native_pid: u32,
+}
 
 #[derive(Serialize)]
 pub struct Attempt {
@@ -10,6 +18,8 @@ pub struct Attempt {
     pub result: Option<String>,
     pub requested_model: Option<String>,
     pub model_selected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_process: Option<NativeProcess>,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +40,38 @@ impl ModelChoice<'_> {
 }
 
 impl Inbox {
+    /// Record launch facts before the native CLI receives the task. PIDs are historical observations.
+    pub fn record_native_process(
+        &self,
+        id: i64,
+        token: &str,
+        cwd: &Path,
+        native_pid: u32,
+    ) -> Result<()> {
+        ensure!(
+            cwd.is_absolute() && native_pid > 0,
+            "invalid native process details"
+        );
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Optional metadata in v4: runs written by older executors have no launch record.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS qiao_native_processes (
+                task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL,
+                cwd TEXT NOT NULL, worker_pid INTEGER NOT NULL, native_pid INTEGER NOT NULL,
+                PRIMARY KEY (task_id, attempt)
+             )",
+        )?;
+        let recorded = tx.execute(
+            "INSERT INTO qiao_native_processes(task_id,attempt,cwd,worker_pid,native_pid)
+             SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?3,?4,?5
+             FROM inbox_tasks WHERE id=?1 AND token=?2 AND status='claimed' AND agent IN ('claude','codex')",
+            params![id, token, cwd.to_str().context("expected a UTF-8 working directory")?, std::process::id(), native_pid],
+        )?;
+        ensure!(recorded == 1, "task no longer owns this native attempt");
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn attempt_number(&self, id: i64) -> Result<u32> {
         Ok(self.conn.query_row(
             "SELECT COUNT(a.number)+1 FROM inbox_tasks t LEFT JOIN qiao_attempts a ON a.task_id=t.id
@@ -56,15 +98,25 @@ impl Inbox {
             FROM inbox_tasks WHERE id=?1)";
         let query = if crate::models::has_choices(&tx)? {
             format!("{history} SELECT h.number,h.status,h.result,m.model,m.task_id IS NOT NULL FROM history h
-                 LEFT JOIN qiao_model_choices m ON m.task_id=?1 AND m.attempt=h.number ORDER BY h.number")
+                 LEFT JOIN qiao_model_choices m ON m.task_id=?1 AND m.attempt=h.number")
         } else if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_attempts')",
             [],
             |r| r.get::<_, bool>(0),
         )? {
-            format!("{history} SELECT number,status,result,NULL,0 FROM history ORDER BY number")
+            format!("{history} SELECT number,status,result,NULL,0 FROM history")
         } else {
-            "SELECT 1,status,result,NULL,0 FROM inbox_tasks WHERE id=?1".into()
+            "SELECT 1 AS number,status,result,NULL,0 FROM inbox_tasks WHERE id=?1".into()
+        };
+        let has_processes: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_native_processes')",
+            [], |r| r.get(0),
+        )?;
+        let query = if has_processes {
+            format!("SELECT h.*,p.cwd,p.worker_pid,p.native_pid FROM ({query}) h
+                     LEFT JOIN qiao_native_processes p ON p.task_id=?1 AND p.attempt=h.number ORDER BY h.number")
+        } else {
+            format!("SELECT h.*,NULL,NULL,NULL FROM ({query}) h ORDER BY h.number")
         };
         let attempts = tx
             .prepare(&query)?
@@ -75,6 +127,14 @@ impl Inbox {
                     result: r.get(2)?,
                     requested_model: r.get(3)?,
                     model_selected: r.get(4)?,
+                    native_process: match r.get(5)? {
+                        Some(cwd) => Some(NativeProcess {
+                            cwd,
+                            worker_pid: r.get(6)?,
+                            native_pid: r.get(7)?,
+                        }),
+                        None => None,
+                    },
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -172,6 +232,41 @@ pub(crate) fn refresh_blocked(tx: &rusqlite::Transaction<'_>, id: i64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_launch_evidence_stays_with_the_claim_that_started_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("run.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let id = db.enqueue("codex", "update service")?.id;
+        assert!(db.attempts(id)?[0].native_process.is_none());
+        let first = db.claim("codex")?.unwrap().token.unwrap();
+        let cursor = db.latest_event_seq()?;
+        db.record_native_process(id, &first, dir.path(), 123)?;
+        assert!(
+            db.record_native_process(id, &first, dir.path(), 456)
+                .is_err()
+        );
+        assert_eq!(db.latest_event_seq()?, cursor);
+        db.retry_with_model(id, true, Some(1), ModelChoice::Inherit)?;
+        let second = db.claim("codex")?.unwrap().token.unwrap();
+        assert!(
+            db.record_native_process(id, &first, dir.path(), 456)
+                .is_err()
+        );
+        let view = Inbox::open_read_only(&path)?;
+        assert!(view.attempts(id)?[1].native_process.is_none());
+        db.record_native_process(id, &second, &dir.path().join("other"), 456)?;
+        let attempts = view.attempts(id)?;
+        let old = attempts[0].native_process.as_ref().unwrap();
+        assert_eq!(
+            (attempts[0].status.as_str(), old.native_pid),
+            ("abandoned", 123)
+        );
+        assert_eq!(old.cwd, dir.path().to_str().unwrap());
+        assert_eq!(attempts[1].native_process.as_ref().unwrap().native_pid, 456);
+        Ok(())
+    }
 
     #[test]
     fn retry_preserves_history_and_respects_other_failed_ancestors() -> Result<()> {

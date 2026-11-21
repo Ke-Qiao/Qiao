@@ -31,6 +31,7 @@ pub(crate) async fn invoke(
     input: &[u8],
     deadline: Duration,
     cancel: &dyn Fn() -> Result<bool>,
+    on_start: Option<&dyn Fn(u32) -> Result<()>>,
 ) -> Result<Vec<u8>> {
     check_cancel(cancel)?;
     cmd.current_dir(cwd)
@@ -40,11 +41,15 @@ pub(crate) async fn invoke(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("could not launch agent CLI")?;
-    let group = Pid::from_raw(child.id().expect("freshly spawned CLI") as i32);
+    let pid = child.id().expect("freshly spawned CLI");
+    let group = Pid::from_raw(pid as i32);
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let operation = async {
+        if let Some(on_start) = on_start {
+            on_start(pid).context("record native task process")?;
+        }
         let write = async move {
             stdin.write_all(input).await?;
             drop(stdin);
@@ -154,7 +159,14 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "(sleep 0.7; touch survived) & touch started; sleep 2"]);
         let run = |cmd: &mut Command, cancel: &dyn Fn() -> Result<bool>| {
-            runtime.block_on(invoke(cmd, tmp.path(), b"", Duration::from_secs(3), cancel))
+            runtime.block_on(invoke(
+                cmd,
+                tmp.path(),
+                b"",
+                Duration::from_secs(3),
+                cancel,
+                None,
+            ))
         };
         assert!(run(&mut cmd, &|| Ok(true)).is_err());
         assert!(!tmp.path().join("started").exists());
@@ -166,6 +178,42 @@ mod tests {
         assert!(format!("{err:#}").contains("cannot read receipt"));
         std::thread::sleep(Duration::from_millis(800));
         assert!(!tmp.path().join("survived").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_start_reaps_the_cli_without_delivering_the_prompt() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "if read -r message; then printf '%s' \"$message\" > delivered; fi",
+        ]);
+        let reported = std::cell::Cell::new(None);
+        let error = runtime
+            .block_on(invoke(
+                &mut cmd,
+                tmp.path(),
+                b"private instruction\n",
+                Duration::from_secs(3),
+                &|| Ok(false),
+                Some(&|pid| {
+                    let pid = Pid::from_raw(pid as i32);
+                    assert_eq!(nix::unistd::getpgid(Some(pid))?, pid);
+                    reported.set(Some(pid));
+                    bail!("cannot save PID")
+                }),
+            ))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("cannot save PID"));
+        assert_eq!(
+            nix::sys::signal::kill(reported.get().unwrap(), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        assert!(!tmp.path().join("delivered").exists());
         Ok(())
     }
 
@@ -185,6 +233,7 @@ mod tests {
                 b"",
                 Duration::from_millis(150),
                 &|| Ok(false),
+                None,
             ))
             .unwrap_err();
         assert!(err.to_string().contains("timed out"));

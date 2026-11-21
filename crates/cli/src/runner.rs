@@ -104,6 +104,17 @@ fn native_output(
     if let Some(id) = &model {
         qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)?;
     }
+    let run_native = |cwd: &Path, edit: bool| {
+        qiao_agents::run_cancellable_with_start(
+            agent,
+            cwd,
+            &task.instruction,
+            edit,
+            model.as_deref(),
+            &cancel,
+            &|pid| inbox.record_native_process(task.id, token, cwd, pid),
+        )
+    };
     if let Some(path) = target(task.id, inbox.claimed_attempt_number(task.id, token)?) {
         let previous = inbox
             .attempts(task.id)?
@@ -131,28 +142,14 @@ fn native_output(
             })
             .collect::<Result<Vec<_>>>()?;
         let dir = git::worktree_with_inputs(project, &path, previous.as_ref(), &ancestors)?;
-        let summary = qiao_agents::run_cancellable_with_model(
-            agent,
-            &dir,
-            &task.instruction,
-            true,
-            model.as_deref(),
-            &cancel,
-        )
-        .with_context(|| format!("inspect retained worktree {}", dir.display()))?;
+        let summary = run_native(&dir, true)
+            .with_context(|| format!("inspect retained worktree {}", dir.display()))?;
         ensure!(!cancel()?, "run cancelled");
         return Ok(serde_json::to_string(&git::capture(
             project, &dir, &summary,
         )?)?);
     }
-    qiao_agents::run_cancellable_with_model(
-        agent,
-        &project.root,
-        &task.instruction,
-        false,
-        model.as_deref(),
-        &cancel,
-    )
+    run_native(&project.root, false)
 }
 
 pub(super) fn integrate(
@@ -456,10 +453,12 @@ pub(super) fn drive(
             // A previous scheduler may have left a healthy worker. Its lock and its
             // SQLite result are authoritative even though it is not our child.
             for &id in &other_claims {
-                if let Some(_guard) = background::try_task_guard(db, id)? {
-                    ensure!(
-                        reader.get(id)?.status != "claimed",
-                        "task {id} is claimed without a managed worker; verify the original executor stopped before using retry --abandon-claim"
+                if let Some(_guard) = background::try_task_guard(db, id)?
+                    && reader.get(id)?.status == "claimed"
+                {
+                    let attempt = reader.attempt_number(id)?;
+                    bail!(
+                        "task {id} attempt {attempt} is claimed without a managed worker; inspect 'attempts {id}', its worktree and original processes before using 'retry {id} --abandon-claim --expected-attempt {attempt}'"
                     );
                 }
             }

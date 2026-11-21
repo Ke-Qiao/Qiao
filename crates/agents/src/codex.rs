@@ -23,9 +23,16 @@ pub(super) async fn command(
         "hooks",
     ];
     list.args(["mcp", "list", "--json"]).args(features);
-    let inventory = process::invoke(&mut list, project, b"", Duration::from_secs(10), cancel)
-        .await
-        .context("listing Codex MCP servers")?;
+    let inventory = process::invoke(
+        &mut list,
+        project,
+        b"",
+        Duration::from_secs(10),
+        cancel,
+        None,
+    )
+    .await
+    .context("listing Codex MCP servers")?;
     #[derive(Deserialize)]
     struct Server {
         name: String,

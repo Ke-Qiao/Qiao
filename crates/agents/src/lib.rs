@@ -40,6 +40,28 @@ pub fn run_cancellable_with_model(
     model: Option<&str>,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<String> {
+    run_cancellable_with_start(
+        agent,
+        project,
+        instruction,
+        edit,
+        model,
+        cancel,
+        &|_| Ok(()),
+    )
+}
+
+/// Report the task CLI's PID (also its initial process group) before sending the instruction.
+/// Returning an error from `on_start` stops the process group and fails the invocation.
+pub fn run_cancellable_with_start(
+    agent: &str,
+    project: &Path,
+    instruction: &str,
+    edit: bool,
+    model: Option<&str>,
+    cancel: &dyn Fn() -> Result<bool>,
+    on_start: &dyn Fn(u32) -> Result<()>,
+) -> Result<String> {
     process::check_cancel(cancel)?;
     if edit {
         ensure!(
@@ -66,24 +88,24 @@ pub fn run_cancellable_with_model(
         .enable_all()
         .build()?;
     runtime.block_on(execute(
-        agent,
-        &binary,
+        (agent, &binary),
         project,
         instruction,
         edit,
         model,
         cancel,
+        on_start,
     ))
 }
 
 async fn execute(
-    agent: &str,
-    binary: &Path,
+    (agent, binary): (&str, &Path),
     project: &Path,
     instruction: &str,
     edit: bool,
     model: Option<&str>,
     cancel: &dyn Fn() -> Result<bool>,
+    on_start: &dyn Fn(u32) -> Result<()>,
 ) -> Result<String> {
     if let Some(id) = model {
         models::validate_model_id(id)?;
@@ -93,9 +115,16 @@ async fn execute(
         "claude" => claude::command(binary, edit, model),
         _ => bail!("unknown native agent: {agent}"),
     };
-    let output = process::invoke(&mut cmd, project, instruction.as_bytes(), LIMIT, cancel)
-        .await
-        .with_context(|| format!("running {agent}"))?;
+    let output = process::invoke(
+        &mut cmd,
+        project,
+        instruction.as_bytes(),
+        LIMIT,
+        cancel,
+        Some(on_start),
+    )
+    .await
+    .with_context(|| format!("running {agent}"))?;
     if agent == "codex" {
         codex::result(&output)
     } else {
@@ -131,13 +160,13 @@ fi
             .build()?;
         let err = runtime
             .block_on(execute(
-                "codex",
-                &binary,
+                ("codex", &binary),
                 tmp.path(),
                 "inspect",
                 false,
                 None,
                 &|| Ok(tmp.path().join("inventory-started").is_file()),
+                &|_| panic!("catalog process must not trigger task start"),
             ))
             .unwrap_err();
         assert!(format!("{err:#}").contains("cancelled"));
@@ -164,6 +193,7 @@ case "$1" in
   *) exit 91 ;;
 esac
 printf "%s\n" "$@" > observed
+printf "%s\n" "$$" > pid
 cat > prompt
 printf "%s\n" "$result"
 "#,
@@ -178,20 +208,26 @@ printf "%s\n" "$result"
             for edit in [false, true] {
                 let prompt = "-h\nDo not treat `quotes` as shell syntax";
                 let selected = edit.then_some("test-provider/model:latest");
+                let reported = std::cell::Cell::new(None);
                 assert_eq!(
                     runtime
                         .block_on(execute(
-                            agent,
-                            &binary,
+                            (agent, &binary),
                             home.path(),
                             prompt,
                             edit,
                             selected,
-                            &|| Ok(false)
+                            &|| Ok(false),
+                            &|pid| {
+                                assert_eq!(reported.replace(Some(pid)), None);
+                                Ok(())
+                            },
                         ))
                         .unwrap(),
                     "ok"
                 );
+                let actual = fs::read_to_string(home.path().join("pid")).unwrap();
+                assert_eq!(reported.get(), Some(actual.trim().parse().unwrap()));
                 assert_eq!(
                     fs::read_to_string(home.path().join("prompt")).unwrap(),
                     prompt

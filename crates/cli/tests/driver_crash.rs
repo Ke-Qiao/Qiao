@@ -1,18 +1,19 @@
-//! Killing the coordinator must leave each native worker free to deliver its original claim.
+//! Recovery across coordinator and worker process exits, with real worktrees and a local CLI fixture.
 #[path = "support/control.rs"]
 mod control;
 
 use anyhow::{Context, Result, ensure};
 use nix::{
-    sys::signal::{Signal, kill},
-    unistd::{Pid, getsid},
+    errno::Errno,
+    sys::signal::{Signal, kill, killpg},
+    unistd::{Pid, getpgid, getsid},
 };
 use qiao_core::Inbox;
 use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -53,6 +54,14 @@ case "$1" in
 esac
 cat >/dev/null
 root=$(dirname "$0")
+if test "$role" = "$(cat "$root/held-role")" && test -f "$root/make-wip" && ! test -f "$root/release"; then
+  echo committed > partial
+  git add -- partial
+  git -c core.hooksPath=/dev/null -c user.name=Fixture -c user.email=fixture@localhost commit -q --no-gpg-sign -m 'Partial implementation'
+  echo unstaged > partial
+fi
+pwd -P > "$root/$$.cwd"
+echo "$PPID" > "$root/$$.owner"
 echo "$$" >> "$root/$role.calls"
 if test "$role" = "$(cat "$root/held-role")"; then
   while ! test -f "$root/release"; do test -d "$root" || exit 3; sleep 0.05; done
@@ -69,12 +78,85 @@ esac
     Ok(())
 }
 
-fn interrupt_driver(held_role: &str, finish_while_stopped: bool) -> Result<()> {
+#[derive(PartialEq)]
+enum WorkerAtResume {
+    Running,
+    Delivered,
+    Lost,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git").current_dir(dir).args(args).output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+}
+
+fn check_partial(tree: &Path, commit: &str) -> Result<()> {
+    assert_eq!(git(tree, &["rev-parse", "HEAD"])?, commit);
+    assert_eq!(git(tree, &["show", "HEAD:partial"])?, "committed");
+    assert_eq!(git(tree, &["status", "--porcelain"])?, " M partial");
+    assert_eq!(fs::read_to_string(tree.join("partial"))?, "unstaged\n");
+    Ok(())
+}
+
+fn check_native_process(root: &Path, native: Pid, attempt: &Value) -> Result<(PathBuf, Pid)> {
+    let tree = PathBuf::from(fs::read_to_string(root.join(format!("{native}.cwd")))?.trim_end());
+    let owner = Pid::from_raw(
+        fs::read_to_string(root.join(format!("{native}.owner")))?
+            .trim()
+            .parse()?,
+    );
+    ensure!(tree.starts_with(root.join("work").canonicalize()?));
+    let recorded = &attempt["native_process"];
+    assert_eq!(recorded["cwd"].as_str(), tree.to_str());
+    assert_eq!(recorded["worker_pid"], owner.as_raw());
+    assert_eq!(recorded["native_pid"], native.as_raw());
+    Ok((tree, owner))
+}
+
+fn kill_worker(
+    root: &Path,
+    driver: Pid,
+    native: Pid,
+    attempt: &Value,
+) -> Result<(PathBuf, String)> {
+    let (tree, owner) = check_native_process(root, native, attempt)?;
+    let commit = git(&tree, &["rev-parse", "HEAD"])?;
+    check_partial(&tree, &commit)?;
+
+    // The blocked fixture reported its own parent before the coordinator died.
+    ensure!(owner != native && driver != owner && driver != native);
+    for pid in [owner, native] {
+        ensure!(pid.as_raw() > 1 && getsid(Some(pid))? == driver);
+    }
+    ensure!(getpgid(Some(native))? == native);
+    for pid in [owner, native] {
+        kill(pid, Signal::SIGKILL)?;
+        wait_for(&format!("fixture PID {pid} survived SIGKILL"), || {
+            Ok(kill(pid, None) == Err(Errno::ESRCH))
+        })?;
+    }
+    wait_for(
+        "a fixture subprocess still owns the old process group",
+        || Ok(killpg(native, None) == Err(Errno::ESRCH)),
+    )?;
+    Ok((tree, commit))
+}
+
+fn interrupt_driver(held_role: &str, at_resume: WorkerAtResume) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let project = control::project(root)?;
+    let base = git(&project, &["rev-parse", "HEAD"])?;
     let db = root.join("run.sqlite");
     install_workers(root, held_role)?;
+    if at_resume == WorkerAtResume::Lost {
+        fs::write(root.join("make-wip"), "")?;
+    }
     let api = |op| control::request(&db, op);
     let template: Value = serde_json::from_str(include_str!("../../../examples/team.json"))?;
     let ids = api(
@@ -101,11 +183,11 @@ fn interrupt_driver(held_role: &str, finish_while_stopped: bool) -> Result<()> {
     wait_for("first commit or second worker did not arrive", || {
         Ok(inbox.get(done)?.status == "completed"
             && inbox.get(held)?.status == "claimed"
-            && calls.is_file())
+            && calls.metadata().is_ok_and(|m| m.len() > 0))
     })?;
     let review = |task| api(json!({"op":"review","task":task}));
     let saved = review(done)?;
-    let held_pid = fs::read_to_string(&calls)?.trim().parse::<i32>()?;
+    let held_pid = Pid::from_raw(fs::read_to_string(&calls)?.trim().parse()?);
     let driver_pid = Pid::from_raw(start["pid"].as_i64().unwrap().try_into()?);
     let status = driver()?;
     ensure!(
@@ -118,7 +200,7 @@ fn interrupt_driver(held_role: &str, finish_while_stopped: bool) -> Result<()> {
     wait_for("driver lock survived its SIGKILL", || {
         Ok(driver()?["state"] == "interrupted")
     })?;
-    kill(Pid::from_raw(held_pid), None)?;
+    kill(held_pid, None)?;
     let cursor = inbox.latest_event_seq()?;
     let attempt = api(json!({"op":"attempts","task":held}))?;
     assert!(
@@ -127,19 +209,49 @@ fn interrupt_driver(held_role: &str, finish_while_stopped: bool) -> Result<()> {
     assert_eq!(inbox.latest_event_seq()?, cursor);
     assert_eq!(api(json!({"op":"attempts","task":held}))?, attempt);
     let release = || fs::write(root.join("release"), "");
-    if finish_while_stopped {
-        release()?;
-        wait_for("worker did not deliver while driver was absent", || {
-            Ok(inbox.get(held)?.status == "completed")
-        })?;
-        assert_eq!(inbox.get(check)?.status, "queued");
-    }
+    let partial = match at_resume {
+        WorkerAtResume::Running => None,
+        WorkerAtResume::Delivered => {
+            release()?;
+            wait_for("worker did not deliver while driver was absent", || {
+                Ok(inbox.get(held)?.status == "completed")
+            })?;
+            assert_eq!(inbox.get(check)?.status, "queued");
+            None
+        }
+        WorkerAtResume::Lost => {
+            let (tree, commit) = kill_worker(root, driver_pid, held_pid, &attempt[0])?;
+            api(json!({"op":"resume"}))?;
+            wait_for("missing owner was not reported", || {
+                Ok(driver()?["state"] == "failed")
+            })?;
+            assert!(
+                driver()?["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--abandon-claim")
+            );
+            assert_eq!(inbox.latest_event_seq()?, cursor);
+            assert_eq!(api(json!({"op":"attempts","task":held}))?, attempt);
+            assert_eq!(fs::read_to_string(&calls)?.lines().count(), 1);
+            assert_eq!(review(done)?, saved);
+            check_partial(&tree, &commit)?;
+            assert!(api(json!({"op":"retry","task":held,"expected_attempt":1})).is_err());
+            assert!(
+                api(json!({"op":"retry","task":held,"expected_attempt":2,"abandon_claim":true}))
+                    .is_err()
+            );
+            api(json!({"op":"retry","task":held,"expected_attempt":1,"abandon_claim":true}))?;
+            release()?;
+            Some((tree, commit))
+        }
+    };
     let resumed = api(json!({"op":"resume"}))?;
     assert_ne!(resumed["pid"], start["pid"]);
     assert_eq!(api(json!({"op":"resume"}))?["pid"], resumed["pid"]);
-    if !finish_while_stopped {
+    if at_resume == WorkerAtResume::Running {
         assert_eq!(inbox.get(held)?.status, "claimed");
-        kill(Pid::from_raw(held_pid), None)?;
+        kill(held_pid, None)?;
         release()?;
     }
     wait_for("resumed driver did not integrate both commits", || {
@@ -155,14 +267,43 @@ fn interrupt_driver(held_role: &str, finish_while_stopped: bool) -> Result<()> {
     );
     assert_eq!(saved, review(done)?);
     let candidate = tested["commit"].as_str().unwrap();
-    let parents = Command::new("git")
-        .current_dir(&project)
-        .args(["show", "-s", "--format=%P", candidate])
-        .output()?;
-    ensure!(parents.status.success());
-    let parents = String::from_utf8(parents.stdout)?;
+    assert_eq!(git(&project, &["rev-parse", "HEAD"])?, base);
+    let parents = git(&project, &["show", "-s", "--format=%P", candidate])?;
+    assert_eq!(parents.split_whitespace().count(), 2);
+    if let Some((tree, commit)) = partial {
+        check_partial(&tree, &commit)?;
+        let history = api(json!({"op":"attempts","task":held}))?;
+        assert_eq!(history[0]["native_process"], attempt[0]["native_process"]);
+        let fresh_pid = Pid::from_raw(
+            fs::read_to_string(&calls)?
+                .lines()
+                .last()
+                .unwrap()
+                .parse()?,
+        );
+        assert_ne!(fresh_pid, held_pid);
+        let (fresh, _) = check_native_process(root, fresh_pid, &history[1])?;
+        let receipt: Value = serde_json::from_str(inbox.get(held)?.result.as_deref().unwrap())?;
+        assert_eq!(fresh.to_str(), receipt["worktree"].as_str());
+        assert_ne!(fresh, tree);
+        assert!(
+            !git(&project, &["rev-list", candidate])?
+                .lines()
+                .any(|id| id == commit)
+        );
+        assert_eq!(
+            git(&project, &["ls-tree", "--name-only", candidate])?,
+            "claude\ncodex"
+        );
+        assert_eq!(git(&project, &["status", "--porcelain"])?, "");
+    }
     let events = inbox.events(0, 100)?;
     for (role, id) in [("codex", codex), ("claude", claude)] {
+        let count = if at_resume == WorkerAtResume::Lost && id == held {
+            2
+        } else {
+            1
+        };
         let commit = review(id)?;
         assert!(
             parents
@@ -173,15 +314,20 @@ fn interrupt_driver(held_role: &str, finish_while_stopped: bool) -> Result<()> {
             fs::read_to_string(root.join(format!("{role}.calls")))?
                 .lines()
                 .count(),
-            1
+            count
         );
-        assert_eq!(inbox.attempts(id)?.len(), 1);
+        let attempts = inbox.attempts(id)?;
+        assert_eq!(attempts.len(), count);
+        if count == 2 {
+            assert_eq!(attempts[0].status, "abandoned");
+        }
+        assert_eq!(attempts.last().unwrap().status, "completed");
         assert_eq!(
             events
                 .iter()
                 .filter(|e| e.task_id == Some(id) && e.status == "claimed")
                 .count(),
-            1
+            count
         );
     }
     let report = inbox.claim("agy")?.context("missing report")?;
@@ -193,17 +339,25 @@ fn interrupt_driver(held_role: &str, finish_while_stopped: bool) -> Result<()> {
     let snapshot = inbox.snapshot()?;
     assert_eq!(snapshot.status, "completed");
     assert!(snapshot.approval.is_none());
+    for task in [plan.id, check, report.id] {
+        assert_eq!(inbox.attempts(task)?.len(), 1);
+    }
     Ok(())
 }
 
 #[test]
 fn resume_while_claimed_worker_is_still_running() -> Result<()> {
-    interrupt_driver("codex", false)
+    interrupt_driver("codex", WorkerAtResume::Running)
 }
 
 #[test]
 fn resume_after_claimed_worker_delivered_without_a_driver() -> Result<()> {
-    interrupt_driver("claude", true)
+    interrupt_driver("claude", WorkerAtResume::Delivered)
+}
+
+#[test]
+fn explicitly_recover_a_lost_worker_and_preserve_its_partial_worktree() -> Result<()> {
+    interrupt_driver("codex", WorkerAtResume::Lost)
 }
 
 fn submit_codex(db: &Path, project: &Path) -> Result<i64> {

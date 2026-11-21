@@ -1,0 +1,383 @@
+{
+  "scenario": "interrupt scheduler plus active task owner and actual native process tree after a real partial edit",
+  "release_sha256": "77e76eb0131eb8e8b07af774c213adfe11630dd62e8f766343a5719ab39e94da",
+  "baseline": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+  "provider_evidence": {
+    "agy": {
+      "transport": "Antigravity CLI via ACP stdio, Qiao MCP server scoped to agy",
+      "model": "host default; no upstream model ID was asserted",
+      "planning_task": 1,
+      "report_task": 3,
+      "required_mcp_tools": [
+        "claim_task",
+        "complete_task"
+      ]
+    },
+    "claude": "native Claude Code via Magpie",
+    "codex": "native Codex CLI via Magpie",
+    "route_correlation": "Magpie usage records filtered by role, requested model and attempt wall-clock window; no per-task join key",
+    "magpie": [
+      {
+        "agent": "claude",
+        "attempt": 1,
+        "matching_route_window": {
+          "begin": "2026-11-21T17:56:15.418000+00:00",
+          "end": "2026-11-21T17:56:36.459000+00:00"
+        },
+        "requested_models": [
+          "botcf/claude-sonnet-4-6"
+        ],
+        "reported_served_models": [
+          "claude-sonnet-4-6"
+        ],
+        "matching_http_status_counts": {
+          "200": 8
+        }
+      },
+      {
+        "agent": "codex",
+        "attempt": 1,
+        "matching_route_window": {
+          "begin": "2026-11-21T17:56:15.408000+00:00",
+          "end": "2026-11-21T17:56:39.430000+00:00"
+        },
+        "requested_models": [
+          "codex/gpt-6.2-astra"
+        ],
+        "reported_served_models": [
+          "gpt-6.2-astra"
+        ],
+        "matching_http_status_counts": {
+          "200": 4,
+          "499": 1
+        }
+      },
+      {
+        "agent": "codex",
+        "attempt": 2,
+        "matching_route_window": {
+          "begin": "2026-11-21T17:57:46.550000+00:00",
+          "end": "2026-11-21T17:58:32.795000+00:00"
+        },
+        "requested_models": [
+          "codex/gpt-6.2-astra"
+        ],
+        "reported_served_models": [
+          "gpt-6.2-astra"
+        ],
+        "matching_http_status_counts": {
+          "200": 5
+        }
+      }
+    ]
+  },
+  "first_launch": {
+    "at": "2026-11-21T17:56:15.376+00:00",
+    "driver": 10139,
+    "native_processes": {
+      "claude": {
+        "pid": 10232,
+        "started": "Sun Nov 22 01:56:15 2026",
+        "helper_pids": [
+          10172
+        ]
+      },
+      "codex": {
+        "pid": 10301,
+        "started": "Sun Nov 22 01:56:17 2026",
+        "helper_pids": [
+          10171
+        ]
+      }
+    },
+    "simultaneous_native_samples": 93
+  },
+  "checkpoint": {
+    "at": "2026-11-21T17:56:38.656+00:00",
+    "observation_window": "Codex was instructed to run sleep 90 after its real WIP edit and before the second edit. The interruption occurred while that command was still running.",
+    "old_attempt_process_from_sqlite_matching_os": {
+      "cwd_basename": "5-codex-1",
+      "native_pid": 10301,
+      "worker_pid": 10171
+    },
+    "worker_states": {
+      "claude": [
+        {
+          "number": 1,
+          "status": "completed",
+          "requested_model": "botcf/claude-sonnet-4-6",
+          "model_selected": true
+        }
+      ],
+      "codex": [
+        {
+          "number": 1,
+          "status": "claimed",
+          "requested_model": "codex/gpt-6.2-astra",
+          "model_selected": true
+        }
+      ]
+    },
+    "successful_claude_commit": "fd13cf7262c058df22c704782950a2fdc550dfa3",
+    "codex_result": null,
+    "codex_worktree": {
+      "worktree": "5-codex-1",
+      "base": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+      "head": "8961ed3b06f8a08a956add5e765ae332673b6150",
+      "head_ahead_of_base": true,
+      "commits_since_base": [
+        "8961ed3b06f8a08a956add5e765ae332673b6150 WIP: return 200 for healthy status"
+      ],
+      "staged_files": [],
+      "unstaged_files": [],
+      "status": [],
+      "changed_files": [
+        "src/status.rs"
+      ],
+      "diff_against_base": "diff --git a/src/status.rs b/src/status.rs\nindex f7f150e..36326ed 100644\n--- a/src/status.rs\n+++ b/src/status.rs\n@@ -1 +1,3 @@\n-pub fn code(_healthy: bool) -> u16 { 0 }\n+pub fn code(_healthy: bool) -> u16 {\n+    if _healthy { 200 } else { 0 }\n+}\n",
+      "diff_sha256": "869886d2d0bfb3fc3d64f5dda106e6b2ef88fe673b51fb65dc0ae75bde0866f6",
+      "src_sha256": "0799aa541c2efc4e00ce300b05989e0bc75bea60295edaf272342121e919c559",
+      "independent_status_results": {
+        "healthy": 200,
+        "unhealthy": 0
+      }
+    },
+    "sleep_pid": 24260
+  },
+  "targeted_interruption": {
+    "at": "2026-11-21T17:56:39.214+00:00",
+    "method": "SIGSTOP dedicated scheduler then task owner, freeze verified native descendants, SIGKILL exact verified PIDs from leaves up, task owner then scheduler",
+    "targets": [
+      {
+        "pid": 24260,
+        "parent": 10301,
+        "name": "sleep",
+        "birth": "Sun Nov 22 01:56:37 2026",
+        "group": 24260,
+        "sid": 24260
+      },
+      {
+        "pid": 10762,
+        "parent": 10301,
+        "name": "codex-code-mode-host",
+        "birth": "Sun Nov 22 01:56:23 2026",
+        "group": 10762,
+        "sid": 10139
+      },
+      {
+        "pid": 10301,
+        "parent": 10171,
+        "name": "codex",
+        "birth": "Sun Nov 22 01:56:17 2026",
+        "group": 10301,
+        "sid": 10139
+      },
+      {
+        "pid": 10171,
+        "parent": 10139,
+        "name": "qiao",
+        "birth": "Sun Nov 22 01:56:15 2026",
+        "group": 10139,
+        "sid": 10139
+      },
+      {
+        "pid": 10139,
+        "parent": 1,
+        "name": "qiao",
+        "birth": "Sun Nov 22 01:56:15 2026",
+        "group": 10139,
+        "sid": 10139
+      }
+    ],
+    "all_original_pids_reaped_at": "2026-11-21T17:56:39.430+00:00"
+  },
+  "read_only_inspection": {
+    "at": "2026-11-21T17:57:26.115+00:00",
+    "first_resume_pid": 33422,
+    "driver_state": "failed",
+    "diagnostic": "task 5 attempt 1 is claimed without a managed worker; inspect 'attempts 5', its worktree and original processes before using 'retry 5 --abandon-claim --expected-attempt 1'",
+    "snapshot_cursor_before_and_after": 13,
+    "worker_claim_states": {
+      "claude": [
+        {
+          "number": 1,
+          "status": "completed",
+          "requested_model": "botcf/claude-sonnet-4-6",
+          "model_selected": true
+        }
+      ],
+      "codex": [
+        {
+          "number": 1,
+          "status": "claimed",
+          "requested_model": "codex/gpt-6.2-astra",
+          "model_selected": true
+        }
+      ]
+    },
+    "codex_result": null,
+    "successful_claude_commit": "fd13cf7262c058df22c704782950a2fdc550dfa3",
+    "worktrees": [
+      "4-claude-1",
+      "5-codex-1"
+    ],
+    "git_source_head": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+    "same_database_inode": true
+  },
+  "retry": {
+    "at": "2026-11-21T17:57:46.517+00:00",
+    "operator_command": "retry 5 --expected-attempt 1 --abandon-claim",
+    "driver_pid": 33804,
+    "preserved_claude_commit": "fd13cf7262c058df22c704782950a2fdc550dfa3",
+    "old_result": null,
+    "old_state": "abandoned",
+    "new_attempt": 2,
+    "selected_model": "codex/gpt-6.2-astra",
+    "old_worktree": "5-codex-1",
+    "new_worktree": "5-codex-2",
+    "before_cursor": 13,
+    "native_process": {
+      "worker_pid": 33839,
+      "native_pid": 33905,
+      "cwd_basename": "5-codex-2",
+      "os_matches": true
+    }
+  },
+  "integration": {
+    "candidate": "5c03702476acf06f0f90bf1432269ab9bd87f96d",
+    "parents": [
+      "fd13cf7262c058df22c704782950a2fdc550dfa3",
+      "20ad66b2e785f5e0502dd0bb4142a6576ff959ba"
+    ],
+    "worker_commits": {
+      "claude": "fd13cf7262c058df22c704782950a2fdc550dfa3",
+      "codex": "20ad66b2e785f5e0502dd0bb4142a6576ff959ba"
+    },
+    "attempts": {
+      "claude": [
+        {
+          "number": 1,
+          "status": "completed",
+          "requested_model": "botcf/claude-sonnet-4-6",
+          "model_selected": true
+        }
+      ],
+      "codex": [
+        {
+          "number": 1,
+          "status": "abandoned",
+          "requested_model": "codex/gpt-6.2-astra",
+          "model_selected": true
+        },
+        {
+          "number": 2,
+          "status": "completed",
+          "requested_model": "codex/gpt-6.2-astra",
+          "model_selected": true
+        }
+      ]
+    },
+    "check_command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline"
+    ],
+    "passed_test": "http_response_contract",
+    "worktrees": [
+      "2-integration-1",
+      "4-claude-1",
+      "5-codex-1",
+      "5-codex-2"
+    ],
+    "worker_status_events": [
+      {
+        "seq": 11,
+        "task_id": 5,
+        "kind": "task_status",
+        "status": "claimed",
+        "timestamp": "2026-11-21T17:56:15.408Z"
+      },
+      {
+        "seq": 12,
+        "task_id": 4,
+        "kind": "task_status",
+        "status": "claimed",
+        "timestamp": "2026-11-21T17:56:15.418Z"
+      },
+      {
+        "seq": 13,
+        "task_id": 4,
+        "kind": "task_status",
+        "status": "completed",
+        "timestamp": "2026-11-21T17:56:36.459Z"
+      },
+      {
+        "seq": 14,
+        "task_id": 5,
+        "kind": "task_status",
+        "status": "queued",
+        "timestamp": "2026-11-21T17:57:46.456Z"
+      },
+      {
+        "seq": 15,
+        "task_id": 5,
+        "kind": "task_status",
+        "status": "claimed",
+        "timestamp": "2026-11-21T17:57:46.550Z"
+      },
+      {
+        "seq": 16,
+        "task_id": 5,
+        "kind": "task_status",
+        "status": "completed",
+        "timestamp": "2026-11-21T17:58:32.795Z"
+      }
+    ],
+    "same_database_file": true,
+    "tests_and_manifests_untouched": true,
+    "old_wip_unchanged": true,
+    "retry_commit_parent": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f"
+  },
+  "agy_report": {
+    "task": 3,
+    "text": "Summary of integrated changes, test result, and candidate commit:\n\n- Tested changes (2 files changed, 14 insertions(+), 2 deletions(-)):\n  - `src/body.rs` (8 lines: `+++++++-`): Updated to return `ready` when healthy and `unavailable` otherwise.\n  - `src/status.rs` (8 lines: `+++++++-`): Updated to return `200` when healthy and `503` when unhealthy.\n- Operator check / test result: Passed (\"Combined worker changes passed the operator check\"). Check log: `<run>/project/.git/worktrees/2-integration-1/qiao-check.log`.\n- Candidate commit: `5c03702476acf06f0f90bf1432269ab9bd87f96d` (branch `refs/heads/lost-attempt`, base commit `08dafe0ebd09a2df901e0d2f8429b0b5b422318f`, integration worktree `<run>/work/2-integration-1`).",
+    "candidate": "5c03702476acf06f0f90bf1432269ab9bd87f96d"
+  },
+  "run": {
+    "final_status": "completed",
+    "cursor": 20,
+    "attempt_count": {
+      "1": 1,
+      "2": 1,
+      "3": 1,
+      "4": 1,
+      "5": 2
+    },
+    "approval": null,
+    "source_head": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f"
+  },
+  "offline_replay": {
+    "file": "lost-worker-recovery.bundle",
+    "sha256": "0c703b6e462c0198d430b5fff2a73b77166ebfed2c21d8ed721c76940289c8cf",
+    "refs": {
+      "recovered-candidate": "5c03702476acf06f0f90bf1432269ab9bd87f96d",
+      "interrupted-wip": "8961ed3b06f8a08a956add5e765ae332673b6150",
+      "preserved-claude": "fd13cf7262c058df22c704782950a2fdc550dfa3",
+      "run-base": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f"
+    },
+    "candidate_test": "cargo test --locked --offline: http_response_contract ... ok",
+    "wip_patch_sha256": "869886d2d0bfb3fc3d64f5dda106e6b2ef88fe673b51fb65dc0ae75bde0866f6",
+    "patch_on_base_reproduces_identical_wip_blob": true,
+    "wip_health_codes": [
+      200,
+      0
+    ],
+    "wip_contract": "http_response_contract ... FAILED",
+    "candidate_health_codes": [
+      200,
+      503
+    ],
+    "wip_patch_source": "checkpoint.codex_worktree.diff_against_base"
+  }
+}
