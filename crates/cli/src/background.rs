@@ -1,3 +1,4 @@
+use crate::RunOptions;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nix::{libc, unistd::setsid};
 use qiao_core::Inbox;
@@ -26,6 +27,21 @@ pub struct DriverStatus {
     pub ended_at: Option<u64>,
     pub error: Option<String>,
     pub log: PathBuf,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+struct SavedConfig {
+    device: u64,
+    inode: u64,
+    options: RunOptions,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DriverRecord {
+    #[serde(flatten)]
+    status: DriverStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<SavedConfig>,
 }
 
 fn now() -> u64 {
@@ -81,6 +97,12 @@ fn private_file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
+    if meta.nlink() == 0 {
+        return Err(io::Error::new(
+            ErrorKind::Interrupted,
+            "driver file was replaced during open",
+        ));
+    }
     if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
         return Err(io::Error::other(
             "driver file must be a private regular file",
@@ -89,7 +111,29 @@ fn private_file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     Ok(file)
 }
 
-fn persist(dir: &Path, record: &DriverStatus) -> Result<()> {
+// Serialize the short handoff between a resume caller and a driver entering or leaving its run loop.
+fn handoff_lock(dir: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    ensure!(
+        lock.metadata()?.mode() & 0o077 == 0,
+        "driver directory must be private"
+    );
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn take_resume_request(dir: &Path) -> Result<bool> {
+    match fs::remove_file(dir.join("resume.request")) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn persist(dir: &Path, record: &DriverRecord) -> Result<()> {
     // Only the lock owner writes. A crash can leave state.next, never a partial state.json.
     let next = dir.join("state.next");
     let mut file = private_file(&next, OpenOptions::new().write(true).create(true))?;
@@ -99,6 +143,33 @@ fn persist(dir: &Path, record: &DriverStatus) -> Result<()> {
     fs::rename(next, dir.join("state.json"))?;
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+fn read_record(dir: &Path) -> Result<Option<DriverRecord>> {
+    loop {
+        match private_file(&dir.join("state.json"), OpenOptions::new().read(true)) {
+            Ok(file) => return Ok(Some(serde_json::from_reader(file)?)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn read_config(db: &Path, dir: &Path) -> Result<Option<SavedConfig>> {
+    let metadata = fs::symlink_metadata(db)?;
+    Ok(read_record(dir)?
+        .and_then(|state| state.launch)
+        .filter(|cfg| cfg.device == metadata.dev() && cfg.inode == metadata.ino()))
+}
+
+pub fn saved_config(db: &Path) -> Result<Option<RunOptions>> {
+    let dir = directory(db)?;
+    if !private_dir(&dir, false)? {
+        return Ok(None);
+    }
+    let _handoff = handoff_lock(&dir)?;
+    Ok(read_config(db, &dir)?.map(|cfg| cfg.options))
 }
 
 fn empty(dir: &Path) -> DriverStatus {
@@ -116,11 +187,11 @@ fn empty(dir: &Path) -> DriverStatus {
 pub struct DriverGuard {
     _lock: File,
     dir: PathBuf,
-    record: DriverStatus,
+    record: DriverRecord,
 }
 
 impl DriverGuard {
-    fn acquire(db: &Path, mode: &str) -> Result<Self> {
+    fn acquire(db: &Path, mode: &str) -> Result<(Self, File)> {
         let dir = directory(db)?;
         private_dir(&dir, true)?;
         let lock = private_file(
@@ -129,10 +200,12 @@ impl DriverGuard {
         )?;
         // A status reader briefly shares this lock while sampling the atomic record.
         let deadline = Instant::now() + Duration::from_millis(150);
-        loop {
+        let handoff = loop {
+            let handoff = handoff_lock(&dir)?;
             match lock.try_lock() {
-                Ok(()) => break,
+                Ok(()) => break handoff,
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    drop(handoff);
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(TryLockError::WouldBlock) => {
@@ -140,33 +213,97 @@ impl DriverGuard {
                 }
                 Err(TryLockError::Error(error)) => return Err(error.into()),
             }
-        }
-        let record = DriverStatus {
-            state: "running".into(),
-            mode: Some(mode.into()),
-            pid: Some(std::process::id()),
-            started_at: Some(now()),
-            ..empty(&dir)
         };
-        persist(&dir, &record)?;
-        Ok(Self {
-            _lock: lock,
-            dir,
-            record,
-        })
+        let launch = match read_config(db, &dir) {
+            Err(e)
+                if e.downcast_ref::<serde_json::Error>()
+                    .is_some_and(|e| !e.is_io()) =>
+            {
+                None
+            }
+            result => result?,
+        };
+        let record = DriverRecord {
+            launch,
+            status: DriverStatus {
+                state: "running".into(),
+                mode: Some(mode.into()),
+                pid: Some(std::process::id()),
+                started_at: Some(now()),
+                ..empty(&dir)
+            },
+        };
+        Ok((
+            Self {
+                _lock: lock,
+                dir,
+                record,
+            },
+            handoff,
+        ))
     }
 
     fn finish(&mut self, state: &str, error: Option<String>) -> Result<()> {
-        self.record.state = state.to_owned();
-        self.record.ended_at = Some(now());
-        self.record.error = error;
+        self.record.status.state = state.to_owned();
+        self.record.status.ended_at = Some(now());
+        self.record.status.error = error;
         persist(&self.dir, &self.record)
+    }
+
+    fn background(
+        db: &Path,
+        opts: &RunOptions,
+        resuming: bool,
+    ) -> Result<(Self, Option<SavedConfig>, File)> {
+        let (mut guard, handoff) = Self::acquire(db, "background")?;
+        let metadata = fs::symlink_metadata(db)?;
+        let previous = guard.record.launch.replace(SavedConfig {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            options: opts.clone(),
+        });
+        if resuming {
+            // A later explicit start may have replaced the configuration since the parent read it.
+            ensure!(
+                previous == guard.record.launch,
+                "saved launch configuration changed; inspect run-config and resume again"
+            );
+        }
+        // A fresh process starts by checking all ready tasks, including requests preceding a crash.
+        take_resume_request(&guard.dir)?;
+        persist(&guard.dir, &guard.record)?;
+        Ok((guard, previous, handoff))
+    }
+
+    fn drive(&mut self, db: &Path, mut run: impl FnMut() -> Result<()>) -> Result<()> {
+        loop {
+            let result = run();
+            let _handoff = handoff_lock(&self.dir)?;
+            let outcome = (|| {
+                let resume = take_resume_request(&self.dir)?;
+                if Inbox::open_read_only(db)?.is_cancelled()? {
+                    Ok(Some("cancelled"))
+                } else if resume {
+                    Ok(None)
+                } else {
+                    result.map(|()| Some("completed"))
+                }
+            })();
+            match outcome {
+                Ok(None) => continue,
+                Ok(Some(state)) => return self.finish(state, None),
+                Err(error) => {
+                    self.finish("failed", Some(format!("{error:#}")))?;
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 
 impl Drop for DriverGuard {
     fn drop(&mut self) {
-        if self.record.mode.as_deref() == Some("foreground") && !std::thread::panicking() {
+        if self.record.status.mode.as_deref() == Some("foreground") && !std::thread::panicking() {
             // Foreground drive may return while external work is pending.
             let _ = self.finish("released", None);
         }
@@ -174,7 +311,9 @@ impl Drop for DriverGuard {
 }
 
 pub fn foreground_guard(db: &Path) -> Result<DriverGuard> {
-    DriverGuard::acquire(db, "foreground")
+    let (guard, _handoff) = DriverGuard::acquire(db, "foreground")?;
+    persist(&guard.dir, &guard.record)?;
+    Ok(guard)
 }
 
 pub fn status(db: &Path) -> Result<DriverStatus> {
@@ -192,11 +331,9 @@ pub fn status(db: &Path) -> Result<DriverStatus> {
         Err(TryLockError::WouldBlock) => true,
         Err(TryLockError::Error(error)) => return Err(error.into()),
     };
-    let mut record = match private_file(&dir.join("state.json"), OpenOptions::new().read(true)) {
-        Ok(state) => serde_json::from_reader(state)?,
-        Err(e) if e.kind() == ErrorKind::NotFound => empty(&dir),
-        Err(e) => return Err(e.into()),
-    };
+    let mut record = read_record(&dir)?
+        .map(|r| r.status)
+        .unwrap_or_else(|| empty(&dir));
     if !active && record.state == "running" {
         record.state = "interrupted".into();
     } else if active && record.state == "idle" {
@@ -205,7 +342,34 @@ pub fn status(db: &Path) -> Result<DriverStatus> {
     Ok(record)
 }
 
-pub fn start(db: &Path, project: &Path, dir: &Path, check: &[String]) -> Result<DriverStatus> {
+pub fn wake_active(db: &Path) -> Result<Option<DriverStatus>> {
+    let dir = directory(db)?;
+    if !private_dir(&dir, false)? {
+        return Ok(None);
+    }
+    let _handoff = handoff_lock(&dir)?;
+    let driver = status(db)?;
+    if driver.state != "running"
+        || driver.mode.as_deref() != Some("background")
+        || read_config(db, &dir)?.is_none()
+    {
+        return Ok(None);
+    }
+    ensure!(!Inbox::open_read_only(db)?.is_cancelled()?, "run cancelled");
+    private_file(
+        &dir.join("resume.request"),
+        OpenOptions::new().write(true).create(true),
+    )?;
+    Ok(Some(driver))
+}
+
+pub fn start(
+    db: &Path,
+    project: &Path,
+    dir: &Path,
+    check: &[String],
+    resuming: bool,
+) -> Result<DriverStatus> {
     let mut child = Command::new(std::env::current_exe()?);
     child
         .arg("--db")
@@ -215,6 +379,9 @@ pub fn start(db: &Path, project: &Path, dir: &Path, check: &[String]) -> Result<
         .arg(project.canonicalize()?)
         .arg("--work-dir")
         .arg(std::path::absolute(dir)?);
+    if resuming {
+        child.arg("--resume");
+    }
     if !check.is_empty() {
         child.arg("--").args(check);
     }
@@ -260,41 +427,37 @@ fn launch(db: &Path, mut child: Command) -> Result<DriverStatus> {
     Ok(record)
 }
 
-pub fn serve(db: &Path, run: impl FnOnce() -> Result<()>) -> Result<()> {
+pub fn serve(
+    db: &Path,
+    opts: &RunOptions,
+    resuming: bool,
+    run: impl FnMut() -> Result<()>,
+) -> Result<()> {
     let mut ready = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     ready
         .peer_addr()
         .context("start the driver with 'qiao start'")?;
     let acquired = setsid()
         .context("detach driver session")
-        .and_then(|_| DriverGuard::acquire(db, "background"));
+        .and_then(|_| DriverGuard::background(db, opts, resuming));
     let response = acquired
         .as_ref()
-        .map(|guard| &guard.record)
+        .map(|(guard, _, _)| &guard.record.status)
         .map_err(|err| format!("{err:#}"));
     let ack = (|| -> Result<()> {
         serde_json::to_writer(&mut ready, &response)?;
         ready.write_all(b"\n")?;
         Ok(())
     })();
-    let mut guard = acquired?;
-    let outcome = ack
-        .context("launcher disconnected before startup confirmation")
-        .and_then(|_| {
-            let outcome = run();
-            if Inbox::open_read_only(db)?.is_cancelled()? {
-                Ok("cancelled")
-            } else {
-                outcome.map(|()| "completed")
-            }
-        });
-    match outcome {
-        Ok(state) => guard.finish(state, None),
-        Err(error) => {
-            guard.finish("failed", Some(format!("{error:#}")))?;
-            Err(error)
-        }
+    let (mut guard, previous, handoff) = acquired?;
+    if let Err(error) = ack.context("launcher disconnected before startup confirmation") {
+        // A launcher that disconnected never confirmed this configuration.
+        guard.record.launch = previous;
+        guard.finish("failed", Some(format!("{error:#}")))?;
+        return Err(error);
     }
+    drop(handoff);
+    guard.drive(db, run)
 }
 
 #[cfg(test)]
@@ -306,6 +469,105 @@ mod tests {
         let db = temp.path().join("run.sqlite");
         Inbox::open(&db).unwrap();
         db
+    }
+
+    fn options(db: &Path) -> RunOptions {
+        RunOptions {
+            project: db.with_file_name("source project"),
+            work_dir: db.with_file_name("worker trees"),
+            check: vec![
+                "test-command".into(),
+                "two words".into(),
+                "".into(),
+                "$HOME".into(),
+            ],
+        }
+    }
+
+    #[test]
+    fn resume_uses_latest_locked_configuration_for_this_database() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = db(&temp);
+        let dir = directory(&db)?;
+        let opts = options(&db);
+        assert!(saved_config(&db)?.is_none());
+        assert!(!dir.exists());
+        drop(foreground_guard(&db)?);
+        // A pre-resume state.json contains only the public driver status.
+        fs::write(dir.join("state.json"), serde_json::to_vec(&status(&db)?)?)?;
+        assert!(saved_config(&db)?.is_none());
+        let (first, _, handoff) = DriverGuard::background(&db, &opts, false)?;
+        drop(handoff);
+        let mut updated = opts.clone();
+        updated.check.push("--updated".into());
+        assert!(DriverGuard::background(&db, &updated, false).is_err());
+        assert_eq!(saved_config(&db)?.as_ref(), Some(&opts));
+        assert!(serde_json::to_value(status(&db)?)?.get("launch").is_none());
+        drop(first);
+        drop(DriverGuard::background(&db, &updated, false)?);
+        let before = fs::read(dir.join("state.json"))?;
+        assert!(DriverGuard::background(&db, &opts, true).is_err());
+        assert_eq!(fs::read(dir.join("state.json"))?, before);
+        drop(foreground_guard(&db)?);
+        drop(DriverGuard::background(&db, &updated, true)?);
+        assert_eq!(saved_config(&db)?.as_ref(), Some(&updated));
+        fs::rename(&db, db.with_extension("previous"))?;
+        Inbox::open(&db)?;
+        assert!(saved_config(&db)?.is_none());
+        assert!(DriverGuard::background(&db, &updated, true).is_err());
+        fs::write(dir.join("state.json"), "{")?;
+        assert!(saved_config(&db).is_err());
+        assert!(DriverGuard::background(&db, &updated, true).is_err());
+        fs::write(dir.join("resume.request"), b"")?;
+        drop(DriverGuard::background(&db, &opts, false)?);
+        assert_eq!(saved_config(&db)?.as_ref(), Some(&opts));
+        assert!(!dir.join("resume.request").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_and_resume_before_terminal_publication_runs_the_new_attempt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = db(&temp);
+        let mut inbox = Inbox::open(&db)?;
+        let task = inbox.enqueue("claude", "repair")?;
+        let (mut guard, _, handoff) = DriverGuard::background(&db, &options(&db), false)?;
+        drop(handoff);
+        let pid = guard.record.status.pid;
+        let (decided, decision) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let path = db.as_path();
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(move || {
+                let mut calls = 0;
+                guard.drive(path, || {
+                    let mut work = Inbox::open(path)?;
+                    let task = work.claim("claude")?.context("no coding work")?;
+                    let receipt = task.token.context("no receipt")?;
+                    calls += 1;
+                    if calls == 1 {
+                        work.fail(task.id, &receipt, "first attempt failed")?;
+                        decided.send(())?;
+                        released.recv_timeout(Duration::from_secs(5))?;
+                        bail!("previous run loop saw the failed task");
+                    }
+                    work.finish(task.id, &receipt, "repaired")?;
+                    Ok(())
+                })?;
+                Ok::<_, anyhow::Error>(calls)
+            });
+            decision.recv_timeout(Duration::from_secs(5))?;
+            inbox.retry(task.id, false)?;
+            for _ in 0..2 {
+                assert_eq!(crate::backend::resume(path)?.pid, pid);
+            }
+            release.send(())?;
+            assert_eq!(worker.join().unwrap()?, 2);
+            Ok(())
+        })?;
+        assert_eq!(inbox.get(task.id)?.status, "completed");
+        assert_eq!(status(&db)?.state, "completed");
+        Ok(())
     }
 
     #[test]
@@ -325,7 +587,7 @@ mod tests {
             }
         }
         assert_eq!(status(&db)?.state, "released");
-        drop(DriverGuard::acquire(&db, "background")?);
+        drop(DriverGuard::background(&db, &options(&db), false)?);
         assert_eq!(status(&db)?.state, "interrupted");
         let guard = foreground_guard(&db)?;
         drop(guard);
@@ -359,7 +621,7 @@ mod tests {
             return;
         };
         let db = Path::new(&db);
-        let _ = serve(db, || {
+        let _ = serve(db, &options(db), false, || {
             ensure!(
                 nix::unistd::getsid(None)? == nix::unistd::getpid(),
                 "worker did not detach"

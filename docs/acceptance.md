@@ -1,5 +1,7 @@
 # 真实 Agent 验收记录
 
+同一运行先后退回了 Claude 和 Codex。两次都从项目外仅凭原数据库恢复，未被退回的一侧保留原提交。三次集成均通过，AGY 汇报了三个正确的候选提交号。[定向返工与恢复验收](resumed-revisions.md)
+
 在原失败运行库中，Codex 保留了第一次的提交，Claude 换模型重试后通过了集成测试，AGY 交回了完整候选提交号。另一次从手动选模开始的真实运行记录了两次 Claude 尝试各自的路由。[单边失败重试验收](failed-branch-retry.md)
 
 完整的双编码节点验收已通过，包含真实进程重叠时间、单边失败对照、合并后通过的测试和可离线复验的 Git 历史。[AGY 同时派单给 Claude Code 和 Codex](dual-agent-acceptance.md)

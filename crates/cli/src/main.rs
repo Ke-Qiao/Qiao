@@ -136,6 +136,10 @@ enum Action {
     },
     /// Start a detached driver for the selected run.
     Start(RunOptions),
+    /// Continue this run with its last background work directory and check command.
+    Resume,
+    /// Show this run's saved background settings, or null before its first start.
+    RunConfig,
     /// Inspect the driver's state and log path.
     Driver,
     /// Permanently cancel unfinished work in this run.
@@ -148,9 +152,18 @@ enum Action {
         #[arg(long)]
         expected_attempt: u32,
         feedback: String,
+        #[arg(long, conflicts_with = "default_model")]
+        model: Option<String>,
+        #[arg(long)]
+        default_model: bool,
     },
     #[command(name = "__drive-service", hide = true)]
-    Service(RunOptions),
+    Service {
+        #[arg(long)]
+        resume: bool,
+        #[command(flatten)]
+        options: RunOptions,
+    },
     /// Fast-forward the reviewed project to a tested integration commit.
     Approve {
         #[arg(long)]
@@ -168,13 +181,15 @@ enum ChoiceMode {
     Manual,
 }
 
-#[derive(clap::Args)]
+#[derive(Clone, Debug, PartialEq, Eq, clap::Args, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RunOptions {
     #[arg(long)]
     project: PathBuf,
     #[arg(long)]
     work_dir: PathBuf,
     #[arg(last=true, num_args=1..)]
+    #[serde(default)]
     check: Vec<String>,
 }
 
@@ -339,15 +354,12 @@ fn main() -> Result<ExitCode> {
             print_json(&Inbox::open_read_only(&db)?.events(after, limit)?)
         }
         Action::Driver => print_json(&background::status(&db)?),
-        Action::Start(opts) => print_json(&backend::start(
-            &db,
-            &opts.project,
-            &opts.work_dir,
-            &opts.check,
-        )?),
-        Action::Service(opts) => background::serve(&db, || {
-            let project = project_for(&backend::existing(&db)?, &opts.project)?;
-            runner::drive(&db, &project, &opts.work_dir, None, &opts.check).map(|_| ())
+        Action::Start(opts) => print_json(&backend::start(&db, &opts)?),
+        Action::Resume => print_json(&backend::resume(&db)?),
+        Action::RunConfig => print_json(&background::saved_config(&db)?),
+        Action::Service { resume, options } => background::serve(&db, &options, resume, || {
+            let project = project_for(&backend::existing(&db)?, &options.project)?;
+            runner::drive(&db, &project, &options.work_dir, None, &options.check).map(|_| ())
         }),
         Action::Cancel => {
             print_json(&serde_json::json!({"changed": backend::existing(&db)?.cancel_run()?}))
@@ -357,7 +369,16 @@ fn main() -> Result<ExitCode> {
             task,
             expected_attempt,
             feedback,
-        } => print_json(&backend::revise(&db, task, expected_attempt, &feedback)?),
+            model,
+            default_model,
+        } => print_json(&backend::revise(
+            &db,
+            task,
+            expected_attempt,
+            &feedback,
+            model.as_deref(),
+            default_model,
+        )?),
         Action::Approve {
             project,
             task,

@@ -1,4 +1,4 @@
-use crate::{background, git, project_for, runner};
+use crate::{RunOptions, background, git, project_for, runner};
 use anyhow::{Context, Result, ensure};
 use qiao_core::retry::ModelChoice;
 use qiao_core::{Inbox, Task, pipeline::Pipeline};
@@ -27,6 +27,26 @@ pub fn select_model(
     inbox.select_model(task, expected_attempt, model)
 }
 
+fn model_choice<'a>(
+    inbox: &Inbox,
+    task: i64,
+    model: Option<&'a str>,
+    default_model: bool,
+) -> Result<ModelChoice<'a>> {
+    ensure!(
+        model.is_none() || !default_model,
+        "select one model or the native default"
+    );
+    Ok(match model {
+        Some(model) => {
+            qiao_agents::models::ensure_available(&inbox.get(task)?.agent, model)?;
+            ModelChoice::Set(model)
+        }
+        None if default_model => ModelChoice::Default,
+        None => ModelChoice::Inherit,
+    })
+}
+
 pub fn retry(
     db: &Path,
     task: i64,
@@ -35,19 +55,8 @@ pub fn retry(
     model: Option<&str>,
     default_model: bool,
 ) -> Result<Task> {
-    ensure!(
-        model.is_none() || !default_model,
-        "select one model or the native default"
-    );
     let mut inbox = existing(db)?;
-    let choice = match model {
-        Some(model) => {
-            qiao_agents::models::ensure_available(&inbox.get(task)?.agent, model)?;
-            ModelChoice::Set(model)
-        }
-        None if default_model => ModelChoice::Default,
-        None => ModelChoice::Inherit,
-    };
+    let choice = model_choice(&inbox, task, model, default_model)?;
     inbox.retry_with_model(task, abandon_claim, expected_attempt, choice)
 }
 
@@ -65,17 +74,27 @@ pub fn submit(
     Inbox::open(db)?.submit_pipeline(flow, request, pinned.as_ref())
 }
 
-pub fn start(
-    db: &Path,
-    path: &Path,
-    dir: &Path,
-    check: &[String],
-) -> Result<background::DriverStatus> {
+pub fn start(db: &Path, options: &RunOptions) -> Result<background::DriverStatus> {
+    launch(db, options, false)
+}
+
+pub fn resume(db: &Path) -> Result<background::DriverStatus> {
+    let options = background::saved_config(db)?.context(
+        "no saved background configuration for this run; use 'start' with its project, work directory and check",
+    )?;
+    if let Some(driver) = background::wake_active(db)? {
+        return Ok(driver);
+    }
+    // Another client may have started the driver since the status read.
+    launch(db, &options, true).or_else(|error| background::wake_active(db)?.ok_or(error))
+}
+
+fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background::DriverStatus> {
     let inbox = existing(db)?;
-    let project = project_for(&inbox, path)?;
+    let project = project_for(&inbox, &options.project)?;
     let snapshot = inbox.snapshot()?;
     if snapshot.status == "failed" {
-        if !runner::has_ready_work(&inbox, check)? {
+        if !runner::has_ready_work(&inbox, &options.check)? {
             if let Some(task) = snapshot.tasks.iter().find(|t| t.status == "failed") {
                 return Err(runner::failed_task(task));
             }
@@ -87,8 +106,8 @@ pub fn start(
             "run is not ready to start; inspect its status"
         );
     }
-    let dir = runner::prepare(&inbox, &project, dir, check)?;
-    background::start(db, &project.root, &dir, check)
+    let dir = runner::prepare(&inbox, &project, &options.work_dir, &options.check)?;
+    background::start(db, &project.root, &dir, &options.check, resuming)
 }
 
 #[derive(serde::Serialize)]
@@ -114,8 +133,17 @@ pub fn review(db: &Path, id: i64) -> Result<Review> {
     })
 }
 
-pub fn revise(db: &Path, id: i64, attempt: u32, feedback: &str) -> Result<Task> {
-    existing(db)?.revise_checked(id, attempt, feedback, |pinned| {
+pub fn revise(
+    db: &Path,
+    id: i64,
+    attempt: u32,
+    feedback: &str,
+    model: Option<&str>,
+    default_model: bool,
+) -> Result<Task> {
+    let mut inbox = existing(db)?;
+    let choice = model_choice(&inbox, id, model, default_model)?;
+    inbox.revise_with_model(id, attempt, feedback, choice, |pinned| {
         ensure!(
             git::project(&pinned.root)? == *pinned,
             "target branch or baseline changed; submit a new pipeline"

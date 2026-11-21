@@ -1,6 +1,6 @@
 //! Versioned local IPC for trusted desktop clients. A connection is bound to
 //! one run by the spawning process. Dropping the pipe does not stop a driver.
-use crate::{backend, background, inventory};
+use crate::{RunOptions, backend, background, inventory};
 use anyhow::{Result, ensure};
 use qiao_core::{Inbox, pipeline::Pipeline};
 use serde::Deserialize;
@@ -56,12 +56,9 @@ enum Operation {
         limit: usize,
     },
     Driver,
-    Start {
-        project: PathBuf,
-        work_dir: PathBuf,
-        #[serde(default)]
-        check: Vec<String>,
-    },
+    Start(RunOptions),
+    Resume {},
+    RunConfig {},
     Cancel,
     Attempts {
         task: i64,
@@ -82,6 +79,9 @@ enum Operation {
         task: i64,
         expected_attempt: u32,
         feedback: String,
+        model: Option<String>,
+        #[serde(default)]
+        default_model: bool,
     },
     Approve {
         project: PathBuf,
@@ -137,11 +137,9 @@ fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             json!({"next_cursor": events.last().map_or(after, |event| event.seq), "events": events})
         }
         Operation::Driver => to_value(background::status(db)?)?,
-        Operation::Start {
-            project,
-            work_dir,
-            check,
-        } => to_value(backend::start(db, &project, &work_dir, &check)?)?,
+        Operation::Start(options) => to_value(backend::start(db, &options)?)?,
+        Operation::Resume {} => to_value(backend::resume(db)?)?,
+        Operation::RunConfig {} => to_value(background::saved_config(db)?)?,
         Operation::Cancel => json!({"changed":backend::existing(db)?.cancel_run()?}),
         Operation::Attempts { task } => to_value(Inbox::open_read_only(db)?.attempts(task)?)?,
         Operation::Retry {
@@ -163,7 +161,16 @@ fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             task,
             expected_attempt,
             feedback,
-        } => to_value(backend::revise(db, task, expected_attempt, &feedback)?)?,
+            model,
+            default_model,
+        } => to_value(backend::revise(
+            db,
+            task,
+            expected_attempt,
+            &feedback,
+            model.as_deref(),
+            default_model,
+        )?)?,
         Operation::Approve {
             project,
             task,

@@ -13,6 +13,7 @@ pub fn request(db: &Path, op: Value) -> Result<Value> {
         .arg(db)
         .arg("api")
         .env("QIAO_CODEX_BIN", db.with_file_name("worker"))
+        .env("QIAO_CLAUDE_BIN", db.with_file_name("worker"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;

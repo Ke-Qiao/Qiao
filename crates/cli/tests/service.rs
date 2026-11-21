@@ -67,6 +67,7 @@ wait
     let tree = dir.join("2-codex-1");
     wait_for(|| Ok(tree.join("entered").is_file()))?;
     ensure!(request(&db, json!({"op":"cancel"}))?["changed"] == true);
+    ensure!(request(&db, json!({"op":"resume"})).is_err());
     ensure!(request(&db, json!({"op":"cancel"}))?["changed"] == false);
     wait_for(|| Ok(request(&db, json!({"op":"driver"}))?["state"] == "cancelled"))?;
     let cancelled = request(&db, json!({"op":"snapshot"}))?;
@@ -113,17 +114,22 @@ fn framing_recovers_from_bad_or_oversized_requests() -> Result<()> {
     writeln!(input)?;
     writeln!(input, r#"{{"v":99,"id":2,"request":{{"op":"doctor"}}}}"#)?;
     writeln!(input, r#"{{"v":1,"id":3,"request":{{"op":"doctor"}}}}"#)?;
+    writeln!(
+        input,
+        r#"{{"v":1,"id":4,"request":{{"op":"resume","check":["other"]}}}}"#
+    )?;
     drop(input);
     let out = child.wait_with_output()?;
     let replies = String::from_utf8(out.stdout)?
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<Vec<Value>>>()?;
-    assert_eq!(replies.len(), 4);
+    assert_eq!(replies.len(), 5);
     assert_eq!(replies[0]["error"]["code"], "invalid_request");
     assert_eq!(replies[1]["error"]["code"], "frame_too_large");
     assert_eq!(replies[2]["error"]["code"], "unsupported_version");
     assert!(replies[3]["result"].is_array());
+    assert_eq!(replies[4]["error"]["code"], "invalid_request");
     assert!(!db.exists());
     Ok(())
 }

@@ -5,6 +5,7 @@ use crate::{
     Inbox, Task,
     inbox::{task_from_row, validate_text},
     pipeline::Project,
+    retry::ModelChoice,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -123,6 +124,23 @@ impl Inbox {
         feedback: &str,
         preflight: impl FnOnce(&Project) -> Result<()>,
     ) -> Result<Task> {
+        self.revise_with_model(
+            id,
+            expected_attempt,
+            feedback,
+            ModelChoice::Inherit,
+            preflight,
+        )
+    }
+
+    pub fn revise_with_model(
+        &mut self,
+        id: i64,
+        expected_attempt: u32,
+        feedback: &str,
+        choice: ModelChoice<'_>,
+        preflight: impl FnOnce(&Project) -> Result<()>,
+    ) -> Result<Task> {
         validate_text(feedback, "review feedback")?;
         let project = self
             .project()?
@@ -210,6 +228,7 @@ impl Inbox {
                 )?;
             }
         }
+        choice.apply(&tx, id, attempt + 1)?;
         crate::retry::refresh_blocked(&tx, id)?;
         let reopened = task(&tx, id)?;
         tx.commit()?;
@@ -433,6 +452,30 @@ mod tests {
         assert!(db.claim("integrator")?.is_none());
         db.cancel_run()?;
         assert!(db.revise(2, 1, "after cancellation").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn revision_choice_can_be_inherited_or_explicitly_reset_to_default() -> Result<()> {
+        let (_tmp, mut db, change) = fixture()?;
+        let before = serde_json::to_value(db.snapshot()?)?;
+        assert!(
+            db.revise_with_model(1, 1, "fix", ModelChoice::Set("--invalid"), |_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(db.snapshot()?)?, before);
+        for (attempt, choice, expected) in [
+            (1, ModelChoice::Set("named"), Some("named")),
+            (2, ModelChoice::Inherit, Some("named")),
+            (3, ModelChoice::Default, None),
+        ] {
+            db.revise_with_model(1, attempt, "adjust", choice, |_| Ok(()))?;
+            let task = db.claim("claude")?.unwrap();
+            let token = task.token.unwrap();
+            assert_eq!(db.claimed_model(task.id, &token)?.as_deref(), expected);
+            assert!(db.attempts(task.id)?.last().unwrap().model_selected);
+            db.finish(task.id, &token, &change)?;
+        }
         Ok(())
     }
 

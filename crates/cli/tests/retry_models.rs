@@ -84,7 +84,7 @@ fn retry_changes_one_native_model_and_integrates_the_original_success() -> Resul
     let catalog = root.path().join("models.json");
     fs::write(
         &catalog,
-        r#"{"claude":["limited","available"],"codex":["code-model"]}"#,
+        r#"{"claude":["limited","available","revision"],"codex":["code-model"]}"#,
     )?;
     let worker = root.path().join("native");
     fs::write(
@@ -101,7 +101,8 @@ case "$role/$model" in
         echo '{"type":"item.completed","item":{"type":"agent_message","text":"Implemented code"}}'
         echo '{"type":"turn.completed"}' ;;
     -p/limited) echo "$model" >> "$CALLS.claude"; echo "HTTP 402" >&2; exit 1 ;;
-    -p/available) echo "$model" >> "$CALLS.claude"; echo frontend > body
+    -p/available|-p/revision) echo "$model" >> "$CALLS.claude"; echo frontend > body
+        if test "$model" = revision; then echo reviewed > review-marker; fi
         echo '{"type":"result","subtype":"success","is_error":false,"result":"Implemented body"}' ;;
     *) exit 17 ;;
 esac
@@ -147,7 +148,10 @@ esac
     assert_eq!(policy()?["awaiting"].as_array().unwrap().len(), 2);
 
     let opts = api(cli(), json!({"op":"models","agent":"claude"}))?;
-    assert_eq!(opts["result"]["models"], json!(["limited", "available"]));
+    assert_eq!(
+        opts["result"]["models"],
+        json!(["limited", "available", "revision"])
+    );
     let opts = cli().args(["models", "codex"]).output()?;
     assert!(opts.status.success());
     assert_eq!(
@@ -168,13 +172,15 @@ esac
     assert!(select(codex, "code-model")?.get("result").is_some());
     assert_eq!(policy()?["awaiting"], json!([]));
 
-    let drive = || {
-        cli().arg("drive").arg("--project").arg(&repo)
+    let drive = |wait: &str| {
+        let mut cmd = cli();
+        cmd.arg("drive").args(["--wait", wait]).arg("--project").arg(&repo)
         .arg("--work-dir").arg(root.path().join("trees"))
         .args(["--","/bin/sh","-c",
-               r#"test "$(cat code)" = backend && test "$(cat body)" = frontend && echo combined-ok"#]).output()
+               r#"test "$(cat code)" = backend && test "$(cat body)" = frontend && echo combined-ok"#]);
+        cmd
     };
-    let failed = drive()?;
+    let failed = drive("0").output()?;
     assert_eq!(
         failed.status.code(),
         Some(1),
@@ -225,7 +231,7 @@ esac
         "{}",
         String::from_utf8_lossy(&requeued.stderr)
     );
-    let resumed = drive()?;
+    let resumed = drive("0").output()?;
     assert_eq!(
         resumed.status.code(),
         Some(2),
@@ -254,11 +260,64 @@ esac
             .unwrap()
             .contains("combined-ok\n")
     );
-    let commit = review["commit"].as_str().unwrap();
-    let report = inbox.claim("agy")?.unwrap();
+    let before_revision = snapshot()?;
+    for (expected, model) in [(1, "revision"), (2, "code-model")] {
+        let invalid = json!({"op":"revise","task":claude,"expected_attempt":expected,
+                             "feedback":"add review marker","model":model});
+        assert!(api(cli(), invalid)?.get("error").is_some());
+    }
+    assert_eq!(snapshot()?, before_revision);
+    assert_eq!(attempts(claude)?, recovered);
+
+    // The report is waiting for an external host while the driver watches for new work.
+    let mut active = drive("5").stdout(Stdio::null()).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while request(json!({"op":"driver"}))?["state"] != "running" {
+        ensure!(
+            Instant::now() < deadline && active.try_wait()?.is_none(),
+            "driver did not start"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let revised = cli()
+        .args([
+            "revise",
+            &claude.to_string(),
+            "--expected-attempt",
+            "2",
+            "--model",
+            "revision",
+            "add review marker",
+        ])
+        .output()?;
+    ensure!(
+        revised.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revised.stderr)
+    );
+    let report = loop {
+        if let Some(report) = inbox.claim("agy")? {
+            break report;
+        }
+        ensure!(
+            Instant::now() < deadline && active.try_wait()?.is_none(),
+            "revision did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let reviewed = request(json!({"op":"review","task":ids["test"]}))?;
+    let commit = reviewed["commit"].as_str().unwrap();
+    assert_ne!(review["commit"], reviewed["commit"]);
+    assert_eq!(attempts(claude)?[2]["requested_model"], "revision");
+    assert_eq!(
+        fs::read_to_string(root.path().join("calls.claude"))?,
+        "limited\navailable\nrevision\n"
+    );
+    assert_eq!(attempts(codex)?, good);
     assert_eq!(report.id, ids["report"].as_i64().unwrap());
     assert!(report.instruction.contains(commit));
     inbox.finish(report.id, &report.token.unwrap(), "Both changes passed")?;
+    assert!(active.wait()?.success());
     assert_eq!(snapshot()?["status"], "completed");
     request(json!({"op":"approve","project":repo,"task":ids["test"],"expect":commit}))?;
     assert_eq!(fs::read_to_string(repo.join("code"))?, "backend\n");

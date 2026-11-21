@@ -19,6 +19,16 @@ pub enum ModelChoice<'a> {
     Set(&'a str),
 }
 
+impl ModelChoice<'_> {
+    pub(crate) fn apply(self, tx: &rusqlite::Transaction<'_>, id: i64, attempt: u32) -> Result<()> {
+        match self {
+            Self::Inherit => Ok(()),
+            Self::Default => crate::models::write_choice(tx, id, attempt, None),
+            Self::Set(model) => crate::models::write_choice(tx, id, attempt, Some(model)),
+        }
+    }
+}
+
 impl Inbox {
     pub fn attempt_number(&self, id: i64) -> Result<u32> {
         Ok(self.conn.query_row(
@@ -130,13 +140,7 @@ impl Inbox {
             "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
             [id],
         )?;
-        match choice {
-            ModelChoice::Set(model) => {
-                crate::models::write_choice(&tx, id, attempt + 1, Some(model))?
-            }
-            ModelChoice::Default => crate::models::write_choice(&tx, id, attempt + 1, None)?,
-            ModelChoice::Inherit => {}
-        }
+        choice.apply(&tx, id, attempt + 1)?;
         refresh_blocked(&tx, id)?;
         let task = tx.query_row(
             "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",

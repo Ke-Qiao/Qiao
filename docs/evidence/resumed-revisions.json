@@ -1,0 +1,163 @@
+{
+  "baseline": "08dafe0ebd09a2df901e0d2f8429b0b5b422318f",
+  "resumed_from_outside_project": true,
+  "same_database_file": true,
+  "saved_check_argv": [
+    "/usr/bin/python3",
+    "-c",
+    "import subprocess,sys; assert sys.argv[1:] == [\"joint revision v1\"]; print(sys.argv[1],flush=True); subprocess.run([\"cargo\",\"test\",\"--locked\",\"--offline\"],check=True)",
+    "joint revision v1"
+  ],
+  "background_processes": [
+    47957,
+    49786,
+    53901
+  ],
+  "rounds": [
+    {
+      "stage": "Initial AGY dispatch",
+      "codex": "d528b49de86b1f727bff6c0ce79f197f0cf46f6d",
+      "claude": "b85c96e9889e9787b37baffa4303e3b4a4567b84",
+      "candidate": "72116c9009dc8273478f898a3e33bc5dcbcd8a85",
+      "parents": [
+        "d528b49de86b1f727bff6c0ce79f197f0cf46f6d",
+        "b85c96e9889e9787b37baffa4303e3b4a4567b84"
+      ],
+      "agy_reported_candidate": "72116c9009dc8273478f898a3e33bc5dcbcd8a85"
+    },
+    {
+      "stage": "Claude revision with inherited selection",
+      "files": [
+        "src/body.rs"
+      ],
+      "requested_change": "Declare and use READY_BODY",
+      "codex": "d528b49de86b1f727bff6c0ce79f197f0cf46f6d",
+      "claude": "dd387d5d3d446cdc3cb57227b39680aca02ba841",
+      "candidate": "489236bd0c7b71e7864216a17917fee6a2c52525",
+      "parents": [
+        "d528b49de86b1f727bff6c0ce79f197f0cf46f6d",
+        "dd387d5d3d446cdc3cb57227b39680aca02ba841"
+      ],
+      "agy_reported_candidate": "489236bd0c7b71e7864216a17917fee6a2c52525"
+    },
+    {
+      "stage": "Codex revision with explicit model",
+      "files": [
+        "src/status.rs"
+      ],
+      "requested_change": "Declare and use HTTP_UNAVAILABLE",
+      "codex": "5ee3abeb4246c7d4d6ad0228cf222a68adc48f13",
+      "claude": "dd387d5d3d446cdc3cb57227b39680aca02ba841",
+      "candidate": "581f6526c2c73584b836db5cd6352178d1257415",
+      "parents": [
+        "5ee3abeb4246c7d4d6ad0228cf222a68adc48f13",
+        "dd387d5d3d446cdc3cb57227b39680aca02ba841"
+      ],
+      "agy_reported_candidate": "581f6526c2c73584b836db5cd6352178d1257415"
+    }
+  ],
+  "final_native_attempts": {
+    "codex": [
+      {
+        "model_selected": true,
+        "requested_model": null,
+        "status": "completed",
+        "number": 1
+      },
+      {
+        "model_selected": true,
+        "requested_model": "codex/gpt-6.2-astra",
+        "status": "completed",
+        "number": 2
+      }
+    ],
+    "claude": [
+      {
+        "model_selected": true,
+        "requested_model": "botcf/claude-sonnet-4-6",
+        "status": "completed",
+        "number": 1
+      },
+      {
+        "model_selected": true,
+        "requested_model": "botcf/claude-sonnet-4-6",
+        "status": "completed",
+        "number": 2
+      }
+    ]
+  },
+  "atomic_codex_revision": {
+    "operation": "revise 4 --expected-attempt 1 --model codex/gpt-6.2-astra <operator feedback>",
+    "catalog": "agent-specific Magpie",
+    "after_revise": [
+      {
+        "model_selected": true,
+        "requested_model": null,
+        "status": "completed",
+        "number": 1
+      },
+      {
+        "model_selected": true,
+        "requested_model": "codex/gpt-6.2-astra",
+        "status": "queued",
+        "number": 2
+      }
+    ],
+    "claimed": "2026-11-21T16:02:18.406Z",
+    "completed": "2026-11-21T16:02:44.917Z",
+    "time_scoped_agent_route_responses": [
+      {
+        "time": "2026-11-22T00:02:35+08:00",
+        "agent": "codex",
+        "requested_model": "codex/gpt-6.2-astra",
+        "served_model": "gpt-6.2-astra",
+        "status": "200"
+      },
+      {
+        "time": "2026-11-22T00:02:32+08:00",
+        "agent": "codex",
+        "requested_model": "codex/gpt-6.2-astra",
+        "served_model": "gpt-6.2-astra",
+        "status": "200"
+      },
+      {
+        "time": "2026-11-22T00:02:27+08:00",
+        "agent": "codex",
+        "requested_model": "codex/gpt-6.2-astra",
+        "served_model": "gpt-6.2-astra",
+        "status": "200"
+      },
+      {
+        "time": "2026-11-22T00:02:21+08:00",
+        "agent": "codex",
+        "requested_model": "codex/gpt-6.2-astra",
+        "served_model": "gpt-6.2-astra",
+        "status": "200"
+      }
+    ]
+  },
+  "three_original_check_logs_contain": [
+    "joint revision v1",
+    "test http_response_contract ... ok"
+  ],
+  "final_worktrees": [
+    "2-integration-1",
+    "2-integration-2",
+    "2-integration-3",
+    "4-codex-1",
+    "4-codex-2",
+    "5-claude-1",
+    "5-claude-2"
+  ],
+  "all_tasks_completed": true,
+  "source_head_at_baseline": true,
+  "earlier_candidates_rejected": true,
+  "offline_bundle": {
+    "sha256": "b6043f48f27c4a1f2b2dd741381b7f04598131007e0947cb5e51aebd846f3a3b",
+    "tested_refs": [
+      "review-before",
+      "review-after",
+      "review-final"
+    ]
+  }
+}
