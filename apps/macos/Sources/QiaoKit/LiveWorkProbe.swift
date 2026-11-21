@@ -26,6 +26,7 @@ public struct LiveTaskWorkSnapshot: Sendable, Equatable {
     public let attempt: UInt32
     public let worktreePath: String?
     public let worktreeExists: Bool
+    public let headCommit: String?
     public let touchedFiles: [LiveTouchedFile]
     public let liveDiff: String
     public let checkLog: String?
@@ -36,6 +37,7 @@ public struct LiveTaskWorkSnapshot: Sendable, Equatable {
         attempt: UInt32,
         worktreePath: String?,
         worktreeExists: Bool,
+        headCommit: String? = nil,
         touchedFiles: [LiveTouchedFile] = [],
         liveDiff: String = "",
         checkLog: String? = nil,
@@ -45,6 +47,7 @@ public struct LiveTaskWorkSnapshot: Sendable, Equatable {
         self.attempt = attempt
         self.worktreePath = worktreePath
         self.worktreeExists = worktreeExists
+        self.headCommit = headCommit
         self.touchedFiles = touchedFiles
         self.liveDiff = liveDiff
         self.checkLog = checkLog
@@ -146,8 +149,10 @@ public enum LiveWorkProbe {
         workDir: String,
         task: TaskWire,
         attempt: UInt32,
-        parsedResult: ParsedTaskResult
+        parsedResult: ParsedTaskResult,
+        recordedCWD: String? = nil
     ) -> String? {
+        if let recordedCWD { return recordedCWD.hasPrefix("/") ? recordedCWD : nil }
         if case .gitChange(let change) = parsedResult {
             return change.worktree
         }
@@ -166,14 +171,16 @@ public enum LiveWorkProbe {
         task: TaskWire,
         attempt: UInt32,
         workDir: String,
-        baseCommit: String?
+        baseCommit: String?,
+        recordedCWD: String? = nil
     ) async -> LiveTaskWorkSnapshot {
         let parsedResult = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status)
         let candidatePath = expectedWorktreePath(
             workDir: workDir,
             task: task,
             attempt: attempt,
-            parsedResult: parsedResult
+            parsedResult: parsedResult,
+            recordedCWD: recordedCWD
         )
 
         return await Task.detached(priority: .utility) {
@@ -190,7 +197,7 @@ public enum LiveWorkProbe {
 
             // 1.Committed changes since baseCommit (if baseCommit is available)
             if let baseCommit, !baseCommit.isEmpty,
-               let nameStatus = runGit(["diff", "--no-ext-diff", "--name-status", baseCommit, "--"], in: path) {
+               let nameStatus = runGit(["diff", "--no-ext-diff", "--no-textconv", "--name-status", baseCommit, "--"], in: path) {
                 for line in nameStatus.split(separator: "\n") {
                     let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
                     guard parts.count == 2 else { continue }
@@ -236,20 +243,24 @@ public enum LiveWorkProbe {
 
             // 3. Live unified diff (working tree vs baseCommit or HEAD)
             let diffRef = (baseCommit?.isEmpty == false) ? baseCommit! : "HEAD"
-            var combinedDiff = runGit(["diff", "--no-ext-diff", "--no-color", diffRef, "--"], in: path, limit: maxDiffBytes) ?? ""
+            var combinedDiff = runGit(["diff", "--no-ext-diff", "--no-textconv", "--no-color", diffRef, "--"], in: path, limit: maxDiffBytes) ?? ""
 
             // Append synthetic unified diff blocks for newly created untracked text files so live file creation is visible immediately
             if !untrackedPaths.isEmpty && combinedDiff.utf8.count < maxDiffBytes {
                 var remainingBudget = maxUntrackedPreviewBytes
                 for relPath in untrackedPaths.prefix(6) where remainingBudget > 0 {
                     let fullURL = URL(fileURLWithPath: path).appendingPathComponent(relPath)
-                    guard let data = try? Data(contentsOf: fullURL),
+                    guard let attributes = try? FileManager.default.attributesOfItem(atPath: fullURL.path),
+                          attributes[.type] as? FileAttributeType == .typeRegular,
+                          let file = try? FileHandle(forReadingFrom: fullURL) else { continue }
+                    defer { try? file.close() }
+                    guard let data = try? file.read(upToCount: remainingBudget),
                           !data.isEmpty,
                           !data.prefix(512).contains(0), // skip binary files
-                          let content = String(data: data.prefix(remainingBudget), encoding: .utf8) else {
+                          let content = String(data: data, encoding: .utf8) else {
                         continue
                     }
-                    remainingBudget -= min(remainingBudget, data.count)
+                    remainingBudget -= data.count
                     let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
                     var block = "\ndiff --git a/\(relPath) b/\(relPath)\nnew file mode 100644\n--- /dev/null\n+++ b/\(relPath)\n@@ -0,0 +1,\(lines.count) @@\n"
                     for l in lines {
@@ -276,6 +287,7 @@ public enum LiveWorkProbe {
                 attempt: attempt,
                 worktreePath: path,
                 worktreeExists: true,
+                headCommit: runGit(["rev-parse", "--verify", "HEAD"], in: path)?.trimmingCharacters(in: .whitespacesAndNewlines),
                 touchedFiles: touched,
                 liveDiff: combinedDiff.trimmingCharacters(in: .newlines),
                 checkLog: checkLogContent
@@ -306,11 +318,18 @@ public enum LiveWorkProbe {
             return nil
         }
 
-        let data = out.fileHandleForReading.readData(ofLength: limit)
-        if proc.isRunning {
-            proc.terminate()
+        var data = Data()
+        while data.count < limit {
+            let chunk = out.fileHandleForReading.readData(ofLength: limit - data.count)
+            if chunk.isEmpty { break }
+            data.append(chunk)
+        }
+        if data.count == limit {
+            try? out.fileHandleForReading.close()
+            if proc.isRunning { proc.terminate() }
         }
         proc.waitUntilExit()
+        guard data.count == limit || proc.terminationStatus == 0 else { return nil }
         return String(data: data, encoding: .utf8)
     }
 }

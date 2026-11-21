@@ -19,6 +19,7 @@ public enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
 
 public struct DiffSheetItem: Identifiable, Sendable {
     public let id: Int64
+    public let runID: UUID
 }
 
 public enum SplitSide: String, Sendable {
@@ -70,8 +71,8 @@ public final class SplitPane: Identifiable {
 public final class UIState {
     public var isPresentingComposer = false
     public var prefilledProjectPath: String?
-    public var isPresentingStartDriver = false
-    public var isConfirmingCancel = false
+    public var startingRun: RunRecord?
+    public var cancellingRun: RunRecord?
     public var isShowingInspector = false
     public var inspectorWidth: CGFloat = 384
     public var mode: FlowMode = .flow

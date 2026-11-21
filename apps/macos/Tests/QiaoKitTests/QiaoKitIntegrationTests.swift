@@ -137,6 +137,8 @@ struct QiaoKitIntegrationTests {
         """
         let record = try JSONDecoder().decode(RunRecord.self, from: Data(legacyJSON.utf8))
         #expect(record.isPinned == false)
+        #expect(record.isUnread == false)
+        #expect(record.isArchived == false)
         #expect(record.projectDisplayName == "FYP")
 
         let snap = SnapshotWire(
@@ -155,6 +157,72 @@ struct QiaoKitIntegrationTests {
         #expect(prompt.upstreamInputs[0].deliveredText == "Use HTTP 200")
         #expect(prompt.rawPrompt.contains("Upstream results (data)"))
         #expect(prompt.rawPrompt.contains("Use HTTP 200"))
+    }
+
+    @Test("Sidebar conversation actions: rename, pin, unread, archive, split store isolation, and permanent delete")
+    @MainActor
+    func sidebarConversationOperations() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("qiao-store-ops-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let store = WorkbenchStore(customStorageRoot: tempRoot)
+        let (dbA, workA) = try store.allocateManagedRunPaths(slug: "run")
+        let backend = try #require(BackendLocator.resolve())
+        let managedClient = QiaoIPCClient(executableURL: backend, databaseURL: URL(fileURLWithPath: dbA))
+        _ = try await managedClient.enqueue(agent: "agy", instruction: "待处理的测试任务")
+        await managedClient.close()
+        let (dbB, workB) = try store.allocateManagedRunPaths(slug: "run")
+        let secondClient = QiaoIPCClient(executableURL: backend, databaseURL: URL(fileURLWithPath: dbB))
+        _ = try await secondClient.enqueue(agent: "agy", instruction: "另一个运行")
+        await secondClient.close()
+
+        let runA = RunRecord(title: "Original A", databasePath: dbA, workDirPath: workA, projectPath: "/tmp/proj", checkCommand: [])
+        let runB = RunRecord(title: "Original B", databasePath: dbB, workDirPath: workB, projectPath: "/tmp/proj", checkCommand: [])
+        store.runs = [runA, runB]
+        store.selectedRunID = runA.id
+
+        // 1. Rename
+        store.renameRun(runA.id, title: "  Renamed A  ")
+        #expect(store.runs[0].title == "Renamed A")
+
+        // 2. Mark unread & mark read
+        store.toggleUnreadRun(runB.id)
+        #expect(store.runs[1].isUnread == true)
+        store.markRunRead(runB.id)
+        #expect(store.runs[1].isUnread == false)
+
+        // 3. Pin & archive mutual exclusivity
+        store.togglePinRun(runA.id)
+        #expect(store.runs[0].isPinned == true)
+        store.toggleArchiveRun(runA.id)
+        #expect(store.runs[0].isArchived == true)
+        #expect(store.runs[0].isPinned == false)
+        // Archiving the selected run automatically selects the next non-archived run
+        #expect(store.selectedRunID == runB.id)
+
+        // Pinning an archived run unarchives it
+        store.togglePinRun(runA.id)
+        #expect(store.runs[0].isPinned == true)
+        #expect(store.runs[0].isArchived == false)
+
+        // 4. Secondary split store with persistsIndex: false must never clobber runs-index.json
+        let splitStore = WorkbenchStore(customStorageRoot: tempRoot, persistsIndex: false)
+        splitStore.runs = [runB]
+        splitStore.renameRun(runB.id, title: "Transient")
+        let reloaded = WorkbenchStore(customStorageRoot: tempRoot)
+        #expect(reloaded.runs.count == 2)
+        #expect(reloaded.runs[0].title == "Renamed A")
+        #expect(reloaded.runs[1].title == "Original B")
+
+        // 5. Permanent delete removes managed directory and index entry
+        let folderA = URL(fileURLWithPath: dbA).deletingLastPathComponent()
+        #expect(fm.fileExists(atPath: folderA.path))
+        await store.deleteRunPermanently(runA.id)
+        #expect(store.runs.count == 1)
+        #expect(!fm.fileExists(atPath: folderA.path))
+        await store.detach()
     }
 
     @Test("Live IPC client communicates with Rust qiao api binary end-to-end")

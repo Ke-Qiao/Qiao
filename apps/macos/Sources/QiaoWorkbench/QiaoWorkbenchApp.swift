@@ -17,15 +17,23 @@ struct QiaoWorkbenchApp: App {
     @State private var ui = UIState()
 
     var body: some Scene {
-        WindowGroup("Qiao", id: "main") {
-            QiaoRootView(store: store, ui: ui)
-                .task { await store.bootstrap() }
+        Group {
+            WindowGroup("Qiao", id: "main") {
+                QiaoRootView(store: store, ui: ui)
+                    .qiaoCommandContext(store: store, ui: ui, hasSidebar: true)
+                    .task { await store.bootstrap() }
+            }
+            .defaultSize(width: 1320, height: 820)
+
+            WindowGroup("Qiao 运行", id: "run-window", for: RunRecord.self) { $run in
+                if let run {
+                    StandaloneRunWindowView(run: run)
+                }
+            }
+            .defaultSize(width: 1020, height: 780)
         }
-        .defaultSize(width: 1320, height: 820)
         .windowToolbarStyle(.unified(showsTitle: false))
-        .commands {
-            QiaoCommands(store: store, ui: ui)
-        }
+        .commands { QiaoCommands() }
 
         Settings {
             QiaoSettingsView(store: store)

@@ -20,27 +20,24 @@ public struct QiaoRootView: View {
         .sheet(isPresented: $ui.isPresentingComposer) {
             ComposerSheet(store: store, initialProjectPath: ui.prefilledProjectPath)
         }
-        .sheet(isPresented: $ui.isPresentingStartDriver) {
-            StartDriverSheet(store: store)
-        }
-        .sheet(item: $ui.diffSheet) { item in
-            DiffSheet(store: store, taskID: item.id)
-        }
-        .confirmationDialog("取消这次运行？", isPresented: $ui.isConfirmingCancel, titleVisibility: .visible) {
-            Button("取消运行", role: .destructive) {
-                Task { await store.cancelCurrentRun() }
+        .confirmationDialog(
+            ui.deletingRun.map { "删除「\($0.title)」？" } ?? "删除运行？",
+            isPresented: deleteConfirmationBinding,
+            titleVisibility: .visible,
+            presenting: ui.deletingRun
+        ) { run in
+            Button("删除", role: .destructive) {
+                if ui.splitPane?.id == run.id {
+                    ui.closeSplit()
+                }
+                ui.deletingRun = nil
+                Task { await store.deleteRunPermanently(run.id) }
             }
-            Button("继续运行", role: .cancel) {}
-        } message: {
-            Text("未完成的任务会被阻断，执行中的进程将停止。已完成的提交和日志仍可查看。")
-        }
-        .alert("操作没有完成", isPresented: errorBinding, presenting: store.bannerErrorMessage) { _ in
-            Button("好") {}
-        } message: { message in
-            Text(message)
-        }
-        .onChange(of: store.selectedTaskID) { _, _ in
-            ui.revisePreviewTaskID = nil
+            Button("取消", role: .cancel) {
+                ui.deletingRun = nil
+            }
+        } message: { _ in
+            Text("托管运行会删除本地数据库和工作树。外部运行只从列表移除，数据库里的任务会保留。")
         }
         .onChange(of: store.selectedRunID) { _, _ in
             ui.revisePreviewTaskID = nil
@@ -48,12 +45,15 @@ public struct QiaoRootView: View {
             // Switching runs always reveals the unobstructed flow diagram first.
             ui.isShowingInspector = false
         }
+        .onChange(of: store.runs) { _, newRuns in
+            ui.syncSplitMetadata(from: newRuns)
+        }
     }
 
-    private var errorBinding: Binding<Bool> {
+    private var deleteConfirmationBinding: Binding<Bool> {
         Binding(
-            get: { store.bannerErrorMessage != nil && store.resolvedExecutableURL != nil },
-            set: { if !$0 { store.bannerErrorMessage = nil } }
+            get: { ui.deletingRun != nil },
+            set: { if !$0 { ui.deletingRun = nil } }
         )
     }
 }
@@ -63,10 +63,12 @@ public struct QiaoRootView: View {
 struct SidebarView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
+    @Environment(\.openWindow) private var openWindow
 
     @State private var collapsedProjects: Set<String> = []
     @State private var expandedFullProjects: Set<String> = []
     @State private var isPinnedSectionExpanded = true
+    @State private var isArchivedSectionExpanded = false
 
     private let collapsedRunLimit = 5
 
@@ -80,13 +82,17 @@ struct SidebarView: View {
     }
 
     private var pinnedRuns: [RunRecord] {
-        store.runs.filter(\.isPinned)
+        store.runs.filter { $0.isPinned && !$0.isArchived }
+    }
+
+    private var archivedRuns: [RunRecord] {
+        store.runs.filter(\.isArchived)
     }
 
     private var projectGroups: [ProjectGroup] {
         var buckets: [String: [RunRecord]] = [:]
         var order: [String] = []
-        for run in store.runs where !run.isPinned {
+        for run in store.runs where !run.isPinned && !run.isArchived {
             let key = run.projectGroupKey
             if buckets[key] == nil {
                 order.append(key)
@@ -119,6 +125,10 @@ struct SidebarView: View {
 
                     if !projectGroups.isEmpty {
                         projectsSection
+                    }
+
+                    if !archivedRuns.isEmpty {
+                        archivedSection
                     }
                 }
                 .padding(.horizontal, 10)
@@ -164,15 +174,12 @@ struct SidebarView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(pinnedRuns) { run in
                         SidebarRunItem(
+                            store: store,
+                            ui: ui,
                             run: run,
                             subtitle: run.projectDisplayName,
-                            isSelected: store.selectedRunID == run.id,
                             indented: false,
-                            onSelect: { store.selectedRunID = run.id },
-                            onTogglePin: { store.togglePinRun(run.id) },
-                            onRemove: { store.removeRunFromSidebar(run.id) },
-                            onReveal: { Platform.reveal(run.databasePath) },
-                            onCopyMCP: { copyMCP(for: run) }
+                            onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
                         )
                     }
                 }
@@ -228,15 +235,12 @@ struct SidebarView: View {
             if !isCollapsed {
                 ForEach(visibleRuns) { run in
                     SidebarRunItem(
+                        store: store,
+                        ui: ui,
                         run: run,
                         subtitle: nil,
-                        isSelected: store.selectedRunID == run.id,
                         indented: true,
-                        onSelect: { store.selectedRunID = run.id },
-                        onTogglePin: { store.togglePinRun(run.id) },
-                        onRemove: { store.removeRunFromSidebar(run.id) },
-                        onReveal: { Platform.reveal(run.databasePath) },
-                        onCopyMCP: { copyMCP(for: run) }
+                        onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
                     )
                 }
 
@@ -264,6 +268,51 @@ struct SidebarView: View {
         }
     }
 
+    // MARK: Archived Section
+
+    private var archivedSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.snappy(duration: 0.18)) {
+                    isArchivedSectionExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "archivebox")
+                        .font(.system(size: 10.5))
+                    Text("已归档")
+                    Text("\(archivedRuns.count)")
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .rotationEffect(.degrees(isArchivedSectionExpanded ? 0 : -90))
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isArchivedSectionExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(archivedRuns) { run in
+                        SidebarRunItem(
+                            store: store,
+                            ui: ui,
+                            run: run,
+                            subtitle: run.projectDisplayName,
+                            indented: false,
+                            onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private func visibleRuns(in group: ProjectGroup, showAll: Bool) -> [RunRecord] {
         guard !showAll, group.runs.count > collapsedRunLimit else {
             return group.runs
@@ -274,12 +323,12 @@ struct SidebarView: View {
            let selected = group.runs.first(where: { $0.id == selectedID }) {
             slice.append(selected)
         }
+        if let renamingID = ui.renamingRunID,
+           !slice.contains(where: { $0.id == renamingID }),
+           let renaming = group.runs.first(where: { $0.id == renamingID }) {
+            slice.append(renaming)
+        }
         return slice
-    }
-
-    private func copyMCP(for run: RunRecord) {
-        let bin = store.resolvedExecutableURL?.path(percentEncoded: false) ?? "qiao"
-        Platform.copy("\(bin) --db '\(run.databasePath)' mcp --agent agy")
     }
 }
 
@@ -380,67 +429,80 @@ private struct ProjectHeaderRow: View {
 }
 
 private struct SidebarRunItem: View {
+    @Bindable var store: WorkbenchStore
+    @Bindable var ui: UIState
     let run: RunRecord
     let subtitle: String?
-    let isSelected: Bool
     let indented: Bool
-    let onSelect: () -> Void
-    let onTogglePin: () -> Void
-    let onRemove: () -> Void
-    let onReveal: () -> Void
-    let onCopyMCP: () -> Void
+    let onOpenInNewWindow: () -> Void
 
     @State private var hovering = false
+    @State private var draftTitle = ""
+    @FocusState private var renameFocused: Bool
+
+    private var isSelected: Bool {
+        store.selectedRunID == run.id
+    }
+
+    private var isSplitOpen: Bool {
+        ui.splitPane?.id == run.id
+    }
+
+    private var isRenaming: Bool {
+        ui.renamingRunID == run.id
+    }
+
+    private var titleWeight: Font.Weight {
+        if run.isUnread { return .semibold }
+        if isSelected { return .medium }
+        return .regular
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         HStack(spacing: 6) {
-            Button(action: onSelect) {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(run.title)
-                            .font(.system(size: 13, weight: isSelected ? .medium : .regular))
-                            .foregroundStyle(.primary)
-                            .opacity(isSelected ? 1.0 : 0.88)
-                            .lineLimit(1)
-                        if let subtitle {
-                            Text(subtitle)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
+            if isRenaming {
+                inlineRenameField
+            } else {
+                Button {
+                    store.selectedRunID = run.id
+                    store.markRunRead(run.id)
+                } label: {
+                    HStack(spacing: 7) {
+                        if run.isUnread {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 6, height: 6)
+                                .help("未读")
+                        }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(run.title)
+                                .font(.system(size: 13, weight: titleWeight))
+                                .foregroundStyle(.primary)
+                                .opacity(isSelected || run.isUnread ? 1.0 : 0.88)
                                 .lineLimit(1)
+                            if let subtitle {
+                                Text(subtitle)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if !hovering {
+                            trailingIndicators
                         }
                     }
-                    Spacer(minLength: 4)
-                    if !hovering {
-                        trailingStatusIndicator
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+                .buttonStyle(.plain)
 
-            if hovering {
-                HStack(spacing: 2) {
-                    Button(action: onTogglePin) {
-                        Image(systemName: run.isPinned ? "pin.slash" : "pin")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(run.isPinned ? "取消置顶" : "置顶运行")
-
-                    Button(action: onRemove) {
-                        Image(systemName: "archivebox")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("归档移除")
+                if hovering {
+                    hoverQuickActions
                 }
             }
         }
@@ -449,20 +511,210 @@ private struct SidebarRunItem: View {
         .padding(.vertical, 5.5)
         .background(rowBackground, in: shape)
         .onHover { hovering = $0 }
+        .onChange(of: isRenaming, initial: true) { _, active in
+            if active {
+                draftTitle = run.title
+                DispatchQueue.main.async {
+                    renameFocused = true
+                }
+            }
+        }
+        .onChange(of: renameFocused) { wasFocused, nowFocused in
+            if wasFocused && !nowFocused && isRenaming {
+                commitRename()
+            }
+        }
         .contextMenu {
-            Button(run.isPinned ? "取消置顶" : "置顶运行", action: onTogglePin)
-            Button("在访达中显示数据库", action: onReveal)
-            Button("复制 MCP 连接命令", action: onCopyMCP)
-            Divider()
-            Button("从列表中移除", role: .destructive, action: onRemove)
+            contextMenuItems
         }
         .accessibilityElement(children: .combine)
     }
 
+    private var inlineRenameField: some View {
+        TextField("对话名称", text: $draftTitle)
+            .textFieldStyle(.plain)
+            .font(.system(size: 13, weight: .medium))
+            .focused($renameFocused)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1)
+            )
+            .onSubmit {
+                commitRename()
+            }
+            .onExitCommand {
+                cancelRename()
+            }
+    }
+
+    private var hoverQuickActions: some View {
+        HStack(spacing: 2) {
+            Button {
+                store.togglePinRun(run.id)
+            } label: {
+                Image(systemName: run.isPinned ? "pin.slash" : "pin")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(run.isPinned ? "取消置顶 (⌥⌘P)" : "置顶 (⌥⌘P)")
+
+            Button {
+                toggleArchive()
+            } label: {
+                Image(systemName: run.isArchived ? "tray.and.arrow.up" : "archivebox")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(run.isArchived ? "取消归档 (⌥⌘A)" : "归档 (⌥⌘A)")
+        }
+    }
+
+    @ViewBuilder
+    private var contextMenuItems: some View {
+        Button {
+            draftTitle = run.title
+            ui.renamingRunID = run.id
+        } label: {
+            Label("重命名", systemImage: "pencil")
+        }
+
+        Button {
+            store.togglePinRun(run.id)
+        } label: {
+            Label(run.isPinned ? "取消置顶" : "置顶", systemImage: run.isPinned ? "pin.slash" : "pin")
+        }
+        .keyboardShortcut("p", modifiers: [.command, .option])
+
+        Button {
+            store.toggleUnreadRun(run.id)
+        } label: {
+            Label(run.isUnread ? "标为已读" : "标为未读", systemImage: run.isUnread ? "message" : "message.badge")
+        }
+
+        Divider()
+
+        Menu {
+            Button("复制标题") {
+                Platform.copy(run.title)
+            }
+            Divider()
+            Button("复制 MCP 连接命令") {
+                Platform.copy(store.mcpCommandString(for: run, role: "agy"))
+            }
+            Button("复制 MCP JSON 配置") {
+                if let snippet = store.mcpServerJSONSnippet(for: run, role: "agy") {
+                    Platform.copy(snippet)
+                }
+            }
+            Divider()
+            Button("复制数据库路径") {
+                Platform.copy(run.databasePath)
+            }
+            Button("复制工作树目录") {
+                Platform.copy(run.workDirPath)
+            }
+            if let projectPath = run.projectPath, !projectPath.isEmpty {
+                Button("复制项目路径") {
+                    Platform.copy(projectPath)
+                }
+            }
+        } label: {
+            Label("复制", systemImage: "doc.on.doc")
+        }
+
+        Menu {
+            Button {
+                ui.openSplit(run: run, side: .trailing, in: store)
+            } label: {
+                Label("在右侧分屏打开", systemImage: "rectangle.righthalf.inset.filled")
+            }
+            Button {
+                ui.openSplit(run: run, side: .leading, in: store)
+            } label: {
+                Label("在左侧分屏打开", systemImage: "rectangle.lefthalf.inset.filled")
+            }
+            Divider()
+            Button(action: onOpenInNewWindow) {
+                Label("在新窗口中打开", systemImage: "macwindow.badge.plus")
+            }
+            if ui.splitPane != nil {
+                Divider()
+                Button {
+                    ui.closeSplit()
+                } label: {
+                    Label("关闭分屏", systemImage: "rectangle.portrait")
+                }
+            }
+        } label: {
+            Label("分屏", systemImage: "rectangle.split.2x1")
+        }
+
+        Divider()
+
+        Button {
+            toggleArchive()
+        } label: {
+            Label(run.isArchived ? "取消归档" : "归档", systemImage: run.isArchived ? "tray.and.arrow.up" : "archivebox")
+        }
+        .keyboardShortcut("a", modifiers: [.command, .option])
+
+        Button(role: .destructive) {
+            ui.deletingRun = run
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
+    }
+
+    private func commitRename() {
+        let trimmed = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && trimmed != run.title {
+            store.renameRun(run.id, title: trimmed)
+        }
+        if ui.renamingRunID == run.id {
+            ui.renamingRunID = nil
+        }
+    }
+
+    private func cancelRename() {
+        draftTitle = run.title
+        if ui.renamingRunID == run.id {
+            ui.renamingRunID = nil
+        }
+    }
+
+    private func toggleArchive() {
+        if !run.isArchived && ui.splitPane?.id == run.id {
+            ui.closeSplit()
+        }
+        store.toggleArchiveRun(run.id)
+    }
+
     private var rowBackground: Color {
         if isSelected { return Palette.sidebarSelection }
-        if hovering { return Palette.sidebarHover }
+        if hovering || isRenaming { return Palette.sidebarHover }
         return .clear
+    }
+
+    @ViewBuilder
+    private var trailingIndicators: some View {
+        HStack(spacing: 5) {
+            if isSplitOpen && !isSelected {
+                Image(systemName: "rectangle.split.2x1")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .help("已在分屏打开")
+            }
+            trailingStatusIndicator
+        }
     }
 
     @ViewBuilder

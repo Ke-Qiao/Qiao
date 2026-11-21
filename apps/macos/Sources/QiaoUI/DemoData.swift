@@ -49,7 +49,7 @@ public enum DemoData {
                       createdAt: now.addingTimeInterval(-3_600), lastKnownStatus: "running", isPinned: true),
             RunRecord(title: "按构建计划检查重构进度", databasePath: "/tmp/fyp2.sqlite", workDirPath: "/tmp/fyp2",
                       projectPath: fypRoot, checkCommand: ["cargo", "test"],
-                      createdAt: now.addingTimeInterval(-9_200), lastKnownStatus: "completed", isApproved: true),
+                      createdAt: now.addingTimeInterval(-9_200), lastKnownStatus: "completed", isApproved: true, isUnread: true),
             RunRecord(title: "录音转录校订与摘要对齐", databasePath: "/tmp/fyp3.sqlite", workDirPath: "/tmp/fyp3",
                       projectPath: fypRoot, checkCommand: ["cargo", "test"],
                       createdAt: now.addingTimeInterval(-18_000), lastKnownStatus: "completed", isApproved: true),
@@ -70,7 +70,10 @@ public enum DemoData {
                       createdAt: now.addingTimeInterval(-2 * 86_400), lastKnownStatus: "completed", isApproved: true),
             RunRecord(title: "研究自然全双工交互方案", databasePath: "/tmp/alia2.sqlite", workDirPath: "/tmp/alia2",
                       projectPath: aliaRoot, checkCommand: ["cargo", "test"],
-                      createdAt: now.addingTimeInterval(-3 * 86_400), lastKnownStatus: "completed", isApproved: true)
+                      createdAt: now.addingTimeInterval(-3 * 86_400), lastKnownStatus: "completed", isApproved: true),
+            RunRecord(title: "旧版调度原型归档对照", databasePath: "/tmp/arch1.sqlite", workDirPath: "/tmp/arch1",
+                      projectPath: aliaRoot, checkCommand: ["cargo", "test"],
+                      createdAt: now.addingTimeInterval(-6 * 86_400), lastKnownStatus: "completed", isApproved: true, isArchived: true)
         ]
         store.selectedRunID = mainID
 
@@ -319,7 +322,7 @@ public enum DemoData {
      use axum::{http::StatusCode, Json};
      use serde_json::{json, Value};
     +use crate::state::AppState;
-     
+
     -pub async fn handler() -> (StatusCode, Json<Value>) {
     -    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ready": false })))
     +pub async fn handler(state: AppState) -> (StatusCode, Json<Value>) {
@@ -375,7 +378,7 @@ public enum DemoData {
     -import { Header } from "./Header";
     +import { Header } from "./Header";
     +import { ReadyBadge } from "./ReadyBadge";
-     
+
      export function StatusPage() {
        return (
     -    <Header title="服务状态" />

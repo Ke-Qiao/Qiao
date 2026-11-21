@@ -104,5 +104,21 @@ MainActor.assumeIsolated {
                 DemoData.composer(store)
             }
         }
+        // 8. Split workspace + sidebar unread/archived/rename states
+        do {
+            let store = DemoData.makeStore(.review)
+            let runningFixture = DemoData.makeStore(.running)
+            let ui = UIState()
+            if let pinnedRun = store.runs.first(where: { $0.isPinned }) {
+                ui.splitPane = SplitPane(run: pinnedRun, side: .trailing, sourceStore: runningFixture)
+                ui.splitPane?.ui.mode = .activity
+            }
+            if let editable = store.runs.first(where: { $0.title.contains("整理健康检查") }) {
+                ui.renamingRunID = editable.id
+            }
+            render("8-split-\(suffix)", size: CGSize(width: 1440, height: 860), dark: dark) {
+                QiaoRootView(store: store, ui: ui)
+            }
+        }
     }
 }

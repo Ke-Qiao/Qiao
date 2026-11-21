@@ -20,6 +20,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/Resources"
 
 cp "$MACOS_DIR/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
+cp "$MACOS_DIR/Resources/QiaoSpan.icns" "$APP_DIR/Contents/Resources/"
 cp "$MACOS_DIR/.build/release/Qiao" "$APP_DIR/Contents/MacOS/Qiao"
 cp "$REPO_ROOT/target/release/qiao" "$APP_DIR/Contents/Helpers/qiao"
 chmod 755 "$APP_DIR/Contents/MacOS/Qiao" "$APP_DIR/Contents/Helpers/qiao"

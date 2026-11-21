@@ -2,21 +2,57 @@ import AppKit
 import QiaoKit
 import SwiftUI
 
+public struct StandaloneRunWindowView: View {
+    private let initialRun: RunRecord
+    @State private var store = WorkbenchStore(persistsIndex: false)
+    @State private var ui = UIState()
+
+    public init(run: RunRecord) {
+        self.initialRun = run
+    }
+
+    public var body: some View {
+        RunContainerView(store: store, ui: ui)
+            .qiaoCommandContext(store: store, ui: ui, hasSidebar: false)
+            .task(id: initialRun.id) {
+                store.refreshExecutableLocation()
+                store.runs = [initialRun]
+                store.selectedRunID = initialRun.id
+            }
+            .onDisappear {
+                let detachedStore = store
+                Task { await detachedStore.detach() }
+            }
+    }
+}
+
 struct RunContainerView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
+    @State private var appendingTo: RunRecord?
+
+    private var anyInspectorVisible: Bool {
+        ui.isShowingInspector || (ui.splitPane?.ui.isShowingInspector == true)
+    }
 
     var body: some View {
         content
             .navigationTitle(store.selectedRun?.title ?? "Qiao")
             .toolbar(removing: .title)
             .toolbar { toolbarContent }
+            .sheet(item: $appendingTo) { run in
+                ComposerSheet(store: store, appendingTo: run)
+            }
             .background {
-                // Escape key cleanly closes the detail panel from anywhere in the window
-                if ui.isShowingInspector {
+                // Escape key cleanly closes whichever detail panel is open
+                if anyInspectorVisible {
                     Button("") {
                         withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                            ui.dismissInspector(in: store)
+                            if ui.isShowingInspector {
+                                ui.dismissInspector(in: store)
+                            } else if let split = ui.splitPane {
+                                split.ui.dismissInspector(in: split.store)
+                            }
                         }
                     }
                     .keyboardShortcut(.escape, modifiers: [])
@@ -28,32 +64,74 @@ struct RunContainerView: View {
 
     @ViewBuilder
     private var content: some View {
-        if store.resolvedExecutableURL == nil && !store.isPreview {
-            BackendMissingView(store: store)
-        } else if let run = store.selectedRun {
-            if let snapshot = store.snapshot {
-                HStack(spacing: 0) {
-                    RunView(store: store, ui: ui, run: run, snapshot: snapshot)
-                        .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-                        .clipped()
-
-                    if ui.isShowingInspector {
-                        InspectorResizeDivider(width: $ui.inspectorWidth)
-                        InspectorView(store: store, ui: ui)
-                            .frame(width: ui.inspectorWidth)
-                            .frame(maxHeight: .infinity)
-                            .background(Palette.inspector)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-                }
-                .animation(.snappy(duration: 0.22, extraBounce: 0), value: ui.isShowingInspector)
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Palette.canvas)
-            }
+        if let split = ui.splitPane, store.selectedRun != nil,
+           store.resolvedExecutableURL != nil || store.isPreview {
+            splitWorkspace(split: split)
         } else {
-            WelcomeView(store: store, ui: ui)
+            primaryPane(isInSplit: false)
+        }
+    }
+
+    private func primaryPane(isInSplit: Bool) -> some View {
+        Group {
+            if store.resolvedExecutableURL == nil && !store.isPreview {
+                BackendMissingView(store: store)
+            } else {
+                SingleRunWorkspacePane(store: store, ui: ui, isInSplit: isInSplit)
+            }
+        }
+        .modifier(RunPaneActions(store: store, ui: ui))
+    }
+
+    @ViewBuilder
+    private func splitWorkspace(split: SplitPane) -> some View {
+        GeometryReader { geo in
+            let totalWidth = max(geo.size.width, 640)
+            let leftRatio = min(0.68, max(0.32, ui.splitFraction))
+            let leftWidth = floor((totalWidth - 1) * leftRatio)
+            let rightWidth = max(280, totalWidth - 1 - leftWidth)
+
+            HStack(spacing: 0) {
+                if split.side == .leading {
+                    SecondarySplitPaneHost(
+                        split: split,
+                        onPromote: { ui.promoteSplitToPrimary(into: store) },
+                        onClose: { ui.closeSplit() }
+                    )
+                    .frame(width: leftWidth, height: geo.size.height)
+
+                    SplitWorkspaceDivider(fraction: $ui.splitFraction, totalWidth: totalWidth)
+
+                    primarySplitColumn
+                        .frame(width: rightWidth, height: geo.size.height)
+                } else {
+                    primarySplitColumn
+                        .frame(width: leftWidth, height: geo.size.height)
+
+                    SplitWorkspaceDivider(fraction: $ui.splitFraction, totalWidth: totalWidth)
+
+                    SecondarySplitPaneHost(
+                        split: split,
+                        onPromote: { ui.promoteSplitToPrimary(into: store) },
+                        onClose: { ui.closeSplit() }
+                    )
+                    .frame(width: rightWidth, height: geo.size.height)
+                }
+            }
+        }
+    }
+
+    private var primarySplitColumn: some View {
+        VStack(spacing: 0) {
+            SplitPaneHeader(
+                run: store.selectedRun,
+                ui: ui,
+                store: store,
+                isSecondary: false,
+                onPromote: nil,
+                onClose: nil
+            )
+            primaryPane(isInSplit: true)
         }
     }
 
@@ -80,11 +158,26 @@ struct RunContainerView: View {
                     .help(action.help)
                 }
 
+                if ui.splitPane != nil {
+                    Button {
+                        withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                            ui.closeSplit()
+                        }
+                    } label: {
+                        Label("关闭分屏", systemImage: "rectangle.portrait")
+                    }
+                    .help("关闭分屏视图")
+                }
+
                 Menu {
                     Button("刷新") {
                         Task { await store.manualRefresh() }
                     }
                     .keyboardShortcut("r")
+                    if store.snapshot?.canEnqueue == true {
+                        Button("追加任务…") { appendingTo = store.selectedRun }
+                            .disabled(store.isPerformingAction)
+                    }
                     Divider()
                     Button("复制 MCP 连接命令") {
                         if let command = store.mcpCommandString(forRole: "agy") {
@@ -98,7 +191,7 @@ struct RunContainerView: View {
                     }
                     Divider()
                     Button("取消运行…", role: .destructive) {
-                        ui.isConfirmingCancel = true
+                        ui.cancellingRun = store.selectedRun
                     }
                     .disabled(!canCancel)
                 } label: {
@@ -146,13 +239,271 @@ struct RunContainerView: View {
             }
         }
         return DriverAction(title: "启动", help: "启动后台执行器 (⇧⌘R)") {
-            ui.isPresentingStartDriver = true
+            ui.startingRun = store.selectedRun
         }
     }
 
     private var canCancel: Bool {
         guard let status = store.snapshot?.status else { return false }
         return ["pending", "running", "failed"].contains(status)
+    }
+}
+
+private struct SingleRunWorkspacePane: View {
+    @Bindable var store: WorkbenchStore
+    @Bindable var ui: UIState
+    let isInSplit: Bool
+
+    var body: some View {
+        if let run = store.selectedRun {
+            if let snapshot = store.snapshot {
+                GeometryReader { geo in
+                    let effectiveInspectorWidth = min(
+                        ui.inspectorWidth,
+                        max(280, floor(geo.size.width * (isInSplit ? 0.48 : 0.46)))
+                    )
+                    HStack(spacing: 0) {
+                        RunView(store: store, ui: ui, run: run, snapshot: snapshot)
+                            .frame(minWidth: isInSplit ? 240 : 420, maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+
+                        if ui.isShowingInspector {
+                            InspectorResizeDivider(width: $ui.inspectorWidth)
+                            InspectorView(store: store, ui: ui)
+                                .frame(width: effectiveInspectorWidth)
+                                .frame(maxHeight: .infinity)
+                                .background(Palette.inspector)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                        }
+                    }
+                    .animation(.snappy(duration: 0.22, extraBounce: 0), value: ui.isShowingInspector)
+                }
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Palette.canvas)
+            }
+        } else {
+            WelcomeView(store: store, ui: ui)
+        }
+    }
+}
+
+private struct SecondarySplitPaneHost: View {
+    let split: SplitPane
+    let onPromote: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        let splitStore = split.store
+        let splitUI = split.ui
+
+        VStack(spacing: 0) {
+            SplitPaneHeader(
+                run: splitStore.selectedRun,
+                ui: splitUI,
+                store: splitStore,
+                isSecondary: true,
+                onPromote: onPromote,
+                onClose: onClose
+            )
+            SingleRunWorkspacePane(store: splitStore, ui: splitUI, isInSplit: true)
+        }
+        .modifier(RunPaneActions(store: splitStore, ui: splitUI))
+    }
+}
+
+private struct RunPaneActions: ViewModifier {
+    @Bindable var store: WorkbenchStore
+    @Bindable var ui: UIState
+
+    func body(content: Content) -> some View {
+        content
+            .observeBackendConfiguration(for: store)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let message = store.bannerErrorMessage {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("操作没有完成")
+                        ViewThatFits(in: .vertical) {
+                            Text(message)
+                            ScrollView { Text(message).frame(maxWidth: .infinity, alignment: .leading) }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: 120, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        Button { store.bannerErrorMessage = nil } label: {
+                            Image(systemName: "xmark.circle")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭此提示")
+                    }
+                    .padding(10)
+                    .background(.regularMaterial)
+                }
+            }
+            .sheet(item: $ui.startingRun) { run in
+                StartDriverSheet(store: store, run: run)
+            }
+            .sheet(item: $ui.diffSheet) { item in
+                if store.selectedRunID == item.runID {
+                    DiffSheet(store: store, taskID: item.id)
+                }
+            }
+            .confirmationDialog(
+                ui.cancellingRun.map { "取消「\($0.title)」？" } ?? "取消这次运行？",
+                isPresented: Binding(get: { ui.cancellingRun != nil }, set: { if !$0 { ui.cancellingRun = nil } }),
+                titleVisibility: .visible, presenting: ui.cancellingRun
+            ) { run in
+                Button("取消运行", role: .destructive) {
+                    Task {
+                        guard store.selectedRunID == run.id else { return }
+                        await store.cancelCurrentRun()
+                    }
+                }
+                Button("继续运行", role: .cancel) {}
+            } message: { _ in
+                Text("取消后，后台会停止派发任务。已完成的提交和日志仍可查看。")
+            }
+            .onChange(of: store.selectedTaskID) { _, _ in ui.revisePreviewTaskID = nil }
+            .onChange(of: store.selectedRunID) { _, _ in
+                ui.startingRun = nil
+                ui.cancellingRun = nil
+                ui.diffSheet = nil
+            }
+    }
+}
+
+private struct SplitPaneHeader: View {
+    let run: RunRecord?
+    @Bindable var ui: UIState
+    @Bindable var store: WorkbenchStore
+    let isSecondary: Bool
+    let onPromote: (() -> Void)?
+    let onClose: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: run?.projectPath == nil ? "tray" : "folder")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+            if let run {
+                Text(run.projectDisplayName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text("·")
+                    .foregroundStyle(.quaternary)
+                Text(run.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Picker("视图", selection: $ui.mode) {
+                ForEach(FlowMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .labelsHidden()
+            .frame(width: 108)
+
+            Button {
+                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                    if ui.isShowingInspector {
+                        ui.dismissInspector(in: store)
+                    } else {
+                        ui.isShowingInspector = true
+                    }
+                }
+            } label: {
+                Image(systemName: "sidebar.trailing")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(ui.isShowingInspector ? .primary : .secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("显示或隐藏此分屏详情面板")
+
+            if isSecondary {
+                if let onPromote {
+                    Button(action: onPromote) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("单列展开此对话")
+                }
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭分屏")
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+        .background(Palette.inspector.opacity(0.6))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Palette.hairline).frame(height: 1)
+        }
+    }
+}
+
+private struct SplitWorkspaceDivider: View {
+    @Binding var fraction: CGFloat
+    let totalWidth: CGFloat
+    @State private var dragStartFraction: CGFloat?
+
+    var body: some View {
+        Rectangle()
+            .fill(Palette.hairline)
+            .frame(width: 1)
+            .overlay {
+                Color.clear
+                    .frame(width: 7)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside {
+                            NSCursor.resizeLeftRight.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .onTapGesture(count: 2) {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            fraction = 0.5
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let initial = dragStartFraction ?? fraction
+                                dragStartFraction = initial
+                                guard totalWidth > 200 else { return }
+                                let proposed = initial + (value.translation.width / totalWidth)
+                                fraction = min(0.68, max(0.32, proposed))
+                            }
+                            .onEnded { _ in
+                                dragStartFraction = nil
+                            }
+                    )
+            }
     }
 }
 
@@ -233,6 +584,7 @@ struct RunView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let integrator = readyIntegrator {
                 ApprovalBar(store: store, ui: ui, integrator: integrator, project: snapshot.project)
+                    .id(run.id)
                     .padding(.bottom, 20)
                     .padding(.horizontal, 24)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -346,7 +698,7 @@ private struct RunHeader: View {
                 if store.savedRunConfig != nil {
                     Task { await store.resumeDriver() }
                 } else {
-                    ui.isPresentingStartDriver = true
+                    ui.startingRun = store.selectedRun
                 }
             }
         }
@@ -382,7 +734,7 @@ private struct RunHeader: View {
                 if store.savedRunConfig != nil {
                     Task { await store.resumeDriver() }
                 } else {
-                    ui.isPresentingStartDriver = true
+                    ui.startingRun = store.selectedRun
                 }
             }
         }
@@ -452,7 +804,13 @@ private struct ApprovalBar: View {
     let integrator: TaskWire
     let project: ProjectWire?
 
-    @State private var isConfirming = false
+    private struct ApprovalTarget {
+        let runID: UUID
+        let taskID: Int64
+        let commit: String
+        let branch: String
+    }
+    @State private var approval: ApprovalTarget?
 
     var body: some View {
         let review = store.taskReviews[integrator.id]
@@ -495,7 +853,9 @@ private struct ApprovalBar: View {
             .controlSize(.large)
 
             Button("合入 \(branch)") {
-                isConfirming = true
+                if let runID = store.selectedRunID, let review {
+                    approval = ApprovalTarget(runID: runID, taskID: integrator.id, commit: review.commit, branch: branch)
+                }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
@@ -509,21 +869,24 @@ private struct ApprovalBar: View {
         .task(id: integrator.id) {
             await store.loadReview(taskID: integrator.id)
         }
-        .confirmationDialog("合入到 \(branch)？", isPresented: $isConfirming, titleVisibility: .visible) {
-            if let review {
-                Button("合入 \(String(review.commit.prefix(7)))") {
-                    Task {
-                        do {
-                            try await store.approveIntegrationCandidate(taskID: integrator.id, expectedCommit: review.commit)
-                        } catch {
-                            store.bannerErrorMessage = error.localizedDescription
-                        }
+        .confirmationDialog(
+            "合入到 \(approval?.branch ?? branch)？",
+            isPresented: Binding(get: { approval != nil }, set: { if !$0 { approval = nil } }),
+            titleVisibility: .visible, presenting: approval
+        ) { target in
+            Button("合入 \(String(target.commit.prefix(7)))") {
+                Task {
+                    guard store.selectedRunID == target.runID else { return }
+                    do {
+                        try await store.approveIntegrationCandidate(taskID: target.taskID, expectedCommit: target.commit)
+                    } catch {
+                        if store.selectedRunID == target.runID { store.bannerErrorMessage = error.localizedDescription }
                     }
                 }
             }
             Button("取消", role: .cancel) {}
-        } message: {
-            Text("\(branch) 将快进到通过测试的提交。合入前会再次确认源仓库工作区干净、基线未变。")
+        } message: { target in
+            Text("\(target.branch) 将快进到通过测试的提交。合入前会再次确认源仓库工作区干净、基线未变。")
         }
     }
 }

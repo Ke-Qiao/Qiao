@@ -8,6 +8,8 @@
     <string>Qiao</string>
     <key>CFBundleExecutable</key>
     <string>Qiao</string>
+    <key>CFBundleIconFile</key>
+    <string>QiaoSpan.icns</string>
     <key>CFBundleIdentifier</key>
     <string>dev.qiao.workbench</string>
     <key>CFBundleInfoDictionaryVersion</key>

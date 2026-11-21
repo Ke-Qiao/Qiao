@@ -18,6 +18,24 @@ public struct QiaoAPIError: Error, LocalizedError, Sendable, Equatable {
 
 // MARK: - Pipeline Definition Wire Models (deny_unknown_fields compliant)
 
+private struct PipelineField: CodingKey {
+    let stringValue: String
+    var intValue: Int? { nil }
+    init?(intValue: Int) { return nil }
+    init?(stringValue: String) { self.stringValue = stringValue }
+}
+
+private extension Decoder {
+    func pipelineFields<Key: CodingKey>(_ keys: Key.Type) throws -> KeyedDecodingContainer<Key> {
+        let fields = try container(keyedBy: PipelineField.self)
+        if let unknown = fields.allKeys.first(where: { Key(stringValue: $0.stringValue) == nil }) {
+            throw DecodingError.dataCorruptedError(forKey: unknown, in: fields,
+                debugDescription: "管线包含未知字段 \(unknown.stringValue)")
+        }
+        return try container(keyedBy: keys)
+    }
+}
+
 public struct DispatchWire: Codable, Sendable, Equatable, Hashable {
     public var agents: [String]
     public var maxTasks: Int
@@ -30,6 +48,12 @@ public struct DispatchWire: Codable, Sendable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey {
         case agents
         case maxTasks = "max_tasks"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.pipelineFields(CodingKeys.self)
+        agents = try c.decode([String].self, forKey: .agents)
+        maxTasks = try c.decode(Int.self, forKey: .maxTasks)
     }
 }
 
@@ -53,6 +77,15 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         self.needs = needs
         self.dispatch = dispatch
     }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.pipelineFields(CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        agent = try c.decode(String.self, forKey: .agent)
+        instruction = try c.decode(String.self, forKey: .instruction)
+        needs = c.contains(.needs) ? try c.decode([String].self, forKey: .needs) : []
+        dispatch = try c.decodeIfPresent(DispatchWire.self, forKey: .dispatch)
+    }
 }
 
 public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
@@ -60,6 +93,11 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
 
     public init(nodes: [PipelineNodeWire]) {
         self.nodes = nodes
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.pipelineFields(CodingKeys.self)
+        nodes = try c.decode([PipelineNodeWire].self, forKey: .nodes)
     }
 
     /// Mirrors `Pipeline::requires_project` in `crates/core/src/pipeline.rs`.
@@ -165,6 +203,12 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
     public let status: String
     public let cursor: Int64
     public let approval: ApprovalWire?
+    public var canEnqueue: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case project, tasks, edges, status, cursor, approval
+        case canEnqueue = "can_enqueue"
+    }
 }
 
 // MARK: - Events, Attempts, Review & Driver Wire Models
@@ -197,12 +241,25 @@ public struct EventsPageWire: Codable, Sendable, Equatable {
     }
 }
 
+public struct NativeProcessWire: Codable, Sendable, Equatable {
+    public let cwd: String
+    public let workerPID: UInt32
+    public let nativePID: UInt32
+
+    enum CodingKeys: String, CodingKey {
+        case cwd
+        case workerPID = "worker_pid"
+        case nativePID = "native_pid"
+    }
+}
+
 public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
     public let number: UInt32
     public let status: String
     public let result: String?
     public let requestedModel: String?
     public let modelSelected: Bool?
+    public let nativeProcess: NativeProcessWire?
 
     public var id: UInt32 { number }
 
@@ -212,6 +269,7 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         case result
         case requestedModel = "requested_model"
         case modelSelected = "model_selected"
+        case nativeProcess = "native_process"
     }
 }
 

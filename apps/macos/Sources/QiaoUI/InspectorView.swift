@@ -9,6 +9,7 @@ struct InspectorView: View {
         if let task = store.selectedTask, let snapshot = store.snapshot {
             TaskInspector(store: store, ui: ui, task: task, snapshot: snapshot)
                 .id(task.id)
+                .id(store.selectedRunID)
         } else if let run = store.selectedRun {
             RunInspector(store: store, ui: ui, run: run)
         } else {
@@ -32,7 +33,6 @@ private struct TaskInspector: View {
     @State private var reviseChoice: ModelSelectionChoice = .inherit
     @State private var retryChoice: ModelSelectionChoice = .inherit
     @State private var queuedChoice: ModelSelectionChoice = .nativeDefault
-    @State private var abandonConfirmed = false
     @State private var isPromptExpanded = false
     @State private var showRawPrompt = false
     @State private var copiedPrompt = false
@@ -61,8 +61,9 @@ private struct TaskInspector: View {
         snapshot.status != "cancelled" && snapshot.approval == nil
     }
 
-    private var currentAttempt: UInt32 {
-        store.taskAttempts[task.id]?.last?.number ?? 1
+    private var activeAttempt: AttemptWire? {
+        guard let last = store.taskAttempts[task.id]?.last, last.status == task.status else { return nil }
+        return last
     }
 
     var body: some View {
@@ -99,6 +100,13 @@ private struct TaskInspector: View {
                 await store.loadReview(taskID: task.id)
             }
             await store.refreshLiveWorkSnapshot(for: task)
+        }
+        .onChange(of: activeAttempt, initial: true) { _, attempt in
+            if let model = attempt?.requestedModel {
+                queuedChoice = .specific(model)
+            } else {
+                queuedChoice = .nativeDefault
+            }
         }
     }
 
@@ -166,44 +174,51 @@ private struct TaskInspector: View {
                         .textSelection(.enabled)
                         .lineLimit(10)
                 }
+                if task.isCodingRole { modelCatalogStatus }
                 HStack {
                     if task.isCodingRole {
                         ModelMenu(title: "模型", models: models, selection: $retryChoice, allowInherit: true)
                     }
                     Spacer()
                     Button("重试") {
+                        guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
                         Task {
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
                             await store.retryTask(
                                 task.id,
-                                expectedAttempt: currentAttempt,
+                                expectedAttempt: number,
                                 choice: task.isCodingRole ? retryChoice : .inherit
                             )
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(store.isPerformingAction)
+                    .disabled(activeAttempt == nil || store.isPerformingAction)
                 }
             }
-        } else if task.status == "queued" && task.isCodingRole && runIsLive && needsModelDecision {
+        } else if task.status == "queued" && task.isCodingRole && runIsLive {
             VStack(alignment: .leading, spacing: 12) {
                 Callout(tint: .orange, symbol: "cpu") {
                     Text(isAwaitingModel ? "等待你选择模型" : "执行模型")
                         .font(.callout.weight(.semibold))
-                    Text("这次运行要求在编码前确认模型。选定后任务会在依赖完成时自动开始。")
+                    Text(requestedModelLabel.map { "该次尝试已选择\($0)。" }
+                         ?? (store.modelPolicy?.requireChoice == true ? "领取任务前需要选定模型。" : "可以在任务被领取前指定本次模型。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                modelCatalogStatus
                 HStack {
                     ModelMenu(title: "模型", models: models, selection: $queuedChoice, allowInherit: false)
                     Spacer()
                     Button("确认") {
+                        guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
                         Task {
-                            await store.selectModelForTask(taskID: task.id, expectedAttempt: currentAttempt, choice: queuedChoice)
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
+                            await store.selectModelForTask(taskID: task.id, expectedAttempt: number, choice: queuedChoice)
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(store.isPerformingAction)
+                    .disabled(activeAttempt == nil || store.isPerformingAction || !queuedModelAvailable)
                 }
             }
         }
@@ -232,7 +247,7 @@ private struct TaskInspector: View {
                 SectionLabel("正在进行的工作")
                 if task.isCodingRole || task.isIntegrator {
                     Button {
-                        Task { await store.refreshLiveWorkSnapshot(for: task) }
+                        Task { await store.refreshSelectedTaskDetails() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 11))
@@ -249,7 +264,7 @@ private struct TaskInspector: View {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.8)
-                    Text(claimedHeadline)
+                    Text("任务已领取，等待交付")
                         .font(.callout.weight(.medium))
                     Spacer(minLength: 4)
                     if let wt = liveWork?.worktreePath, liveWork?.worktreeExists == true {
@@ -283,22 +298,22 @@ private struct TaskInspector: View {
                     } else {
                         let base = snapshot.project?.shortBase ?? "HEAD"
                         Text(liveWork?.worktreeExists == true
-                             ? "已在独立工作树检出基线 \(base)，正在分析代码并生成修改…"
-                             : "正在初始化隔离工作树并启动 \(RoleStyle.name(task.agent))…")
+                             ? "工作目录中尚未观察到相对基线 \(base) 的改动。"
+                             : "尚未找到本次尝试的工作目录。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 } else if task.isIntegrator {
                     if let cmd = (store.savedRunConfig?.check ?? store.selectedRun?.checkCommand), !cmd.isEmpty {
-                        Text(cmd.joined(separator: " "))
+                        Text(PipelinePresets.displayCommand(cmd))
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     if let log = liveWork?.checkLog, !log.isEmpty {
                         LogBox(text: log, height: 180)
                     } else {
-                        Text("正在合并上游编码分支的候选提交并运行测试…")
+                        Text("尚未读取到集成测试日志。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -315,25 +330,10 @@ private struct TaskInspector: View {
             .padding(12)
             .tileSurface(cornerRadius: 11)
 
-            if runIsLive {
-                DisclosureGroup("执行者长时间无响应？") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("作废后旧的领取凭据立即失效，任务回到队列重新执行。仅在确认原进程或代理已经停止时使用。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Toggle("我确认原执行进程已经停止", isOn: $abandonConfirmed)
-                            .toggleStyle(.checkbox)
-                            .font(.callout)
-                        Button("作废并重新排队", role: .destructive) {
-                            Task { await store.retryTask(task.id, abandonClaim: true) }
-                        }
-                        .disabled(!abandonConfirmed || store.isPerformingAction)
-                    }
-                    .padding(.top, 8)
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if runIsLive, let runID = store.selectedRunID, let attempt = activeAttempt {
+                ClaimRecoveryView(store: store, runID: runID, task: task, attempt: attempt)
+                    .id(attempt.number)
+                    .id(runID)
             }
         }
     }
@@ -689,8 +689,7 @@ private struct TaskInspector: View {
 
     @ViewBuilder
     private var revise: some View {
-        if canRevise {
-            let expected = store.taskReviews[task.id]?.attempt ?? currentAttempt
+        if canRevise, let expected = store.taskReviews[task.id]?.attempt {
             let affected = DAGLayoutEngine.affectedDescendants(of: task.id, edges: snapshot.edges)
             let chain = snapshot.tasks.filter { affected.contains($0.id) }
 
@@ -714,11 +713,14 @@ private struct TaskInspector: View {
                     }
                 }
                 .font(.caption)
+                modelCatalogStatus
                 HStack {
                     ModelMenu(title: "模型", models: models, selection: $reviseChoice, allowInherit: true)
                     Spacer()
                     Button("退回修改") {
+                        guard let runID = store.selectedRunID else { return }
                         Task {
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
                             do {
                                 try await store.reviseCodingTask(
                                     taskID: task.id,
@@ -755,7 +757,9 @@ private struct TaskInspector: View {
                     )
                     Spacer()
                     Button {
-                        ui.diffSheet = DiffSheetItem(id: task.id)
+                        if let runID = store.selectedRunID {
+                            ui.diffSheet = DiffSheetItem(id: task.id, runID: runID)
+                        }
                     } label: {
                         Label("在窗口中查看", systemImage: "arrow.up.left.and.arrow.down.right")
                     }
@@ -827,7 +831,7 @@ private struct TaskInspector: View {
     private var history: some View {
         let attempts = store.taskAttempts[task.id] ?? []
         if attempts.isEmpty {
-            Text("第 1 次尝试 · \(StatusStyle.of(task.status).label)")
+            Text("正在读取尝试记录…")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         } else {
@@ -840,12 +844,6 @@ private struct TaskInspector: View {
     }
 
     // MARK: Helpers
-
-    private var claimedHeadline: String {
-        if task.isIntegrator { return "正在合并提交并运行集成测试" }
-        if task.isCodingRole { return "正在独立工作树中编写代码" }
-        return "外部代理正在处理任务"
-    }
 
     private var plannedTaskSummary: String {
         if task.isIntegrator { return "合并全部上游编码候选提交并运行集成校验命令。" }
@@ -899,12 +897,30 @@ private struct TaskInspector: View {
         store.modelCatalogs[task.agent]?.models ?? []
     }
 
+    private var queuedModelAvailable: Bool {
+        if case .specific(let model) = queuedChoice { return models.contains(model) }
+        return true
+    }
+
     private var isAwaitingModel: Bool {
         store.modelPolicy?.awaiting.contains { $0.taskID == task.id } ?? false
     }
 
-    private var needsModelDecision: Bool {
-        isAwaitingModel || store.modelPolicy?.requireChoice == true
+    @ViewBuilder
+    private var modelCatalogStatus: some View {
+        if let error = store.modelCatalogErrors[task.agent] {
+            Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+        }
+        HStack {
+            if let source = store.modelCatalogs[task.agent]?.source {
+                Text("目录来源 · \(source)").font(.caption).foregroundStyle(.secondary)
+            }
+            Button("刷新模型目录") {
+                Task { await store.refreshModelCatalog(for: task.agent) }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+        }
     }
 
     private var canRevise: Bool {
@@ -917,6 +933,64 @@ private struct TaskInspector: View {
 }
 
 // MARK: - Supporting Subviews
+
+private struct ClaimRecoveryView: View {
+    @Bindable var store: WorkbenchStore
+    let runID: UUID
+    let task: TaskWire
+    let attempt: AttemptWire
+    @State private var confirmed = false
+
+    var body: some View {
+        DisclosureGroup("回收第 \(attempt.number) 次领取") {
+            VStack(alignment: .leading, spacing: 10) {
+                if let process = attempt.nativeProcess {
+                    NativeLaunchDetails(process: process)
+                    if let live = store.liveTaskWork[task.id], live.attempt == attempt.number,
+                       live.worktreePath == process.cwd, let head = live.headCommit, !head.isEmpty {
+                        Text("工作目录 HEAD · \(head)")
+                            .font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                if task.isCodingRole && attempt.nativeProcess == nil {
+                    Text("本次尝试尚无原生启动记录。后端会保留领取，等待原执行者交付。")
+                } else {
+                    Text(task.isCodingRole
+                         ? "提交后，后端会核对原执行者、原生 CLI 与子进程。有进程存活或身份无法确认时，会保留本次领取。"
+                         : "请先核对旧执行者已经停止。回收成功后，旧领取凭据失效，任务重新排队。")
+                    Toggle("我已核对任务 #\(task.id) 的第 \(attempt.number) 次尝试", isOn: $confirmed)
+                        .toggleStyle(.checkbox)
+                    Button("回收并重试", role: .destructive) {
+                        Task {
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id,
+                                  store.taskAttempts[task.id]?.last == attempt else { return }
+                            await store.retryTask(task.id, abandonClaim: true, expectedAttempt: attempt.number)
+                        }
+                    }
+                    .disabled(!confirmed || store.isPerformingAction)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 8)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}
+
+private struct NativeLaunchDetails: View {
+    let process: NativeProcessWire
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("启动时 PID · Qiao 工作进程 \(String(process.workerPID)) · 原生 CLI \(String(process.nativePID))")
+            Text("工作目录 · \(process.cwd)")
+        }
+        .font(.caption.monospaced())
+        .foregroundStyle(.secondary)
+        .textSelection(.enabled)
+    }
+}
 
 private struct ElapsedBadge: View {
     let since: Date
@@ -1071,6 +1145,9 @@ private struct AttemptRow: View {
                         .lineLimit(3)
                         .textSelection(.enabled)
                 }
+                if let process = attempt.nativeProcess {
+                    NativeLaunchDetails(process: process)
+                }
             }
             .padding(.bottom, 20)
             Spacer(minLength: 0)
@@ -1091,6 +1168,9 @@ struct ModelMenu: View {
                 Text("沿用上次").tag(ModelSelectionChoice.inherit)
             }
             Text("CLI 默认").tag(ModelSelectionChoice.nativeDefault)
+            if case .specific(let model) = selection, !models.contains(model) {
+                Text("\(model)（已记录）").tag(selection).disabled(true)
+            }
             if !models.isEmpty {
                 Divider()
                 ForEach(models, id: \.self) { model in
@@ -1152,7 +1232,7 @@ private struct RunInspector: View {
                         row("执行器", driverLabel(driver))
                     }
                     if !run.checkCommand.isEmpty {
-                        row("测试命令", run.checkCommand.joined(separator: " "), mono: true)
+                        row("测试命令", PipelinePresets.displayCommand(run.checkCommand), mono: true)
                     }
                     row("工作目录", run.workDirPath.abbreviatingHome, mono: true, help: run.workDirPath)
                 }

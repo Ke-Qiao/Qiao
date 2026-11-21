@@ -37,6 +37,7 @@ private enum Template: String, CaseIterable, Identifiable {
 struct ComposerSheet: View {
     @Bindable var store: WorkbenchStore
     var initialProjectPath: String? = nil
+    var appendingTo: RunRecord? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var request = ""
@@ -52,6 +53,7 @@ struct ComposerSheet: View {
     @State private var maxTasks = 2
     @State private var singleAgent = "agy"
     @State private var error: String?
+    @State private var isSubmitting = false
     @State private var isDropTargeted = false
 
     @FocusState private var requestFocused: Bool
@@ -60,7 +62,7 @@ struct ComposerSheet: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    Text("新建运行")
+                    Text(appendingTo.map { "向「\($0.title)」追加任务" } ?? "新建运行")
                         .font(.title2.weight(.semibold))
 
                     requestEditor
@@ -69,17 +71,23 @@ struct ComposerSheet: View {
                         field("仓库") { projectPicker }
                     }
 
-                    field("编排") { templatePicker }
+                    if appendingTo == nil {
+                        field("编排") { templatePicker }
+                    } else {
+                        rolePicker
+                    }
 
                     if needsCheck {
                         field("集成测试") { checkField }
                     }
 
-                    DisclosureGroup("更多选项", isExpanded: $showsAdvanced) {
-                        advanced
-                            .padding(.top, 12)
+                    if appendingTo == nil {
+                        DisclosureGroup("更多选项", isExpanded: $showsAdvanced) {
+                            advanced
+                                .padding(.top, 12)
+                        }
+                        .font(.callout)
                     }
-                    .font(.callout)
 
                     if let error {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -101,12 +109,14 @@ struct ComposerSheet: View {
                 Button("取消", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button {
+                    guard !isSubmitting else { return }
+                    isSubmitting = true
                     Task { await submit() }
                 } label: {
-                    if store.isPerformingAction {
+                    if isSubmitting || store.isPerformingAction {
                         ProgressView().controlSize(.small)
                     } else {
-                        Text(template == .single ? "交给 \(RoleStyle.name(singleAgent))" : "开始运行")
+                        Text(usesProject ? "开始运行" : "交给 \(RoleStyle.name(singleAgent))")
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -116,7 +126,9 @@ struct ComposerSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }
-        .frame(width: 620, height: 640)
+        .frame(width: 620, height: appendingTo == nil ? 640 : 410)
+        .disabled(isSubmitting)
+        .interactiveDismissDisabled(isSubmitting)
         .onAppear {
             if let initialProjectPath, !initialProjectPath.isEmpty, projectPath.isEmpty {
                 setProject(URL(fileURLWithPath: initialProjectPath))
@@ -240,17 +252,25 @@ struct ComposerSheet: View {
         }
     }
 
+    private var rolePicker: some View {
+        HStack {
+            TextField("接单角色", text: $singleAgent)
+                .textFieldStyle(.roundedBorder)
+            Menu("选择角色") {
+                let roles = Set((store.inventory?.agents.map(\.id) ?? []) + ["agy", "codex", "claude"])
+                ForEach(roles.sorted(), id: \.self) { role in
+                    Button(RoleStyle.name(role)) { singleAgent = role }
+                }
+            }
+            .fixedSize()
+        }
+    }
+
     @ViewBuilder
     private var advanced: some View {
         VStack(alignment: .leading, spacing: 14) {
             if template == .single && imported == nil {
-                Picker("交给", selection: $singleAgent) {
-                    Text("AGY").tag("agy")
-                    Text("Codex").tag("codex")
-                    Text("Claude").tag("claude")
-                }
-                .pickerStyle(.segmented)
-                .fixedSize()
+                rolePicker
             }
 
             if template == .dispatch && imported == nil {
@@ -295,7 +315,7 @@ struct ComposerSheet: View {
     }
 
     private var usesProject: Bool {
-        imported != nil || template != .single
+        appendingTo == nil && (imported != nil || template != .single)
     }
 
     private var needsCheck: Bool {
@@ -304,7 +324,10 @@ struct ComposerSheet: View {
 
     private var canSubmit: Bool {
         guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        if !usesProject { return true }
+        if let appendingTo, store.selectedRunID != appendingTo.id || store.snapshot?.canEnqueue != true {
+            return false
+        }
+        if !usesProject { return !singleAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if template == .dispatch && imported == nil && !allowCodex && !allowClaude { return false }
         if pipeline.requiresProject && projectPath.isEmpty { return false }
         if needsCheck && startImmediately && PipelinePresets.tokenizeCommand(checkCommand).isEmpty { return false }
@@ -331,9 +354,16 @@ struct ComposerSheet: View {
     }
 
     private func submit() async {
+        defer { isSubmitting = false }
         error = nil
         do {
-            if !usesProject {
+            if let appendingTo {
+                guard store.selectedRunID == appendingTo.id, store.snapshot?.canEnqueue == true else {
+                    error = "当前收件箱已变更，请重新打开追加任务。"
+                    return
+                }
+                try await store.enqueueAdditionalStandaloneTask(agent: singleAgent, instruction: request)
+            } else if !usesProject {
                 try await store.createStandaloneTaskRun(agent: singleAgent, instruction: request)
             } else {
                 if imported != nil {
@@ -399,6 +429,7 @@ private struct TemplateCard: View {
 
 struct StartDriverSheet: View {
     @Bindable var store: WorkbenchStore
+    let run: RunRecord
     @Environment(\.dismiss) private var dismiss
 
     @State private var workDir = ""
@@ -452,21 +483,23 @@ struct StartDriverSheet: View {
                 Button("启动") {
                     let args = PipelinePresets.tokenizeCommand(checkCommand)
                     Task {
+                        guard store.selectedRunID == run.id else { dismiss(); return }
                         await store.startDriver(overrideWorkDir: workDir, overrideCheck: args)
                         dismiss()
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(workDir.isEmpty || (requiresCheck && PipelinePresets.tokenizeCommand(checkCommand).isEmpty))
+                .disabled(store.selectedRunID != run.id || store.isPerformingAction
+                    || workDir.isEmpty || (requiresCheck && PipelinePresets.tokenizeCommand(checkCommand).isEmpty))
             }
         }
         .padding(24)
         .frame(width: 500)
         .onAppear {
-            if let run = store.selectedRun {
+            if store.selectedRunID == run.id {
                 workDir = store.savedRunConfig?.workDir ?? run.workDirPath
-                checkCommand = (store.savedRunConfig?.check ?? run.checkCommand).joined(separator: " ")
+                checkCommand = PipelinePresets.displayCommand(store.savedRunConfig?.check ?? run.checkCommand)
             }
         }
     }

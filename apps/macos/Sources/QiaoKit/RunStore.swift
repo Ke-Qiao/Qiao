@@ -16,6 +16,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var isPinned: Bool
     public var isUnread: Bool
     public var isArchived: Bool
+    public var isImported: Bool
 
     public init(
         id: UUID = UUID(),
@@ -29,7 +30,8 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         isApproved: Bool = false,
         isPinned: Bool = false,
         isUnread: Bool = false,
-        isArchived: Bool = false
+        isArchived: Bool = false,
+        isImported: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -43,10 +45,11 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.isPinned = isPinned
         self.isUnread = isUnread
         self.isArchived = isArchived
+        self.isImported = isImported
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, databasePath, workDirPath, projectPath, checkCommand, createdAt, lastKnownStatus, isApproved, isPinned, isUnread, isArchived
+        case id, title, databasePath, workDirPath, projectPath, checkCommand, createdAt, lastKnownStatus, isApproved, isPinned, isUnread, isArchived, isImported
     }
 
     public init(from decoder: any Decoder) throws {
@@ -63,6 +66,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         isUnread = try c.decodeIfPresent(Bool.self, forKey: .isUnread) ?? false
         isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
+        isImported = try c.decodeIfPresent(Bool.self, forKey: .isImported) ?? false
     }
 
     public var projectDisplayName: String {
@@ -164,6 +168,7 @@ public enum PipelinePresets {
     public static func tokenizeCommand(_ raw: String) -> [String] {
         var tokens: [String] = []
         var current = ""
+        var hasToken = false
         var inSingleQuote = false
         var inDoubleQuote = false
         var escaping = false
@@ -175,30 +180,48 @@ public enum PipelinePresets {
                 continue
             }
             if ch == "\\" && !inSingleQuote {
+                hasToken = true
                 escaping = true
                 continue
             }
             if ch == "'" && !inDoubleQuote {
+                hasToken = true
                 inSingleQuote.toggle()
                 continue
             }
             if ch == "\"" && !inSingleQuote {
+                hasToken = true
                 inDoubleQuote.toggle()
                 continue
             }
             if ch.isWhitespace && !inSingleQuote && !inDoubleQuote {
-                if !current.isEmpty {
+                if hasToken {
                     tokens.append(current)
                     current = ""
+                    hasToken = false
                 }
             } else {
+                hasToken = true
                 current.append(ch)
             }
         }
-        if !current.isEmpty {
+        if escaping {
+            current.append("\\")
+        }
+        if hasToken {
             tokens.append(current)
         }
         return tokens
+    }
+
+    /// Formats stored arguments for editing without changing their boundaries or contents.
+    public static func displayCommand(_ arguments: [String]) -> String {
+        arguments.map { argument in
+            if !argument.isEmpty, argument.allSatisfy({ $0.isLetter || $0.isNumber || "-_./=:".contains($0) }) {
+                return argument
+            }
+            return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }.joined(separator: " ")
     }
 }
 
@@ -211,6 +234,7 @@ public final class WorkbenchStore {
     public var selectedRunID: UUID? {
         didSet {
             if oldValue != selectedRunID && !isPreview {
+                resetAttachment()
                 Task { await attachToSelectedRun() }
             }
         }
@@ -222,6 +246,7 @@ public final class WorkbenchStore {
     public var savedRunConfig: RunConfigWire?
     public var modelPolicy: ModelPolicyWire?
     public var modelCatalogs: [String: ModelCatalogWire] = [:]
+    public var modelCatalogErrors: [String: String] = [:]
     public var inventory: InventoryWire?
     public var sessions: [MCPSessionWire] = []
     public var events: [RunEventWire] = []
@@ -239,7 +264,9 @@ public final class WorkbenchStore {
     public var taskReviews: [Int64: ReviewWire] = [:]
     public var liveTaskWork: [Int64: LiveTaskWorkSnapshot] = [:]
     public var isLoadingReview = false
-    public var isPerformingAction = false
+    public var isPerformingAction: Bool { actionsInFlight > 0 }
+    private var actionsInFlight = 0
+    private var retiredClients: [QiaoIPCClient] = []
 
     // Diagnostics & User Feedback
     public var resolvedExecutableURL: URL?
@@ -268,7 +295,8 @@ public final class WorkbenchStore {
         self.persistsIndex = persistsIndex
 
         guard !preview else { return }
-        ensurePrivateDirectory(at: baseDir)
+        do { try ensurePrivateDirectory(at: baseDir) }
+        catch { bannerErrorMessage = error.localizedDescription }
         if persistsIndex {
             loadPersistedRuns()
         }
@@ -279,16 +307,33 @@ public final class WorkbenchStore {
         pollTask?.cancel()
         pollTask = nil
         if let client = activeClient {
-            await client.close()
             activeClient = nil
+            if isPerformingAction { retiredClients.append(client) }
+            else { await client.close() }
+        }
+    }
+
+    private func finishAction() {
+        actionsInFlight -= 1
+        if !isPerformingAction && !retiredClients.isEmpty {
+            let clients = retiredClients
+            retiredClients.removeAll()
+            Task { for client in clients { await client.close() } }
         }
     }
 
     /// Loads review evidence for one task without changing the selection.
     public func loadReview(taskID: Int64) async {
-        guard !isPreview, let activeClient, taskReviews[taskID] == nil else { return }
-        if let review = try? await activeClient.review(task: taskID) {
+        guard !isPreview, let activeClient, taskReviews[taskID] == nil,
+              let task = snapshot?.tasks.first(where: { $0.id == taskID }), task.isReviewableGitTask else { return }
+        do {
+            let review = try await activeClient.review(task: taskID)
+            guard self.activeClient === activeClient, snapshot?.tasks.first(where: { $0.id == taskID }) == task else { return }
             taskReviews[taskID] = review
+        } catch {
+            if self.activeClient === activeClient, snapshot?.tasks.first(where: { $0.id == taskID }) == task {
+                bannerErrorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -328,9 +373,8 @@ public final class WorkbenchStore {
             async let docs = client.doctor()
             async let inv = client.inventory()
             discoveredTools = try await docs
-            if selectedRun == nil {
-                inventory = try await inv
-            }
+            let discoveredInventory = try await inv
+            if selectedRun == nil { inventory = discoveredInventory }
         } catch {
             // Non-fatal during startup probe
         }
@@ -342,7 +386,7 @@ public final class WorkbenchStore {
     /// so `qiao` creates the `0600` database file itself with proper application_id and schema.
     public func allocateManagedRunPaths(slug: String = "run") throws -> (dbPath: String, workDirPath: String) {
         let runsRoot = storageRootURL.appendingPathComponent("Runs", isDirectory: true)
-        ensurePrivateDirectory(at: runsRoot)
+        try ensurePrivateDirectory(at: runsRoot)
 
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate, .withTime, .withTimeZone]
@@ -352,7 +396,7 @@ public final class WorkbenchStore {
         let shortID = UUID().uuidString.prefix(6).lowercased()
         let folderName = "\(stamp)-\(shortID)"
         let runFolder = runsRoot.appendingPathComponent(folderName, isDirectory: true)
-        ensurePrivateDirectory(at: runFolder)
+        try ensurePrivateDirectory(at: runFolder)
 
         let dbPath = runFolder.appendingPathComponent("\(slug).sqlite").path
         let workDir = runFolder.appendingPathComponent("worktrees", isDirectory: true).path
@@ -377,33 +421,13 @@ public final class WorkbenchStore {
         autoStartDriver: Bool
     ) async throws {
         let bin = try requireExecutable()
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        actionsInFlight += 1
+        defer { finishAction() }
 
         let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "run")
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: dbPath))
-        do {
-            _ = try await client.submit(
-                pipeline: pipeline,
-                request: request,
-                projectPath: projectPath
-            )
-            if requireModelChoice {
-                _ = try await client.setModelPolicy(requireChoice: true)
-            }
-            if autoStartDriver, let projectPath, !projectPath.isEmpty {
-                _ = try await client.start(
-                    projectPath: projectPath,
-                    workDirPath: workDirPath,
-                    check: checkCommand
-                )
-            }
-            await client.close()
-        } catch {
-            await client.close()
-            throw error
-        }
-
+        defer { Task { await client.close() } }
+        _ = try await client.submit(pipeline: pipeline, request: request, projectPath: projectPath)
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? String(request.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
             : title
@@ -413,11 +437,24 @@ public final class WorkbenchStore {
             workDirPath: workDirPath,
             projectPath: projectPath,
             checkCommand: checkCommand,
-            lastKnownStatus: autoStartDriver ? "running" : "pending"
+            lastKnownStatus: "pending"
         )
         runs.insert(record, at: 0)
-        savePersistedRuns()
         selectedRunID = record.id
+        savePersistedRuns()
+
+        do {
+            if requireModelChoice {
+                _ = try await client.setModelPolicy(requireChoice: true)
+            }
+            if autoStartDriver, let projectPath, !projectPath.isEmpty {
+                _ = try await client.start(projectPath: projectPath, workDirPath: workDirPath, check: checkCommand)
+            }
+        } catch {
+            if selectedRunID == record.id {
+                bannerErrorMessage = "运行已创建，后续设置或启动失败。请在这个运行中继续。\n" + error.localizedDescription
+            }
+        }
     }
 
     public func createStandaloneTaskRun(
@@ -425,8 +462,8 @@ public final class WorkbenchStore {
         instruction: String
     ) async throws {
         let bin = try requireExecutable()
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        actionsInFlight += 1
+        defer { finishAction() }
 
         let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "inbox")
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: dbPath))
@@ -448,8 +485,8 @@ public final class WorkbenchStore {
             lastKnownStatus: "pending"
         )
         runs.insert(record, at: 0)
-        savePersistedRuns()
         selectedRunID = record.id
+        savePersistedRuns()
     }
 
     public func openExistingDatabase(at url: URL) async throws {
@@ -465,7 +502,7 @@ public final class WorkbenchStore {
         let existingConfig: RunConfigWire?
         do {
             snap = try await client.snapshot()
-            existingConfig = try? await client.runConfig()
+            existingConfig = try await client.runConfig()
             await client.close()
         } catch {
             await client.close()
@@ -490,11 +527,12 @@ public final class WorkbenchStore {
             projectPath: existingConfig?.project ?? snap.project?.root,
             checkCommand: suggestedCheck,
             lastKnownStatus: snap.status,
-            isApproved: snap.approval != nil
+            isApproved: snap.approval != nil,
+            isImported: true
         )
         runs.insert(record, at: 0)
-        savePersistedRuns()
         selectedRunID = record.id
+        savePersistedRuns()
     }
 
     public func removeRunFromSidebar(_ id: UUID) {
@@ -547,45 +585,65 @@ public final class WorkbenchStore {
 
     public func deleteRunPermanently(_ id: UUID) async {
         guard let record = runs.first(where: { $0.id == id }) else { return }
-        if selectedRunID == id {
-            selectedRunID = runs.first(where: { !$0.isArchived && $0.id != id })?.id
-        }
-        runs.removeAll { $0.id == id }
-        savePersistedRuns()
-
-        guard !isPreview else { return }
-
-        // Best-effort cancel if unfinished
-        if let bin = resolvedExecutableURL,
-           FileManager.default.fileExists(atPath: record.databasePath),
-           ["pending", "running", "failed"].contains(record.lastKnownStatus) {
-            let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: record.databasePath))
-            _ = try? await client.cancel()
-            await client.close()
+        let database = URL(fileURLWithPath: record.databasePath).standardizedFileURL
+        let folder = database.deletingLastPathComponent()
+        let managedRoot = storageRootURL.appendingPathComponent("Runs", isDirectory: true)
+        let physicalRoot = managedRoot.resolvingSymlinksInPath()
+        let expectedDatabase = physicalRoot.appendingPathComponent(folder.lastPathComponent)
+            .appendingPathComponent(database.lastPathComponent)
+        let isManaged = !record.isImported && ["run.sqlite", "inbox.sqlite"].contains(database.lastPathComponent)
+            && folder.deletingLastPathComponent().resolvingSymlinksInPath().path == physicalRoot.path
+            && database.resolvingSymlinksInPath().path == expectedDatabase.path
+        guard isManaged, !isPreview, FileManager.default.fileExists(atPath: folder.path) else {
+            removeRunFromSidebar(id)
+            return
         }
 
-        // Remove managed run directory if inside Qiao's Application Support/Runs folder
-        let managedRunsPrefix = storageRootURL.appendingPathComponent("Runs", isDirectory: true).standardizedFileURL.path
-        let dbFolder = URL(fileURLWithPath: record.databasePath).deletingLastPathComponent().standardizedFileURL
-        if dbFolder.path.hasPrefix(managedRunsPrefix + "/") {
-            try? FileManager.default.removeItem(at: dbFolder)
-            if let projectPath = record.projectPath, !projectPath.isEmpty {
-                Task.detached(priority: .utility) {
-                    let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-                    proc.currentDirectoryURL = URL(fileURLWithPath: projectPath)
-                    proc.arguments = ["worktree", "prune"]
-                    proc.standardOutput = FileHandle.nullDevice
-                    proc.standardError = FileHandle.nullDevice
-                    try? proc.run()
-                    proc.waitUntilExit()
+        do {
+            guard FileManager.default.fileExists(atPath: database.path) else {
+                throw QiaoAPIError(code: "missing_database", message: "运行数据库缺失，无法核对工作目录。可将此运行归档。")
+            }
+            let client = QiaoIPCClient(executableURL: try requireExecutable(), databaseURL: database)
+            defer { Task { await client.close() } }
+            let before = try await client.snapshot()
+            let inUse = QiaoAPIError(code: "run_in_use", message: "运行仍有执行者，请先在运行页处理，或将运行归档。")
+            guard !before.tasks.contains(where: { $0.status == "claimed" }),
+                  !["starting", "running"].contains(try await client.driver().state) else { throw inUse }
+            if !["cancelled", "completed", "empty"].contains(before.status) {
+                _ = try await client.cancel()
+            }
+            let state = try await client.snapshot()
+            guard ["cancelled", "completed", "empty"].contains(state.status),
+                  !["starting", "running"].contains(try await client.driver().state) else { throw inUse }
+            let blocked = Set(state.tasks.filter { $0.status == "blocked" && ($0.isCodingRole || $0.isIntegrator) }.map(\.id))
+            if !blocked.isEmpty {
+                // Cancellation retires claims without waiting for their workers or descendants to exit.
+                var previous: [Int64: String] = [:]
+                var cursor: Int64 = 0
+                while cursor < state.cursor {
+                    let page = try await client.events(after: cursor, limit: 500)
+                    guard page.nextCursor > cursor else { break }
+                    for event in page.events where ["snapshot", "task_created", "task_status"].contains(event.kind) {
+                        if let id = event.taskID, blocked.contains(id), event.status != "blocked" {
+                            previous[id] = event.status
+                        }
+                    }
+                    cursor = page.nextCursor
+                }
+                guard cursor == state.cursor, blocked.allSatisfy({ previous[$0] == "queued" }) else {
+                    throw QiaoAPIError(code: "unverified_exit", message: "无法确认取消时本地任务的进程已退出。已保留数据库和工作目录，可将运行归档。")
                 }
             }
+            try FileManager.default.removeItem(at: folder)
+            removeRunFromSidebar(id)
+        } catch {
+            bannerErrorMessage = error.localizedDescription
         }
     }
 
     public func updateSelectedRunExecutionSettings(workDirPath: String, checkCommand: [String]) {
-        guard let idx = runs.firstIndex(where: { $0.id == selectedRunID }) else { return }
+        guard let idx = runs.firstIndex(where: { $0.id == selectedRunID }),
+              runs[idx].workDirPath != workDirPath || runs[idx].checkCommand != checkCommand else { return }
         runs[idx].workDirPath = workDirPath
         runs[idx].checkCommand = checkCommand
         savePersistedRuns()
@@ -593,26 +651,36 @@ public final class WorkbenchStore {
 
     // MARK: - Live Run Attachment & Cursor Sync
 
-    public func attachToSelectedRun() async {
+    private func resetAttachment() {
         pollTask?.cancel()
         pollTask = nil
         if let oldClient = activeClient {
-            await oldClient.close()
             activeClient = nil
+            if isPerformingAction { retiredClients.append(oldClient) }
+            else { Task { await oldClient.close() } }
         }
-
         snapshot = nil
         driverStatus = nil
         savedRunConfig = nil
         modelPolicy = nil
+        modelCatalogs = [:]
+        modelCatalogErrors = [:]
+        inventory = nil
         sessions = []
         events = []
         selectedTaskID = nil
         taskAttempts = [:]
         taskReviews = [:]
         liveTaskWork = [:]
+        isLoadingReview = false
         bannerErrorMessage = nil
+    }
 
+    public func attachToSelectedRun() async {
+        if let activeClient {
+            await refreshRun(using: activeClient, full: true)
+            return
+        }
         guard let run = selectedRun else {
             await refreshEnvironmentDiagnostics()
             return
@@ -628,7 +696,8 @@ public final class WorkbenchStore {
         )
         activeClient = client
 
-        await fullRefresh(using: client, selectDefaultTask: false)
+        await refreshRun(using: client, full: true)
+        guard activeClient === client else { return }
 
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -639,7 +708,7 @@ public final class WorkbenchStore {
                 let sleepNs: UInt64 = isBusy ? 650_000_000 : 2_000_000_000
                 try? await Task.sleep(nanoseconds: sleepNs)
                 if Task.isCancelled { break }
-                await self?.incrementalTick(using: client)
+                await self?.refreshRun(using: client, full: false)
             }
         }
     }
@@ -649,138 +718,146 @@ public final class WorkbenchStore {
             await attachToSelectedRun()
             return
         }
-        await fullRefresh(using: activeClient, selectDefaultTask: false)
+        await refreshRun(using: activeClient, full: true)
     }
 
-    private func fullRefresh(using client: QiaoIPCClient, selectDefaultTask: Bool) async {
+    private func refreshRun(using client: QiaoIPCClient, full: Bool) async {
+        guard activeClient === client else { return }
         do {
-            async let snapTask = client.snapshot()
-            async let drvTask = client.driver()
-            async let cfgTask = client.runConfig()
-            async let polTask = client.modelPolicy()
-            async let invTask = client.inventory()
-            async let sessTask = client.sessions()
-
-            let snap = try await snapTask
+            async let drv = client.driver()
+            async let policy = client.modelPolicy()
+            async let inv = client.inventory()
+            async let hosts = client.sessions()
+            async let cfg = client.runConfig()
+            var after = events.last?.seq ?? 0
+            var received: [RunEventWire] = []
+            let snap: SnapshotWire
+            if !full, let current = snapshot {
+                let next = try await client.events(after: after, limit: 200)
+                received = next.events
+                after = next.nextCursor
+                snap = received.isEmpty ? current : try await client.snapshot()
+            } else {
+                snap = try await client.snapshot()
+            }
+            while after < snap.cursor {
+                let page = try await client.events(after: after, limit: 200)
+                guard page.nextCursor > after else {
+                    throw QiaoAPIError(code: "event_gap", message: "事件记录未到达运行快照的游标，请刷新。")
+                }
+                received += page.events.prefix { $0.seq <= snap.cursor }
+                after = page.nextCursor
+            }
+            let config = try await cfg
+            let (driver, models, tools, sessions) = await (try? drv, try? policy, try? inv, try? hosts)
+            guard activeClient === client, snap.cursor >= (snapshot?.cursor ?? 0) else { return }
+            let lastSeen = events.last?.seq ?? 0
+            let fresh = received.filter { $0.seq > lastSeen }
+            events.append(contentsOf: fresh)
+            for event in fresh {
+                if let id = event.taskID {
+                    taskReviews.removeValue(forKey: id)
+                    taskAttempts.removeValue(forKey: id)
+                }
+            }
             snapshot = snap
-            driverStatus = try? await drvTask
-            savedRunConfig = try? await cfgTask
-            modelPolicy = try? await polTask
-            inventory = try? await invTask
-            sessions = (try? await sessTask) ?? []
-
-            if let cfg = savedRunConfig {
-                updateSelectedRunExecutionSettings(workDirPath: cfg.workDir, checkCommand: cfg.check)
+            driverStatus = driver
+            modelPolicy = models
+            inventory = tools
+            self.sessions = sessions ?? []
+            if config != savedRunConfig {
+                savedRunConfig = config
+                if let config {
+                    updateSelectedRunExecutionSettings(workDirPath: config.workDir, checkCommand: config.check)
+                }
             }
-
-            // Load initial event log up to current cursor
-            let evPage = try await client.events(after: 0, limit: 500)
-            events = evPage.events
-
             syncRunRecordMetadata(from: snap)
-
-            if selectDefaultTask, selectedTaskID == nil {
-                if let awaitingFirst = modelPolicy?.awaiting.first {
-                    selectedTaskID = awaitingFirst.taskID
-                } else if snap.status == "completed",
-                   let integrator = snap.tasks.first(where: { $0.isIntegrator }) {
-                    selectedTaskID = integrator.id
-                } else if let failed = snap.tasks.first(where: { $0.status == "failed" }) {
-                    selectedTaskID = failed.id
-                } else {
-                    selectedTaskID = snap.tasks.first?.id
+            if let id = selectedTaskID, let task = snap.tasks.first(where: { $0.id == id }) {
+                let awaitingLaunch = task.isCodingRole && task.status == "claimed"
+                    && taskAttempts[id]?.last?.nativeProcess == nil
+                if full || !fresh.isEmpty || awaitingLaunch {
+                    await refreshTaskDetails(taskID: id, using: client, reloadCatalog: full)
+                } else if task.status == "claimed" {
+                    await refreshLiveWorkSnapshot(for: task)
                 }
-            } else if let selectedTaskID {
-                await refreshTaskDetails(taskID: selectedTaskID, using: client)
             }
         } catch {
-            bannerErrorMessage = error.localizedDescription
-        }
-    }
-
-    private func incrementalTick(using client: QiaoIPCClient) async {
-        guard let currentSnap = snapshot else { return }
-        do {
-            let page = try await client.events(after: currentSnap.cursor, limit: 200)
-            async let drvTask = client.driver()
-            async let sessTask = client.sessions()
-            async let invTask = client.inventory()
-            async let polTask = client.modelPolicy()
-
-            driverStatus = try? await drvTask
-            sessions = (try? await sessTask) ?? []
-            inventory = try? await invTask
-            modelPolicy = try? await polTask
-
-            if !page.events.isEmpty {
-                let existingSeqs = Set(events.map(\.seq))
-                let fresh = page.events.filter { !existingSeqs.contains($0.seq) }
-                events.append(contentsOf: fresh)
-
-                // Re-read atomic snapshot whenever any task/run event arrived
-                let updatedSnap = try await client.snapshot()
-                snapshot = updatedSnap
-                syncRunRecordMetadata(from: updatedSnap)
-
-                // Invalidate cached review/attempts for changed tasks
-                for ev in fresh {
-                    if let tid = ev.taskID {
-                        taskReviews.removeValue(forKey: tid)
-                        taskAttempts.removeValue(forKey: tid)
-                    }
-                }
-                if let selectedTaskID {
-                    await refreshTaskDetails(taskID: selectedTaskID, using: client)
-                }
-            } else if let selectedTaskID,
-                      let task = snapshot?.tasks.first(where: { $0.id == selectedTaskID }),
-                      task.status == "claimed" {
-                // Poll live worktree file edits / streaming check log while the selected agent is working
-                await refreshLiveWorkSnapshot(for: task)
-            }
-        } catch {
-            // Keep UI calm during transient SQLite busy/reconnect moments
+            if full, activeClient === client { bannerErrorMessage = error.localizedDescription }
         }
     }
 
     public func refreshSelectedTaskDetails() async {
         guard let selectedTaskID, let activeClient else { return }
-        await refreshTaskDetails(taskID: selectedTaskID, using: activeClient)
+        await refreshTaskDetails(taskID: selectedTaskID, using: activeClient, reloadCatalog: false)
     }
 
-    private func refreshTaskDetails(taskID: Int64, using client: QiaoIPCClient) async {
-        if let attempts = try? await client.attempts(task: taskID) {
+    public func reloadBackendConfiguration() async {
+        resetAttachment()
+        refreshExecutableLocation()
+        await attachToSelectedRun()
+        if selectedRunID != nil { await refreshEnvironmentDiagnostics() }
+    }
+
+    public func refreshModelCatalog(for agent: String) async {
+        guard let client = activeClient else { return }
+        do {
+            let catalog = try await client.models(agent: agent)
+            guard activeClient === client else { return }
+            modelCatalogs[agent] = catalog
+            modelCatalogErrors.removeValue(forKey: agent)
+        } catch {
+            guard activeClient === client else { return }
+            modelCatalogs.removeValue(forKey: agent)
+            modelCatalogErrors[agent] = error.localizedDescription
+        }
+    }
+
+    private func refreshTaskDetails(taskID: Int64, using client: QiaoIPCClient, reloadCatalog: Bool) async {
+        guard activeClient === client, let task = snapshot?.tasks.first(where: { $0.id == taskID }) else { return }
+        let cursor = snapshot?.cursor
+        func stillSelected() -> Bool {
+            activeClient === client && selectedTaskID == taskID && snapshot?.cursor == cursor
+        }
+        do {
+            let attempts = try await client.attempts(task: taskID)
+            guard stillSelected() else { return }
             taskAttempts[taskID] = attempts
+        } catch {
+            if stillSelected() { bannerErrorMessage = error.localizedDescription }
+            return
         }
-        if let task = snapshot?.tasks.first(where: { $0.id == taskID }) {
-            if task.isCodingRole, modelCatalogs[task.agent] == nil {
-                if let catalog = try? await client.models(agent: task.agent) {
-                    modelCatalogs[task.agent] = catalog
-                }
-            }
-            if task.isReviewableGitTask {
-                isLoadingReview = true
-                defer { isLoadingReview = false }
-                if let rev = try? await client.review(task: taskID) {
-                    taskReviews[taskID] = rev
-                }
-            }
-            await refreshLiveWorkSnapshot(for: task)
+        if task.isCodingRole && (reloadCatalog || (modelCatalogs[task.agent] == nil && modelCatalogErrors[task.agent] == nil)) {
+            await refreshModelCatalog(for: task.agent)
+            guard stillSelected() else { return }
         }
+        if task.isReviewableGitTask {
+            isLoadingReview = true
+            defer { if activeClient === client { isLoadingReview = false } }
+            do {
+                let review = try await client.review(task: taskID)
+                guard stillSelected() else { return }
+                taskReviews[taskID] = review
+            } catch {
+                guard stillSelected() else { return }
+                bannerErrorMessage = error.localizedDescription
+            }
+        }
+        await refreshLiveWorkSnapshot(for: task)
     }
 
     public func refreshLiveWorkSnapshot(for task: TaskWire) async {
-        guard !isPreview else { return }
-        guard task.isCodingRole || task.isIntegrator else { return }
-        let attempt = taskAttempts[task.id]?.last?.number ?? 1
+        guard !isPreview, let client = activeClient, task.isCodingRole || task.isIntegrator else { return }
+        let attempt = taskAttempts[task.id]?.last
         let workDir = savedRunConfig?.workDir ?? selectedRun?.workDirPath ?? ""
-        let baseCommit = snapshot?.project?.base
         let live = await LiveWorkProbe.inspect(
             task: task,
-            attempt: attempt,
+            attempt: attempt?.number ?? 1,
             workDir: workDir,
-            baseCommit: baseCommit
+            baseCommit: snapshot?.project?.base,
+            recordedCWD: attempt?.nativeProcess?.cwd
         )
+        guard activeClient === client, selectedTaskID == task.id, snapshot?.tasks.first(where: { $0.id == task.id }) == task,
+              taskAttempts[task.id]?.last == attempt else { return }
         liveTaskWork[task.id] = live
     }
 
@@ -796,34 +873,35 @@ public final class WorkbenchStore {
 
         let workDir = overrideWorkDir ?? run.workDirPath
         let check = overrideCheck ?? run.checkCommand
-        updateSelectedRunExecutionSettings(workDirPath: workDir, checkCommand: check)
 
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        actionsInFlight += 1
+        defer { finishAction() }
         bannerErrorMessage = nil
 
         do {
-            driverStatus = try await activeClient.start(
+            _ = try await activeClient.start(
                 projectPath: projectPath,
                 workDirPath: workDir,
                 check: check
             )
-            await fullRefresh(using: activeClient, selectDefaultTask: false)
+            await refreshRun(using: activeClient, full: true)
         } catch {
+            guard self.activeClient === activeClient else { return }
             bannerErrorMessage = error.localizedDescription
         }
     }
 
     public func resumeDriver() async {
         guard let activeClient else { return }
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        actionsInFlight += 1
+        defer { finishAction() }
         bannerErrorMessage = nil
 
         do {
-            driverStatus = try await activeClient.resume()
-            await fullRefresh(using: activeClient, selectDefaultTask: false)
+            _ = try await activeClient.resume()
+            await refreshRun(using: activeClient, full: true)
         } catch {
+            guard self.activeClient === activeClient else { return }
             bannerErrorMessage = error.localizedDescription
         }
     }
@@ -831,8 +909,11 @@ public final class WorkbenchStore {
     public func setRunModelPolicy(requireChoice: Bool) async {
         guard let activeClient else { return }
         do {
-            modelPolicy = try await activeClient.setModelPolicy(requireChoice: requireChoice)
+            let updated = try await activeClient.setModelPolicy(requireChoice: requireChoice)
+            guard self.activeClient === activeClient else { return }
+            modelPolicy = updated
         } catch {
+            guard self.activeClient === activeClient else { return }
             bannerErrorMessage = error.localizedDescription
         }
     }
@@ -843,8 +924,8 @@ public final class WorkbenchStore {
         choice: ModelSelectionChoice
     ) async {
         guard let activeClient else { return }
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        actionsInFlight += 1
+        defer { finishAction() }
         bannerErrorMessage = nil
 
         do {
@@ -853,23 +934,26 @@ public final class WorkbenchStore {
                 expectedAttempt: expectedAttempt,
                 choice: choice
             )
+            guard self.activeClient === activeClient else { return }
             taskAttempts.removeValue(forKey: taskID)
-            await fullRefresh(using: activeClient, selectDefaultTask: false)
+            await refreshRun(using: activeClient, full: true)
         } catch {
+            guard self.activeClient === activeClient else { return }
             bannerErrorMessage = error.localizedDescription
         }
     }
 
     public func cancelCurrentRun() async {
         guard let activeClient else { return }
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        actionsInFlight += 1
+        defer { finishAction() }
         bannerErrorMessage = nil
 
         do {
             _ = try await activeClient.cancel()
-            await fullRefresh(using: activeClient, selectDefaultTask: false)
+            await refreshRun(using: activeClient, full: true)
         } catch {
+            guard self.activeClient === activeClient else { return }
             bannerErrorMessage = error.localizedDescription
         }
     }
@@ -881,26 +965,20 @@ public final class WorkbenchStore {
         choice: ModelSelectionChoice = .inherit
     ) async {
         guard let activeClient else { return }
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        actionsInFlight += 1
+        defer { finishAction() }
         bannerErrorMessage = nil
 
         do {
-            let attemptForChoice = (choice == .inherit) ? nil : expectedAttempt
             _ = try await activeClient.retry(
                 task: taskID,
                 abandonClaim: abandonClaim,
-                expectedAttempt: attemptForChoice,
+                expectedAttempt: expectedAttempt,
                 choice: choice
             )
-            if savedRunConfig != nil && driverStatus?.state != "running" {
-                driverStatus = try? await activeClient.resume()
-            }
-            taskReviews.removeValue(forKey: taskID)
-            taskAttempts.removeValue(forKey: taskID)
-            await fullRefresh(using: activeClient, selectDefaultTask: false)
+            await refreshAfterRequeue(client: activeClient)
         } catch {
-            bannerErrorMessage = error.localizedDescription
+            if self.activeClient === activeClient { bannerErrorMessage = error.localizedDescription }
         }
     }
 
@@ -910,23 +988,33 @@ public final class WorkbenchStore {
         feedback: String,
         choice: ModelSelectionChoice = .inherit
     ) async throws {
-        guard let activeClient else { return }
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        guard let activeClient else { throw QiaoAPIError(code: "not_connected", message: "请先连接运行。") }
+        actionsInFlight += 1
+        defer { finishAction() }
         bannerErrorMessage = nil
-
         _ = try await activeClient.revise(
             task: taskID,
             expectedAttempt: expectedAttempt,
             feedback: feedback,
             choice: choice
         )
-        if savedRunConfig != nil && driverStatus?.state != "running" {
-            driverStatus = try? await activeClient.resume()
+        await refreshAfterRequeue(client: activeClient)
+    }
+
+    private func refreshAfterRequeue(client: QiaoIPCClient) async {
+        var wakeError: String?
+        do {
+            if try await client.runConfig() != nil {
+                // Even a running driver must be woken if its last pass saw a terminal failure.
+                _ = try await client.resume()
+            }
+        } catch {
+            wakeError = error.localizedDescription
         }
-        taskReviews.removeAll()
-        taskAttempts.removeAll()
-        await fullRefresh(using: activeClient, selectDefaultTask: false)
+        await refreshRun(using: client, full: true)
+        if activeClient === client, let wakeError {
+            bannerErrorMessage = "任务已重新排队。恢复后台失败，可直接重试恢复。\n" + wakeError
+        }
     }
 
     public func approveIntegrationCandidate(taskID: Int64, expectedCommit: String) async throws {
@@ -934,8 +1022,8 @@ public final class WorkbenchStore {
               let projectPath = snapshot?.project?.root ?? selectedRun?.projectPath else {
             throw QiaoAPIError(code: "missing_project", message: "当前运行未绑定 Git 仓库路径")
         }
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        actionsInFlight += 1
+        defer { finishAction() }
         bannerErrorMessage = nil
 
         _ = try await activeClient.approve(
@@ -943,18 +1031,18 @@ public final class WorkbenchStore {
             task: taskID,
             expectCommit: expectedCommit
         )
-        await fullRefresh(using: activeClient, selectDefaultTask: false)
+        await refreshRun(using: activeClient, full: true)
     }
 
     public func enqueueAdditionalStandaloneTask(agent: String, instruction: String) async throws {
-        guard let activeClient else { return }
-        isPerformingAction = true
-        defer { isPerformingAction = false }
+        guard let activeClient else { throw QiaoAPIError(code: "not_connected", message: "请先连接运行。") }
+        actionsInFlight += 1
+        defer { finishAction() }
         bannerErrorMessage = nil
 
         let created = try await activeClient.enqueue(agent: agent, instruction: instruction)
-        await fullRefresh(using: activeClient, selectDefaultTask: false)
-        selectedTaskID = created.id
+        await refreshRun(using: activeClient, full: true)
+        if self.activeClient === activeClient { selectedTaskID = created.id }
     }
 
     // MARK: - MCP Configuration Helper
@@ -1025,8 +1113,8 @@ public final class WorkbenchStore {
         }
     }
 
-    private func ensurePrivateDirectory(at url: URL) {
-        try? FileManager.default.createDirectory(
+    private func ensurePrivateDirectory(at url: URL) throws {
+        try FileManager.default.createDirectory(
             at: url,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
@@ -1042,8 +1130,13 @@ public final class WorkbenchStore {
     }
 
     private func savePersistedRuns() {
-        guard !isPreview, persistsIndex, let data = try? JSONEncoder().encode(runs) else { return }
-        try? data.write(to: indexFileURL, options: .atomic)
+        guard !isPreview, persistsIndex else { return }
+        do {
+            let data = try JSONEncoder().encode(runs)
+            try data.write(to: indexFileURL, options: .atomic)
+        } catch {
+            bannerErrorMessage = "无法保存运行列表。\n" + error.localizedDescription
+        }
     }
 
     private func shellQuote(_ value: String) -> String {

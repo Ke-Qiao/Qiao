@@ -154,6 +154,7 @@ public actor QiaoIPCClient {
 
     public let executableURL: URL
     public let databaseURL: URL
+    private let catalogConfiguration: ModelCatalogConfiguration
 
     private var process: Process?
     private var stdinHandle: FileHandle?
@@ -162,9 +163,13 @@ public actor QiaoIPCClient {
     private var pendingOrder: [UInt64] = []
     private var stderrTail: String = ""
 
-    public init(executableURL: URL, databaseURL: URL) {
+    public init(
+        executableURL: URL, databaseURL: URL,
+        catalogConfiguration: ModelCatalogConfiguration = .load()
+    ) {
         self.executableURL = executableURL
         self.databaseURL = databaseURL
+        self.catalogConfiguration = catalogConfiguration
     }
 
     public func close() {
@@ -386,8 +391,16 @@ public actor QiaoIPCClient {
             return
         }
 
+        if let process {
+            guard pendingContinuations.isEmpty else {
+                // Its last successful response may still be buffered ahead of EOF.
+                throw QiaoAPIError(code: "reconnecting", message: "正在处理上一条连接的最后响应，请再试一次。")
+            }
+            handleStdoutEOF(from: process)
+        }
         let proc = Process()
         proc.executableURL = executableURL
+        proc.environment = catalogConfiguration.environment(inheriting: ProcessInfo.processInfo.environment)
         proc.arguments = ["--db", databaseURL.path(percentEncoded: false), "api"]
 
         let inPipe = Pipe()
@@ -411,39 +424,44 @@ public actor QiaoIPCClient {
                 let chunk = stderrReadHandle.availableData
                 if chunk.isEmpty { break }
                 if let text = String(data: chunk, encoding: .utf8) {
-                    Task { await self?.appendStderr(text) }
+                    Task { await self?.appendStderr(text, from: proc) }
                 }
             }
         }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let (lines, writer) = AsyncStream.makeStream(of: Data.self)
+        DispatchQueue.global(qos: .userInitiated).async {
             var buffer = Data()
             while true {
                 let chunk = stdoutReadHandle.availableData
-                if chunk.isEmpty {
-                    break
-                }
+                if chunk.isEmpty { break }
                 buffer.append(chunk)
-                while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-                    let lineData = Data(buffer[..<newlineIndex])
-                    buffer.removeSubrange(...newlineIndex)
-                    if !lineData.isEmpty {
-                        Task { await self?.deliverInboundLine(lineData) }
-                    }
+                while let newline = buffer.firstIndex(of: 0x0A) {
+                    let line = Data(buffer[..<newline])
+                    buffer.removeSubrange(...newline)
+                    if !line.isEmpty { writer.yield(line) }
                 }
             }
-            Task { await self?.handleStdoutEOF() }
+            writer.finish()
+        }
+        Task { [weak self] in
+            for await line in lines {
+                await self?.deliverInboundLine(line, from: proc)
+            }
+            await self?.handleStdoutEOF(from: proc)
         }
     }
 
-    private func appendStderr(_ chunk: String) {
+    private func appendStderr(_ chunk: String, from source: Process) {
+        guard process === source else { return }
         stderrTail.append(chunk)
         if stderrTail.count > 4096 {
             stderrTail = String(stderrTail.suffix(4096))
         }
     }
 
-    private func deliverInboundLine(_ lineData: Data) {
+    private func deliverInboundLine(_ lineData: Data, from source: Process) {
+        guard process === source else { return }
         let matchedID: UInt64?
         if let header = try? JSONDecoder().decode(WireReplyHeader.self, from: lineData),
            let id = header.id {
@@ -460,7 +478,8 @@ public actor QiaoIPCClient {
         continuation.resume(returning: lineData)
     }
 
-    private func handleStdoutEOF() {
+    private func handleStdoutEOF(from source: Process) {
+        guard process === source else { return }
         process = nil
         stdinHandle = nil
         let detail = stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
