@@ -79,20 +79,7 @@ impl Inbox {
             "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
             [id],
         )?;
-        // A join can have several failed ancestors. Clear it only after all
-        // failed paths have been reopened, including paths through other joins.
-        tx.execute(
-            "WITH RECURSIVE descendants(id) AS (
-                 SELECT child_id FROM qiao_deps WHERE parent_id=?1
-                 UNION SELECT d.child_id FROM qiao_deps d JOIN descendants p ON d.parent_id=p.id
-             ), still_blocked(id,cause) AS (
-                 SELECT id,id FROM inbox_tasks WHERE status='failed'
-                 UNION SELECT d.child_id,p.cause FROM qiao_deps d JOIN still_blocked p ON d.parent_id=p.id
-             ) UPDATE inbox_tasks SET status=CASE WHEN id IN (SELECT id FROM still_blocked) THEN 'blocked' ELSE 'queued' END,
-                 result=(SELECT 'upstream task ' || MIN(cause) || ' failed' FROM still_blocked WHERE id=inbox_tasks.id)
-             WHERE status='blocked' AND id IN (SELECT id FROM descendants)",
-            [id],
-        )?;
+        refresh_blocked(&tx, id)?;
         let task = tx.query_row(
             "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",
             [id],
@@ -101,6 +88,23 @@ impl Inbox {
         tx.commit()?;
         Ok(task)
     }
+}
+
+// A join can have several failed ancestors, including paths through other joins.
+pub(crate) fn refresh_blocked(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    tx.execute(
+        "WITH RECURSIVE descendants(id) AS (
+             SELECT child_id FROM qiao_deps WHERE parent_id=?1
+             UNION SELECT d.child_id FROM qiao_deps d JOIN descendants p ON d.parent_id=p.id
+         ), still_blocked(id,cause) AS (
+             SELECT id,id FROM inbox_tasks WHERE status='failed'
+             UNION SELECT d.child_id,p.cause FROM qiao_deps d JOIN still_blocked p ON d.parent_id=p.id
+         ) UPDATE inbox_tasks SET status=CASE WHEN id IN (SELECT id FROM still_blocked) THEN 'blocked' ELSE 'queued' END,
+             result=(SELECT 'upstream task ' || MIN(cause) || ' failed' FROM still_blocked WHERE id=inbox_tasks.id)
+         WHERE status='blocked' AND id IN (SELECT id FROM descendants)",
+        [id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

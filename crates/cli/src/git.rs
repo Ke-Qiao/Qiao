@@ -7,8 +7,11 @@ use qiao_core::pipeline::Project;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
-    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    io::{ErrorKind, Read, Write},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     thread,
@@ -38,11 +41,12 @@ fn local_command(program: &str) -> Command {
     cmd
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
-    local_command("git")
-        .current_dir(root)
+fn git_command(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = local_command("git");
+    cmd.current_dir(root)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -57,9 +61,12 @@ fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
             "-c",
             "user.email=qiao@localhost",
         ])
-        .args(args)
-        .output()
-        .context("start local git")
+        .args(args);
+    cmd
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
+    git_command(root, args).output().context("start local git")
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -127,19 +134,109 @@ fn common_dir(path: &Path) -> Result<PathBuf> {
     .canonicalize()?)
 }
 
+fn is_ancestor(root: &Path, base: &str, candidate: &str) -> Result<bool> {
+    let result = run_git(root, &["merge-base", "--is-ancestor", base, candidate])?;
+    match result.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "cannot compare Git ancestry: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ),
+    }
+}
+
 fn check_ancestor(root: &Path, base: &str, candidate: &str) -> Result<()> {
     oid(base)?;
     oid(candidate)?;
     ensure!(
-        run_git(root, &["merge-base", "--is-ancestor", base, candidate])?
-            .status
-            .success(),
+        is_ancestor(root, base, candidate)?,
         "candidate {candidate} does not descend from {base}"
     );
     Ok(())
 }
 
 pub fn worktree(source: &Project, path: &Path) -> Result<PathBuf> {
+    worktree_at(source, path, &source.base)
+}
+
+pub fn worktree_from_change(source: &Project, path: &Path, previous: &Change) -> Result<PathBuf> {
+    validate_stored_commit(source, previous)?;
+    worktree_at(source, path, &previous.commit)
+}
+
+fn validate_stored_commit(source: &Project, change: &Change) -> Result<()> {
+    ensure!(
+        &change.project == source,
+        "stored change belongs to a different project baseline"
+    );
+    validate_commit(source, &change.commit)
+}
+
+fn validate_commit(source: &Project, commit: &str) -> Result<()> {
+    check_ancestor(&source.root, &source.base, commit)?;
+    ensure!(
+        git(&source.root, &["cat-file", "-t", commit])? == "commit",
+        "stored object must be a commit"
+    );
+    Ok(())
+}
+
+pub fn ensure_included(source: &Project, candidate: &str, workers: &[Change]) -> Result<()> {
+    validate_commit(source, candidate)?;
+    for worker in workers {
+        validate_stored_commit(source, worker)?;
+        ensure!(
+            is_ancestor(&source.root, &worker.commit, candidate)?,
+            "tested candidate {candidate} omits upstream worker commit {}",
+            worker.commit
+        );
+    }
+    Ok(())
+}
+
+pub fn worktree_with_inputs(
+    source: &Project,
+    path: &Path,
+    prior: Option<&Change>,
+    ancestors: &[Change],
+) -> Result<PathBuf> {
+    for change in ancestors {
+        validate_stored_commit(source, change)?;
+    }
+    let path = match prior {
+        Some(previous) => worktree_from_change(source, path, previous)?,
+        None => worktree(source, path)?,
+    };
+    for change in ancestors {
+        if !is_ancestor(&path, &change.commit, "HEAD")? {
+            merge_commit(&path, &change.commit).with_context(|| {
+                format!(
+                    "cannot merge upstream {}; coding worktree retained at {}",
+                    change.commit,
+                    path.display()
+                )
+            })?;
+        }
+    }
+    Ok(path)
+}
+
+fn merge_commit(path: &Path, commit: &str) -> Result<()> {
+    git(
+        path,
+        &[
+            "merge",
+            "--no-edit",
+            "--no-gpg-sign",
+            "--no-overwrite-ignore",
+            commit,
+        ],
+    )?;
+    Ok(())
+}
+
+fn worktree_at(source: &Project, path: &Path, commit: &str) -> Result<PathBuf> {
     let name = path
         .file_name()
         .context("expected a new worktree directory name")?;
@@ -159,7 +256,7 @@ pub fn worktree(source: &Project, path: &Path) -> Result<PathBuf> {
         Ok(_) => bail!("worktree destination already exists: {}", dest.display()),
         Err(e) => return Err(e.into()),
     }
-    oid(&source.base)?;
+    oid(commit)?;
     git(
         &root,
         &[
@@ -168,7 +265,7 @@ pub fn worktree(source: &Project, path: &Path) -> Result<PathBuf> {
             "--detach",
             "--",
             path_arg(&dest)?,
-            &source.base,
+            commit,
         ],
     )?;
     let mut origin = OpenOptions::new()
@@ -194,7 +291,7 @@ fn scratch(source: &Project, path: &Path) -> Result<PathBuf> {
         "worktree belongs to another repository"
     );
     let origin: Project = serde_json::from_reader(
-        fs::File::open(admin(&path)?.join("qiao-origin.json"))
+        open_evidence(&admin(&path)?.join("qiao-origin.json"))
             .context("worktree was not created for a Qiao task")?,
     )?;
     ensure!(
@@ -289,7 +386,22 @@ fn admin(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?)
 }
 
-fn check_command(path: &Path, log: &Path, check: &[String], timeout: Duration) -> Result<()> {
+fn check_cancel(cancel: &dyn Fn() -> Result<bool>) -> Result<()> {
+    ensure!(
+        !cancel().context("read integration cancellation state")?,
+        "integration cancelled"
+    );
+    Ok(())
+}
+
+fn check_command(
+    path: &Path,
+    log: &Path,
+    check: &[String],
+    timeout: Duration,
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<()> {
+    check_cancel(cancel)?;
     const MAX_LOG: u64 = 16 * 1024 * 1024;
     let mut file = OpenOptions::new()
         .append(true)
@@ -308,62 +420,79 @@ fn check_command(path: &Path, log: &Path, check: &[String], timeout: Duration) -
         .with_context(|| format!("start check; log {}", log.display()))?;
     let pgid = Pid::from_raw(child.id() as i32);
     let start = Instant::now();
-    loop {
-        let status = child.try_wait()?;
-        if file.metadata()?.len() > MAX_LOG || (status.is_none() && start.elapsed() >= timeout) {
-            let _ = killpg(pgid, Signal::SIGKILL);
-            let _ = child.wait();
-            if file.metadata()?.len() > MAX_LOG {
-                file.set_len(MAX_LOG)?;
-            }
-            writeln!(file, "\nCheck exceeded its time or log size limit")?;
-            bail!(
-                "check exceeded its time or log size limit; log {}",
-                log.display()
+    let outcome = (|| {
+        loop {
+            check_cancel(cancel)?;
+            let status = child.try_wait()?;
+            ensure!(
+                file.metadata()?.len() <= MAX_LOG
+                    && (status.is_some() || start.elapsed() < timeout),
+                "check exceeded its time or log size limit"
             );
+            if let Some(status) = status {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        if let Some(status) = status {
-            // A check may leave background helpers running after the parent exits.
-            let _ = killpg(pgid, Signal::SIGKILL);
+    })();
+    // A check can leave background helpers even after its leader exits.
+    if killpg(pgid, Signal::SIGKILL).is_err() && child.try_wait()?.is_none() {
+        let _ = child.kill();
+    }
+    child.wait()?;
+    if file.metadata()?.len() > MAX_LOG {
+        file.set_len(MAX_LOG)?;
+    }
+    match outcome {
+        Ok(status) => {
             writeln!(file, "\nExit {status}")?;
             ensure!(
                 status.success(),
                 "check failed ({status}); log {}",
                 log.display()
             );
-            return Ok(());
+            check_cancel(cancel)
         }
-        thread::sleep(Duration::from_millis(25));
+        Err(error) => {
+            writeln!(file, "\nCheck stopped: {error:#}")?;
+            Err(error).with_context(|| format!("check stopped; log {}", log.display()))
+        }
     }
 }
 
+#[cfg(test)]
 pub fn integrate(
     source: &Project,
     path: &Path,
     changes: &[Change],
     check: &[String],
 ) -> Result<Change> {
+    integrate_cancellable(source, path, changes, check, &|| Ok(false))
+}
+
+pub fn integrate_cancellable(
+    source: &Project,
+    path: &Path,
+    changes: &[Change],
+    check: &[String],
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<Change> {
+    check_cancel(cancel)?;
     ensure!(!changes.is_empty(), "no worker candidates to integrate");
     ensure!(
         check.first().is_some_and(|c| !c.is_empty()),
         "provide a test command and its arguments"
     );
     for candidate in changes {
+        check_cancel(cancel)?;
         check_candidate(source, candidate)?;
     }
+    check_cancel(cancel)?;
     let path = worktree(source, path)?;
     for candidate in changes {
-        git(
-            &path,
-            &[
-                "merge",
-                "--no-edit",
-                "--no-gpg-sign",
-                "--no-overwrite-ignore",
-                &candidate.commit,
-            ],
-        )
-        .with_context(|| format!("integration worktree retained at {}", path.display()))?;
+        check_cancel(cancel)?;
+        merge_commit(&path, &candidate.commit)
+            .with_context(|| format!("integration worktree retained at {}", path.display()))?;
     }
     let git_dir = admin(&path)?;
     let log = git_dir.join("qiao-check.log");
@@ -373,9 +502,10 @@ pub fn integrate(
         "Combined worker changes passed the operator check",
         Some(log.clone()),
     )?;
-    check_command(&path, &log, check, Duration::from_secs(120))?;
+    check_command(&path, &log, check, Duration::from_secs(120), cancel)?;
     // Reject checks that change the candidate or leave material out of the reviewed tree.
     check_candidate(source, &candidate)?;
+    check_cancel(cancel)?;
     let mut evidence = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -386,6 +516,111 @@ pub fn integrate(
     Ok(candidate)
 }
 
+const REVIEW_LIMIT: usize = 256 * 1024;
+
+#[derive(Debug, Serialize)]
+pub struct ReviewArtifacts {
+    pub diff: String,
+    pub diff_truncated: bool,
+    pub check_log: Option<String>,
+    pub log_truncated: bool,
+}
+
+fn read_limited(reader: impl Read) -> Result<(String, bool)> {
+    let mut bytes = Vec::new();
+    reader
+        .take(REVIEW_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(REVIEW_LIMIT)]).into_owned();
+    let truncated = bytes.len() > REVIEW_LIMIT || text.len() > REVIEW_LIMIT;
+    text.truncate(text.floor_char_boundary(REVIEW_LIMIT.min(text.len())));
+    Ok((text, truncated))
+}
+
+fn open_evidence(path: &Path) -> Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1 && meta.permissions().mode() & 0o077 == 0,
+        "evidence must be an owner-private regular file"
+    );
+    Ok(file)
+}
+
+fn verified_log(source: &Project, path: &Path, commit: &str) -> Result<fs::File> {
+    let dir = admin(path)?;
+    let evidence = open_evidence(&dir.join("qiao-integration.json"))
+        .context("no private successful integration record")?;
+    #[derive(Deserialize)]
+    struct Verified {
+        project: Project,
+        worktree: PathBuf,
+        commit: String,
+        check_log: Option<PathBuf>,
+    }
+    let verified: Verified = serde_json::from_reader(evidence)?;
+    let log = dir.join("qiao-check.log");
+    ensure!(
+        verified.project == *source
+            && verified.worktree == path
+            && verified.commit == commit
+            && verified.check_log.as_deref() == Some(log.as_path()),
+        "candidate is missing matching integration evidence"
+    );
+    open_evidence(&log).context("open verified integration log")
+}
+
+pub fn review_artifacts(source: &Project, candidate: &Change) -> Result<ReviewArtifacts> {
+    let path = check_candidate(source, candidate)?;
+    let (check_log, log_truncated) = match &candidate.check_log {
+        Some(stored) => {
+            ensure!(
+                *stored == admin(&path)?.join("qiao-check.log"),
+                "unexpected integration log location"
+            );
+            let (content, truncated) =
+                read_limited(verified_log(source, &path, &candidate.commit)?)?;
+            (Some(content), truncated)
+        }
+        None => (None, false),
+    };
+    let mut child = git_command(
+        &path,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            &source.base,
+            &candidate.commit,
+            "--",
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .context("start Git diff")?;
+    let read = read_limited(child.stdout.take().expect("requested a pipe"));
+    if !matches!(&read, Ok((_, false))) {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let (diff, diff_truncated) = read?;
+    ensure!(
+        diff_truncated || status.success(),
+        "Git diff failed ({status})"
+    );
+    Ok(ReviewArtifacts {
+        diff,
+        diff_truncated,
+        check_log,
+        log_truncated,
+    })
+}
+
 pub fn approve(source: &Project, candidate: &Change, expect: &str) -> Result<()> {
     oid(expect)?;
     ensure!(
@@ -393,20 +628,7 @@ pub fn approve(source: &Project, candidate: &Change, expect: &str) -> Result<()>
         "approval hash differs from the candidate"
     );
     let path = check_candidate(source, candidate)?;
-    let git_dir = admin(&path)?;
-    let verified: Change = serde_json::from_reader(
-        fs::File::open(git_dir.join("qiao-integration.json"))
-            .context("this candidate has no successful integration check")?,
-    )?;
-    let log = git_dir.join("qiao-check.log");
-    ensure!(
-        verified.project == *source
-            && verified.worktree == path
-            && verified.commit == expect
-            && verified.check_log.as_deref() == Some(log.as_path())
-            && log.is_file(),
-        "candidate is missing matching integration evidence"
-    );
+    verified_log(source, &path, expect)?;
     let current = project(&source.root)?;
     ensure!(
         source.branch.is_some()
@@ -495,7 +717,186 @@ mod tests {
         let conflict = temp.path().join("conflict");
         assert!(integrate(&source, &conflict, &changes, &["/usr/bin/true".into()]).is_err());
         assert!(git(&conflict, &["status", "--porcelain"])?.contains("UU base"));
+        let coding = temp.path().join("coding-conflict");
+        let err =
+            worktree_with_inputs(&source, &coding, Some(&changes[0]), &changes[1..]).unwrap_err();
+        assert!(err.to_string().contains(path_arg(&coding)?));
+        assert!(git(&coding, &["status", "--porcelain"])?.contains("UU base"));
         assert_eq!(project(&source.root)?, source);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_or_unobservable_checks_kill_helpers_and_keep_no_approval_evidence() -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        let changes = [capture(&source, &worker, "ready")?];
+        let cmd = [
+            "/bin/sh".into(),
+            "-c".into(),
+            "(sleep 0.7; touch surviving-helper) & touch started; sleep 2".into(),
+        ];
+        let unopened = tmp.path().join("unopened");
+        assert!(integrate_cancellable(&source, &unopened, &changes, &cmd, &|| Ok(true)).is_err());
+        assert!(!unopened.exists());
+        for (label, read_error) in [("cancel", false), ("lost-db", true)] {
+            let dir = tmp.path().join(label);
+            let error = integrate_cancellable(&source, &dir, &changes, &cmd, &|| {
+                if !dir.join("started").exists() {
+                    return Ok(false);
+                }
+                ensure!(!read_error, "database unavailable");
+                Ok(true)
+            })
+            .unwrap_err();
+            let reason = if read_error {
+                "database unavailable"
+            } else {
+                "cancelled"
+            };
+            assert!(format!("{error:#}").contains(reason));
+            assert!(fs::read_to_string(admin(&dir)?.join("qiao-check.log"))?.contains(reason));
+            assert!(!admin(&dir)?.join("qiao-integration.json").exists());
+        }
+        thread::sleep(Duration::from_millis(800));
+        assert!(!tmp.path().join("cancel/surviving-helper").exists());
+        assert!(!tmp.path().join("lost-db/surviving-helper").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_verified_artifacts_come_from_git_and_its_private_admin_directory() -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        fs::write(
+            worker.join("change.txt"),
+            "sample line\n".repeat(REVIEW_LIMIT / 4),
+        )?;
+        let stored = capture(&source, &worker, "worker summary only")?;
+        let worker_review = review_artifacts(&source, &stored)?;
+        assert!(worker_review.diff.contains("diff --git a/change.txt"));
+        assert!(worker_review.diff_truncated && worker_review.diff.len() <= REVIEW_LIMIT);
+        assert!(worker_review.check_log.is_none() && !worker_review.log_truncated);
+        let candidate = integrate(
+            &source,
+            &tmp.path().join("test"),
+            &[stored],
+            &["/bin/echo".into(), "test passed".into()],
+        )?;
+        let good = review_artifacts(&source, &candidate)?;
+        assert!(good.check_log.unwrap().contains("test passed") && !good.log_truncated);
+        let log = candidate.check_log.clone().unwrap();
+        let mut file = OpenOptions::new().append(true).open(&log)?;
+        file.write_all(&vec![b'x'; REVIEW_LIMIT])?;
+        let long = review_artifacts(&source, &candidate)?;
+        assert!(long.log_truncated && long.check_log.unwrap().len() == REVIEW_LIMIT);
+        let mut changed = candidate;
+        changed.check_log = Some(source.root.join("outside"));
+        assert!(review_artifacts(&source, &changed).is_err());
+        changed.check_log = Some(log.clone());
+        fs::rename(&log, log.with_extension("saved"))?;
+        std::os::unix::fs::symlink(log.with_extension("saved"), &log)?;
+        assert!(review_artifacts(&source, &changed).is_err());
+        assert!(approve(&source, &changed, &changed.commit).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn revision_uses_pinned_previous_commit_even_after_removing_its_old_worktree() -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let first = worktree(&source, &tmp.path().join("first"))?;
+        fs::write(first.join("version-one"), "first change")?;
+        let prev = capture(&source, &first, "first iteration")?;
+        git(&source.root, &["worktree", "remove", path_arg(&first)?])?;
+        let revision = worktree_from_change(&source, &tmp.path().join("revision"), &prev)?;
+        assert_eq!(git(&revision, &["rev-parse", "HEAD"])?, prev.commit);
+        fs::write(revision.join("version-two"), "second change")?;
+        let change = capture(&source, &revision, "revised")?;
+        assert_eq!(change.project.base, source.base);
+        assert!(change.diffstat.contains("version-one") && change.diffstat.contains("version-two"));
+        let (_other_repo, other) = fixture()?;
+        assert!(worktree_from_change(&other, &tmp.path().join("wrong-repo"), &prev).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dependent_workers_keep_their_previous_changes_and_new_upstream_commits() -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let upstream = worktree(&source, &tmp.path().join("upstream"))?;
+        fs::write(upstream.join("contract"), "one")?;
+        let a1 = capture(&source, &upstream, "interface one")?;
+        let worker = worktree_with_inputs(
+            &source,
+            &tmp.path().join("worker"),
+            None,
+            std::slice::from_ref(&a1),
+        )?;
+        assert_eq!(fs::read_to_string(worker.join("contract"))?, "one");
+        fs::write(worker.join("implementation"), "kept")?;
+        let b1 = capture(&source, &worker, "implementation")?;
+
+        let revision = worktree_from_change(&source, &tmp.path().join("upstream-next"), &a1)?;
+        fs::write(revision.join("contract"), "two")?;
+        let a2 = capture(&source, &revision, "interface two")?;
+        // Results supply immutable commit IDs even if the old upstream checkout is gone.
+        git(&source.root, &["worktree", "remove", path_arg(&revision)?])?;
+        let inputs = [a2, a1];
+        let dest = tmp.path().join("worker-next");
+        let next = worktree_with_inputs(&source, &dest, Some(&b1), &inputs)?;
+        assert_eq!(fs::read_to_string(next.join("contract"))?, "two");
+        assert_eq!(fs::read_to_string(next.join("implementation"))?, "kept");
+        assert!(is_ancestor(&next, &b1.commit, "HEAD")?);
+        assert!(is_ancestor(&next, &inputs[0].commit, "HEAD")?);
+        clean(&next)?;
+        assert_eq!(project(&source.root)?, source);
+        assert!(!source.root.join("contract").exists());
+
+        let (_other_repo, other) = fixture()?;
+        let invalid = tmp.path().join("invalid");
+        assert!(worktree_with_inputs(&other, &invalid, None, &inputs).is_err());
+        assert!(!invalid.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn absent_and_non_commit_inputs_are_rejected_before_creating_a_worktree() -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        let mut input = capture(&source, &worker, "saved")?;
+        git(
+            &source.root,
+            &["tag", "-a", "annotation", "-m", "points at the baseline"],
+        )?;
+        let dest = tmp.path().join("next");
+        for invalid in [
+            "f".repeat(source.base.len()),
+            git(&source.root, &["rev-parse", "refs/tags/annotation"])?,
+        ] {
+            input.commit = invalid;
+            assert!(
+                worktree_with_inputs(&source, &dest, None, std::slice::from_ref(&input)).is_err()
+            );
+            assert!(!dest.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn approval_requires_every_worker_commit_even_after_its_checkout_is_removed() -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let mut workers = vec![];
+        for name in ["upstream", "downstream"] {
+            let path = worktree(&source, &tmp.path().join(name))?;
+            fs::write(path.join(name), name)?;
+            workers.push(capture(&source, &path, name)?);
+            git(&source.root, &["worktree", "remove", path_arg(&path)?])?;
+        }
+        // Older runners could start the downstream worker from the original baseline.
+        let rejection = ensure_included(&source, &workers[1].commit, &workers).unwrap_err();
+        assert!(rejection.to_string().contains(&workers[0].commit));
+        let merged = worktree_with_inputs(&source, &tmp.path().join("combined"), None, &workers)?;
+        let candidate = git(&merged, &["rev-parse", "HEAD"])?;
+        ensure_included(&source, &candidate, &workers)?;
         Ok(())
     }
 
@@ -509,7 +910,8 @@ mod tests {
                 temp.path(),
                 &log,
                 &["/bin/sleep".into(), "5".into()],
-                Duration::from_millis(60)
+                Duration::from_millis(60),
+                &|| Ok(false)
             )
             .is_err()
         );

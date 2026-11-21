@@ -27,6 +27,17 @@ pub struct Inbox {
     pub(crate) conn: Connection,
 }
 
+const APP_ID: i32 = i32::from_be_bytes(*b"QIAO");
+const SCHEMA_VERSION: i32 = 2;
+
+fn schema_version(db: &Connection) -> Result<(i32, i32)> {
+    Ok(db.query_row(
+        "SELECT application_id,user_version FROM pragma_application_id,pragma_user_version",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
 impl Inbox {
     /// Opens a private SQLite file and creates missing parent directories.
     pub fn open(path: &Path) -> Result<Self> {
@@ -60,9 +71,23 @@ impl Inbox {
         )?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
+        // Reopening a current database does not acquire a migration write lock.
+        if schema_version(&db)? == (APP_ID, SCHEMA_VERSION) {
+            return Ok(Self { conn: db });
+        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        const APP_ID: i32 = i32::from_be_bytes(*b"QIAO");
-        let app_id: i32 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        let (app_id, version) = schema_version(&tx)?;
+        if (app_id, version) == (APP_ID, SCHEMA_VERSION) {
+            tx.commit()?;
+            return Ok(Self { conn: db });
+        }
+        if version == 1 && app_id == APP_ID {
+            crate::review::migrate(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+            return Ok(Self { conn: db });
+        }
+        ensure!(version == 0, "unsupported inbox schema version {version}");
         if app_id == 0 {
             let (existing, known): (i64,i64) = tx.query_row(
                 "SELECT count(*), count(CASE WHEN name IN ('inbox_tasks','qiao_deps') AND type='table' THEN 1 END)
@@ -101,6 +126,9 @@ impl Inbox {
                  PRIMARY KEY (task_id, number)
              );",
         )?;
+        crate::events::migrate(&tx)?;
+        crate::review::migrate(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn: db })
     }
@@ -239,6 +267,11 @@ impl Inbox {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        let (app_id, version) = schema_version(&conn)?;
+        ensure!(
+            (app_id == 0 || app_id == APP_ID) && (0..=SCHEMA_VERSION).contains(&version),
+            "unsupported Qiao run database"
+        );
         let tables: u32 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('inbox_tasks','qiao_deps')",
             [], |r| r.get(0),

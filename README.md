@@ -34,19 +34,20 @@ RUN_DIR="$(mktemp -d)"
 DB="$RUN_DIR/run.sqlite"
 
 "$QIAO" --db "$DB" pipeline --file examples/team.json --project "$PROJECT" "实现服务状态页"
-"$QIAO" --db "$DB" drive --project "$PROJECT" --work-dir "$RUN_DIR/work" --wait 120 -- cargo test --offline
+"$QIAO" --db "$DB" start --project "$PROJECT" --work-dir "$RUN_DIR/work" -- cargo test --offline
 ```
 
-将插件指向上面创建的 `DB`。在 AGY 会话里调用 `qiao-work` 领取规划任务。两个开发节点会从同一个 Git 提交开始，集成节点会在第三个工作目录运行指定测试。集成完成后，再调用一次技能，领取汇报任务。等待外部角色时，等待时间到后返回退出码 2。全部节点完成时退出码为 0。可使用相同参数重新运行 `drive`。成功的节点已经保存在数据库里。
+将插件指向上面创建的 `DB`。在 AGY 会话里调用 `qiao-work` 领取规划任务。两个开发节点会从同一个 Git 提交开始，集成节点会在第三个工作目录运行指定测试。集成完成后，再调用一次技能，领取汇报任务。后台会等待外部角色交回结果，关闭发起命令的终端后仍会运行。`driver` 查询进程状态，`sessions` 列出已经连接到本次运行的 MCP 会话。
 
 ```sh
-"$QIAO" --db "$DB" status
+"$QIAO" --db "$DB" snapshot
+"$QIAO" --db "$DB" events --after 0 --limit 100
 "$QIAO" --db "$DB" attempts 2
 ```
 
 未指定数据库路径时，Qiao 在当前仓库的 Git 管理目录中使用 `qiao/run.sqlite`，在仓库外使用当前目录的 `.qiao/run.sqlite`。跨进程和桌面插件推荐传入同一个绝对路径。
 
-默认模板提交时会返回节点名称与编号的对应表。在集成节点结果中查看 `commit`、`diffstat`、`check_log`。用 `git diff <基线> <候选提交>` 查看完整改动。确认后执行下面的命令，编号与完整提交号取自本次运行。
+默认模板提交时会返回节点名称与编号的对应表。运行 `review <集成节点编号>` 查看补丁、测试日志和它们对应的确切提交号。确认后执行下面的命令，编号与完整提交号取自本次运行。
 
 ```sh
 "$QIAO" --db "$DB" approve --project "$PROJECT" --task <集成节点编号> --expect <完整候选提交号>
@@ -54,9 +55,11 @@ DB="$RUN_DIR/run.sqlite"
 
 ## 失败时如何继续
 
-- `status <编号>` 显示失败节点和原因。修正原因后，使用 `retry <编号>`，再运行同一条 `drive` 命令。旧结果可以用 `attempts <编号>` 查看。
+- `status <编号>` 显示失败节点和原因。修正原因后，使用 `retry <编号>`，再运行同一条 `start` 命令。旧结果可以用 `attempts <编号>` 查看。
 - 如果驱动进程中断，已领取的工作会保留。确认旧工作进程已经停止后，可以使用 `retry <编号> --abandon-claim`。重新分配后旧凭据失效。
 - Git 或测试失败时，保留工作目录与已有日志供检查。合入要求当前目标分支、基线、候选提交和测试记录一致，并且用户工作区干净。
-- 数据库和工作目录属于运行保留物，直到操作者自行清理。终端中的 `drive` 负责执行原生节点，退出后可重启。其他 Agent 会话由其 MCP 宿主主动领取任务。
+- 数据库和工作目录属于运行保留物，直到操作者自行清理。运行 `cancel` 可取消尚未完成的工作。`drive` 仍可在前台执行，与后台执行器相互排他。其他 Agent 会话由其 MCP 宿主主动领取任务。
+
+客户端通过本地 JSON 协议提交、启动、查询、退回和批准，接口示例见[后端接口 v1](docs/backend-api.md)。
 
 [真实运行验收记录](docs/acceptance.md) · [施工方案](docs/implementation-plan.md) · [示例管线](examples/team.json) · [源码复用与许可](docs/upstream.md)

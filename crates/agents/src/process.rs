@@ -17,12 +17,22 @@ async fn read_limited(reader: impl AsyncRead + Unpin, max: usize) -> Result<Vec<
     Ok(data)
 }
 
+pub(crate) fn check_cancel(cancel: &dyn Fn() -> Result<bool>) -> Result<()> {
+    ensure!(
+        !cancel().context("read task cancellation state")?,
+        "task cancelled"
+    );
+    Ok(())
+}
+
 pub(crate) async fn invoke(
     cmd: &mut Command,
     cwd: &Path,
     input: &[u8],
     deadline: Duration,
+    cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<Vec<u8>> {
+    check_cancel(cancel)?;
     cmd.current_dir(cwd)
         .process_group(0)
         .kill_on_drop(true)
@@ -30,6 +40,7 @@ pub(crate) async fn invoke(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("could not launch agent CLI")?;
+    let group = Pid::from_raw(child.id().expect("freshly spawned CLI") as i32);
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -52,26 +63,34 @@ pub(crate) async fn invoke(
         }
         Ok(out)
     };
-    let result = match timeout(deadline, operation).await {
-        Ok(result) => result,
-        Err(_) => Err(anyhow::anyhow!(
-            "agent CLI timed out after {:.1}s",
-            deadline.as_secs_f32()
-        )),
+    let cancelled = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Err(error) = check_cancel(cancel) {
+                break error;
+            }
+        }
     };
-    if result.is_err()
-        && let Some(pid) = child.id()
-    {
-        // CLI helpers can inherit our pipes even when their parent has already exited.
-        // Adapted from hcom's Unix kill_child_group. License in docs/upstream.md.
-        let group_killed =
-            i32::try_from(pid).is_ok_and(|id| killpg(Pid::from_raw(id), Signal::SIGKILL).is_ok());
-        if !group_killed {
+    let result = tokio::select! {
+        biased;
+        error = cancelled => Err(error),
+        result = timeout(deadline, operation) => match result {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("agent CLI timed out after {:.1}s", deadline.as_secs_f32())),
+        }
+    };
+    // Stop helpers even if the CLI exited first and they closed their own pipes.
+    // Adapted from hcom's Unix kill_child_group. License in docs/upstream.md.
+    let signalled = killpg(group, Signal::SIGKILL).is_ok();
+    if child.id().is_some() {
+        if !signalled {
             let _ = child.start_kill();
         }
-        let _ = child.wait().await;
+        child.wait().await.context("reap agent CLI")?;
     }
-    result
+    let output = result?;
+    check_cancel(cancel)?;
+    Ok(output)
 }
 
 fn failure_hint(stdout: &[u8], stderr: &[u8]) -> &'static str {
@@ -107,6 +126,30 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_read_failure_stops_worker_and_pre_cancelled_never_spawns() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 0.7; touch survived) & touch started; sleep 2"]);
+        let run = |cmd: &mut Command, cancel: &dyn Fn() -> Result<bool>| {
+            runtime.block_on(invoke(cmd, tmp.path(), b"", Duration::from_secs(3), cancel))
+        };
+        assert!(run(&mut cmd, &|| Ok(true)).is_err());
+        assert!(!tmp.path().join("started").exists());
+        let err = run(&mut cmd, &|| {
+            ensure!(!tmp.path().join("started").exists(), "cannot read receipt");
+            Ok(false)
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("cannot read receipt"));
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(!tmp.path().join("survived").exists());
+        Ok(())
+    }
+
+    #[test]
     fn timeout_closes_pipes_inherited_by_a_grandchild() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -121,6 +164,7 @@ mod tests {
                 Path::new("/"),
                 b"",
                 Duration::from_millis(150),
+                &|| Ok(false),
             ))
             .unwrap_err();
         assert!(err.to_string().contains("timed out"));

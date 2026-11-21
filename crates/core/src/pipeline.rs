@@ -175,6 +175,24 @@ impl Inbox {
             .map(|row| self.get(row?))
             .collect()
     }
+
+    /// Includes code reached through reports or joins, once per task. Sorting
+    /// by longest distance puts a dependency before every task that uses it.
+    pub fn coding_ancestors(&self, id: i64) -> Result<Vec<Task>> {
+        let mut stmt=self.conn.prepare(
+            "WITH RECURSIVE upstream(id,depth) AS (
+                 SELECT parent_id,1 FROM qiao_deps WHERE child_id=?1
+                 UNION SELECT d.parent_id,u.depth+1 FROM qiao_deps d JOIN upstream u ON d.child_id=u.id WHERE u.depth<64
+             ), ranked AS (SELECT id,MAX(depth) AS depth FROM upstream GROUP BY id)
+             SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result
+             FROM ranked r JOIN inbox_tasks t ON t.id=r.id
+             WHERE t.status='completed' AND t.agent IN ('codex','claude')
+             ORDER BY r.depth DESC,t.id"
+        )?;
+        Ok(stmt
+            .query_map([id], crate::inbox::task_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 pub(crate) fn with_inputs(tx: &Transaction<'_>, id: i64, instruction: &str) -> Result<String> {
@@ -266,6 +284,35 @@ mod tests {
         assert!(db.project()?.is_none());
         assert!(db.enqueue("codex", "unrelated work").is_err());
         assert_eq!(db.list()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn indirect_coding_inputs_are_ordered_and_shared_ancestors_appear_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = Inbox::open(&tmp.path().join("db"))?;
+        let nodes = flow(json!([
+            {"id":"test","agent":"integrator","instruction":"test","needs":["after","first"]},
+            {"id":"after","agent":"claude","instruction":"after","needs":["bridge"]},
+            {"id":"bridge","agent":"agy","instruction":"bridge","needs":["first"]},
+            {"id":"first","agent":"codex","instruction":"first"},
+            {"id":"other","agent":"codex","instruction":"other"}
+        ]));
+        let ids = db.submit_pipeline(&nodes, "work", None)?;
+        for role in ["codex", "codex", "agy"] {
+            let t = db.claim(role)?.unwrap();
+            db.finish(t.id, &t.token.unwrap(), "report")?;
+        }
+        assert_eq!(db.coding_ancestors(ids["after"])?.len(), 1);
+        assert_eq!(db.coding_ancestors(ids["test"])?.len(), 1);
+        let last = db.claim("claude")?.unwrap();
+        db.finish(last.id, &last.token.unwrap(), "change")?;
+        let inputs = db.coding_ancestors(ids["test"])?;
+        assert_eq!(
+            inputs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [ids["first"], ids["after"]]
+        );
+        assert!(inputs.iter().all(|t| t.token.is_none()));
         Ok(())
     }
 }

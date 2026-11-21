@@ -1,0 +1,186 @@
+//! Versioned local IPC for trusted desktop clients. A connection is bound to
+//! one run by the spawning process. Dropping the pipe does not stop a driver.
+use crate::{backend, background};
+use anyhow::{Result, ensure};
+use qiao_core::{Inbox, pipeline::Pipeline};
+use serde::Deserialize;
+use serde_json::{Value, json, to_value};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+
+const FRAME_MAX: usize = 2 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    v: u32,
+    id: u64,
+    request: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    Doctor,
+    Validate {
+        pipeline: Pipeline,
+    },
+    Submit {
+        pipeline: Pipeline,
+        request: String,
+        project: Option<PathBuf>,
+    },
+    Enqueue {
+        agent: String,
+        instruction: String,
+    },
+    Snapshot,
+    Sessions,
+    Events {
+        after: i64,
+        limit: usize,
+    },
+    Driver,
+    Start {
+        project: PathBuf,
+        work_dir: PathBuf,
+        #[serde(default)]
+        check: Vec<String>,
+    },
+    Cancel,
+    Attempts {
+        task: i64,
+    },
+    Retry {
+        task: i64,
+        #[serde(default)]
+        abandon_claim: bool,
+    },
+    Review {
+        task: i64,
+    },
+    Revise {
+        task: i64,
+        expected_attempt: u32,
+        feedback: String,
+    },
+    Approve {
+        project: PathBuf,
+        task: i64,
+        expect: String,
+    },
+}
+
+fn dispatch(db: &Path, op: Operation) -> Result<Value> {
+    Ok(match op {
+        Operation::Doctor => to_value(qiao_agents::discover())?,
+        Operation::Validate { pipeline } => {
+            pipeline.validate()?;
+            json!({"valid": true})
+        }
+        Operation::Submit {
+            pipeline,
+            request,
+            project,
+        } => to_value(backend::submit(
+            db,
+            &pipeline,
+            &request,
+            project.as_deref(),
+        )?)?,
+        Operation::Enqueue { agent, instruction } => {
+            to_value(Inbox::open(db)?.enqueue(&agent, &instruction)?)?
+        }
+        Operation::Snapshot => to_value(Inbox::open_read_only(db)?.snapshot()?)?,
+        Operation::Sessions => to_value(qiao_mcp::sessions::list(db)?)?,
+        Operation::Events { after, limit } => {
+            let events = Inbox::open_read_only(db)?.events(after, limit)?;
+            json!({"next_cursor": events.last().map_or(after, |event| event.seq), "events": events})
+        }
+        Operation::Driver => to_value(background::status(db)?)?,
+        Operation::Start {
+            project,
+            work_dir,
+            check,
+        } => to_value(backend::start(db, &project, &work_dir, &check)?)?,
+        Operation::Cancel => json!({"changed":backend::existing(db)?.cancel_run()?}),
+        Operation::Attempts { task } => to_value(Inbox::open_read_only(db)?.attempts(task)?)?,
+        Operation::Retry {
+            task,
+            abandon_claim,
+        } => to_value(backend::existing(db)?.retry(task, abandon_claim)?)?,
+        Operation::Review { task } => to_value(backend::review(db, task)?)?,
+        Operation::Revise {
+            task,
+            expected_attempt,
+            feedback,
+        } => to_value(backend::revise(db, task, expected_attempt, &feedback)?)?,
+        Operation::Approve {
+            project,
+            task,
+            expect,
+        } => {
+            backend::approve(db, &project, task, &expect)?;
+            json!({"approved":expect})
+        }
+    })
+}
+
+fn failure(id: Option<u64>, code: &str, message: &str) -> Value {
+    json!({"v":1,"id":id,"error":{"code":code,"message":message}})
+}
+
+fn reply(db: &Path, bytes: &[u8]) -> Value {
+    let req: Request = match serde_json::from_slice(bytes) {
+        Ok(req) => req,
+        Err(e) => return failure(None, "invalid_request", &e.to_string()),
+    };
+    if req.v != 1 {
+        return failure(
+            Some(req.id),
+            "unsupported_version",
+            "supported version is 1",
+        );
+    }
+    let op = match serde_json::from_value(req.request) {
+        Ok(op) => op,
+        Err(e) => return failure(Some(req.id), "invalid_request", &e.to_string()),
+    };
+    match dispatch(db, op) {
+        Ok(value) => json!({"v":1,"id":req.id,"result":value}),
+        Err(e) => failure(Some(req.id), "operation_failed", &format!("{e:#}")),
+    }
+}
+
+pub fn serve(db: &Path) -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        if (&mut input)
+            .take((FRAME_MAX + 1) as u64)
+            .read_until(b'\n', &mut bytes)?
+            == 0
+        {
+            return Ok(());
+        }
+        let response = if bytes.len() > FRAME_MAX {
+            if !bytes.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            failure(None, "frame_too_large", "request exceeds 2 MiB")
+        } else {
+            reply(db, &bytes)
+        };
+        let result = (|| -> io::Result<()> {
+            serde_json::to_writer(&mut output, &response)?;
+            output.write_all(b"\n")?;
+            output.flush()
+        })();
+        if let Err(e) = result {
+            ensure!(e.kind() == io::ErrorKind::BrokenPipe, "{e}");
+            return Ok(());
+        }
+    }
+}

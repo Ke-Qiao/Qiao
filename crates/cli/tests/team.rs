@@ -52,6 +52,7 @@ fn team_pipeline_keeps_main_untouched_until_exact_tested_commit_is_approved() ->
 set -eu
 input=$(cat)
 case "$input" in *contract-42*) ;; *) exit 3;; esac
+case "$input" in *"add revision marker"*) test -f page; echo yes > reviewed;; esac
 echo ok > page
 echo '{"type":"result","is_error":false,"subtype":"success","result":"Created page"}'
 "#,
@@ -132,7 +133,42 @@ echo '{"type":"turn.completed"}'
     inbox.finish(report.id, &report.token.unwrap(), "Ready to review")?;
     assert!(drive()?.status.success());
     let id = ids["test"].as_i64().context("missing integrator id")?;
-    let change: Value = serde_json::from_str(&inbox.get(id)?.result.unwrap())?;
+    let review = |id: i64| -> Result<Value> {
+        Ok(serde_json::from_str(&output(
+            cli().args(["review", &id.to_string()]),
+        )?)?)
+    };
+    let old = review(id)?;
+    assert!(
+        old["diff"]
+            .as_str()
+            .unwrap()
+            .contains("diff --git a/api b/api")
+    );
+    assert!(old["check_log"].as_str().unwrap().contains("Exit"));
+    let frontend = ids["frontend"].as_i64().unwrap();
+    let reviewed_node = review(frontend)?;
+    assert_eq!(reviewed_node["attempt"], 1);
+    output(cli().args([
+        "revise",
+        &frontend.to_string(),
+        "--expected-attempt",
+        "1",
+        "add revision marker",
+    ]))?;
+    assert_eq!(drive()?.status.code(), Some(2));
+    let report = inbox.claim("agy")?.unwrap();
+    inbox.finish(report.id, &report.token.unwrap(), "Reviewed second version")?;
+    assert_eq!(inbox.attempt_number(ids["backend"].as_i64().unwrap())?, 1);
+    assert_eq!(inbox.attempt_number(frontend)?, 2);
+    let change = review(id)?;
+    assert_eq!(change["attempt"], 2);
+    assert!(
+        change["diff"]
+            .as_str()
+            .unwrap()
+            .contains("diff --git a/reviewed b/reviewed")
+    );
     let approve = |expected: &str| {
         cli()
             .arg("approve")
@@ -145,6 +181,7 @@ echo '{"type":"turn.completed"}'
             .output()
     };
     assert!(!approve(&base)?.status.success());
+    assert!(!approve(old["commit"].as_str().unwrap())?.status.success());
     let result = approve(change["commit"].as_str().unwrap())?;
     ensure!(
         result.status.success(),

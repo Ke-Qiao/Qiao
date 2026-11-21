@@ -11,19 +11,29 @@ const LIMIT: Duration = Duration::from_secs(300);
 
 /// Run a native CLI's read-only worker. Call on a blocking worker thread.
 pub fn run(agent: &str, project: &Path, instruction: &str) -> Result<String> {
-    run_worker(agent, project, instruction, false)
+    run_cancellable(agent, project, instruction, false, &|| Ok(false))
 }
 
 /// Run an editing worker in the linked worktree provisioned by the caller.
 pub fn run_in_worktree(agent: &str, project: &Path, instruction: &str) -> Result<String> {
-    ensure!(
-        project.join(".git").is_file(),
-        "editing requires a linked Git worktree"
-    );
-    run_worker(agent, project, instruction, true)
+    run_cancellable(agent, project, instruction, true, &|| Ok(false))
 }
 
-fn run_worker(agent: &str, project: &Path, instruction: &str, edit: bool) -> Result<String> {
+/// Run a worker until it finishes or its owner withdraws the task.
+pub fn run_cancellable(
+    agent: &str,
+    project: &Path,
+    instruction: &str,
+    edit: bool,
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<String> {
+    process::check_cancel(cancel)?;
+    if edit {
+        ensure!(
+            project.join(".git").is_file(),
+            "editing requires a linked Git worktree"
+        );
+    }
     ensure!(
         matches!(agent, "codex" | "claude"),
         "unknown native agent: {agent}"
@@ -42,7 +52,7 @@ fn run_worker(agent: &str, project: &Path, instruction: &str, edit: bool) -> Res
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(execute(agent, &binary, project, instruction, edit))
+    runtime.block_on(execute(agent, &binary, project, instruction, edit, cancel))
 }
 
 async fn execute(
@@ -51,13 +61,14 @@ async fn execute(
     project: &Path,
     instruction: &str,
     edit: bool,
+    cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<String> {
     let mut cmd = match agent {
-        "codex" => codex::command(binary, project, edit).await?,
+        "codex" => codex::command(binary, project, edit, cancel).await?,
         "claude" => claude::command(binary, edit),
         _ => bail!("unknown native agent: {agent}"),
     };
-    let output = process::invoke(&mut cmd, project, instruction.as_bytes(), LIMIT)
+    let output = process::invoke(&mut cmd, project, instruction.as_bytes(), LIMIT, cancel)
         .await
         .with_context(|| format!("running {agent}"))?;
     if agent == "codex" {
@@ -71,6 +82,44 @@ async fn execute(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn cancelling_inventory_stops_descendants_and_never_starts_the_model() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let binary = tmp.path().join("codex");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+if [ "$1" = mcp ]; then
+  (sleep 0.7; touch surviving-helper) &
+  touch inventory-started
+  sleep 2
+  printf '[]\n'
+else
+  touch model-started
+fi
+"#,
+        )?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let err = runtime
+            .block_on(execute(
+                "codex",
+                &binary,
+                tmp.path(),
+                "inspect",
+                false,
+                &|| Ok(tmp.path().join("inventory-started").is_file()),
+            ))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"));
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(!tmp.path().join("surviving-helper").exists());
+        assert!(!tmp.path().join("model-started").exists());
+        Ok(())
+    }
 
     #[test]
     fn native_commands_pass_stdin_and_enforce_tool_modes() {
@@ -103,7 +152,9 @@ printf "%s\n" "$result"
                 let prompt = "-h\nDo not treat `quotes` as shell syntax";
                 assert_eq!(
                     runtime
-                        .block_on(execute(agent, &binary, home.path(), prompt, edit))
+                        .block_on(execute(agent, &binary, home.path(), prompt, edit, &|| Ok(
+                            false
+                        )))
                         .unwrap(),
                     "ok"
                 );

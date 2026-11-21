@@ -5,7 +5,12 @@ use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tokio::process::Command;
 
-pub(super) async fn command(binary: &Path, project: &Path, edit: bool) -> Result<Command> {
+pub(super) async fn command(
+    binary: &Path,
+    project: &Path,
+    edit: bool,
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<Command> {
     // External MCP tools run outside the model's shell sandbox. Disable each configured name.
     let mut list = Command::new(binary);
     let features = [
@@ -17,7 +22,7 @@ pub(super) async fn command(binary: &Path, project: &Path, edit: bool) -> Result
         "hooks",
     ];
     list.args(["mcp", "list", "--json"]).args(features);
-    let inventory = process::invoke(&mut list, project, b"", Duration::from_secs(10))
+    let inventory = process::invoke(&mut list, project, b"", Duration::from_secs(10), cancel)
         .await
         .context("listing Codex MCP servers")?;
     #[derive(Deserialize)]

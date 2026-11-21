@@ -1,0 +1,477 @@
+//! Review applies to a frozen Git pipeline. The caller verifies the live Git
+//! branch and baseline. Approvals serialize that operation with database changes.
+
+use crate::{
+    Inbox, Task,
+    inbox::{task_from_row, validate_text},
+    pipeline::Project,
+};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize)]
+pub struct Approval {
+    pub task_id: i64,
+    pub commit: String,
+}
+
+#[derive(Deserialize)]
+struct Candidate {
+    project: Project,
+    commit: String,
+}
+
+pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE qiao_approval(
+             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+             task_id INTEGER NOT NULL REFERENCES inbox_tasks(id),
+             commit_oid TEXT NOT NULL
+         )",
+    )?;
+    Ok(())
+}
+
+fn receipt(db: &Connection) -> Result<Option<Approval>> {
+    Ok(db
+        .query_row(
+            "SELECT task_id,commit_oid FROM qiao_approval WHERE singleton=1",
+            [],
+            |r| {
+                Ok(Approval {
+                    task_id: r.get(0)?,
+                    commit: r.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn task(tx: &Transaction<'_>, id: i64) -> Result<Task> {
+    Ok(tx.query_row(
+        "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",
+        [id],
+        task_from_row,
+    )?)
+}
+
+fn full_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn checked_commit(item: &Task, project: &Project) -> Result<String> {
+    let result = item
+        .result
+        .as_deref()
+        .context("task has no Git candidate")?;
+    let c: Candidate = serde_json::from_str(result).context("invalid Git candidate")?;
+    ensure!(
+        project.root.is_absolute()
+            && project
+                .branch
+                .as_ref()
+                .is_some_and(|b| b.starts_with("refs/heads/"))
+            && full_oid(&project.base)
+            && c.project == *project
+            && c.commit.len() == project.base.len()
+            && full_oid(&c.commit),
+        "candidate does not match a pinned Git branch and baseline"
+    );
+    Ok(c.commit)
+}
+
+impl Inbox {
+    /// Pins the evidence and its attempt number to the same read transaction.
+    pub fn review_candidate(&self, id: i64) -> Result<(Project, Task, u32)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let project = self
+            .project()?
+            .context("review requires a pinned Git pipeline")?;
+        let record = task(&tx, id)?;
+        ensure!(
+            record.status == "completed"
+                && matches!(record.agent.as_str(), "codex" | "claude" | "integrator"),
+            "expected a completed Git task"
+        );
+        checked_commit(&record, &project)?;
+        let attempt = self.attempt_number(id)?;
+        tx.commit()?;
+        Ok((project, record, attempt))
+    }
+
+    pub fn approval(&self) -> Result<Option<Approval>> {
+        let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='qiao_approval' AND type='table')",[],|r|r.get(0))?;
+        if !exists {
+            return Ok(None);
+        }
+        receipt(&self.conn)
+    }
+
+    /// Reopens a completed coding node and invalidates results that relied on
+    /// it. No active claim can be silently taken away by a review.
+    pub fn revise(&mut self, id: i64, expected_attempt: u32, feedback: &str) -> Result<Task> {
+        self.revise_checked(id, expected_attempt, feedback, |_| Ok(()))
+    }
+
+    pub fn revise_checked(
+        &mut self,
+        id: i64,
+        expected_attempt: u32,
+        feedback: &str,
+        preflight: impl FnOnce(&Project) -> Result<()>,
+    ) -> Result<Task> {
+        validate_text(feedback, "review feedback")?;
+        let project = self
+            .project()?
+            .context("revision requires a pinned Git pipeline")?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(receipt(&tx)?.is_none(), "run was already approved");
+        let cancelled: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM qiao_events WHERE kind='run_cancelled')",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(!cancelled, "run is cancelled");
+        let item = task(&tx, id)?;
+        ensure!(
+            matches!(item.agent.as_str(), "codex" | "claude") && item.status == "completed",
+            "choose a completed native coding task"
+        );
+        checked_commit(&item, &project)?;
+        let attempt: u32 = tx.query_row(
+            "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            attempt == expected_attempt,
+            "review refers to a stale attempt"
+        );
+        let instruction = format!(
+            "{}\n\nOperator feedback after attempt {attempt}\n{feedback}",
+            item.instruction
+        );
+        validate_text(&instruction, "revised instruction")?;
+        crate::pipeline::with_inputs(&tx, id, &instruction)?;
+
+        let affected = {
+            let mut s=tx.prepare(
+                "WITH RECURSIVE affected(id) AS (
+                     SELECT ?1 UNION SELECT d.child_id FROM qiao_deps d JOIN affected a ON a.id=d.parent_id
+                 ) SELECT t.id,t.agent,t.status FROM inbox_tasks t JOIN affected a ON a.id=t.id ORDER BY t.id"
+            )?;
+            s.query_map([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        ensure!(
+            affected.iter().any(|(_, a, _)| a == "integrator"),
+            "coding task does not feed an integration check"
+        );
+        ensure!(
+            affected.iter().all(|(_, _, s)| s != "claimed"),
+            "an affected task is still claimed"
+        );
+        // An approval can advance Git and exit before committing its receipt.
+        // Recheck the live target after acquiring the same lock as approval.
+        preflight(&project)?;
+        tx.execute(
+            "INSERT INTO qiao_events(task_id,kind,status) VALUES (?1,'review_requested','queued')",
+            [id],
+        )?;
+        tx.execute(
+            "UPDATE inbox_tasks SET instruction=?2 WHERE id=?1",
+            params![id, instruction],
+        )?;
+        for (affected_id, _, status) in affected {
+            if status == "queued" {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO qiao_attempts(task_id,number,status,result)
+                 SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),status,result
+                 FROM inbox_tasks WHERE id=?1",
+                [affected_id],
+            )?;
+            if status != "blocked" {
+                tx.execute(
+                    "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
+                    [affected_id],
+                )?;
+            }
+        }
+        crate::retry::refresh_blocked(&tx, id)?;
+        let reopened = task(&tx, id)?;
+        tx.commit()?;
+        Ok(reopened)
+    }
+
+    /// The Git operation must be idempotent at the expected OID, so a retry
+    /// can close the gap if the process exits after Git succeeds but before commit.
+    pub fn approve_review(
+        &mut self,
+        id: i64,
+        expect: &str,
+        apply: impl FnOnce(&Task) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(full_oid(expect), "expected a full lowercase commit id");
+        let project = self
+            .project()?
+            .context("approval requires a pinned Git pipeline")?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(prior) = receipt(&tx)? {
+            ensure!(
+                prior.task_id == id && prior.commit == expect,
+                "a different candidate was already approved"
+            );
+            return Ok(());
+        }
+        let item = task(&tx, id)?;
+        ensure!(
+            item.agent == "integrator" && item.status == "completed",
+            "choose a completed integration check"
+        );
+        ensure!(
+            checked_commit(&item, &project)? == expect,
+            "expected commit differs from the tested candidate"
+        );
+        let ready: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM inbox_tasks WHERE status<>'completed')
+               AND NOT EXISTS(SELECT 1 FROM qiao_events WHERE kind='run_cancelled')",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(ready, "finish the entire run before approving");
+        let covered:bool=tx.query_row(
+            "WITH RECURSIVE upstream(id) AS (
+                 SELECT parent_id FROM qiao_deps WHERE child_id=?1
+                 UNION SELECT d.parent_id FROM qiao_deps d JOIN upstream u ON d.child_id=u.id
+             ) SELECT NOT EXISTS(SELECT 1 FROM inbox_tasks WHERE agent IN ('codex','claude') AND id NOT IN (SELECT id FROM upstream))",
+            [id],|r|r.get(0)
+        )?;
+        ensure!(
+            covered,
+            "integration candidate does not cover every coding task in this run"
+        );
+        apply(&item)?;
+        tx.execute(
+            "INSERT INTO qiao_approval VALUES(1,?1,?2)",
+            params![id, expect],
+        )?;
+        tx.execute(
+            "INSERT INTO qiao_events(task_id,kind,status) VALUES (?1,'review_approved','approved')",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::Pipeline;
+    use anyhow::bail;
+    use serde_json::json;
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    fn fixture() -> Result<(tempfile::TempDir, Inbox, String)> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = Inbox::open(&tmp.path().join("db"))?;
+        let p = Project {
+            root: PathBuf::from("/test/repo"),
+            base: "1".repeat(40),
+            branch: Some("refs/heads/main".into()),
+        };
+        let flow: Pipeline = serde_json::from_value(json!({"nodes":[
+            {"id":"ui","agent":"claude","instruction":"build UI"},
+            {"id":"api","agent":"codex","instruction":"build API"},
+            {"id":"test","agent":"integrator","instruction":"check","needs":["ui","api"]},
+            {"id":"report","agent":"agy","instruction":"report","needs":["test"]}
+        ]}))?;
+        db.submit_pipeline(&flow, "service", Some(&p))?;
+        let change = serde_json::to_string(&json!({"project":p,"commit":"2".repeat(40)}))?;
+        for agent in ["claude", "codex", "integrator", "agy"] {
+            let t = db.claim(agent)?.unwrap();
+            db.finish(t.id, &t.token.unwrap(), &change)?;
+        }
+        Ok((tmp, db, change))
+    }
+
+    #[test]
+    fn revision_preserves_unrelated_work_and_retires_old_results() -> Result<()> {
+        let (_tmp, mut db, change) = fixture()?;
+        assert!(db.revise(1, 2, "stale").is_err());
+        assert!(db.revise(1, 1, &"x".repeat(1024 * 1024)).is_err());
+        db.revise(1, 1, "make button blue")?;
+        assert_eq!(db.get(2)?.status, "completed");
+        assert_eq!(db.attempt_number(2)?, 1);
+        for id in [1, 3, 4] {
+            let a = db.attempts(id)?;
+            assert_eq!(
+                (a[0].status.as_str(), a[0].result.as_deref()),
+                ("completed", Some(change.as_str()))
+            );
+            assert_eq!(a[1].status, "queued");
+        }
+        assert!(db.claim("integrator")?.is_none());
+        let ui = db.claim("claude")?.unwrap();
+        assert!(ui.instruction.contains("make button blue"));
+        db.finish(ui.id, &ui.token.unwrap(), &change)?;
+        let check = db.claim("integrator")?.unwrap();
+        assert!(db.revise(1, 2, "do not abandon the live check").is_err());
+        db.finish(check.id, &check.token.unwrap(), &change)?;
+        let report = db.claim("agy")?.unwrap();
+        db.finish(report.id, &report.token.unwrap(), "ready")?;
+        assert!(db.revise(1, 1, "late feedback").is_err());
+        assert!(!serde_json::to_string(&db.events(0, 1000)?)?.contains("make button blue"));
+        Ok(())
+    }
+
+    #[test]
+    fn approval_receipt_replays_only_the_exact_successful_operation() -> Result<()> {
+        let (tmp, mut db, _) = fixture()?;
+        let hash = "2".repeat(40);
+        assert!(db.approve_review(3, &"f".repeat(40), |_| panic!()).is_err());
+        assert!(
+            db.approve_review(3, &hash, |_| bail!("Git rejected"))
+                .is_err()
+        );
+        assert!(db.approval()?.is_none());
+        db.approve_review(3, &hash, |task| {
+            assert_eq!(task.id, 3);
+            Ok(())
+        })?;
+        let mut db = Inbox::open(&tmp.path().join("db"))?;
+        db.approve_review(3, &hash, |_| panic!("already applied"))?;
+        assert_eq!(db.approval()?.unwrap().commit, hash);
+        assert!(db.approve_review(1, &hash, |_| panic!()).is_err());
+        assert!(db.revise(1, 1, "late").is_err());
+        assert!(db.cancel_run().is_err());
+        assert_eq!(
+            db.events(0, 1000)?
+                .iter()
+                .filter(|e| e.kind == "review_approved")
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_revision_and_approval_have_one_winner() -> Result<()> {
+        let (tmp, mut db, _) = fixture()?;
+        let mut other = Inbox::open(&tmp.path().join("db"))?;
+        let barrier = Arc::new(Barrier::new(2));
+        let b = barrier.clone();
+        let reviewer = thread::spawn(move || {
+            b.wait();
+            other.approve_review(3, &"2".repeat(40), |_| Ok(())).is_ok()
+        });
+        barrier.wait();
+        let revised = db.revise(1, 1, "revise").is_ok();
+        assert_ne!(revised, reviewer.join().unwrap());
+        assert_ne!(revised, db.approval()?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_keeps_the_existing_journal_and_never_invents_an_approval() -> Result<()> {
+        let (tmp, db, _) = fixture()?;
+        let previous = db.latest_event_seq()?;
+        db.conn
+            .execute_batch("DROP TABLE qiao_approval; PRAGMA user_version=1;")?;
+        drop(db);
+        let path = tmp.path().join("db");
+        let view = Inbox::open_read_only(&path)?;
+        assert!(view.approval()?.is_none());
+        let mut db = Inbox::open(&path)?;
+        assert_eq!(db.latest_event_seq()?, previous);
+        db.approve_review(3, &"2".repeat(40), |_| Ok(()))?;
+        assert_eq!(view.approval()?.unwrap().task_id, 3);
+        assert_eq!(db.latest_event_seq()?, previous + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_join_and_its_blocked_report_are_reopened_together() -> Result<()> {
+        let (_tmp, mut db, change) = fixture()?;
+        db.revise(1, 1, "first change")?;
+        let ui = db.claim("claude")?.unwrap();
+        db.finish(ui.id, &ui.token.unwrap(), &change)?;
+        let check = db.claim("integrator")?.unwrap();
+        db.fail(check.id, &check.token.unwrap(), "integration failed")?;
+        assert_eq!(db.get(4)?.status, "blocked");
+        db.revise(1, 2, "correct the failing integration")?;
+        assert_eq!(db.get(3)?.status, "queued");
+        assert_eq!(db.get(4)?.status, "queued");
+        assert_eq!(
+            db.attempts(3)?[1].result.as_deref(),
+            Some("integration failed")
+        );
+        assert_eq!(db.attempts(4)?[1].status, "blocked");
+        assert_eq!(db.attempt_number(2)?, 1);
+        assert!(db.claim("integrator")?.is_none());
+        db.cancel_run()?;
+        assert!(db.revise(2, 1, "after cancellation").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn review_pins_attempt_and_rechecks_git_under_the_approval_lock() -> Result<()> {
+        let (tmp, mut db, change) = fixture()?;
+        let (p, record, attempt) = db.review_candidate(1)?;
+        assert_eq!(record.result.as_deref(), Some(change.as_str()));
+        assert_eq!(attempt, 1);
+        let mut observer = Inbox::open(&tmp.path().join("db"))?;
+        observer.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let result = db.revise_checked(1, attempt, "review", |pinned| {
+            assert_eq!(&p, pinned);
+            assert!(
+                observer
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .is_err()
+            );
+            bail!("Git already advanced")
+        });
+        assert!(result.is_err());
+        assert_eq!(db.review_candidate(1)?.2, 1);
+        db.revise_checked(1, 1, "review", |_| Ok(()))?;
+        assert!(db.review_candidate(1).is_err());
+        let t = db.claim("claude")?.unwrap();
+        db.finish(t.id, &t.token.unwrap(), &change)?;
+        assert_eq!(db.review_candidate(1)?.2, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_integration_cannot_approve_a_whole_run() -> Result<()> {
+        let (_tmp, mut db, _) = fixture()?;
+        // Equivalent to two parallel coding nodes with only the first wired to integration.
+        db.conn
+            .execute("DELETE FROM qiao_deps WHERE child_id=3 AND parent_id=2", [])?;
+        let err = db
+            .approve_review(3, &"2".repeat(40), |_| panic!("untested branch"))
+            .unwrap_err();
+        assert!(err.to_string().contains("does not cover every coding task"));
+        assert!(db.approval()?.is_none());
+        Ok(())
+    }
+}

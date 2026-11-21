@@ -1,4 +1,5 @@
 use qiao_core::Inbox;
+use qiao_mcp::sessions;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -16,10 +17,14 @@ struct Host {
 
 impl Host {
     fn start(path: &Path) -> Self {
+        Self::start_as(path, "agy")
+    }
+
+    fn start_as(path: &Path, agent: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_qiao"))
             .arg("--db")
             .arg(path)
-            .args(["mcp", "--agent", "agy"])
+            .args(["mcp", "--agent", agent])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -123,4 +128,56 @@ fn modern_mcp_host_discovers_and_reads_empty_inbox() {
     );
     assert_eq!(empty["result"]["structuredContent"], json!({"task":null}));
     host.close();
+}
+
+#[test]
+fn operator_sees_negotiated_hosts_and_observes_disconnect_and_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sessions.sqlite");
+    Inbox::open(&db).unwrap();
+    let mut planner = Host::start_as(&db, "agy");
+    let mut reviewer = Host::start_as(&db, "review");
+    assert!(
+        reviewer
+            .request("tools/list", json!({}))
+            .get("error")
+            .is_some()
+    );
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"Verifier","version":"1"}});
+    reviewer.request("server/discover", json!({"_meta":meta}));
+    planner.request("initialize", json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"Planner","version":"1"},"capabilities":{}}));
+    assert!(sessions::list(&db).unwrap().is_empty());
+    planner.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    planner.request("tools/list", json!({}));
+    reviewer.request("tools/list", json!({"_meta":meta}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let hosts = loop {
+        let live = sessions::list(&db).unwrap();
+        if live.len() == 2 {
+            break live;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both initialized hosts must appear: {live:?}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert!(
+        hosts
+            .iter()
+            .any(|h| h.agent == "agy" && h.client_name == "Planner")
+    );
+    assert!(
+        hosts
+            .iter()
+            .any(|h| h.agent == "review" && h.client_name == "Verifier")
+    );
+    assert_ne!(hosts[0].session_id, hosts[1].session_id);
+    planner.close();
+    let remaining = sessions::list(&db).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].client_name, "Verifier");
+    reviewer.child.kill().unwrap();
+    reviewer.child.wait().unwrap();
+    assert!(sessions::list(&db).unwrap().is_empty());
 }
