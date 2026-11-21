@@ -1,8 +1,15 @@
+#[path = "support/control.rs"]
+mod control;
+
+use anyhow::{Context, Result, ensure};
+use control::{project, request};
 use qiao_core::Inbox;
 use qiao_mcp::sessions;
 use serde_json::{Value, json};
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc::{Receiver, channel},
@@ -180,4 +187,143 @@ fn operator_sees_negotiated_hosts_and_observes_disconnect_and_crash() {
     reviewer.child.kill().unwrap();
     reviewer.child.wait().unwrap();
     assert!(sessions::list(&db).unwrap().is_empty());
+}
+
+#[test]
+fn planner_dispatches_only_the_selected_worker_and_its_tested_change_can_be_approved() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("run.sqlite");
+    let repo = project(dir.path())?;
+    let plan = json!({"id":"plan","agent":"agy","instruction":"Assign this change",
+        "dispatch":{"agents":["claude","codex"],"max_tasks":2}});
+    // A potential native worker needs a pinned checkout even when all static nodes are external.
+    let unbound = json!({"nodes":[plan,{"id":"report","agent":"agy","instruction":"Report","needs":["plan"]}]});
+    ensure!(request(&db, json!({"op":"validate","pipeline":unbound}))?["valid"] == true);
+    let unbound_error = request(
+        &db,
+        json!({"op":"submit","pipeline":unbound,"request":"test"}),
+    )
+    .unwrap_err();
+    ensure!(
+        unbound_error.to_string().contains("project"),
+        "{unbound_error}"
+    );
+
+    let ids = request(
+        &db,
+        json!({"op":"submit","project":repo,"request":"ticket-42","pipeline":{"nodes":[
+            plan, {"id":"integrate","agent":"integrator","instruction":"Test","needs":["plan"]},
+            {"id":"report","agent":"agy","instruction":"Report","needs":["integrate"]}
+        ]}}),
+    )?;
+    let mut host = Host::start(&db);
+    host.request("initialize", json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"planner-fixture","version":"1"},"capabilities":{}}));
+    host.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let mut call = |name: &str, args: Value| -> Result<Value> {
+        let reply = host.request("tools/call", json!({"name":name,"arguments":args}));
+        reply["result"]
+            .get("structuredContent")
+            .cloned()
+            .with_context(|| format!("{name}: {reply}"))
+    };
+    let claim = call("claim_task", json!({}))?["task"].clone();
+    assert_eq!(claim["id"], ids["plan"]);
+    let selection = json!({"summary":"contract-17","tasks":[{"agent":"codex","instruction":"write-status-file"}]});
+    let completion =
+        json!({"id":claim["id"],"token":claim["token"],"result":selection.to_string()});
+    for _ in 0..2 {
+        assert_eq!(
+            call("complete_task", completion.clone())?["status"],
+            "completed"
+        );
+    }
+    let graph = request(&db, json!({"op":"snapshot"}))?;
+    let workers = graph["tasks"].as_array().context("missing tasks")?;
+    assert_eq!(workers.len(), 4);
+    assert!(!workers.iter().any(|task| task["agent"] == "claude"));
+    let code = &workers
+        .iter()
+        .find(|task| task["agent"] == "codex")
+        .context("missing selected worker")?["id"];
+    let edges = graph["edges"].as_array().context("missing edges")?;
+    for (from, to) in [
+        (&ids["plan"], code),
+        (code, &ids["integrate"]),
+        (&ids["plan"], &ids["integrate"]),
+        (&ids["integrate"], &ids["report"]),
+    ] {
+        assert!(edges.contains(&json!({ "from":from, "to":to })));
+    }
+    assert!(call("claim_task", json!({}))?["task"].is_null());
+
+    let worker = dir.path().join("codex-fixture");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = mcp ]; then echo '[]'; exit 0; fi
+input=$(cat)
+for term in contract-17 ticket-42 write-status-file; do
+    case "$input" in *"$term"*) ;; *) exit 3;; esac
+done
+echo ok > status
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Wrote status"}}'
+echo '{"type":"turn.completed"}'
+"#,
+    )?;
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+    let drive = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .arg("drive")
+        .arg("--project")
+        .arg(&repo)
+        .arg("--work-dir")
+        .arg(dir.path().join("trees"))
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"test "$(cat status)" = ok && echo check-passed"#,
+        ])
+        .env("QIAO_CODEX_BIN", worker)
+        .env("QIAO_CLAUDE_BIN", dir.path().join("absent"))
+        .output()?;
+    ensure!(
+        drive.status.code() == Some(2),
+        "driver failed: {}",
+        String::from_utf8_lossy(&drive.stderr)
+    );
+    assert!(!repo.join("status").exists());
+    let report = call("claim_task", json!({}))?["task"].clone();
+    assert_eq!(report["id"], ids["report"]);
+    assert_eq!(
+        call(
+            "complete_task",
+            json!({"id":report["id"],"token":report["token"],"result":"Ready"})
+        )?["status"],
+        "completed"
+    );
+    host.close();
+    let review = request(&db, json!({"op":"review","task":ids["integrate"]}))?;
+    assert!(
+        review["check_log"]
+            .as_str()
+            .unwrap()
+            .contains("check-passed\n")
+    );
+    assert!(
+        review["diff"]
+            .as_str()
+            .unwrap()
+            .contains("diff --git a/status b/status")
+    );
+    let receipt = request(
+        &db,
+        json!({"op":"approve","project":repo,"task":ids["integrate"],"expect":review["commit"]}),
+    )?;
+    assert_eq!(receipt["approved"], review["commit"]);
+    assert_eq!(fs::read_to_string(repo.join("status"))?, "ok\n");
+    Ok(())
 }

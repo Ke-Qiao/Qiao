@@ -1,5 +1,6 @@
 //! A pipeline is submitted as one transaction. The inbox uses its edges to
 //! release a node only after all its direct parents have returned results.
+pub use crate::dispatch::Dispatch;
 use crate::inbox::{Inbox, Task, validate_agent, validate_text};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -22,6 +23,7 @@ pub struct Node {
     pub instruction: String,
     #[serde(default)]
     pub needs: Vec<String>,
+    pub dispatch: Option<Dispatch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,19 +44,49 @@ impl std::fmt::Display for InputTooLarge {
 impl std::error::Error for InputTooLarge {}
 
 impl Pipeline {
+    pub fn requires_project(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(node.agent.as_str(), "codex" | "claude" | "integrator")
+                || node
+                    .dispatch
+                    .as_ref()
+                    .is_some_and(|dispatch| dispatch.agents.iter().any(|role| is_coding(role)))
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!((1..=64).contains(&self.nodes.len()), "expected 1–64 nodes");
-        let mut roles = BTreeMap::new();
+        let mut nodes = BTreeMap::new();
+        let mut planner = None;
         for node in &self.nodes {
             validate_agent(&node.id).context("node id")?;
             validate_agent(&node.agent)?;
             validate_text(&node.instruction, "node instruction")?;
             ensure!(
-                roles
-                    .insert(node.id.as_str(), node.agent.as_str())
-                    .is_none(),
+                nodes.insert(node.id.as_str(), node).is_none(),
                 "duplicate node {}",
                 node.id
+            );
+            if let Some(dispatch) = &node.dispatch {
+                ensure!(
+                    planner.replace(&node.id).is_none(),
+                    "only one dispatch planner is allowed"
+                );
+                ensure!(
+                    node.needs.is_empty(),
+                    "dispatch planner must be a root node"
+                );
+                ensure!(
+                    !is_coding(&node.agent) && node.agent != "integrator",
+                    "dispatch planner requires an external worker role"
+                );
+                dispatch.validate(64 - self.nodes.len())?;
+            }
+        }
+        if let Some(planner) = planner {
+            ensure!(
+                self.nodes.iter().any(|n| n.needs.contains(planner)),
+                "dispatch planner requires a downstream node"
             );
         }
         for node in &self.nodes {
@@ -67,21 +99,25 @@ impl Pipeline {
             }
             let mut parents = HashSet::new();
             for parent in &node.needs {
-                let role = roles
+                let upstream = nodes
                     .get(parent.as_str())
                     .with_context(|| format!("unknown dependency {parent}"))?;
                 ensure!(parents.insert(parent), "duplicate dependency {parent}");
                 if node.agent == "integrator" {
                     ensure!(
-                        matches!(*role, "codex" | "claude"),
-                        "integrator {} requires a Codex or Claude coding task as parent; {parent} uses {role}",
+                        is_coding(&upstream.agent)
+                            || upstream.dispatch.as_ref().is_some_and(|dispatch| dispatch
+                                .agents
+                                .iter()
+                                .all(|role| is_coding(role))),
+                        "integrator {} requires coding parents or a dispatch planner restricted to coding roles; invalid parent {parent}",
                         node.id
                     );
                 }
             }
         }
         let mut done = HashSet::new();
-        while done.len() < roles.len() {
+        while done.len() < nodes.len() {
             let previous = done.len();
             for node in &self.nodes {
                 if node.needs.iter().all(|p| done.contains(p.as_str())) {
@@ -92,6 +128,10 @@ impl Pipeline {
         }
         Ok(())
     }
+}
+
+fn is_coding(role: &str) -> bool {
+    matches!(role, "codex" | "claude")
 }
 
 impl Inbox {
@@ -123,16 +163,23 @@ impl Inbox {
         }
         let mut ids = BTreeMap::new();
         for node in &flow.nodes {
-            let prompt = format!(
+            let mut prompt = format!(
                 "Task [{}]\n{}\n\nUser request\n{}",
                 node.id, node.instruction, request
             );
+            if let Some(dispatch) = &node.dispatch {
+                prompt.push_str(&dispatch.instructions());
+            }
             validate_text(&prompt, "combined instruction")?;
             tx.execute(
                 "INSERT INTO inbox_tasks(agent,instruction) VALUES (?1,?2)",
                 params![node.agent, prompt],
             )?;
-            ids.insert(node.id.clone(), tx.last_insert_rowid());
+            let id = tx.last_insert_rowid();
+            if let Some(dispatch) = &node.dispatch {
+                dispatch.store(&tx, id, request)?;
+            }
+            ids.insert(node.id.clone(), id);
         }
         for node in &flow.nodes {
             for parent in &node.needs {
@@ -196,7 +243,11 @@ impl Inbox {
 }
 
 pub(crate) fn with_inputs(tx: &Transaction<'_>, id: i64, instruction: &str) -> Result<String> {
-    let mut stmt = tx.prepare("SELECT p.id,p.agent,p.result FROM inbox_tasks p JOIN qiao_deps d ON p.id=d.parent_id WHERE d.child_id=?1 ORDER BY p.id")?;
+    let mut stmt = tx.prepare(
+        "SELECT p.id,p.agent,COALESCE(plan.summary,p.result)
+         FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
+         LEFT JOIN qiao_dispatch plan ON plan.task_id=p.id WHERE d.child_id=?1 ORDER BY p.id",
+    )?;
     let parents = stmt.query_map([id], |r| Ok(json!({
         "task_id": r.get::<_,i64>(0)?, "agent":r.get::<_,String>(1)?, "result":r.get::<_,String>(2)?
     })))?;

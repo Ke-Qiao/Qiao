@@ -21,9 +21,10 @@
 | op | 字段 | 成功结果 |
 | --- | --- | --- |
 | `doctor` | 无 | 本机原生 CLI 的标识和可执行路径 |
+| `inventory` | 无 | 本机工具、运行绑定的 `project`、执行器 `driver` 及逐角色的任务和 MCP 会话。选择尚未创建的数据库时，可先查看本机工具 |
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
-| `submit` | `pipeline`、`request`（需求文字）、`project`（含原生开发节点时必填） | 冻结图与 Git 基线，返回节点名称到数字任务编号的映射 |
+| `submit` | `pipeline`、`request`（需求文字）、`project`（有原生节点或允许派出原生节点时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
 | `start` | `project`、`work_dir`、`check` | 返回已经取得执行锁的后台进程状态。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
@@ -35,6 +36,42 @@
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback` | 退回一个已完成的开发节点及受影响的后续节点。从已有代码继续修改，保留其他分支和所有旧尝试 |
 | `approve` | `project`、集成任务的 `task`、`expect` | 使用审查回复中的完整提交号批准快进合入，成功返回 `{"approved":"<完整提交号>"}` |
+
+## 工具和会话清单
+
+`inventory` 返回 `{project,driver,agents}`。客户端在创建运行之前就可以查找工具，此时前两个字段均为 `null`。已选择运行时，`project` 引用提交时绑定的仓库，`driver` 提供 `state`、`mode` 和 `pid`。每个角色有以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `id`、`adapter` | 角色名与内置接入方式。Codex、Claude 为 `native`，AGY 和自定义外部角色为 `mcp`，Aider 为 `discovery_only`，集成节点为 `builtin` |
+| `executable`、`desktop_app` | 找到的本机 CLI 路径与 macOS 应用路径。各字段独立，缺失时为 `null`。非标准路径的 AGY CLI 可用 `QIAO_AGY_BIN` 指定 |
+| `tasks` | 选中运行分给此角色的任务编号和持久化状态，例如 `{"id":4,"status":"claimed"}`。领取状态在执行者意外断开后也会保留 |
+| `sessions` | 这一运行中完成握手且连接仍存活的 MCP 宿主。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |
+
+## 按需求派出子任务
+
+在一个没有上游节点的外部规划角色上设置 `dispatch`。例如下面的模板让 AGY 最多派出两项工作，集成节点等待实际派出的每一项。固定节点模板的行为保持兼容。[可运行的管线文件](../examples/dispatch.json)
+
+```json
+{
+  "nodes": [
+    {"id":"plan","agent":"agy","instruction":"按需求拆单","dispatch":{"agents":["codex","claude"],"max_tasks":2}},
+    {"id":"test","agent":"integrator","instruction":"测试所有改动","needs":["plan"]}
+  ]
+}
+```
+
+规划会话通过原有 MCP 工具 `complete_task` 交还结果。它的 `result` 是一个字符串，字符串内的 JSON 如下。这个回答只会创建一个 Codex 任务。
+
+```json
+{"summary":"沿用现有就绪接口，现有测试必须通过","tasks":[{"agent":"codex","instruction":"修复后端的就绪状态返回值"}]}
+```
+
+每次运行最多一个派单节点，至少有一个直接后继。任务数从 1 到模板的 `max_tasks`，固定节点与预留名额合计最多 64 个。直接连接集成节点时，允许的角色须全部是原生编码角色。测试命令由启动者指定。生成的工作节点收到原始需求、共享摘要和分给自己的指令。规划结果与整批任务同时保存；工具拒绝格式或角色时，原凭据仍可用于修正提交。断线后用相同凭据重发完全相同的结果，只会生成一批任务。
+
+前端收到新的 `task_created` 事件后重新读取 `snapshot`，用其中的 `edges` 更新画布。原来的后继现在同时等待规划节点和所有新任务。批准集成提交、退回单个编码节点和恢复连接沿用现有操作。
+
+本地控制协议仍是 v1，数据库格式为 v3。新版可以只读打开旧数据库，首次写入时进行迁移并保留原领取凭据。升级前已连接的 MCP 服务仍可交付普通任务。如果它收到动态派单版本错误，宿主应重启该 MCP 服务并指向新版 `qiao`。直接读取 SQLite 的桌面客户端需要使用新版 `qiao-core`；通过控制协议接入的客户端继续使用 v1。
 
 ## 状态与重连
 

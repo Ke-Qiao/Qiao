@@ -1,3 +1,4 @@
+mod dispatch;
 pub mod events;
 pub mod inbox;
 pub mod pipeline;

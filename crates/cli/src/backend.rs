@@ -15,11 +15,7 @@ pub fn submit(
     project: Option<&Path>,
 ) -> Result<BTreeMap<String, i64>> {
     ensure!(
-        project.is_some()
-            || !flow
-                .nodes
-                .iter()
-                .any(|n| matches!(n.agent.as_str(), "codex" | "claude" | "integrator")),
+        project.is_some() || !flow.requires_project(),
         "provide a project to pin a Git baseline for native pipeline workers"
     );
     let pinned = project.map(git::project).transpose()?;

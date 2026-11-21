@@ -105,11 +105,9 @@ pub(super) fn integrate(
         let changes = inbox
             .parents(task.id)?
             .into_iter()
+            // A dispatch planner stays attached for context. Only its workers supply Git commits.
+            .filter(|parent| matches!(parent.agent.as_str(), "codex" | "claude"))
             .map(|parent| {
-                ensure!(
-                    matches!(&*parent.agent, "codex" | "claude"),
-                    "integration needs local coding tasks as parents"
-                );
                 let output = parent.result.context("missing parent result")?;
                 serde_json::from_str::<git::Change>(&output)
                     .context("parent has no Git change record; use an isolated write worktree")

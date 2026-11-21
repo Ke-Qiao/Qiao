@@ -62,4 +62,6 @@ DB="$RUN_DIR/run.sqlite"
 
 客户端通过本地 JSON 协议提交、启动、查询、退回和批准，接口示例见[后端接口 v1](docs/backend-api.md)。
 
+希望由 AGY 根据需求决定派给谁时，将提交命令的模板换成 `examples/dispatch.json`。例如，纯后端修复可以只生成一个 Codex 任务。用 `snapshot` 查看新节点和依赖，用 `inventory` 查看当前运行的任务、已连接的 MCP 宿主和本机工具。[动态派单示例](examples/dispatch.json)
+
 [真实运行验收记录](docs/acceptance.md) · [施工方案](docs/implementation-plan.md) · [示例管线](examples/team.json) · [源码复用与许可](docs/upstream.md)

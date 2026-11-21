@@ -28,7 +28,7 @@ pub struct Inbox {
 }
 
 const APP_ID: i32 = i32::from_be_bytes(*b"QIAO");
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 fn schema_version(db: &Connection) -> Result<(i32, i32)> {
     Ok(db.query_row(
@@ -81,8 +81,11 @@ impl Inbox {
             tx.commit()?;
             return Ok(Self { conn: db });
         }
-        if version == 1 && app_id == APP_ID {
-            crate::review::migrate(&tx)?;
+        if matches!(version, 1 | 2) && app_id == APP_ID {
+            if version == 1 {
+                crate::review::migrate(&tx)?;
+            }
+            crate::dispatch::migrate(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(Self { conn: db });
@@ -128,6 +131,7 @@ impl Inbox {
         )?;
         crate::events::migrate(&tx)?;
         crate::review::migrate(&tx)?;
+        crate::dispatch::migrate(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn: db })
@@ -169,21 +173,23 @@ impl Inbox {
                 tx.commit()?;
                 return Ok(None);
             };
+            let mut bytes = [0_u8; 32];
+            File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+            let mut token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            // V2 issued only lowercase hex. The dispatch trigger recognizes this marker.
+            token.replace_range(..1, "D");
             match crate::pipeline::with_inputs(&tx, task.id, &task.instruction) {
                 Ok(instruction) => task.instruction = instruction,
                 Err(error) if error.is::<crate::pipeline::InputTooLarge>() => {
                     tx.execute(
-                        "UPDATE inbox_tasks SET status='failed',result=?2 WHERE id=?1",
-                        params![task.id, error.to_string()],
+                        "UPDATE inbox_tasks SET status='failed',result=?2,token=?3 WHERE id=?1",
+                        params![task.id, error.to_string(), token],
                     )?;
                     block_descendants(&tx, task.id)?;
                     continue;
                 }
                 Err(error) => return Err(error),
             }
-            let mut bytes = [0_u8; 32];
-            File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-            let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
             tx.execute(
                 "UPDATE inbox_tasks SET status='claimed',token=?2 WHERE id=?1",
                 params![task.id, token],
@@ -215,6 +221,9 @@ impl Inbox {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if status == "completed" {
+            crate::dispatch::expand(&tx, id, token, result)?;
+        }
         let task = tx
             .query_row(
                 "UPDATE inbox_tasks SET status=?4,result=?3
