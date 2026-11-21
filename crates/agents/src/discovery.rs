@@ -26,10 +26,12 @@ fn executable_file(path: &Path) -> bool {
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-pub(crate) fn executable(id: &str) -> Option<PathBuf> {
+pub fn executable(id: &str) -> Option<PathBuf> {
     let override_key = match id {
         "codex" => "QIAO_CODEX_BIN",
         "claude" => "QIAO_CLAUDE_BIN",
+        "agy" => "QIAO_AGY_BIN",
+        "aider" => "QIAO_AIDER_BIN",
         _ => return None,
     };
     if let Some(value) = env::var_os(override_key) {
@@ -51,6 +53,25 @@ pub(crate) fn executable(id: &str) -> Option<PathBuf> {
         return desktop_claude(&home.join("Library/Application Support/Claude/claude-code"));
     }
     None
+}
+
+/// A desktop bundle is separate evidence from a CLI available on PATH.
+pub fn desktop_app(id: &str) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let name = match id {
+        "agy" => "Antigravity",
+        "claude" => "Claude",
+        "codex" => "Codex",
+        _ => return None,
+    };
+    let user_apps = env::var_os("HOME").map(|home| PathBuf::from(home).join("Applications"));
+    user_apps
+        .into_iter()
+        .chain([PathBuf::from("/Applications")])
+        .map(|dir| dir.join(format!("{name}.app")))
+        .find(|bundle| bundle.join("Contents/Info.plist").is_file())
 }
 
 fn desktop_claude(root: &Path) -> Option<PathBuf> {

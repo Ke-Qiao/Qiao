@@ -1,6 +1,6 @@
 //! Versioned local IPC for trusted desktop clients. A connection is bound to
 //! one run by the spawning process. Dropping the pipe does not stop a driver.
-use crate::{backend, background};
+use crate::{backend, background, inventory};
 use anyhow::{Result, ensure};
 use qiao_core::{Inbox, pipeline::Pipeline};
 use serde::Deserialize;
@@ -22,6 +22,7 @@ struct Request {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     Doctor,
+    Inventory,
     Validate {
         pipeline: Pipeline,
     },
@@ -74,6 +75,7 @@ enum Operation {
 fn dispatch(db: &Path, op: Operation) -> Result<Value> {
     Ok(match op {
         Operation::Doctor => to_value(qiao_agents::discover())?,
+        Operation::Inventory => to_value(inventory::inspect(db)?)?,
         Operation::Validate { pipeline } => {
             pipeline.validate()?;
             json!({"valid": true})

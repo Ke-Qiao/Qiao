@@ -4,7 +4,7 @@ mod discovery;
 mod process;
 
 use anyhow::{Context, Result, bail, ensure};
-pub use discovery::{Agent, discover};
+pub use discovery::{Agent, desktop_app, discover, executable};
 use std::{path::Path, time::Duration};
 
 const LIMIT: Duration = Duration::from_secs(300);

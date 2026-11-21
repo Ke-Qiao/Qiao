@@ -2,6 +2,7 @@ mod api;
 mod backend;
 mod background;
 mod git;
+mod inventory;
 mod runner;
 
 use anyhow::{Context, Result, ensure};
@@ -32,6 +33,8 @@ struct Cli {
 enum Action {
     /// Discover installed native agent executables.
     Doctor,
+    /// Show installed tools and the sessions and task states visible in this run.
+    Inventory,
     /// Enqueue one task for a native worker or an MCP role.
     Submit {
         #[arg(long)]
@@ -169,6 +172,7 @@ fn main() -> Result<ExitCode> {
     let db = db.unwrap_or_else(git::default_database);
     match command {
         Action::Doctor => print_json(&qiao_agents::discover()),
+        Action::Inventory => print_json(&inventory::inspect(&db)?),
         Action::Mcp { agent } => {
             ensure!(
                 !matches!(agent.as_str(), "codex" | "claude" | "integrator"),

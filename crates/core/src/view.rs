@@ -19,7 +19,31 @@ pub struct Snapshot {
     pub approval: Option<crate::review::Approval>,
 }
 
+pub struct TaskState {
+    pub id: i64,
+    pub agent: String,
+    pub status: String,
+}
+
 impl Inbox {
+    /// Inventory polling should never load prompts, model output, or claim receipts.
+    pub fn inventory_tasks(&self) -> Result<(Option<Project>, Vec<TaskState>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let project = self.project()?;
+        let tasks = tx
+            .prepare("SELECT id,agent,status FROM inbox_tasks ORDER BY id")?
+            .query_map([], |row| {
+                Ok(TaskState {
+                    id: row.get(0)?,
+                    agent: row.get(1)?,
+                    status: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok((project, tasks))
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         let tx = self.conn.unchecked_transaction()?;
         let cursor = self.latest_event_seq()?;
