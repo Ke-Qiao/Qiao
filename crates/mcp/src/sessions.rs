@@ -55,7 +55,7 @@ fn registry(db: &Path) -> Result<PathBuf> {
 }
 
 // Serializes publication with stale-file cleanup, including an interrupted registration.
-fn lock_registry(dir: &Path) -> std::io::Result<File> {
+fn lock_registry(dir: &Path, wait: bool) -> std::io::Result<File> {
     let lock = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -66,7 +66,11 @@ fn lock_registry(dir: &Path) -> std::io::Result<File> {
             "session directory must be owner-private",
         ));
     }
-    lock.lock()?;
+    if wait {
+        lock.lock()?;
+    } else {
+        lock.try_lock()?;
+    }
     Ok(lock)
 }
 
@@ -85,7 +89,7 @@ impl RunSessions {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
-        let _guard = lock_registry(dir)?;
+        let _guard = lock_registry(dir, true)?;
         let mut random = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut random)?;
         let session_id: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -116,14 +120,27 @@ impl RunSessions {
 }
 
 pub fn list(db: &Path) -> Result<Vec<Session>> {
+    live_sessions(db, true)
+}
+
+/// Project overviews sample live locks without waiting on another observer or cleaning stale files.
+pub fn live_count(db: &Path) -> Result<usize> {
+    Ok(live_sessions(db, false)?.len())
+}
+
+fn live_sessions(db: &Path, cleanup: bool) -> Result<Vec<Session>> {
     let dir = registry(db)?;
-    let _guard = match lock_registry(&dir) {
+    let _guard = match lock_registry(&dir, cleanup) {
         Ok(guard) => guard,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
     let mut sessions = Vec::new();
-    for entry in fs::read_dir(&dir)? {
+    for (index, entry) in fs::read_dir(&dir)?.enumerate() {
+        ensure!(
+            cleanup || index < 1024,
+            "too many session records to sample"
+        );
         let entry = entry?;
         let id = entry.file_name();
         let Some(id) = id
@@ -151,10 +168,11 @@ pub fn list(db: &Path) -> Result<Vec<Session>> {
             "invalid session record"
         );
         match file.try_lock() {
-            Ok(()) => match fs::remove_file(path) {
+            Ok(()) if cleanup => match fs::remove_file(path) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             },
+            Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 ensure!(meta.len() <= 4096, "invalid session metadata");
                 let mut session: Session = serde_json::from_reader(file.take(4097))?;
@@ -189,7 +207,19 @@ mod tests {
         let run = RunSessions::for_database(&db)?;
         let a = run.register("agy", "planner")?;
         let b = run.register("claude", "reviewer")?;
+        let stale = run.0.join("f".repeat(32));
+        OpenOptions::new()
+            .create_new(true)
+            .mode(0o600)
+            .write(true)
+            .open(&stale)?;
+        assert_eq!(live_count(&db)?, 2);
+        assert!(stale.exists());
+        let busy = lock_registry(&run.0, true)?;
+        assert!(live_count(&db).is_err());
+        drop(busy);
         assert_eq!(list(&db)?.len(), 2);
+        assert!(!stale.exists());
         assert!(list(&other)?.is_empty());
         drop(a);
         let mine = list(&db)?;

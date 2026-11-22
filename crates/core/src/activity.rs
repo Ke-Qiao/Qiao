@@ -1,0 +1,477 @@
+//! Per-attempt observations contain normalized activity and provider-reported counts only.
+use crate::Inbox;
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const ACTIVITY_LIMIT: usize = 512;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    TurnStarted,
+    ToolStarted,
+    ToolCompleted,
+    Message,
+    TurnCompleted,
+    TurnFailed,
+}
+
+impl ActivityKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TurnStarted => "turn_started",
+            Self::ToolStarted => "tool_started",
+            Self::ToolCompleted => "tool_completed",
+            Self::Message => "message",
+            Self::TurnCompleted => "turn_completed",
+            Self::TurnFailed => "turn_failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TokenUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Observation {
+    pub kind: ActivityKind,
+    pub usage: Option<TokenUsage>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActivityEvent {
+    pub seq: i64,
+    pub kind: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActivityPage {
+    pub events: Vec<ActivityEvent>,
+    pub next_cursor: i64,
+    pub truncated: bool,
+    pub usage: Option<TokenUsage>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentUsage {
+    pub agent: String,
+    pub attempts: u64,
+    pub reported_attempts: u64,
+    pub tokens: TokenUsage,
+    pub field_attempts: FieldAttempts,
+}
+
+#[derive(Debug, Default, Eq, PartialEq, Serialize)]
+pub struct FieldAttempts {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunUsage {
+    pub agents: Vec<AgentUsage>,
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn task_usage(conn: &Connection, task: i64) -> Result<BTreeMap<u32, TokenUsage>> {
+    let mut reports = BTreeMap::new();
+    if has_table(conn, "qiao_token_usage")? {
+        let mut stmt =
+            conn.prepare("SELECT attempt,usage FROM qiao_token_usage WHERE task_id=?1")?;
+        let mut rows = stmt.query([task])?;
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(1)?;
+            reports.insert(row.get(0)?, serde_json::from_str(&json)?);
+        }
+    }
+    Ok(reports)
+}
+
+impl Inbox {
+    /// Returns false once extra activity is being dropped. Usage snapshots still belong in the ledger.
+    pub fn record_activity(
+        &self,
+        task: i64,
+        receipt: &str,
+        observation: &Observation,
+    ) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let attempt: u32 = tx.query_row(
+            "SELECT 1+(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id) FROM inbox_tasks t
+             WHERE t.id=?1 AND t.token=?2 AND t.status='claimed' AND t.agent IN ('claude','codex')",
+            params![task,receipt], |r| r.get(0),
+        ).optional()?.context("task no longer owns this native attempt")?;
+        // Optional v4 metadata. Read-only clients can inspect older runs without migrating them.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS qiao_activity (
+                task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL,
+                seq INTEGER NOT NULL, kind TEXT NOT NULL,
+                timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                PRIMARY KEY(task_id,attempt,seq)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS qiao_token_usage (
+                task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL,
+                usage TEXT NOT NULL, PRIMARY KEY(task_id,attempt)
+             ) WITHOUT ROWID;",
+        )?;
+        // Reserve one marker beyond the last visible row to tell a reader about overflow.
+        let next: usize = tx.query_row(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM qiao_activity WHERE task_id=?1 AND attempt=?2",
+            params![task, attempt],
+            |r| r.get(0),
+        )?;
+        if next <= ACTIVITY_LIMIT + 1 {
+            let kind = if next <= ACTIVITY_LIMIT {
+                observation.kind.as_str()
+            } else {
+                "truncated"
+            };
+            tx.execute(
+                "INSERT INTO qiao_activity(task_id,attempt,seq,kind) VALUES (?1,?2,?3,?4)",
+                params![task, attempt, next, kind],
+            )?;
+        }
+        if let Some(usage) = observation.usage.filter(|u| *u != TokenUsage::default()) {
+            // A report is cumulative for this attempt. Preserve counters omitted by a later snapshot.
+            let mut patch = serde_json::to_value(usage)?;
+            patch
+                .as_object_mut()
+                .context("invalid token usage object")?
+                .retain(|_, v| !v.is_null());
+            tx.execute(
+                "INSERT INTO qiao_token_usage(task_id,attempt,usage) VALUES(?1,?2,?3)
+                 ON CONFLICT(task_id,attempt) DO UPDATE SET usage=json_patch(qiao_token_usage.usage,excluded.usage)",
+                params![task,attempt,serde_json::to_string(&patch)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(next <= ACTIVITY_LIMIT)
+    }
+
+    pub fn activity(
+        &self,
+        task: i64,
+        attempt: u32,
+        after: i64,
+        limit: usize,
+    ) -> Result<ActivityPage> {
+        ensure!(task > 0 && attempt > 0, "task and attempt must be positive");
+        ensure!(after >= 0, "activity cursor must be nonnegative");
+        ensure!(
+            (1..=1000).contains(&limit),
+            "activity page size must be 1–1000"
+        );
+        let tx = self.conn.unchecked_transaction()?;
+        let latest: u32 = if has_table(&tx, "qiao_attempts")? {
+            self.attempt_number(task)?
+        } else {
+            tx.query_row("SELECT 1 FROM inbox_tasks WHERE id=?1", [task], |r| {
+                r.get(0)
+            })?
+        };
+        ensure!(attempt <= latest, "unknown task attempt");
+        let mut page = ActivityPage {
+            events: vec![],
+            next_cursor: after,
+            truncated: false,
+            usage: None,
+        };
+        if has_table(&tx, "qiao_activity")? {
+            let mut stmt = tx.prepare(
+                "SELECT seq,kind,timestamp FROM qiao_activity WHERE task_id=?1 AND attempt=?2
+                 AND seq>?3 AND seq<=?4 ORDER BY seq LIMIT ?5",
+            )?;
+            page.events = stmt
+                .query_map(
+                    params![task, attempt, after, ACTIVITY_LIMIT, limit as i64],
+                    |r| {
+                        Ok(ActivityEvent {
+                            seq: r.get(0)?,
+                            kind: r.get(1)?,
+                            timestamp: r.get(2)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            page.next_cursor = page.events.last().map_or(after, |e| e.seq);
+            page.truncated = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM qiao_activity WHERE task_id=?1 AND attempt=?2 AND seq>?3)",
+                params![task,attempt,ACTIVITY_LIMIT], |r| r.get(0),
+            )?;
+            let usage: Option<String> = tx
+                .query_row(
+                    "SELECT usage FROM qiao_token_usage WHERE task_id=?1 AND attempt=?2",
+                    params![task, attempt],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            page.usage = usage.map(|json| serde_json::from_str(&json)).transpose()?;
+        }
+        tx.commit()?;
+        Ok(page)
+    }
+
+    /// Includes the current attempt of every coding task, even before its first claim.
+    pub fn usage(&self) -> Result<RunUsage> {
+        let tx = self.conn.unchecked_transaction()?;
+        let history = if has_table(&tx, "qiao_attempts")? {
+            "+SUM((SELECT COUNT(*) FROM qiao_attempts a WHERE a.task_id=t.id))"
+        } else {
+            ""
+        };
+        let mut agents = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT agent,COUNT(*){history} FROM inbox_tasks t WHERE agent IN ('claude','codex') GROUP BY agent"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let agent: String = row.get(0)?;
+                agents.insert(
+                    agent.clone(),
+                    AgentUsage {
+                        agent,
+                        attempts: row.get(1)?,
+                        reported_attempts: 0,
+                        tokens: TokenUsage::default(),
+                        field_attempts: FieldAttempts::default(),
+                    },
+                );
+            }
+        }
+        if has_table(&tx, "qiao_token_usage")? {
+            let mut stmt = tx.prepare(
+                "SELECT t.agent,u.usage FROM qiao_token_usage u JOIN inbox_tasks t ON t.id=u.task_id"
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let agent: String = row.get(0)?;
+                let json: String = row.get(1)?;
+                let usage: TokenUsage = serde_json::from_str(&json)?;
+                let group = agents.get_mut(&agent).context("usage from unknown agent")?;
+                group.reported_attempts += 1;
+                let totals = &mut group.tokens;
+                let counts = &mut group.field_attempts;
+                add_report(
+                    &mut totals.input_tokens,
+                    &mut counts.input_tokens,
+                    usage.input_tokens,
+                )?;
+                add_report(
+                    &mut totals.output_tokens,
+                    &mut counts.output_tokens,
+                    usage.output_tokens,
+                )?;
+                add_report(
+                    &mut totals.cache_read_tokens,
+                    &mut counts.cache_read_tokens,
+                    usage.cache_read_tokens,
+                )?;
+                add_report(
+                    &mut totals.cache_write_tokens,
+                    &mut counts.cache_write_tokens,
+                    usage.cache_write_tokens,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(RunUsage {
+            agents: agents.into_values().collect(),
+        })
+    }
+}
+
+fn add_report(total: &mut Option<u64>, reports: &mut u64, value: Option<u64>) -> Result<()> {
+    if let Some(value) = value {
+        *total = Some(
+            total
+                .unwrap_or(0)
+                .checked_add(value)
+                .context("token subtotal exceeds u64")?,
+        );
+        *reports += 1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_and_cursors_stay_with_their_native_attempt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("run.db");
+        let mut db = Inbox::open(&path)?;
+        let id = db.enqueue("codex", "private prompt")?.id;
+        let external = db.enqueue("agy", "private plan")?.id;
+        let pending = db.enqueue("claude", "queued")?.id;
+        let receipt = db.claim("codex")?.unwrap().token.unwrap();
+        let viewer = Inbox::open_read_only(&path)?;
+        let mut observation = Observation {
+            kind: ActivityKind::TurnStarted,
+            usage: None,
+        };
+        let agy_receipt = db.claim("agy")?.unwrap().token.unwrap();
+        assert!(
+            db.record_activity(external, &agy_receipt, &observation)
+                .is_err()
+        );
+        assert!(viewer.activity(external, 1, 0, 10)?.events.is_empty());
+        assert!(viewer.activity(pending, 1, -1, 10).is_err());
+        assert!(viewer.activity(id, 1, 0, 1001).is_err());
+        assert!(viewer.activity(id, 2, 0, 10).is_err());
+        db.record_activity(id, &receipt, &observation)?;
+        let first = viewer.activity(id, 1, 0, 1)?;
+        assert_eq!(first.next_cursor, 1);
+        assert_eq!(first.events[0].kind, "turn_started");
+        assert!(first.events[0].timestamp.ends_with('Z'));
+        assert_eq!(first.usage, None);
+        let run_cursor = viewer.latest_event_seq()?;
+
+        observation.kind = ActivityKind::TurnFailed;
+        observation.usage = Some(TokenUsage {
+            input_tokens: Some(0),
+            output_tokens: Some(7),
+            ..Default::default()
+        });
+        db.record_activity(id, &receipt, &observation)?;
+        // A duplicate snapshot and a partial update do not double-count or clear a reported zero.
+        db.record_activity(id, &receipt, &observation)?;
+        observation.usage = Some(TokenUsage {
+            output_tokens: Some(8),
+            ..Default::default()
+        });
+        db.record_activity(id, &receipt, &observation)?;
+        let next = viewer.activity(id, 1, first.next_cursor, 10)?;
+        assert_eq!(
+            next.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        assert_eq!(viewer.activity(id, 1, next.next_cursor, 1)?.next_cursor, 4);
+        assert_eq!(viewer.latest_event_seq()?, run_cursor);
+        let old_usage = TokenUsage {
+            input_tokens: Some(0),
+            output_tokens: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(next.usage, Some(old_usage));
+        assert!(!serde_json::to_string(&next)?.contains(&receipt));
+        db.fail(id, &receipt, "private error")?;
+        db.retry(id, false)?;
+        let new_receipt = db.claim("codex")?.unwrap().token.unwrap();
+        assert!(db.record_activity(id, &receipt, &observation).is_err());
+        observation.kind = ActivityKind::TurnCompleted;
+        observation.usage = Some(TokenUsage {
+            output_tokens: Some(5),
+            cache_read_tokens: Some(0),
+            ..Default::default()
+        });
+        db.record_activity(id, &new_receipt, &observation)?;
+        db.finish(id, &new_receipt, "private result")?;
+        assert!(db.record_activity(id, &new_receipt, &observation).is_err());
+        assert_eq!(viewer.activity(id, 1, 4, 1)?.usage, Some(old_usage));
+        assert_eq!(viewer.activity(id, 2, 0, 1)?.next_cursor, 1);
+        assert_eq!(viewer.attempts(id)?[0].usage, Some(old_usage));
+        assert_eq!(viewer.attempts(id)?[1].usage, observation.usage);
+        let aggregate = viewer.usage()?;
+        let [claude, codex] = aggregate.agents.as_slice() else {
+            anyhow::bail!("missing coding groups")
+        };
+        assert_eq!(
+            (
+                claude.agent.as_str(),
+                claude.attempts,
+                claude.reported_attempts
+            ),
+            ("claude", 1, 0)
+        );
+        assert_eq!(claude.tokens, TokenUsage::default());
+        assert_eq!(claude.field_attempts, FieldAttempts::default());
+        assert_eq!(
+            (
+                codex.agent.as_str(),
+                codex.attempts,
+                codex.reported_attempts
+            ),
+            ("codex", 2, 2)
+        );
+        assert_eq!(
+            codex.tokens,
+            TokenUsage {
+                input_tokens: Some(0),
+                output_tokens: Some(13),
+                cache_read_tokens: Some(0),
+                cache_write_tokens: None
+            }
+        );
+        assert_eq!(
+            codex.field_attempts,
+            FieldAttempts {
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_tokens: 1,
+                cache_write_tokens: 0
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn activity_cap_keeps_the_final_usage_and_limits_rows() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Inbox::open(&root.path().join("run.db"))?;
+        let id = db.enqueue("claude", "several tools")?.id;
+        let receipt = db.claim("claude")?.unwrap().token.unwrap();
+        let event = Observation {
+            kind: ActivityKind::ToolCompleted,
+            usage: None,
+        };
+        for _ in 0..ACTIVITY_LIMIT {
+            assert!(db.record_activity(id, &receipt, &event)?);
+        }
+        let full = db.activity(id, 1, 0, 1000)?;
+        assert_eq!(full.events.len(), ACTIVITY_LIMIT);
+        assert!(!full.truncated);
+        assert!(!db.record_activity(id, &receipt, &event)?);
+        let usage = TokenUsage {
+            output_tokens: Some(u64::MAX),
+            ..Default::default()
+        };
+        db.record_activity(
+            id,
+            &receipt,
+            &Observation {
+                kind: ActivityKind::TurnCompleted,
+                usage: Some(usage),
+            },
+        )?;
+        let end = db.activity(id, 1, full.next_cursor, 10)?;
+        assert!(end.events.is_empty() && end.truncated);
+        assert_eq!(end.next_cursor, full.next_cursor);
+        assert_eq!(end.usage, Some(usage));
+        assert_eq!(db.usage()?.agents[0].tokens, usage);
+        let stored: usize = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM qiao_activity", [], |r| r.get(0))?;
+        assert_eq!(stored, ACTIVITY_LIMIT + 1);
+        Ok(())
+    }
+}

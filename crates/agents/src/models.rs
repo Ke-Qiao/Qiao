@@ -49,6 +49,7 @@ fn cli_output(
             Duration::from_secs(10),
             cancel,
             None,
+            None,
         ))
 }
 

@@ -38,6 +38,9 @@
 | `events` | `after`（非负游标）、`limit`（1–1000） | 返回按序递增的事件页及 `next_cursor`。没有新事件时游标保持原值 |
 | `cancel` | 无 | 首次取消返回 `{"changed":true}`，重复取消返回 false。取消整次运行，已完成产物可继续查看 |
 | `attempts` | `task` | 当前和历史尝试的编号、状态、结果及模型选择。编号从 1 开始。已登记的 Claude、Codex 和集成测试尝试还含 `native_process`。`cwd` 是实际工作目录，`worker_pid` 是 Qiao 工作进程号，`native_pid` 是原生 CLI 或集成测试命令的启动进程号 |
+| `activity` | `task`、`attempt`，可选 `after`（默认 0）、`limit`（默认 100，1–1000） | 这次尝试的原生编码活动，返回 `events`、`next_cursor`、`truncated`、`usage` |
+| `usage` | 无 | 按原生 Agent 返回尝试总数、上报过用量的尝试数和各 token 字段的已知小计 |
+| `check_log` | `task`、`attempt`，可选字节位置 `offset`（默认 0）、`limit`（默认 4096，1–65536） | 分页读取指定集成尝试的测试日志，可在测试进行中轮询 |
 | `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`abandon_claim` | 重排一个失败任务。换模型或显式改回默认值时须提供失败尝试的编号。省略选模字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` 或 `default_model:true` | 退回一个已完成的开发节点，重新排队受影响的后续节点。从已有提交继续修改，保留其他分支和旧尝试。选模与反馈在同一事务生效，省略选模字段会继承上一次选择 |
@@ -53,6 +56,38 @@
 | `executable`、`desktop_app` | 找到的本机 CLI 路径与 macOS 应用路径。各字段独立，缺失时为 `null`。非标准路径的 AGY CLI 可用 `QIAO_AGY_BIN` 指定 |
 | `tasks` | 选中运行分给此角色的任务编号和持久化状态，例如 `{"id":4,"status":"claimed"}`。领取状态在执行者意外断开后也会保留 |
 | `sessions` | 这一运行中完成握手且连接仍存活的 MCP 宿主。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |
+
+## 查看同一项目的多个运行
+
+桌面客户端可单独执行 `qiao project-runs --project <Git 项目> --library <运行库目录>` 并读取标准输出的 JSON。该命令只读，查找库目录及一级运行子目录中的 `.sqlite`、`.sqlite3` 和 `.db`，按项目根目录筛选。各窗口对具体运行的操作仍使用各自的 `--db … api` 连接。
+
+`runs` 按数据库路径排序。每条含 `database`、Git 基线 `base`、分支 `branch`、运行 `status`、各状态任务数 `task_counts`、后台状态 `driver_state`、在线 MCP 会话数 `live_sessions` 以及与 `usage` 接口同格式的用量。后三项各自采样，暂时无法读取的项返回 `null`。合法但属于其他项目、尚未绑定项目的库分别计入 `other_projects`、`unbound`，无法读取的条目计入 `skipped`。一次最多枚举 4096 个目录项、检查 128 个候选库；`truncated` 为 true 时可选更小的目录查询。
+
+## 排查一次运行
+
+用 `attempts` 找到要查看的尝试编号。以下请求均针对调用方选择的运行数据库。
+
+```json
+{"op":"activity","task":3,"attempt":1,"after":0,"limit":50}
+```
+
+每条活动含 `seq`、UTC 时间 `timestamp` 和 `kind`。`turn_started` 表示回合开始，`tool_started` / `tool_completed` 表示工具执行，`message` 表示产生消息，`turn_completed` / `turn_failed` 表示原生 CLI 报告的回合结果。任务交付状态仍由 `snapshot` 或 `attempts` 给出，例如模型回合结束后，Git 提交仍可能失败。活动正文、工具参数和推理内容不会写入活动表。
+
+下一次查询把 `next_cursor` 传给 `after`。该游标属于一个任务的一次尝试，与 `events` 的运行游标独立。每次尝试最多保留前 512 条活动，超过后 `truncated` 为 true，仍会保存收到的最终用量。旧运行及外部 MCP 角色可以返回空活动页。
+
+```json
+{"op":"usage"}
+```
+
+`agents` 中每项的 `attempts` 包括排队中的当前尝试和已归档尝试，`reported_attempts` 只计算返回过至少一项 token 计数的尝试。`tokens` 包含 `input_tokens`（含缓存的总输入）、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`。缓存字段是明细，再加到总输入上会重复计算。Claude 的普通输入、缓存读取与写入三项齐全时才计算总输入。每个字段只汇总实际收到的值，全缺显示为 `null`，明确上报的零保留为 0。`field_attempts` 给出各小计实际覆盖的尝试数。例如两次尝试中只有一次报告输出 token，`field_attempts.output_tokens` 就是 1。失败尝试也可能有用量，可以在 `attempts` 或 `activity` 的 `usage` 中逐次核对。
+
+```json
+{"op":"check_log","task":4,"attempt":1,"offset":0,"limit":4096}
+```
+
+`available` 表示能否定位这次尝试的日志。`data` 是字节数组，按 `next_offset` 接着读取并拼接后解码，可保留跨页的中文和非文本输出。`size` 和 `has_more` 描述本次读取时的文件大小和剩余数据；任务仍在执行时，即使已读到末尾，也可以从同一字节位置继续轮询。重新运行集成测试后使用新的 `attempt` 和起始位置 0。读取日志和批准合入是两个独立操作，批准仍需匹配通过测试的候选提交。
+
+新执行器在启动测试时将日志标识绑定到当前尝试。日志尚未建立、已经移走或旧失败尝试缺少绑定时，返回 `available:false`。已绑定的文件被替换或重定向时，返回 `operation_failed`。旧版成功尝试可凭原有的 Git 测试记录读取。
 
 ## 在任务执行时选择模型
 

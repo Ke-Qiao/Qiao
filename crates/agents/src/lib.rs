@@ -2,10 +2,12 @@ mod claude;
 mod codex;
 mod discovery;
 pub mod models;
+mod observer;
 mod process;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use discovery::{Agent, desktop_app, discover, executable};
+use qiao_core::activity::Observation;
 use std::{path::Path, time::Duration};
 
 const LIMIT: Duration = Duration::from_secs(300);
@@ -62,6 +64,35 @@ pub fn run_cancellable_with_start(
     cancel: &dyn Fn() -> Result<bool>,
     on_start: &dyn Fn(u32) -> Result<()>,
 ) -> Result<String> {
+    run_observed(
+        agent,
+        project,
+        instruction,
+        edit,
+        model,
+        cancel,
+        WorkerHooks {
+            on_start,
+            on_activity: &|_| Ok(()),
+        },
+    )
+}
+
+pub struct WorkerHooks<'a> {
+    pub on_start: &'a dyn Fn(u32) -> Result<()>,
+    pub on_activity: &'a dyn Fn(&Observation) -> Result<()>,
+}
+
+/// Observe only normalized activity and reported counters from the task CLI.
+pub fn run_observed(
+    agent: &str,
+    project: &Path,
+    instruction: &str,
+    edit: bool,
+    model: Option<&str>,
+    cancel: &dyn Fn() -> Result<bool>,
+    hooks: WorkerHooks<'_>,
+) -> Result<String> {
     process::check_cancel(cancel)?;
     if edit {
         ensure!(
@@ -94,7 +125,7 @@ pub fn run_cancellable_with_start(
         edit,
         model,
         cancel,
-        on_start,
+        hooks,
     ))
 }
 
@@ -105,7 +136,7 @@ async fn execute(
     edit: bool,
     model: Option<&str>,
     cancel: &dyn Fn() -> Result<bool>,
-    on_start: &dyn Fn(u32) -> Result<()>,
+    hooks: WorkerHooks<'_>,
 ) -> Result<String> {
     if let Some(id) = model {
         models::validate_model_id(id)?;
@@ -115,20 +146,27 @@ async fn execute(
         "claude" => claude::command(binary, edit, model),
         _ => bail!("unknown native agent: {agent}"),
     };
+    let mut observations = observer::Stream::new(agent, hooks.on_activity);
     let output = process::invoke(
         &mut cmd,
         project,
         instruction.as_bytes(),
         LIMIT,
         cancel,
-        Some(on_start),
+        Some(hooks.on_start),
+        Some(&mut |line| observations.line(line)),
     )
     .await
     .with_context(|| format!("running {agent}"))?;
     if agent == "codex" {
         codex::result(&output)
     } else {
-        claude::result(&output)
+        let result = claude::result(&output)?;
+        // A legacy CLI can emit one pretty-printed result instead of JSONL.
+        if !observations.terminal_seen() {
+            observations.line(&output)?;
+        }
+        Ok(result)
     }
 }
 
@@ -166,7 +204,10 @@ fi
                 false,
                 None,
                 &|| Ok(tmp.path().join("inventory-started").is_file()),
-                &|_| panic!("catalog process must not trigger task start"),
+                WorkerHooks {
+                    on_start: &|_| panic!("catalog process must not trigger task start"),
+                    on_activity: &|_| panic!("catalog must not emit task activity"),
+                },
             ))
             .unwrap_err();
         assert!(format!("{err:#}").contains("cancelled"));
@@ -218,9 +259,12 @@ printf "%s\n" "$result"
                             edit,
                             selected,
                             &|| Ok(false),
-                            &|pid| {
-                                assert_eq!(reported.replace(Some(pid)), None);
-                                Ok(())
+                            WorkerHooks {
+                                on_start: &|pid| {
+                                    assert_eq!(reported.replace(Some(pid)), None);
+                                    Ok(())
+                                },
+                                on_activity: &|_| Ok(())
                             },
                         ))
                         .unwrap(),
@@ -265,5 +309,86 @@ printf "%s\n" "$result"
                 }
             }
         }
+    }
+
+    #[test]
+    fn streamed_tool_activity_reaches_the_caller_before_the_worker_can_finish() -> Result<()> {
+        use qiao_core::activity::ActivityKind;
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir()?;
+        let binary = dir.path().join("fixture");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  mcp) echo '[]'; exit ;;
+  exec) role=codex ;;
+  -p) role=claude; case " $* " in *" --output-format stream-json --verbose "*) ;; *) exit 2 ;; esac ;;
+esac
+cat >/dev/null
+case "$role" in
+  codex) printf '%s\n' '{"type":"turn.started"}' '{"type":"item.started","item":{"type":"command_execution","command":"private"}}' ;;
+  claude) printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"tool_use","input":{"private":true}}]}}' ;;
+esac
+n=0
+while ! test -f "$role.observed"; do n=$((n+1)); test "$n" -lt 150 || exit 3; sleep 0.02; done
+case "$role" in
+  codex) printf '%s\n' '{"type":"item.completed","item":{"type":"command_execution"}}' '{"type":"item.completed","item":{"type":"agent_message","text":"finished"}}' '{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":2,"output_tokens":0}}' ;;
+  claude) printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"private"}]}}' '{"type":"assistant","message":{"content":[{"type":"text","text":"private"}]}}' '{"type":"result","subtype":"success","is_error":false,"result":"finished","usage":{"input_tokens":9,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":0}}' ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        for agent in ["claude", "codex"] {
+            let observed = RefCell::new(Vec::new());
+            let result = runtime.block_on(execute(
+                (agent, &binary),
+                dir.path(),
+                "private",
+                false,
+                None,
+                &|| Ok(false),
+                WorkerHooks {
+                    on_start: &|_| Ok(()),
+                    on_activity: &|event| {
+                        if matches!(event.kind, ActivityKind::ToolStarted) {
+                            fs::write(dir.path().join(format!("{agent}.observed")), [])?;
+                        }
+                        observed.borrow_mut().push(serde_json::to_value(event)?);
+                        Ok(())
+                    },
+                },
+            ))?;
+            assert_eq!(result, "finished");
+            let events = observed.into_inner();
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|ev| ev["kind"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "turn_started",
+                    "tool_started",
+                    "tool_completed",
+                    "message",
+                    "turn_completed"
+                ]
+            );
+            let usage = &events[4]["usage"];
+            assert_eq!(usage["input_tokens"], 12);
+            assert_eq!(usage["output_tokens"], 0);
+            assert_eq!(usage["cache_read_tokens"], 2);
+            assert_eq!(
+                usage["cache_write_tokens"].as_u64(),
+                (agent == "claude").then_some(1)
+            );
+            assert!(!serde_json::to_string(&events)?.contains("private"));
+        }
+        Ok(())
     }
 }

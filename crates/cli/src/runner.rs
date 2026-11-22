@@ -91,10 +91,17 @@ pub(super) fn native(
     })
 }
 
-fn record_process(inbox: &Inbox, id: i64, token: &str, cwd: &Path, pid: u32) -> Result<()> {
+fn record_process(
+    inbox: &Inbox,
+    id: i64,
+    token: &str,
+    cwd: &Path,
+    pid: u32,
+    log: Option<&qiao_core::retry::CheckLogIdentity>,
+) -> Result<()> {
     let root = process_tree::identify_native(pid)?
         .context("process exited before its launch could be recorded")?;
-    inbox.record_tracked_launch(
+    inbox.record_tracked_launch_with_log(
         id,
         token,
         cwd,
@@ -105,6 +112,7 @@ fn record_process(inbox: &Inbox, id: i64, token: &str, cwd: &Path, pid: u32) -> 
             observer: process_tree::observer_id()?,
             descendants: Vec::new(),
         },
+        log,
     )
 }
 
@@ -122,14 +130,23 @@ fn native_output(
         qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)?;
     }
     let run_native = |cwd: &Path, edit: bool| {
-        qiao_agents::run_cancellable_with_start(
+        let accept_events = std::cell::Cell::new(true);
+        qiao_agents::run_observed(
             agent,
             cwd,
             &task.instruction,
             edit,
             model.as_deref(),
             &cancel,
-            &|pid| record_process(inbox, task.id, token, cwd, pid),
+            qiao_agents::WorkerHooks {
+                on_start: &|pid| record_process(inbox, task.id, token, cwd, pid, None),
+                on_activity: &|observation| {
+                    if accept_events.get() || observation.usage.is_some() {
+                        accept_events.set(inbox.record_activity(task.id, token, observation)?);
+                    }
+                    Ok(())
+                },
+            },
         )
     };
     if let Some(path) = target(task.id, inbox.claimed_attempt_number(task.id, token)?) {
@@ -214,7 +231,7 @@ fn integration_output(
         &changes,
         check,
         &|| inbox.is_cancelled(),
-        &|cwd, pid| record_process(inbox, task.id, token, cwd, pid),
+        &|cwd, pid, log| record_process(inbox, task.id, token, cwd, pid, Some(log)),
     )?;
     Ok(serde_json::to_string(&change)?)
 }

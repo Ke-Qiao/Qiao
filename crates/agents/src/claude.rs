@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde_json::Value;
 use std::path::Path;
 use tokio::process::Command;
 
@@ -8,7 +8,8 @@ pub(super) fn command(binary: &Path, edit: bool, model: Option<&str>) -> Command
     cmd.args([
         "-p",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--no-session-persistence",
         "--restricted",
         "--strict-mcp-config",
@@ -30,27 +31,26 @@ pub(super) fn command(binary: &Path, edit: bool, model: Option<&str>) -> Command
 }
 
 pub(super) fn result(bytes: &[u8]) -> Result<String> {
-    #[derive(Deserialize)]
-    struct Report {
-        #[serde(rename = "type")]
-        kind: String,
-        subtype: String,
-        is_error: bool,
-        result: Option<String>,
+    let mut result = None;
+    for event in serde_json::Deserializer::from_slice(bytes).into_iter::<Value>() {
+        let event = event.context("invalid Claude JSON result")?;
+        let kind = event["type"]
+            .as_str()
+            .context("Claude event missing type")?;
+        ensure!(result.is_none(), "unexpected Claude event after result");
+        if kind == "result" {
+            ensure!(
+                event["subtype"] == "success" && event["is_error"] == false,
+                "Claude reported an unsuccessful result"
+            );
+            let text = event["result"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .context("Claude completed without a final message")?;
+            result = Some(text.to_owned());
+        }
     }
-    let report: Report = serde_json::from_slice(bytes).context("invalid Claude JSON result")?;
-    ensure!(
-        report.kind == "result",
-        "Claude returned a non-result event"
-    );
-    ensure!(
-        report.subtype == "success" && !report.is_error,
-        "Claude reported an unsuccessful result"
-    );
-    report
-        .result
-        .filter(|text| !text.trim().is_empty())
-        .context("Claude completed without a final message")
+    result.context("Claude completed without a result")
 }
 
 #[cfg(test)]

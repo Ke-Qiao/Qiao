@@ -2,7 +2,22 @@ use crate::{Inbox, Task};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub struct CheckLogAttempt {
+    pub status: String,
+    pub log: Option<CheckLogIdentity>,
+    pub legacy_result: Option<String>,
+}
+
+/// Identity of the private log opened by the integration worker.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct CheckLogIdentity {
+    pub path: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub nonce: u128,
+}
 
 #[derive(Serialize)]
 pub struct NativeProcess {
@@ -41,6 +56,8 @@ pub struct Attempt {
     pub model_selected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_process: Option<NativeProcess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::activity::TokenUsage>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +86,7 @@ impl Inbox {
         cwd: &Path,
         native_pid: u32,
     ) -> Result<()> {
-        self.record_launch(id, token, cwd, native_pid, None)
+        self.record_launch(id, token, cwd, native_pid, None, None)
     }
 
     pub fn record_tracked_launch(
@@ -79,6 +96,17 @@ impl Inbox {
         cwd: &Path,
         lineage: NativeLineage,
     ) -> Result<()> {
+        self.record_tracked_launch_with_log(id, token, cwd, lineage, None)
+    }
+
+    pub fn record_tracked_launch_with_log(
+        &self,
+        id: i64,
+        token: &str,
+        cwd: &Path,
+        lineage: NativeLineage,
+        log: Option<&CheckLogIdentity>,
+    ) -> Result<()> {
         ensure!(
             !lineage.boot.is_empty()
                 && !lineage.host.is_empty()
@@ -86,7 +114,7 @@ impl Inbox {
                 && lineage.root.generation != 0,
             "missing native process identity"
         );
-        self.record_launch(id, token, cwd, lineage.root.pid, Some(lineage))
+        self.record_launch(id, token, cwd, lineage.root.pid, Some(lineage), log)
     }
 
     fn record_launch(
@@ -96,6 +124,7 @@ impl Inbox {
         cwd: &Path,
         native_pid: u32,
         lineage: Option<NativeLineage>,
+        log: Option<&CheckLogIdentity>,
     ) -> Result<()> {
         ensure!(
             cwd.is_absolute() && native_pid > 0,
@@ -113,10 +142,25 @@ impl Inbox {
         let recorded = tx.execute(
             "INSERT INTO qiao_native_processes(task_id,attempt,cwd,worker_pid,native_pid)
              SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?3,?4,?5
-             FROM inbox_tasks WHERE id=?1 AND token=?2 AND status='claimed' AND agent IN ('claude','codex','integrator')",
-            params![id, token, cwd.to_str().context("expected a UTF-8 working directory")?, std::process::id(), native_pid],
+             FROM inbox_tasks WHERE id=?1 AND token=?2 AND status='claimed' AND agent IN ('claude','codex','integrator')
+             AND (NOT ?6 OR agent='integrator')",
+            params![id, token, cwd.to_str().context("expected a UTF-8 working directory")?, std::process::id(), native_pid, log.is_some()],
         )?;
         ensure!(recorded == 1, "task no longer owns this native attempt");
+        if let Some(log) = log {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS qiao_check_logs (
+                    task_id INTEGER NOT NULL, attempt INTEGER NOT NULL, identity TEXT NOT NULL,
+                    PRIMARY KEY(task_id,attempt),
+                    FOREIGN KEY(task_id,attempt) REFERENCES qiao_native_processes(task_id,attempt)
+                 )",
+            )?;
+            tx.execute(
+                "INSERT INTO qiao_check_logs(task_id,attempt,identity)
+                 VALUES(?1,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?2)",
+                params![id, serde_json::to_string(log)?],
+            )?;
+        }
         if let Some(lineage) = lineage {
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS qiao_native_guards (
@@ -138,6 +182,54 @@ impl Inbox {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Read only the requested attempt, including in databases without optional launch evidence.
+    pub fn check_log_attempt(&self, id: i64, attempt: u32) -> Result<CheckLogAttempt> {
+        ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
+        let tx = self.conn.unchecked_transaction()?;
+        let agent: String = tx
+            .query_row("SELECT agent FROM inbox_tasks WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("unknown task id")?;
+        ensure!(agent == "integrator", "expected an integration task");
+        let (history, bindings): (bool, bool) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_attempts'),
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_check_logs')",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let log: Option<String> = if bindings {
+            tx.query_row(
+                "SELECT identity FROM qiao_check_logs WHERE task_id=?1 AND attempt=?2",
+                params![id, attempt],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let query = if history {
+            "SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM qiao_attempts
+             WHERE task_id=?1 AND number=?2
+             UNION ALL SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM inbox_tasks
+             WHERE id=?1 AND ?2=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)"
+        } else {
+            "SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM inbox_tasks WHERE id=?1 AND ?2=1"
+        };
+        let (status, legacy_result) = tx
+            .query_row(query, params![id, attempt, log.is_none()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+            .context("unknown integration attempt")?;
+        tx.commit()?;
+        Ok(CheckLogAttempt {
+            status,
+            log: log.map(|value| serde_json::from_str(&value)).transpose()?,
+            legacy_result,
+        })
     }
 
     pub fn attempt_number(&self, id: i64) -> Result<u32> {
@@ -186,11 +278,13 @@ impl Inbox {
         } else {
             format!("SELECT h.*,NULL,NULL,NULL FROM ({query}) h ORDER BY h.number")
         };
+        let mut usage = crate::activity::task_usage(&tx, id)?;
         let attempts = tx
             .prepare(&query)?
             .query_map([id], |r| {
+                let number = r.get(0)?;
                 Ok(Attempt {
-                    number: r.get(0)?,
+                    number,
                     status: r.get(1)?,
                     result: r.get(2)?,
                     requested_model: r.get(3)?,
@@ -203,6 +297,7 @@ impl Inbox {
                         }),
                         None => None,
                     },
+                    usage: usage.remove(&number),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -391,7 +486,13 @@ mod tests {
             pid: 123,
             generation: 789,
         };
-        db.record_tracked_launch(
+        let log = (agent == "integrator").then(|| CheckLogIdentity {
+            path: dir.path().join("qiao-check.log"),
+            device: 5,
+            inode: 42,
+            nonce: u128::MAX,
+        });
+        db.record_tracked_launch_with_log(
             id,
             &first,
             dir.path(),
@@ -402,6 +503,7 @@ mod tests {
                 observer: "observer".into(),
                 descendants: Vec::new(),
             },
+            log.as_ref(),
         )?;
         assert!(
             db.record_native_process(id, &first, dir.path(), 456)
@@ -448,6 +550,15 @@ mod tests {
                 .is_err()
         );
         let view = Inbox::open_read_only(&path)?;
+        if let Some(log) = log {
+            let old = view.check_log_attempt(id, 1)?;
+            assert_eq!(old.status, "abandoned");
+            assert_eq!(old.log.unwrap().nonce, log.nonce);
+            assert!(view.check_log_attempt(id, 2)?.log.is_none());
+            assert!(view.check_log_attempt(id, 3).is_err());
+        } else {
+            assert!(view.check_log_attempt(id, 1).is_err());
+        }
         assert!(view.attempts(id)?[1].native_process.is_none());
         db.record_native_process(id, &second, &dir.path().join("other"), 456)?;
         let attempts = view.attempts(id)?;

@@ -2,6 +2,8 @@
 use anyhow::{Context, Result, ensure};
 #[path = "support/control.rs"]
 mod control;
+#[path = "support/mcp.rs"]
+mod mcp;
 
 use control::{project, request};
 use qiao_core::Inbox;
@@ -23,6 +25,167 @@ fn wait_for(mut check: impl FnMut() -> Result<bool>) -> Result<()> {
             "timeout waiting for backend"
         );
         thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+#[test]
+fn observe_live_workers_and_read_each_check_log_after_retry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let repo = project(root)?;
+    let db = root.join("run.sqlite");
+    let api = |op| request(&db, op);
+    let worker = root.join("worker");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+if test "$1" = mcp; then echo '[]'; exit; fi
+root=$(dirname "$0")
+if test "$1" = check; then
+    test "$(cat backend)" = codex && test "$(cat frontend)" = claude || exit 3
+    if test -f "$root/second"; then echo 'second check passed'; exit; fi
+    echo 'first check in progress'
+    while ! test -f "$root/end-check"; do test -d "$root" || exit 3; sleep 0.03; done
+    echo 'first check failed' >&2
+    exit 1
+fi
+cat >/dev/null
+case "$1" in
+    -p) echo '{"type":"system","subtype":"init","session_id":"private-example-id"}' ;;
+    exec) echo '{"type":"turn.started"}' ;;
+    *) exit 3 ;;
+esac
+while ! test -f "$root/end-workers"; do test -d "$root" || exit 3; sleep 0.03; done
+case "$1" in
+    -p) echo claude > frontend
+        echo '{"type":"result","subtype":"success","is_error":false,"result":"ready"}' ;;
+    exec) echo codex > backend
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"private-example-answer"}}'
+        echo '{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":0}}' ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+    let template: Value = serde_json::from_str(include_str!("../../../examples/team.json"))?;
+    let ids = api(
+        json!({"op":"submit","pipeline":template,"request":"private-example-prompt","project":repo}),
+    )?;
+    let check = ids["test"].as_i64().unwrap();
+    let page = |attempt, offset, limit| {
+        api(json!({"op":"check_log","task":check,"attempt":attempt,"offset":offset,"limit":limit}))
+    };
+    assert_eq!(page(1, 0, 64)?["available"], false);
+    let submit_result = |expected: &Value, result: &str| -> Result<()> {
+        let mut host = mcp::Host::start(&db);
+        host.initialize("observability-fixture");
+        let task = host.call("claim_task", json!({}))?["task"].clone();
+        assert_eq!(&task["id"], expected);
+        assert_eq!(
+            host.call(
+                "complete_task",
+                json!({"id":task["id"],"token":task["token"],"result":result})
+            )?["status"],
+            "completed"
+        );
+        host.close();
+        Ok(())
+    };
+    submit_result(&ids["plan"], "Implement both parts.")?;
+    api(
+        json!({"op":"start","project":repo,"work_dir":root.join("work"),"check":[worker,"check"]}),
+    )?;
+    // Cancel before TempDir drops if an assertion fails while the driver awaits the MCP host.
+    struct CancelRun(Inbox);
+    impl Drop for CancelRun {
+        fn drop(&mut self) {
+            let _ = self.0.cancel_run();
+        }
+    }
+    let _cleanup = CancelRun(Inbox::open(&db)?);
+    for role in ["frontend", "backend"] {
+        let activity = |after| {
+            api(json!({"op":"activity","task":ids[role],"attempt":1,"after":after,"limit":1}))
+        };
+        wait_for(|| Ok(activity(0)?["events"][0]["kind"] == "turn_started"))?;
+        let first = activity(0)?;
+        assert!(first["usage"].is_null());
+        assert!(!first.to_string().contains("private-example"));
+        assert_eq!(
+            activity(first["next_cursor"].as_i64().unwrap())?["events"],
+            json!([])
+        );
+    }
+    let mut observer = mcp::Host::start(&db);
+    observer.initialize("project-overview-fixture");
+    let overview = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .args(["project-runs", "--project"])
+        .arg(&repo)
+        .arg("--library")
+        .arg(root)
+        .output()?;
+    ensure!(
+        overview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overview.stderr)
+    );
+    let overview: Value = serde_json::from_slice(&overview.stdout)?;
+    assert_eq!(overview["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["runs"][0]["driver_state"], "running");
+    assert_eq!(overview["runs"][0]["live_sessions"], 1);
+    assert_eq!(overview["runs"][0]["task_counts"]["claimed"], 2);
+    assert!(!overview.to_string().contains("private-example"));
+    observer.close();
+    fs::write(root.join("end-workers"), "")?;
+    let bytes = |p: &Value| serde_json::from_value::<Vec<u8>>(p["data"].clone());
+    wait_for(|| {
+        Ok(String::from_utf8(bytes(&page(1, 0, 4096)?)?)?.contains("first check in progress"))
+    })?;
+    let live = page(1, 0, 4096)?;
+    assert_eq!(live["status"], "claimed");
+    fs::write(root.join("end-check"), "")?;
+    wait_for(|| Ok(api(json!({"op":"driver"}))?["state"] == "failed"))?;
+    let failed = page(1, 0, 4096)?;
+    assert_eq!(failed["status"], "failed");
+    let end = page(1, live["next_offset"].as_u64().unwrap(), 4096)?;
+    assert!(String::from_utf8(bytes(&end)?)?.contains("first check failed"));
+    let prefix = page(1, 0, 3)?;
+    assert_eq!(prefix["has_more"], true);
+    assert_eq!(
+        [bytes(&prefix)?, bytes(&page(1, 3, 4096)?)?].concat(),
+        bytes(&failed)?
+    );
+    fs::write(root.join("second"), "")?;
+    api(json!({"op":"retry","task":check,"expected_attempt":1}))?;
+    api(json!({"op":"resume"}))?;
+    wait_for(|| Ok(page(2, 0, 4096)?["status"] == "completed"))?;
+    let second = page(2, 0, 4096)?;
+    assert!(String::from_utf8(bytes(&second)?)?.contains("second check passed"));
+    assert_eq!(page(1, 0, 4096)?, failed);
+    let raw = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .args(["check-log", &check.to_string(), "--attempt", "2", "--raw"])
+        .output()?;
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout, bytes(&second)?);
+    let candidate = api(json!({"op":"review","task":check}))?;
+    submit_result(&ids["report"], candidate["commit"].as_str().unwrap())?;
+    wait_for(|| Ok(api(json!({"op":"driver"}))?["state"] == "completed"))?;
+    for role in ["frontend", "backend"] {
+        assert_eq!(
+            api(json!({"op":"attempts","task":ids[role]}))?
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            !api(json!({"op":"activity","task":ids[role],"attempt":1}))?
+                .to_string()
+                .contains("private-example")
+        );
     }
     Ok(())
 }

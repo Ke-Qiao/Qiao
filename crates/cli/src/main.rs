@@ -1,9 +1,11 @@
 mod api;
 mod backend;
 mod background;
+mod check_log;
 mod git;
 mod inventory;
 mod process_tree;
+mod project_runs;
 mod runner;
 
 use anyhow::{Context, Result, ensure};
@@ -12,7 +14,7 @@ use qiao_core::Inbox;
 use qiao_core::pipeline::{Pipeline, Project};
 use serde::Serialize;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -36,6 +38,13 @@ enum Action {
     Doctor,
     /// Show installed tools and the sessions and task states visible in this run.
     Inventory,
+    /// List runs for one Git project in the selected run library.
+    ProjectRuns {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        library: PathBuf,
+    },
     /// List models offered to this agent in the current environment.
     Models { agent: String },
     /// Inspect the run policy or choose whether native workers wait for an operator decision.
@@ -72,6 +81,31 @@ enum Action {
     Status { id: Option<i64> },
     /// List the attempts for one task, including earlier errors.
     Attempts { id: i64 },
+    /// Page through one attempt's recorded native worker activity.
+    Activity {
+        task: i64,
+        #[arg(long)]
+        attempt: u32,
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Show token counts reported by native workers across attempts in this run.
+    Usage,
+    /// Read a page of integration test output for one attempt, even while it runs.
+    CheckLog {
+        task: i64,
+        #[arg(long)]
+        attempt: u32,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long, default_value_t = 4096)]
+        limit: usize,
+        /// Write the bytes in this page directly to stdout.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Retry a failed task, retaining prior results and worktrees.
     Retry {
         id: i64,
@@ -225,6 +259,9 @@ fn main() -> Result<ExitCode> {
     match command {
         Action::Doctor => print_json(&qiao_agents::discover()),
         Action::Inventory => print_json(&inventory::inspect(&db)?),
+        Action::ProjectRuns { project, library } => {
+            print_json(&project_runs::list(&project, &library)?)
+        }
         Action::Models { agent } => print_json(&qiao_agents::models::catalog(&agent)?),
         Action::ModelPolicy { mode } => {
             let policy = if let Some(mode) = mode {
@@ -298,6 +335,28 @@ fn main() -> Result<ExitCode> {
             default_model,
         )?),
         Action::Attempts { id } => print_json(&Inbox::open_read_only(&db)?.attempts(id)?),
+        Action::Activity {
+            task,
+            attempt,
+            after,
+            limit,
+        } => print_json(&Inbox::open_read_only(&db)?.activity(task, attempt, after, limit)?),
+        Action::Usage => print_json(&Inbox::open_read_only(&db)?.usage()?),
+        Action::CheckLog {
+            task,
+            attempt,
+            offset,
+            limit,
+            raw,
+        } => {
+            let page = check_log::read(&db, task, attempt, offset, limit)?;
+            if raw {
+                std::io::stdout().lock().write_all(&page.data)?;
+                Ok(())
+            } else {
+                print_json(&page)
+            }
+        }
         Action::Work {
             agent,
             project,

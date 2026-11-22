@@ -1,3 +1,4 @@
+pub mod activity;
 mod dispatch;
 pub mod events;
 pub mod inbox;

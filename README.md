@@ -45,6 +45,21 @@ DB="$RUN_DIR/run.sqlite"
 "$QIAO" --db "$DB" attempts 2
 ```
 
+编码任务还在执行时就可以查询它的进度。以下示例使用任务 2 的第一次尝试；实际编号由本次管线返回。`activity` 的 `next_cursor` 可作为下次查询的 `--after`，关闭客户端再打开也能接着读。`usage` 按 Agent 汇总各次尝试实际报告的 token，缺失值显示为 `null`。
+
+```sh
+"$QIAO" --db "$DB" activity 2 --attempt 1
+"$QIAO" --db "$DB" usage
+```
+
+集成测试进行中或失败后，执行 `qiao --db "$DB" check-log "$TEST_TASK" --attempt 1 --raw` 可直接看到第一页测试输出。省略 `--raw` 可取得下一页的字节位置，传入 `--offset` 接着读。重试后的输出使用新的尝试编号，第一次失败的日志仍可独立查看。[活动、用量与日志接口](docs/backend-api.md#排查一次运行)
+
+同一个项目有多个运行时，下面的命令从指定目录列出它们的任务状态、后台状态、在线 MCP 会话数和用量。目录可以是桌面客户端的 `Runs`，也可以是你自己保存运行数据库的父目录。
+
+```sh
+"$QIAO" project-runs --project "$PROJECT" --library "$RUNS_DIR"
+```
+
 未指定数据库路径时，Qiao 在当前仓库的 Git 管理目录中使用 `qiao/run.sqlite`，在仓库外使用当前目录的 `.qiao/run.sqlite`。跨进程和桌面插件推荐传入同一个绝对路径。
 
 默认模板提交时会返回节点名称与编号的对应表。运行 `review <集成节点编号>` 查看补丁、测试日志和它们对应的确切提交号。确认后执行下面的命令，编号与完整提交号取自本次运行。

@@ -30,6 +30,7 @@ pub(super) async fn command(
         Duration::from_secs(10),
         cancel,
         None,
+        None,
     )
     .await
     .context("listing Codex MCP servers")?;

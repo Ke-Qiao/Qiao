@@ -1,6 +1,6 @@
 //! Versioned local IPC for trusted desktop clients. A connection is bound to
 //! one run by the spawning process. Dropping the pipe does not stop a driver.
-use crate::{RunOptions, backend, background, inventory};
+use crate::{RunOptions, backend, background, check_log, inventory};
 use anyhow::{Result, ensure};
 use qiao_core::{Inbox, pipeline::Pipeline};
 use serde::Deserialize;
@@ -62,6 +62,21 @@ enum Operation {
     Cancel,
     Attempts {
         task: i64,
+    },
+    Activity {
+        task: i64,
+        attempt: u32,
+        #[serde(default)]
+        after: i64,
+        limit: Option<usize>,
+    },
+    Usage,
+    CheckLog {
+        task: i64,
+        attempt: u32,
+        #[serde(default)]
+        offset: u64,
+        limit: Option<usize>,
     },
     Retry {
         task: i64,
@@ -142,6 +157,30 @@ fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::RunConfig {} => to_value(background::saved_config(db)?)?,
         Operation::Cancel => json!({"changed":backend::existing(db)?.cancel_run()?}),
         Operation::Attempts { task } => to_value(Inbox::open_read_only(db)?.attempts(task)?)?,
+        Operation::Activity {
+            task,
+            attempt,
+            after,
+            limit,
+        } => to_value(Inbox::open_read_only(db)?.activity(
+            task,
+            attempt,
+            after,
+            limit.unwrap_or(100),
+        )?)?,
+        Operation::Usage => to_value(Inbox::open_read_only(db)?.usage()?)?,
+        Operation::CheckLog {
+            task,
+            attempt,
+            offset,
+            limit,
+        } => to_value(check_log::read(
+            db,
+            task,
+            attempt,
+            offset,
+            limit.unwrap_or(4096),
+        )?)?,
         Operation::Retry {
             task,
             abandon_claim,

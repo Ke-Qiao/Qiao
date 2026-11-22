@@ -99,11 +99,13 @@ cat >/dev/null
 case "$role/$model" in
     exec/code-model) echo "$model" >> "$CALLS.codex"; echo backend > code
         echo '{"type":"item.completed","item":{"type":"agent_message","text":"Implemented code"}}'
-        echo '{"type":"turn.completed"}' ;;
-    -p/limited) echo "$model" >> "$CALLS.claude"; echo "HTTP 402" >&2; exit 1 ;;
+        echo '{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":8,"output_tokens":5}}' ;;
+    -p/limited) echo "$model" >> "$CALLS.claude"
+        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{"input_tokens":1,"cache_read_input_tokens":2,"cache_creation_input_tokens":0,"output_tokens":0}}'
+        echo "HTTP 402" >&2; exit 1 ;;
     -p/available|-p/revision) echo "$model" >> "$CALLS.claude"; echo frontend > body
         if test "$model" = revision; then echo reviewed > review-marker; fi
-        echo '{"type":"result","subtype":"success","is_error":false,"result":"Implemented body"}' ;;
+        echo '{"type":"result","subtype":"success","is_error":false,"result":"Implemented body","usage":{"input_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":1,"output_tokens":4}}' ;;
     *) exit 17 ;;
 esac
 "#,
@@ -245,6 +247,16 @@ esac
     assert_eq!(recovered[0], bad[0]);
     assert_eq!(recovered[1]["requested_model"], "available");
     assert_eq!(recovered[1]["status"], "completed");
+    assert_eq!(recovered[0]["usage"]["output_tokens"], 0);
+    assert_eq!(recovered[1]["usage"]["input_tokens"], 9);
+    let usage = request(json!({"op":"usage"}))?;
+    let agents = usage["agents"].as_array().unwrap();
+    let totals = |role| agents.iter().find(|a| a["agent"] == role).unwrap();
+    assert_eq!(totals("codex")["reported_attempts"], 1);
+    assert_eq!(totals("codex")["tokens"]["input_tokens"], 20);
+    assert_eq!(totals("claude")["reported_attempts"], 2);
+    assert_eq!(totals("claude")["tokens"]["input_tokens"], 12);
+    assert_eq!(totals("claude")["tokens"]["output_tokens"], 4);
     assert_eq!(
         fs::read_to_string(root.path().join("calls.codex"))?,
         "code-model\n"

@@ -316,6 +316,11 @@ impl Inbox {
 
     /// Opens an existing Qiao run for viewing, without creating or migrating it.
     pub fn open_read_only(path: &Path) -> Result<Self> {
+        Self::open_read_only_with_timeout(path, Duration::from_secs(5))
+    }
+
+    /// Portfolio scans can skip a busy database without delaying inspection of the others.
+    pub fn open_read_only_with_timeout(path: &Path, busy_timeout: Duration) -> Result<Self> {
         let meta = fs::symlink_metadata(path).context("run database does not exist")?;
         ensure!(meta.is_file(), "run database must be a regular file");
         ensure!(
@@ -333,7 +338,7 @@ impl Inbox {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(busy_timeout)?;
         let (app_id, version) = schema_version(&conn)?;
         ensure!(
             (app_id == 0 || app_id == APP_ID) && (0..=SCHEMA_VERSION).contains(&version),

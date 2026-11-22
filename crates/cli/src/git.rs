@@ -3,12 +3,14 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use qiao_core::pipeline::Project;
+use qiao_core::{pipeline::Project, retry::CheckLogIdentity};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Seek, Write},
     os::unix::{
+        ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
@@ -408,21 +410,38 @@ fn check_exited(pid: Pid) -> std::io::Result<bool> {
     }
 }
 
+pub(crate) const MAX_CHECK_LOG: u64 = 16 * 1024 * 1024;
+
+fn log_header(nonce: u128) -> String {
+    format!("Qiao check {nonce:032x}\n")
+}
+
+type RecordCheck<'a> = dyn Fn(&Path, u32, &CheckLogIdentity) -> Result<()> + 'a;
+
 fn check_command(
     path: &Path,
     log: &Path,
     check: &[String],
     timeout: Duration,
     cancel: &dyn Fn() -> Result<bool>,
-    record: &dyn Fn(&Path, u32) -> Result<()>,
+    record: &RecordCheck<'_>,
 ) -> Result<()> {
     check_cancel(cancel)?;
-    const MAX_LOG: u64 = 16 * 1024 * 1024;
     let mut file = OpenOptions::new()
         .append(true)
         .create_new(true)
         .mode(0o600)
         .open(log)?;
+    let meta = file.metadata()?;
+    let mut random = [0; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let identity = CheckLogIdentity {
+        path: log.to_owned(),
+        device: meta.dev(),
+        inode: meta.ino(),
+        nonce: u128::from_ne_bytes(random),
+    };
+    file.write_all(log_header(identity.nonce).as_bytes())?;
     writeln!(file, "Command {}", serde_json::to_string(check)?)?;
     // EOF means the worker died before authorizing the check. exec preserves the
     // recorded process identity. The operator's command is always passed as argv.
@@ -465,7 +484,7 @@ exec "$@" </dev/null
     let pgid = Pid::from_raw(child.id() as i32);
     let start = Instant::now();
     let outcome = (|| {
-        record(path, child.id()).context("record integration check process")?;
+        record(path, child.id(), &identity).context("record integration check process")?;
         check_cancel(cancel)?;
         child
             .stdin
@@ -477,7 +496,7 @@ exec "$@" </dev/null
             check_cancel(cancel)?;
             let exited = check_exited(pgid)?;
             ensure!(
-                file.metadata()?.len() <= MAX_LOG && (exited || start.elapsed() < timeout),
+                file.metadata()?.len() <= MAX_CHECK_LOG && (exited || start.elapsed() < timeout),
                 "check exceeded its time or log size limit"
             );
             if exited {
@@ -500,8 +519,8 @@ exec "$@" </dev/null
         }
         Ok(child.wait()?)
     })();
-    if file.metadata()?.len() > MAX_LOG {
-        file.set_len(MAX_LOG)?;
+    if file.metadata()?.len() > MAX_CHECK_LOG {
+        file.set_len(MAX_CHECK_LOG)?;
     }
     match outcome.and(reaped) {
         Ok(status) => {
@@ -527,7 +546,9 @@ pub fn integrate(
     changes: &[Change],
     check: &[String],
 ) -> Result<Change> {
-    integrate_cancellable(source, path, changes, check, &|| Ok(false), &|_, _| Ok(()))
+    integrate_cancellable(source, path, changes, check, &|| Ok(false), &|_, _, _| {
+        Ok(())
+    })
 }
 
 pub fn integrate_cancellable(
@@ -536,7 +557,7 @@ pub fn integrate_cancellable(
     changes: &[Change],
     check: &[String],
     cancel: &dyn Fn() -> Result<bool>,
-    record: &dyn Fn(&Path, u32) -> Result<()>,
+    record: &RecordCheck<'_>,
 ) -> Result<Change> {
     check_cancel(cancel)?;
     ensure!(!changes.is_empty(), "no worker candidates to integrate");
@@ -613,8 +634,16 @@ fn open_evidence(path: &Path) -> Result<fs::File> {
 
 fn verified_log(source: &Project, path: &Path, commit: &str) -> Result<fs::File> {
     let dir = admin(path)?;
+    verified_log_in(source, path, commit, &dir)
+}
+
+fn verified_log_in(source: &Project, path: &Path, commit: &str, dir: &Path) -> Result<fs::File> {
     let evidence = open_evidence(&dir.join("qiao-integration.json"))
         .context("no private successful integration record")?;
+    ensure!(
+        evidence.metadata()?.len() <= 1024 * 1024,
+        "integration evidence is too large"
+    );
     #[derive(Deserialize)]
     struct Verified {
         project: Project,
@@ -632,6 +661,79 @@ fn verified_log(source: &Project, path: &Path, commit: &str) -> Result<fs::File>
         "candidate is missing matching integration evidence"
     );
     open_evidence(&log).context("open verified integration log")
+}
+
+fn check_log_directory(source: &Project, log: &Path) -> Result<PathBuf> {
+    let dir = log.parent().context("missing check log directory")?;
+    let worktrees = common_dir(&source.root)?.join("worktrees");
+    ensure!(
+        dir.parent() == Some(worktrees.as_path()) && log == dir.join("qiao-check.log"),
+        "check log is outside the project's Git worktree administration directory"
+    );
+    ensure!(
+        dir.canonicalize()? == dir,
+        "check log directory was redirected"
+    );
+    Ok(dir.to_owned())
+}
+
+pub(super) fn bound_check_log(source: &Project, identity: &CheckLogIdentity) -> Result<fs::File> {
+    check_log_directory(source, &identity.path)?;
+    // Read from the same open descriptor whose identity was checked. The
+    // worktree's editable .git pointer never selects the file for a new attempt.
+    let mut file = open_evidence(&identity.path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.dev() == identity.device && meta.ino() == identity.inode,
+        "integration log file was replaced"
+    );
+    // Filesystems can reuse an inode after a worktree is deleted.
+    let header = log_header(identity.nonce);
+    let mut observed = vec![0; header.len()];
+    file.read_exact(&mut observed)?;
+    ensure!(
+        observed == header.as_bytes(),
+        "integration log belongs to another check"
+    );
+    file.rewind()?;
+    Ok(file)
+}
+
+pub(super) fn legacy_check_log(source: &Project, change: &Change) -> Result<Option<fs::File>> {
+    ensure!(
+        &change.project == source,
+        "integration project differs from this run"
+    );
+    let Some(path) = &change.check_log else {
+        return Ok(None);
+    };
+    let dir = check_log_directory(source, path)?;
+    ensure!(
+        change.worktree.canonicalize()? == change.worktree && admin(&change.worktree)? == dir,
+        "integration worktree was redirected"
+    );
+    let link = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(dir.join("gitdir"))?;
+    ensure!(link.metadata()?.is_file(), "invalid Git worktree backlink");
+    let mut backlink = Vec::new();
+    link.take(16 * 1024 + 1).read_to_end(&mut backlink)?;
+    ensure!(backlink.len() <= 16 * 1024, "invalid Git worktree backlink");
+    let backlink = OsStr::from_bytes(backlink.strip_suffix(b"\n").unwrap_or(&backlink));
+    ensure!(
+        dir.join(backlink).canonicalize()? == change.worktree.join(".git"),
+        "Git administrative record belongs to another worktree"
+    );
+    let mut file = verified_log_in(source, &change.worktree, &change.commit, &dir)?;
+    // A new run at the same path may have exactly the same candidate commit.
+    // Its nonce-bearing log cannot belong to an attempt from an older worker.
+    let mut prefix = [0; 8];
+    if file.read(&mut prefix)? != prefix.len() || &prefix != b"Command " {
+        return Ok(None);
+    }
+    file.rewind()?;
+    Ok(Some(file))
 }
 
 pub fn review_artifacts(source: &Project, candidate: &Change) -> Result<ReviewArtifacts> {
@@ -805,7 +907,7 @@ mod tests {
                 &changes,
                 &cmd,
                 &|| Ok(true),
-                &|_, _| Ok(())
+                &|_, _, _| Ok(())
             )
             .is_err()
         );
@@ -824,7 +926,7 @@ mod tests {
                     ensure!(!read_error, "database unavailable");
                     Ok(true)
                 },
-                &|_, _| Ok(()),
+                &|_, _, _| Ok(()),
             )
             .unwrap_err();
             let reason = if read_error {
@@ -855,7 +957,7 @@ mod tests {
             &changes,
             &["/usr/bin/touch".into(), "operator-ran".into()],
             &|| Ok(false),
-            &|cwd, id| {
+            &|cwd, id, _| {
                 assert_eq!(cwd, dir.canonicalize()?);
                 pid.set(Some(Pid::from_raw(id as i32)));
                 bail!("registration unavailable")
@@ -900,7 +1002,7 @@ mod tests {
             ],
             Duration::from_secs(3),
             &|| Ok(false),
-            &|_, _| Ok(()),
+            &|_, _, _| Ok(()),
         )?;
         assert!(!tmp.path().join("injected").exists());
         assert!(
@@ -910,10 +1012,61 @@ mod tests {
                 &["-c".into()],
                 Duration::from_secs(3),
                 &|| Ok(false),
-                &|_, _| Ok(())
+                &|_, _, _| Ok(())
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn check_log_binding_survives_git_pointer_edits_and_rejects_replacement() -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        let change = capture(&source, &worker, "ready")?;
+        let ident = std::cell::RefCell::new(None);
+        let tree = tmp.path().join("check");
+        let result = integrate_cancellable(
+            &source,
+            &tree,
+            &[change],
+            &["/bin/echo".into(), "passed".into()],
+            &|| Ok(false),
+            &|_, _, log| {
+                ident.replace(Some(log.clone()));
+                Ok(())
+            },
+        )?;
+        let ident = ident.into_inner().unwrap();
+        assert!(legacy_check_log(&source, &result)?.is_none());
+        let original = fs::read_to_string(&ident.path)?;
+        let git_file = fs::read(tree.join(".git"))?;
+        fs::copy(worker.join(".git"), tree.join(".git"))?;
+        let mut contents = String::new();
+        bound_check_log(&source, &ident)?.read_to_string(&mut contents)?;
+        assert_eq!(contents, original);
+        assert!(legacy_check_log(&source, &result).is_err());
+        fs::write(tree.join(".git"), git_file)?;
+
+        let other = ident.path.with_extension("other");
+        fs::rename(&ident.path, &other)?;
+        std::os::unix::fs::symlink(&other, &ident.path)?;
+        assert!(bound_check_log(&source, &ident).is_err());
+        fs::remove_file(&ident.path)?;
+        fs::hard_link(&other, &ident.path)?;
+        assert!(bound_check_log(&source, &ident).is_err());
+        fs::remove_file(&ident.path)?;
+        fs::copy(&other, &ident.path)?;
+        assert!(bound_check_log(&source, &ident).is_err());
+        fs::rename(other, &ident.path)?;
+        let (_, historical) = original.split_once('\n').unwrap();
+        fs::write(&ident.path, historical)?;
+        assert!(bound_check_log(&source, &ident).is_err()); // same inode, different check
+        let mut contents = String::new();
+        legacy_check_log(&source, &result)?
+            .unwrap()
+            .read_to_string(&mut contents)?;
+        assert_eq!(contents, historical);
         Ok(())
     }
 
@@ -1065,7 +1218,7 @@ mod tests {
                 &["/bin/sleep".into(), "5".into()],
                 Duration::from_millis(60),
                 &|| Ok(false),
-                &|_, _| Ok(())
+                &|_, _, _| Ok(())
             )
             .is_err()
         );

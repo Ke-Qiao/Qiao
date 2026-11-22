@@ -1,6 +1,7 @@
 use crate::{Inbox, Task, pipeline::Project};
 use anyhow::Result;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 #[derive(Serialize)]
 pub struct Edge {
@@ -26,7 +27,37 @@ pub struct TaskState {
     pub status: String,
 }
 
+fn run_status<'a>(
+    cancelled: bool,
+    mut states: impl Iterator<Item = &'a str> + Clone,
+) -> &'static str {
+    if cancelled {
+        "cancelled"
+    } else if states.clone().next().is_none() {
+        "empty"
+    } else if states.clone().any(|s| matches!(s, "failed" | "blocked")) {
+        "failed"
+    } else if states.clone().all(|s| s == "completed") {
+        "completed"
+    } else if states.any(|s| s == "claimed") {
+        "running"
+    } else {
+        "pending"
+    }
+}
+
 impl Inbox {
+    /// Aggregate status and counts in one read transaction without fetching task contents.
+    pub fn task_counts(&self) -> Result<(&'static str, BTreeMap<String, u64>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let counts = tx
+            .prepare("SELECT status,COUNT(*) FROM inbox_tasks GROUP BY status")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<String, u64>>>()?;
+        let status = run_status(self.is_cancelled()?, counts.keys().map(String::as_str));
+        tx.commit()?;
+        Ok((status, counts))
+    }
     /// Inventory polling should never load prompts, model output, or claim receipts.
     pub fn inventory_tasks(&self) -> Result<(Option<Project>, Vec<TaskState>)> {
         let tx = self.conn.unchecked_transaction()?;
@@ -58,22 +89,10 @@ impl Inbox {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let status = if self.is_cancelled()? {
-            "cancelled"
-        } else if tasks.is_empty() {
-            "empty"
-        } else if tasks
-            .iter()
-            .any(|t| matches!(t.status.as_str(), "failed" | "blocked"))
-        {
-            "failed"
-        } else if tasks.iter().all(|t| t.status == "completed") {
-            "completed"
-        } else if tasks.iter().any(|t| t.status == "claimed") {
-            "running"
-        } else {
-            "pending"
-        };
+        let status = run_status(
+            self.is_cancelled()?,
+            tasks.iter().map(|t| t.status.as_str()),
+        );
         let project = self.project()?;
         let approval = self.approval()?;
         let can_enqueue = status != "cancelled"

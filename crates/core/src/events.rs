@@ -207,10 +207,15 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE inbox_tasks(id INTEGER PRIMARY KEY, agent TEXT,instruction TEXT,status TEXT,token TEXT,result TEXT);
              CREATE TABLE qiao_deps(child_id INTEGER,parent_id INTEGER);
-             INSERT INTO inbox_tasks VALUES(5,'w','old prompt','completed',NULL,'old result')"
+             INSERT INTO inbox_tasks VALUES(5,'codex','old prompt','completed',NULL,'old result')"
         )?;
         drop(conn);
         let view = Inbox::open_read_only(&path)?;
+        assert!(view.activity(5, 1, 0, 1)?.events.is_empty());
+        assert!(view.attempts(5)?[0].usage.is_none());
+        let usage = view.usage()?;
+        assert_eq!(usage.agents[0].attempts, 1);
+        assert_eq!(usage.agents[0].reported_attempts, 0);
         assert!(!view.is_cancelled()?);
         assert!(view.events(0, 10)?.is_empty());
         assert_eq!(view.latest_event_seq()?, 0);

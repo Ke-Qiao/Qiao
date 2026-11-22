@@ -5,7 +5,7 @@ use nix::{
 };
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
     time::timeout,
 };
@@ -15,6 +15,28 @@ async fn read_limited(reader: impl AsyncRead + Unpin, max: usize) -> Result<Vec<
     reader.take(max as u64 + 1).read_to_end(&mut data).await?;
     ensure!(data.len() <= max, "agent output exceeded {max} bytes");
     Ok(data)
+}
+
+pub(super) type ObserveLine<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+
+async fn read_stdout(
+    reader: impl AsyncRead + Unpin,
+    observer: Option<&mut ObserveLine<'_>>,
+) -> Result<Vec<u8>> {
+    const MAX: usize = 8 << 20;
+    let Some(observer) = observer else {
+        return read_limited(reader, MAX).await;
+    };
+    let mut reader = BufReader::new(reader.take(MAX as u64 + 1));
+    let mut data = Vec::new();
+    loop {
+        let start = data.len();
+        if reader.read_until(b'\n', &mut data).await? == 0 {
+            return Ok(data);
+        }
+        ensure!(data.len() <= MAX, "agent output exceeded {MAX} bytes");
+        observer(&data[start..])?;
+    }
 }
 
 pub(crate) fn check_cancel(cancel: &dyn Fn() -> Result<bool>) -> Result<()> {
@@ -32,6 +54,7 @@ pub(crate) async fn invoke(
     deadline: Duration,
     cancel: &dyn Fn() -> Result<bool>,
     on_start: Option<&dyn Fn(u32) -> Result<()>>,
+    on_line: Option<&mut ObserveLine<'_>>,
 ) -> Result<Vec<u8>> {
     check_cancel(cancel)?;
     // A native task starts its own session on Linux, so recovery can rule out
@@ -72,7 +95,7 @@ pub(crate) async fn invoke(
         };
         let (_, out, err) = tokio::try_join!(
             write,
-            read_limited(stdout, 8 << 20),
+            read_stdout(stdout, on_line),
             read_limited(stderr, 1 << 20)
         )?;
         let status = child.wait().await?;
@@ -181,6 +204,7 @@ mod tests {
                 Duration::from_secs(3),
                 cancel,
                 None,
+                None,
             ))
         };
         assert!(run(&mut cmd, &|| Ok(true)).is_err());
@@ -221,6 +245,7 @@ mod tests {
                     reported.set(Some(pid));
                     bail!("cannot save PID")
                 }),
+                None,
             ))
             .unwrap_err();
         assert!(format!("{error:#}").contains("cannot save PID"));
@@ -248,6 +273,7 @@ mod tests {
                 b"",
                 Duration::from_millis(150),
                 &|| Ok(false),
+                None,
                 None,
             ))
             .unwrap_err();
