@@ -1,87 +1,15 @@
 #[path = "support/control.rs"]
 mod control;
+#[path = "support/mcp.rs"]
+mod mcp;
 
 use anyhow::{Context, Result, ensure};
 use control::{project, request};
+use mcp::Host;
 use qiao_core::Inbox;
 use qiao_mcp::sessions;
-use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::{Child, Command, Stdio},
-    sync::mpsc::{Receiver, channel},
-    time::Duration,
-};
-
-// Exercise the same binary and stdio framing as an external MCP host.
-struct Host {
-    child: Child,
-    replies: Receiver<Value>,
-}
-
-impl Host {
-    fn start(path: &Path) -> Self {
-        Self::start_as(path, "agy")
-    }
-
-    fn start_as(path: &Path, agent: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_qiao"))
-            .arg("--db")
-            .arg(path)
-            .args(["mcp", "--agent", agent])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (send, replies) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let reply = serde_json::from_str(&line.unwrap())
-                    .expect("stdout must only contain MCP frames");
-                if send.send(reply).is_err() {
-                    break;
-                }
-            }
-        });
-        Self { child, replies }
-    }
-
-    fn send(&mut self, frame: Value) {
-        let input = self.child.stdin.as_mut().unwrap();
-        writeln!(input, "{frame}").unwrap();
-        input.flush().unwrap();
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        self.send(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}));
-        let response = self
-            .replies
-            .recv_timeout(Duration::from_secs(5))
-            .expect("MCP response");
-        assert_eq!(response["id"], 1);
-        response
-    }
-
-    fn close(mut self) {
-        drop(self.child.stdin.take());
-        assert!(matches!(
-            self.replies.recv_timeout(Duration::from_secs(5)),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-        ));
-        assert!(self.child.wait().unwrap().success());
-    }
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use serde_json::json;
+use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
 
 #[test]
 fn legacy_mcp_host_claims_completes_and_disconnects() {
@@ -218,23 +146,15 @@ fn planner_dispatches_only_the_selected_worker_and_its_tested_change_can_be_appr
         ]}}),
     )?;
     let mut host = Host::start(&db);
-    host.request("initialize", json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"planner-fixture","version":"1"},"capabilities":{}}));
-    host.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-    let mut call = |name: &str, args: Value| -> Result<Value> {
-        let reply = host.request("tools/call", json!({"name":name,"arguments":args}));
-        reply["result"]
-            .get("structuredContent")
-            .cloned()
-            .with_context(|| format!("{name}: {reply}"))
-    };
-    let claim = call("claim_task", json!({}))?["task"].clone();
+    host.initialize("planner-fixture");
+    let claim = host.call("claim_task", json!({}))?["task"].clone();
     assert_eq!(claim["id"], ids["plan"]);
     let selection = json!({"summary":"contract-17","tasks":[{"agent":"codex","instruction":"write-status-file"}]});
     let completion =
         json!({"id":claim["id"],"token":claim["token"],"result":selection.to_string()});
     for _ in 0..2 {
         assert_eq!(
-            call("complete_task", completion.clone())?["status"],
+            host.call("complete_task", completion.clone())?["status"],
             "completed"
         );
     }
@@ -255,7 +175,7 @@ fn planner_dispatches_only_the_selected_worker_and_its_tested_change_can_be_appr
     ] {
         assert!(edges.contains(&json!({ "from":from, "to":to })));
     }
-    assert!(call("claim_task", json!({}))?["task"].is_null());
+    assert!(host.call("claim_task", json!({}))?["task"].is_null());
 
     let worker = dir.path().join("codex-fixture");
     fs::write(
@@ -296,10 +216,10 @@ echo '{"type":"turn.completed"}'
         String::from_utf8_lossy(&drive.stderr)
     );
     assert!(!repo.join("status").exists());
-    let report = call("claim_task", json!({}))?["task"].clone();
+    let report = host.call("claim_task", json!({}))?["task"].clone();
     assert_eq!(report["id"], ids["report"]);
     assert_eq!(
-        call(
+        host.call(
             "complete_task",
             json!({"id":report["id"],"token":report["token"],"result":"Ready"})
         )?["status"],

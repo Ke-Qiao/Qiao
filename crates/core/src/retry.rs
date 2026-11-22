@@ -61,7 +61,7 @@ impl ModelChoice<'_> {
 }
 
 impl Inbox {
-    /// Record launch facts before the native CLI receives the task. PIDs are historical observations.
+    /// Record a local command's launch facts. PIDs are historical observations.
     pub fn record_native_process(
         &self,
         id: i64,
@@ -113,7 +113,7 @@ impl Inbox {
         let recorded = tx.execute(
             "INSERT INTO qiao_native_processes(task_id,attempt,cwd,worker_pid,native_pid)
              SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?3,?4,?5
-             FROM inbox_tasks WHERE id=?1 AND token=?2 AND status='claimed' AND agent IN ('claude','codex')",
+             FROM inbox_tasks WHERE id=?1 AND token=?2 AND status='claimed' AND agent IN ('claude','codex','integrator')",
             params![id, token, cwd.to_str().context("expected a UTF-8 working directory")?, std::process::id(), native_pid],
         )?;
         ensure!(recorded == 1, "task no longer owns this native attempt");
@@ -264,7 +264,7 @@ impl Inbox {
             status == "failed" || (status == "claimed" && abandon_claim),
             "retry requires a failed task or explicit abandonment of a claimed task"
         );
-        if status == "claimed" && matches!(agent.as_str(), "claude" | "codex") {
+        if status == "claimed" && matches!(agent.as_str(), "claude" | "codex" | "integrator") {
             let has_guards: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_native_guards')", [], |r| r.get(0))?;
             let json: Option<String> = if has_guards {
                 tx.query_row(
@@ -352,13 +352,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unrecorded_integration_claim_requires_its_original_worker() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Inbox::open(&dir.path().join("run.sqlite"))?;
+        let id = db.enqueue("integrator", "test the candidate")?.id;
+        let receipt = db.claim("integrator")?.unwrap().token.unwrap();
+        let cursor = db.latest_event_seq()?;
+        let error = db
+            .retry(id, true)
+            .err()
+            .context("untracked claim was requeued")?;
+        assert!(error.to_string().contains("no boot-scoped launch identity"));
+        assert_eq!(db.latest_event_seq()?, cursor);
+        assert_eq!(db.claimed_attempt_number(id, &receipt)?, 1);
+
+        // A worker can report a merge conflict before a check process exists.
+        db.fail(id, &receipt, "integration merge conflicted")?;
+        assert_eq!(db.retry(id, false)?.status, "queued");
+        assert_eq!(db.attempt_number(id)?, 2);
+        Ok(())
+    }
+
+    #[test]
     fn native_launch_evidence_stays_with_the_claim_that_started_it() -> Result<()> {
+        check_launch_evidence("codex")?;
+        check_launch_evidence("integrator")
+    }
+
+    fn check_launch_evidence(agent: &str) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("run.sqlite");
         let mut db = Inbox::open(&path)?;
-        let id = db.enqueue("codex", "update service")?.id;
+        let id = db.enqueue(agent, "run task")?.id;
         assert!(db.attempts(id)?[0].native_process.is_none());
-        let first = db.claim("codex")?.unwrap().token.unwrap();
+        let first = db.claim(agent)?.unwrap().token.unwrap();
         let cursor = db.latest_event_seq()?;
         let root = ProcessInstance {
             pid: 123,
@@ -415,7 +442,7 @@ mod tests {
                 refusal: None,
             })
         })?;
-        let second = db.claim("codex")?.unwrap().token.unwrap();
+        let second = db.claim(agent)?.unwrap().token.unwrap();
         assert!(
             db.record_native_process(id, &first, dir.path(), 456)
                 .is_err()

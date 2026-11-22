@@ -91,6 +91,23 @@ pub(super) fn native(
     })
 }
 
+fn record_process(inbox: &Inbox, id: i64, token: &str, cwd: &Path, pid: u32) -> Result<()> {
+    let root = process_tree::identify_native(pid)?
+        .context("process exited before its launch could be recorded")?;
+    inbox.record_tracked_launch(
+        id,
+        token,
+        cwd,
+        qiao_core::retry::NativeLineage {
+            root,
+            boot: process_tree::boot_id()?,
+            host: process_tree::host_id()?,
+            observer: process_tree::observer_id()?,
+            descendants: Vec::new(),
+        },
+    )
+}
+
 fn native_output(
     inbox: &Inbox,
     task: &Task,
@@ -112,22 +129,7 @@ fn native_output(
             edit,
             model.as_deref(),
             &cancel,
-            &|pid| {
-                let root = process_tree::identify_native(pid)?
-                    .context("native process exited before its launch could be recorded")?;
-                inbox.record_tracked_launch(
-                    task.id,
-                    token,
-                    cwd,
-                    qiao_core::retry::NativeLineage {
-                        root,
-                        boot: process_tree::boot_id()?,
-                        host: process_tree::host_id()?,
-                        observer: process_tree::observer_id()?,
-                        descendants: Vec::new(),
-                    },
-                )
-            },
+            &|pid| record_process(inbox, task.id, token, cwd, pid),
         )
     };
     if let Some(path) = target(task.id, inbox.claimed_attempt_number(task.id, token)?) {
@@ -205,18 +207,14 @@ fn integration_output(
         !changes.is_empty(),
         "integrator requires at least one parent change"
     );
+    let token = task.token.as_deref().context("missing claim receipt")?;
     let change = git::integrate_cancellable(
         project,
-        &target(
-            task.id,
-            inbox.claimed_attempt_number(
-                task.id,
-                task.token.as_deref().context("missing claim receipt")?,
-            )?,
-        ),
+        &target(task.id, inbox.claimed_attempt_number(task.id, token)?),
         &changes,
         check,
         &|| inbox.is_cancelled(),
+        &|cwd, pid| record_process(inbox, task.id, token, cwd, pid),
     )?;
     Ok(serde_json::to_string(&change)?)
 }

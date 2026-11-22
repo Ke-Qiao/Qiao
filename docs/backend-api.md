@@ -37,7 +37,7 @@
 | `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval`。边为 `{"from":1,"to":2}`，编号与任务表一致 |
 | `events` | `after`（非负游标）、`limit`（1–1000） | 返回按序递增的事件页及 `next_cursor`。没有新事件时游标保持原值 |
 | `cancel` | 无 | 首次取消返回 `{"changed":true}`，重复取消返回 false。取消整次运行，已完成产物可继续查看 |
-| `attempts` | `task` | 当前和历史尝试的编号、状态、结果及模型选择。编号从 1 开始。已登记的 Claude 和 Codex 尝试还含 `native_process`，其中 `cwd`、`worker_pid`、`native_pid` 分别是启动时的实际工作目录、Qiao 工作进程和原生 CLI 进程号 |
+| `attempts` | `task` | 当前和历史尝试的编号、状态、结果及模型选择。编号从 1 开始。已登记的 Claude、Codex 和集成测试尝试还含 `native_process`。`cwd` 是实际工作目录，`worker_pid` 是 Qiao 工作进程号，`native_pid` 是原生 CLI 或集成测试命令的启动进程号 |
 | `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`abandon_claim` | 重排一个失败任务。换模型或显式改回默认值时须提供失败尝试的编号。省略选模字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` 或 `default_model:true` | 退回一个已完成的开发节点，重新排队受影响的后续节点。从已有提交继续修改，保留其他分支和旧尝试。选模与反馈在同一事务生效，省略选模字段会继承上一次选择 |
@@ -108,11 +108,13 @@
 
 工作进程从领取到交付一直持有任务锁。若它意外退出，后台保留原领取并报告任务编号和尝试编号。从 `attempts` 的 `native_process.cwd` 可以检查旧目录的 HEAD、已有提交与未提交修改。
 
-决定重做后，发送 `{"op":"retry","task":5,"abandon_claim":true,"expected_attempt":1}`，其中两个编号取自刚核对的尝试。CLI 与 API 共用一次后端核对。工作进程仍持锁、原生 CLI 或后代仍存活，或后端无法确认它们均已退出时，请求返回 `operation_failed`，保留原领取和尝试编号。可以在旧进程退出后重复原请求。后端在派单时保存宿主、启动会话以及内核进程身份，识别系统复用的 PID。同次开机的核对须在原用户和原进程可见范围内进行。旧版领取或在记录启动身份之前就中断的领取缺少核对依据，后端会拒绝回收。原执行者仍可凭原有凭据交付。
+决定重做后，发送 `{"op":"retry","task":5,"abandon_claim":true,"expected_attempt":1}`，其中两个编号取自刚核对的尝试。CLI 与 API 共用一次后端核对。工作进程仍持锁、原生 CLI、集成测试命令或其后代仍存活，或后端无法确认它们均已退出时，请求返回 `operation_failed`，保留原领取和尝试编号。可以在旧进程退出后重复原请求。后端在派单时保存宿主、启动会话以及内核进程身份，识别系统复用的 PID。同次开机的核对须在原用户和原进程可见范围内进行。旧版领取或在记录启动身份之前就中断的领取缺少核对依据，后端会拒绝回收。原执行者仍可凭原有凭据交付。
 
-macOS 使用内核分配的进程代际和出生时的父进程代际。Linux 记录 PID 和以时钟滴答计数的启动时间，并让原生 CLI 创建独立会话。如果一个会话里仍有成员早于这次任务启动，后端可以排除该会话中的进程，即便 PID 和启动滴答都碰巧与旧记录相同。后端还会记住核对时已经辨认出的后代。旧子进程即使被系统接管，仍能阻止重派。检查覆盖原用户可观察到的本机进程，遇到来源无法确定的孤儿进程仍会拒绝。[Linux 进程状态字段](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html) · [Linux 会话与进程组](https://man7.org/linux/man-pages/man7/credentials.7.html)
+macOS 使用内核分配的进程代际和出生时的父进程代际。Linux 记录 PID 和以时钟滴答计数的启动时间，并为原生 CLI 和集成测试命令创建独立会话。如果一个会话里仍有成员早于这次任务启动，后端可以排除该会话中的进程，即便 PID 和启动滴答都碰巧与旧记录相同。后端还会记住核对时已经辨认出的后代。旧子进程即使被系统接管，仍能阻止重派。检查覆盖原用户可观察到的本机进程，遇到来源无法确定的孤儿进程仍会拒绝。[Linux 进程状态字段](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html) · [Linux 会话与进程组](https://man7.org/linux/man-pages/man7/credentials.7.html)
 
 重试成功后旧领取凭据失效，旧工作目录和启动记录保留。发送 `{"op":"resume"}` 后，仅中断的任务进入新工作目录，集成采用已交付的提交。[半成品核对](lost-worker-recovery.md) · [原生 CLI 与子进程的两次拒绝](native-retry-guard.md)
+
+对已领取的 `integrator` 任务，工作进程先在运行库登记测试进程的身份，再放行测试命令。工作进程在测试中退出后，重试会在新的集成目录中重新合并两侧已交付的提交。合并冲突等已由工作进程上报的失败仍可按普通失败流程重试。
 
 后台启动时会将项目、工作目录和测试命令保存在运行库旁的私有执行器目录中。命令按参数数组保存，带空格的参数和空字符串会原样传给测试程序。新进程继承启动客户端当前的环境，所以恢复时仍需提供本次使用的 CLI 和提供方设置。任务的选模记录继续从同一数据库读取。
 

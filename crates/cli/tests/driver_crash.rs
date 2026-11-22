@@ -1,6 +1,8 @@
 //! Recovery across coordinator and worker process exits, with real worktrees and a local CLI fixture.
 #[path = "support/control.rs"]
 mod control;
+#[path = "support/mcp.rs"]
+mod mcp;
 
 use anyhow::{Context, Result, ensure};
 use nix::{
@@ -50,6 +52,7 @@ case "$1" in
   mcp) echo '[]'; exit 0 ;;
   exec) role=codex ;;
   -p) role=claude ;;
+  check) role=integrator ;;
   *) exit 2 ;;
 esac
 cat >/dev/null
@@ -69,10 +72,12 @@ echo "$$" >> "$root/$role.calls"
 if test "$role" = "$(cat "$root/held-role")"; then
   while ! test -f "$root/release"; do test -d "$root" || exit 3; sleep 0.05; done
 fi
-echo "$role" > "$role"
 case "$role" in
-  claude) echo '{"type":"result","subtype":"success","is_error":false,"result":"Claude finished"}' ;;
-  codex) echo '{"type":"item.completed","item":{"type":"agent_message","text":"Codex finished"}}'
+  integrator) test "$(cat codex)" = codex && test "$(cat claude)" = claude && echo combined ;;
+  claude) echo claude > claude
+          echo '{"type":"result","subtype":"success","is_error":false,"result":"Claude finished"}' ;;
+  codex) echo codex > codex
+         echo '{"type":"item.completed","item":{"type":"agent_message","text":"Codex finished"}}'
          echo '{"type":"turn.completed"}' ;;
 esac
 "#,
@@ -199,6 +204,7 @@ fn kill_worker(
     stop(owner)?;
     ensure!(!stopped(native)?);
     reject_retry(Some(native))?;
+    check_partial(&tree, &commit)?;
     stop(native)?;
     wait_for(
         "a fixture subprocess still owns the old process group",
@@ -206,6 +212,7 @@ fn kill_worker(
     )?;
     ensure!(!stopped(child)?);
     reject_retry(Some(child))?;
+    check_partial(&tree, &commit)?;
     fs::write(root.join("release-child"), "")?;
     wait_for("detached child did not exit", || stopped(child))?;
     Ok((tree, commit))
@@ -228,30 +235,47 @@ fn interrupt_driver(held_role: &str, at_resume: WorkerAtResume) -> Result<()> {
         json!({"op":"submit","pipeline":template,"request":"Complete the pair","project":project}),
     )?;
     let _cleanup = StopRunOnDrop(&db);
-    let mut inbox = Inbox::open(&db)?;
-    let plan = inbox.claim("agy")?.context("missing plan")?;
-    inbox.finish(plan.id, &plan.token.unwrap(), "Implement both parts")?;
+    let inbox = Inbox::open_read_only(&db)?;
+    let plan_id = ids["plan"].as_i64().unwrap();
+    let mut planner = mcp::Host::start(&db);
+    planner.initialize("recovery-plan-fixture");
+    let plan = planner.call("claim_task", json!({}))?["task"].clone();
+    assert_eq!(plan["id"], plan_id);
+    let planned = planner.call(
+        "complete_task",
+        json!({"id":plan_id, "token":plan["token"], "result":"Implement both parts"}),
+    )?;
+    assert_eq!(planned, json!({"id":plan_id,"status":"completed"}));
+    planner.close();
     let start = api(
         json!({"op":"start","project":project,"work_dir":root.join("work"),
-        "check":["/bin/sh","-c","test \"$(cat codex)\" = codex && test \"$(cat claude)\" = claude && echo combined"]}),
+        "check":[root.join("worker"),"check"]}),
     )?;
     let driver = || api(json!({"op":"driver"}));
     let codex = ids["backend"].as_i64().unwrap();
     let claude = ids["frontend"].as_i64().unwrap();
     let check = ids["test"].as_i64().unwrap();
-    let (held, done) = if held_role == "codex" {
-        (codex, claude)
-    } else {
-        (claude, codex)
+    let (held, done) = match held_role {
+        "codex" => (codex, claude),
+        "claude" => (claude, codex),
+        "integrator" => (check, codex),
+        _ => unreachable!(),
     };
     let calls = root.join(format!("{held_role}.calls"));
-    wait_for("first commit or second worker did not arrive", || {
+    wait_for("coding commit or held command did not arrive", || {
         Ok(inbox.get(done)?.status == "completed"
             && inbox.get(held)?.status == "claimed"
             && calls.metadata().is_ok_and(|m| m.len() > 0))
     })?;
     let review = |task| api(json!({"op":"review","task":task}));
-    let saved = review(done)?;
+    let delivered_workers = || {
+        [codex, claude]
+            .into_iter()
+            .filter(|&id| id != held)
+            .map(review)
+            .collect::<Result<Vec<_>>>()
+    };
+    let saved = delivered_workers()?;
     let held_pid = Pid::from_raw(fs::read_to_string(&calls)?.trim().parse()?);
     let driver_pid = Pid::from_raw(start["pid"].as_i64().unwrap().try_into()?);
     let status = driver()?;
@@ -325,7 +349,7 @@ fn interrupt_driver(held_role: &str, at_resume: WorkerAtResume) -> Result<()> {
             assert_eq!(inbox.latest_event_seq()?, cursor);
             assert_eq!(api(json!({"op":"attempts","task":held}))?, attempt);
             assert_eq!(fs::read_to_string(&calls)?.lines().count(), 1);
-            assert_eq!(review(done)?, saved);
+            assert_eq!(delivered_workers()?, saved);
             check_partial(&tree, &commit)?;
             assert!(api(json!({"op":"retry","task":held,"expected_attempt":1})).is_err());
             assert!(
@@ -379,7 +403,7 @@ fn interrupt_driver(held_role: &str, at_resume: WorkerAtResume) -> Result<()> {
             .lines()
             .any(|line| line == "combined")
     );
-    assert_eq!(saved, review(done)?);
+    assert_eq!(saved, delivered_workers()?);
     let candidate = tested["commit"].as_str().unwrap();
     assert_eq!(git(&project, &["rev-parse", "HEAD"])?, base);
     let parents = git(&project, &["show", "-s", "--format=%P", candidate])?;
@@ -412,18 +436,20 @@ fn interrupt_driver(held_role: &str, at_resume: WorkerAtResume) -> Result<()> {
         assert_eq!(git(&project, &["status", "--porcelain"])?, "");
     }
     let events = inbox.events(0, 100)?;
-    for (role, id) in [("codex", codex), ("claude", claude)] {
+    for (role, id) in [("codex", codex), ("claude", claude), ("integrator", check)] {
         let count = if at_resume == WorkerAtResume::Lost && id == held {
             2
         } else {
             1
         };
-        let commit = review(id)?;
-        assert!(
-            parents
-                .split_whitespace()
-                .any(|p| p == commit["commit"].as_str().unwrap())
-        );
+        if id != check {
+            let commit = review(id)?;
+            assert!(
+                parents
+                    .split_whitespace()
+                    .any(|p| p == commit["commit"].as_str().unwrap())
+            );
+        }
         assert_eq!(
             fs::read_to_string(root.join(format!("{role}.calls")))?
                 .lines()
@@ -444,16 +470,35 @@ fn interrupt_driver(held_role: &str, at_resume: WorkerAtResume) -> Result<()> {
             count
         );
     }
-    let report = inbox.claim("agy")?.context("missing report")?;
-    assert!(report.instruction.contains(candidate));
-    inbox.finish(report.id, &report.token.unwrap(), candidate)?;
+    let mut agy = mcp::Host::start(&db);
+    agy.initialize("recovery-report-fixture");
+    let report = agy.call("claim_task", json!({}))?["task"].clone();
+    assert_eq!(report["id"], ids["report"]);
+    assert!(
+        report["instruction"]
+            .as_str()
+            .context("missing report instruction")?
+            .contains(candidate)
+    );
+    let summary = format!("Claude and Codex changes passed the combined check at {candidate}.");
+    let done = agy.call(
+        "complete_task",
+        json!({"id":report["id"], "token":report["token"], "result":summary}),
+    )?;
+    assert_eq!(done, json!({"id":ids["report"],"status":"completed"}));
+    agy.close();
+    let report_id = report["id"].as_i64().unwrap();
+    assert_eq!(
+        inbox.get(report_id)?.result.as_deref(),
+        Some(summary.as_str())
+    );
     wait_for("resumed driver did not finish", || {
         Ok(driver()?["state"] == "completed")
     })?;
     let snapshot = inbox.snapshot()?;
     assert_eq!(snapshot.status, "completed");
     assert!(snapshot.approval.is_none());
-    for task in [plan.id, check, report.id] {
+    for task in [plan_id, report_id] {
         assert_eq!(inbox.attempts(task)?.len(), 1);
     }
     Ok(())
@@ -485,6 +530,11 @@ fn explicitly_recover_a_lost_worker_and_preserve_its_partial_worktree() -> Resul
         return Ok(());
     }
     interrupt_driver("codex", WorkerAtResume::Lost)
+}
+
+#[test]
+fn recover_a_lost_integrator_only_after_its_check_and_detached_child_exit() -> Result<()> {
+    interrupt_driver("integrator", WorkerAtResume::Lost)
 }
 
 fn submit_codex(db: &Path, project: &Path) -> Result<i64> {

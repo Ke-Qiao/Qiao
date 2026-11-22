@@ -394,12 +394,27 @@ fn check_cancel(cancel: &dyn Fn() -> Result<bool>) -> Result<()> {
     Ok(())
 }
 
+fn check_exited(pid: Pid) -> std::io::Result<bool> {
+    use nix::libc;
+    // SAFETY: waitid writes a siginfo_t for our direct child. Zero initialization
+    // makes si_pid zero on a nonblocking wait with no exit event.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if libc::waitid(libc::P_PID, pid.as_raw() as libc::id_t, &mut info, flags) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.si_pid() == pid.as_raw())
+    }
+}
+
 fn check_command(
     path: &Path,
     log: &Path,
     check: &[String],
     timeout: Duration,
     cancel: &dyn Fn() -> Result<bool>,
+    record: &dyn Fn(&Path, u32) -> Result<()>,
 ) -> Result<()> {
     check_cancel(cancel)?;
     const MAX_LOG: u64 = 16 * 1024 * 1024;
@@ -409,41 +424,86 @@ fn check_command(
         .mode(0o600)
         .open(log)?;
     writeln!(file, "Command {}", serde_json::to_string(check)?)?;
-    let mut child = local_command(&check[0])
-        .args(&check[1..])
+    // EOF means the worker died before authorizing the check. exec preserves the
+    // recorded process identity. The operator's command is always passed as argv.
+    // Resolve leading dashes so exec cannot consume the name as an option.
+    // The dot protects trailing newlines from command substitution.
+    const GATE: &str = r#"
+IFS= read -r permit && [ "$permit" = start ] || exit 125
+case "$1" in
+    -*) program=$(command -v -- "$1" && printf .) || exit 127
+        program=${program%??}
+        case "$program" in -*) program=./$program ;; esac
+        shift
+        set -- "$program" "$@"
+        ;;
+esac
+exec "$@" </dev/null
+"#;
+    let mut command = local_command("/bin/sh");
+    command
+        .args(["-c", GATE, "qiao-check"])
+        .args(check)
         .current_dir(path)
-        .process_group(0)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(file.try_clone()?)
-        .stderr(file.try_clone()?)
+        .stderr(file.try_clone()?);
+    #[cfg(target_os = "linux")]
+    // SAFETY: setsid is async-signal-safe and does not allocate.
+    unsafe {
+        command.pre_exec(|| {
+            nix::unistd::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    command.process_group(0);
+    let mut child = command
         .spawn()
         .with_context(|| format!("start check; log {}", log.display()))?;
     let pgid = Pid::from_raw(child.id() as i32);
     let start = Instant::now();
     let outcome = (|| {
+        record(path, child.id()).context("record integration check process")?;
+        check_cancel(cancel)?;
+        child
+            .stdin
+            .take()
+            .context("missing integration check gate")?
+            .write_all(b"start\n")
+            .context("release integration check")?;
         loop {
             check_cancel(cancel)?;
-            let status = child.try_wait()?;
+            let exited = check_exited(pgid)?;
             ensure!(
-                file.metadata()?.len() <= MAX_LOG
-                    && (status.is_some() || start.elapsed() < timeout),
+                file.metadata()?.len() <= MAX_LOG && (exited || start.elapsed() < timeout),
                 "check exceeded its time or log size limit"
             );
-            if let Some(status) = status {
-                return Ok(status);
+            if exited {
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(25));
         }
     })();
-    // A check can leave background helpers even after its leader exits.
-    if killpg(pgid, Signal::SIGKILL).is_err() && child.try_wait()?.is_none() {
-        let _ = child.kill();
-    }
-    child.wait()?;
+    drop(child.stdin.take());
+    // Keep the leader unreaped until after group cleanup to reserve its PID.
+    // If waitid cannot confirm ownership, try_wait can still prove a live child.
+    let reaped = (|| -> Result<_> {
+        if check_exited(pgid).is_err()
+            && let Some(status) = child.try_wait()?
+        {
+            return Ok(status);
+        }
+        if killpg(pgid, Signal::SIGKILL).is_err() && child.try_wait()?.is_none() {
+            child.kill()?;
+        }
+        Ok(child.wait()?)
+    })();
     if file.metadata()?.len() > MAX_LOG {
         file.set_len(MAX_LOG)?;
     }
-    match outcome {
+    match outcome.and(reaped) {
         Ok(status) => {
             writeln!(file, "\nExit {status}")?;
             ensure!(
@@ -467,7 +527,7 @@ pub fn integrate(
     changes: &[Change],
     check: &[String],
 ) -> Result<Change> {
-    integrate_cancellable(source, path, changes, check, &|| Ok(false))
+    integrate_cancellable(source, path, changes, check, &|| Ok(false), &|_, _| Ok(()))
 }
 
 pub fn integrate_cancellable(
@@ -476,6 +536,7 @@ pub fn integrate_cancellable(
     changes: &[Change],
     check: &[String],
     cancel: &dyn Fn() -> Result<bool>,
+    record: &dyn Fn(&Path, u32) -> Result<()>,
 ) -> Result<Change> {
     check_cancel(cancel)?;
     ensure!(!changes.is_empty(), "no worker candidates to integrate");
@@ -502,7 +563,7 @@ pub fn integrate_cancellable(
         "Combined worker changes passed the operator check",
         Some(log.clone()),
     )?;
-    check_command(&path, &log, check, Duration::from_secs(120), cancel)?;
+    check_command(&path, &log, check, Duration::from_secs(120), cancel, record)?;
     // Reject checks that change the candidate or leave material out of the reviewed tree.
     check_candidate(source, &candidate)?;
     check_cancel(cancel)?;
@@ -737,17 +798,34 @@ mod tests {
             "(sleep 0.7; touch surviving-helper) & touch started; sleep 2".into(),
         ];
         let unopened = tmp.path().join("unopened");
-        assert!(integrate_cancellable(&source, &unopened, &changes, &cmd, &|| Ok(true)).is_err());
+        assert!(
+            integrate_cancellable(
+                &source,
+                &unopened,
+                &changes,
+                &cmd,
+                &|| Ok(true),
+                &|_, _| Ok(())
+            )
+            .is_err()
+        );
         assert!(!unopened.exists());
         for (label, read_error) in [("cancel", false), ("lost-db", true)] {
             let dir = tmp.path().join(label);
-            let error = integrate_cancellable(&source, &dir, &changes, &cmd, &|| {
-                if !dir.join("started").exists() {
-                    return Ok(false);
-                }
-                ensure!(!read_error, "database unavailable");
-                Ok(true)
-            })
+            let error = integrate_cancellable(
+                &source,
+                &dir,
+                &changes,
+                &cmd,
+                &|| {
+                    if !dir.join("started").exists() {
+                        return Ok(false);
+                    }
+                    ensure!(!read_error, "database unavailable");
+                    Ok(true)
+                },
+                &|_, _| Ok(()),
+            )
             .unwrap_err();
             let reason = if read_error {
                 "database unavailable"
@@ -761,6 +839,81 @@ mod tests {
         thread::sleep(Duration::from_millis(800));
         assert!(!tmp.path().join("cancel/surviving-helper").exists());
         assert!(!tmp.path().join("lost-db/surviving-helper").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn registration_failure_reaps_check_before_operator_code_runs() -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        let changes = [capture(&source, &worker, "ready")?];
+        let dir = tmp.path().join("integration");
+        let pid = std::cell::Cell::new(None);
+        let error = integrate_cancellable(
+            &source,
+            &dir,
+            &changes,
+            &["/usr/bin/touch".into(), "operator-ran".into()],
+            &|| Ok(false),
+            &|cwd, id| {
+                assert_eq!(cwd, dir.canonicalize()?);
+                pid.set(Some(Pid::from_raw(id as i32)));
+                bail!("registration unavailable")
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("registration unavailable"));
+        assert_eq!(
+            nix::sys::signal::kill(pid.get().unwrap(), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        assert!(!dir.join("operator-ran").exists());
+        let git_dir = admin(&dir)?;
+        assert!(
+            fs::read_to_string(git_dir.join("qiao-check.log"))?
+                .contains("registration unavailable")
+        );
+        assert!(!git_dir.join("qiao-integration.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn check_gate_preserves_literal_arguments_and_null_stdin() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let bin = tmp.path().join("-bin");
+        fs::create_dir(&bin)?;
+        let script = bin.join("check");
+        fs::write(
+            &script,
+            r#"test "$#" = 3 && test "$1" = "" && test "$2" = '$(touch injected); *' && test "$3" = '-x' && ! read -r line
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        check_command(
+            tmp.path(),
+            &tmp.path().join("log"),
+            &[
+                "-bin/check".into(),
+                "".into(),
+                "$(touch injected); *".into(),
+                "-x".into(),
+            ],
+            Duration::from_secs(3),
+            &|| Ok(false),
+            &|_, _| Ok(()),
+        )?;
+        assert!(!tmp.path().join("injected").exists());
+        assert!(
+            check_command(
+                tmp.path(),
+                &tmp.path().join("missing"),
+                &["-c".into()],
+                Duration::from_secs(3),
+                &|| Ok(false),
+                &|_, _| Ok(())
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -911,7 +1064,8 @@ mod tests {
                 &log,
                 &["/bin/sleep".into(), "5".into()],
                 Duration::from_millis(60),
-                &|| Ok(false)
+                &|| Ok(false),
+                &|_, _| Ok(())
             )
             .is_err()
         );
