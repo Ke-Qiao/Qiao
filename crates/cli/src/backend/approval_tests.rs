@@ -6,9 +6,10 @@ use anyhow::{Context, Result, ensure};
 use qiao_core::{
     Inbox,
     pipeline::Project,
+    review::{DeliveryMode, DeliveryOptions},
     state_machine::{ApprovalBeginOutcome, acquire_approve_lock},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -105,6 +106,7 @@ fn agy_code_reaches_integration_and_approval_without_including_its_planner() -> 
         evidence
             .review_revision
             .context("missing review revision")?,
+        Default::default(),
     )?;
     assert_eq!(fs::read_to_string(root.join("a"))?, "from AGY\n");
     assert_eq!(fs::read_to_string(root.join("b"))?, "from native\n");
@@ -124,6 +126,10 @@ struct Run {
 
 impl Run {
     fn new() -> Result<Self> {
+        Self::with_worker(|_, _| Ok(()))
+    }
+
+    fn with_worker(edit: impl FnOnce(&Project, &Path) -> Result<()>) -> Result<Self> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("repo");
         fs::create_dir(&root)?;
@@ -139,6 +145,7 @@ impl Run {
         let ids = inbox.submit_pipeline(&flow, "test", Some(&project))?;
         let path = git::worktree(&project, &tmp.path().join("worker"))?;
         fs::write(path.join("file"), "tested\n")?;
+        edit(&project, &path)?;
         let worker = git::capture(&project, &path, "wrote file")?;
         let integration = git::integrate(
             &project,
@@ -201,11 +208,57 @@ impl Run {
             self.task,
             &self.integration.commit,
             rev,
+            Default::default(),
         )
+        .map(|_| ())
     }
 
     fn head(&self) -> Result<String> {
         git_at(&self.project.root, &["rev-parse", "HEAD"])
+    }
+
+    fn api(&self, request: Value) -> Result<Value> {
+        crate::api::dispatch(&self.db, serde_json::from_value(request)?)
+    }
+
+    fn approve_request(&self, options: Value) -> Result<Value> {
+        let mut request = json!({"op":"approve","project":self.project.root,"task":self.task,
+            "expect":self.integration.commit,"review_revision":self.revision()?});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        Ok(request)
+    }
+
+    fn hotfix_and_edit(&self) -> Result<(String, Vec<u8>)> {
+        let root = &self.project.root;
+        fs::write(root.join("hotfix"), "urgent fix\n")?;
+        git_at(root, &["add", "hotfix"])?;
+        git_at(root, &["commit", "-m", "hotfix on main"])?;
+        git_at(root, &["switch", "-c", "support"])?;
+        fs::write(root.join("hotfix"), "staged edit\n")?;
+        git_at(root, &["add", "hotfix"])?;
+        fs::write(root.join("hotfix"), "working edit\n")?;
+        fs::write(root.join("file"), "my untracked file\n")?;
+        Ok((self.head()?, fs::read(root.join(".git/index"))?))
+    }
+
+    fn assert_edits(&self, saved: &(String, Vec<u8>)) -> Result<()> {
+        let root = &self.project.root;
+        assert_eq!(
+            git_at(root, &["symbolic-ref", "--short", "HEAD"])?,
+            "support"
+        );
+        assert_eq!(self.head()?, saved.0);
+        assert_eq!(git_at(root, &["rev-parse", "main"])?, saved.0);
+        assert_eq!(fs::read(root.join(".git/index"))?, saved.1);
+        assert_eq!(fs::read_to_string(root.join("hotfix"))?, "working edit\n");
+        assert_eq!(
+            fs::read_to_string(root.join("file"))?,
+            "my untracked file\n"
+        );
+        Ok(())
     }
 
     fn assert_state(&self, state: &str, rev: i64) -> Result<()> {
@@ -269,6 +322,7 @@ fn snapshot_identifies_the_published_integration_when_checks_finish_out_of_id_or
         target,
         &reviewed.commit,
         reviewed.review_revision.unwrap(),
+        Default::default(),
     )?;
     assert_eq!(
         git_at(&run.project.root, &["rev-parse", "HEAD"])?,
@@ -373,4 +427,365 @@ fn f6_unexpected_target_head_preserves_applying_and_the_operators_commit() -> Re
     assert!(r.approve(rev + 1).is_err());
     assert_eq!(r.head()?, other);
     r.assert_state("applying", rev)
+}
+
+#[test]
+fn n3_revise_keeps_the_previous_candidate_and_base_after_main_changes() -> Result<()> {
+    let r = Run::new()?;
+    let saved = r.hotfix_and_edit()?;
+    let request =
+        json!({"op":"revise","task":r.code,"expected_attempt":1,"feedback":"add a second file"});
+    r.api(request.clone())?;
+    assert!(r.api(request).is_err());
+    let inbox = Inbox::open(&r.db)?;
+    let attempts = inbox.attempts(r.code)?;
+    let prior: Change = serde_json::from_str(attempts[0].result.as_deref().unwrap())?;
+    assert_eq!(prior.commit, r.worker.commit);
+    let pinned = crate::project_for(&inbox, &r.project.root)?;
+    assert_eq!(pinned, r.project);
+    let revised =
+        git::worktree_with_inputs(&pinned, &r.tmp.path().join("revision"), Some(&prior), &[])?;
+    assert_eq!(git_at(&revised, &["rev-parse", "HEAD"])?, prior.commit);
+    assert_eq!(fs::read_to_string(revised.join("file"))?, "tested\n");
+    assert!(!revised.join("hotfix").exists());
+    fs::write(revised.join("second"), "revision\n")?;
+    let new = git::capture(&pinned, &revised, "revised")?;
+    assert_eq!(git_at(&revised, &["rev-parse", "HEAD^"])?, prior.commit);
+    assert_eq!(new.project.base, r.project.base);
+    assert!(r.api(json!({"op":"export_patch","task":r.task})).is_err());
+    r.assert_edits(&saved)
+}
+
+#[test]
+fn n3_branch_updates_existing_ref_with_dirty_switched_advanced_main() -> Result<()> {
+    let r = Run::new()?;
+    let saved = r.hotfix_and_edit()?;
+    let rev = r.revision()?;
+    assert!(
+        r.api(r.approve_request(json!({"mode":"ff-only"}))?)
+            .is_err()
+    );
+    git_at(
+        &r.project.root,
+        &["branch", "delivery/feature", &r.project.base],
+    )?;
+    let request = r.approve_request(json!({"mode":"branch","target_branch":"delivery/feature"}))?;
+    let result = r.api(request.clone())?;
+    assert_eq!(result["approved"], r.integration.commit);
+    assert_eq!(result["delivered_commit"], r.integration.commit);
+    assert_eq!(result["target_branch"], "delivery/feature");
+    assert_eq!(
+        git_at(&r.project.root, &["rev-parse", "delivery/feature"])?,
+        r.integration.commit
+    );
+    assert_eq!(r.api(request)?, result);
+    assert!(r.approve(rev).is_err());
+    r.assert_state("approved", rev)?;
+    r.assert_edits(&saved)
+}
+
+#[test]
+fn n3_branch_default_is_stable_and_works_from_a_detached_checkout() -> Result<()> {
+    let r = Run::new()?;
+    git_at(&r.project.root, &["switch", "--detach"])?;
+    let request = r.approve_request(json!({"mode":"branch"}))?;
+    let result = r.api(request.clone())?;
+    let target = result["target_branch"].as_str().unwrap();
+    assert!(target.starts_with("qiao/") && target.len() == 17);
+    assert_eq!(
+        git_at(&r.project.root, &["rev-parse", target])?,
+        r.integration.commit
+    );
+    assert_eq!(r.api(request)?, result);
+    assert_eq!(r.head()?, r.project.base);
+    assert!(!r.project.root.join("file").exists());
+    Ok(())
+}
+
+#[test]
+fn n3_branch_respects_filesystem_aliases_and_a_rebase_in_a_linked_worktree() -> Result<()> {
+    let r = Run::new()?;
+    let root = &r.project.root;
+    let other = r.tmp.path().join("rebasing");
+    git_at(
+        root,
+        &["worktree", "add", "-b", "topic", other.to_str().unwrap()],
+    )?;
+    // Pause a real rebase while the branch tip is still an ancestor of our delivery.
+    assert!(git_at(&other, &["rebase", "--root", "--exec", "false"]).is_err());
+    assert_eq!(
+        git_at(&other, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+        "HEAD"
+    );
+    let request = r.approve_request(json!({"mode":"branch","target_branch":"topic"}))?;
+    assert!(r.api(request).is_err());
+    assert_eq!(git_at(root, &["rev-parse", "topic"])?, r.project.base);
+    git_at(&other, &["rebase", "--abort"])?;
+    if root.join(".git/refs/heads/MAIN").exists() {
+        git_at(root, &["switch", "--orphan", "scratch"])?;
+        let alias = r.approve_request(json!({"mode":"branch","target_branch":"SCRATCH"}))?;
+        assert!(r.api(alias).is_err());
+        assert!(git_at(root, &["rev-parse", "--verify", "HEAD"]).is_err());
+        git_at(root, &["switch", "main"])?;
+    }
+    let different_case = r.approve_request(json!({"mode":"branch","target_branch":"MAIN"}))?;
+    if root.join(".git/refs/heads/MAIN").exists() {
+        assert!(r.api(different_case).is_err());
+        assert!(Inbox::open_read_only(&r.db)?.approval_state()?.is_none());
+    } else {
+        assert_eq!(
+            r.api(different_case)?["delivered_commit"],
+            r.integration.commit
+        );
+    }
+    assert_eq!(r.head()?, r.project.base);
+    Ok(())
+}
+
+#[test]
+fn n3_rejects_invalid_options_occupied_targets_and_divergent_history() -> Result<()> {
+    let r = Run::new()?;
+    let root = &r.project.root;
+    let occupied = r.tmp.path().join("other-tree");
+    git_at(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "reviewing",
+            occupied.to_str().unwrap(),
+        ],
+    )?;
+    let saved = r.hotfix_and_edit()?;
+    for options in [
+        json!({"mode":"branch","target_branch":"bad..name"}),
+        json!({"mode":"branch","target_branch":"@{-1}"}),
+        json!({"mode":"branch","target_branch":"support"}),
+        json!({"mode":"branch","target_branch":"reviewing"}),
+        json!({"mode":"branch","target_branch":"main"}),
+        json!({"mode":"squash","target_branch":"main"}),
+        json!({"mode":"squash"}),
+        json!({"mode":"ff-only","target_branch":"elsewhere"}),
+        json!({"mode":"branch","message":"unused"}),
+        json!({"mode":"squash","message":" "}),
+    ] {
+        assert!(
+            r.api(r.approve_request(options.clone())?).is_err(),
+            "{options}"
+        );
+    }
+    assert_eq!(git_at(&occupied, &["rev-parse", "HEAD"])?, r.project.base);
+    assert!(Inbox::open_read_only(&r.db)?.approval_state()?.is_none());
+    r.assert_edits(&saved)
+}
+
+#[test]
+fn n3_squash_on_a_clean_current_branch_uses_local_author_and_one_parent() -> Result<()> {
+    let r = Run::with_worker(|project, worker| {
+        git_at(
+            &project.root,
+            &["config", "--local", "user.name", "Local Developer"],
+        )?;
+        git_at(
+            &project.root,
+            &["config", "--local", "user.email", "local@example.test"],
+        )?;
+        git::capture(project, worker, "first commit")?;
+        fs::write(worker.join("second"), "second commit\n")?;
+        Ok(())
+    })?;
+    let root = &r.project.root;
+    let author = |commit: &str| {
+        git_at(
+            root,
+            &["show", "-s", "--format=%an <%ae>|%cn <%ce>", commit],
+        )
+    };
+    let identity = "Local Developer <local@example.test>|Local Developer <local@example.test>";
+    assert_eq!(author(&r.worker.commit)?, identity);
+    git_at(root, &["switch", "-c", "release"])?;
+    fs::write(root.join("mine"), "pending")?;
+    let message = "Release notes\n\n保留第二段。";
+    let request = r.approve_request(json!({"mode":"squash","message":message}))?;
+    assert!(r.api(request.clone()).is_err());
+    assert_eq!(r.head()?, r.project.base);
+    fs::remove_file(root.join("mine"))?;
+    let result = r.api(request.clone())?;
+    let squash = r.head()?;
+    assert_ne!(squash, r.integration.commit);
+    assert_eq!(result["approved"], r.integration.commit);
+    assert_eq!(result["delivered_commit"], squash);
+    assert_eq!(result["target_branch"], "release");
+    assert_eq!(
+        git_at(root, &["show", "-s", "--format=%P", &squash])?,
+        r.project.base
+    );
+    assert_eq!(
+        git_at(root, &["show", "-s", "--format=%B", &squash])?,
+        message
+    );
+    assert_eq!(author(&squash)?, identity);
+    assert_eq!(
+        git_at(root, &["rev-parse", "HEAD^{tree}"])?,
+        git_at(
+            root,
+            &["rev-parse", &format!("{}^{{tree}}", r.integration.commit)]
+        )?
+    );
+    assert_eq!(git_at(root, &["rev-parse", "main"])?, r.project.base);
+    assert_eq!(fs::read_to_string(root.join("second"))?, "second commit\n");
+    assert_eq!(git_at(root, &["status", "--porcelain"])?, "");
+    assert_eq!(r.api(request)?, result);
+    let receipt = r.api(json!({"op":"snapshot"}))?;
+    assert_eq!(receipt["approval"]["commit"], r.integration.commit);
+    assert_eq!(receipt["approval"]["delivered_commit"], squash);
+    Ok(())
+}
+
+#[test]
+fn n3_squash_to_named_branch_recovers_its_exact_commit_and_message_once() -> Result<()> {
+    let r = Run::with_worker(|project, _| {
+        // Empty local identity also isolates this fixture from a developer's global Git config.
+        for key in ["user.name", "user.email"] {
+            git_at(&project.root, &["config", "--local", key, ""])?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(
+        git_at(
+            &r.project.root,
+            &["show", "-s", "--format=%an <%ae>", &r.worker.commit]
+        )?,
+        "Qiao <qiao@localhost>"
+    );
+    let saved = r.hotfix_and_edit()?;
+    let rev = r.revision()?;
+    let target = "delivery/recovered";
+    git_at(&r.project.root, &["branch", target, &r.project.base])?;
+    let request = r.approve_request(json!({"mode":"squash","target_branch":target}))?;
+    let options = DeliveryOptions {
+        mode: DeliveryMode::Squash,
+        target_branch: Some(target.into()),
+        message: None,
+    };
+    let stopped = Inbox::open(&r.db)?.approve_with_delivery(
+        r.task,
+        &r.integration.commit,
+        rev,
+        &options,
+        |_| git::prepare_delivery(&r.project, &r.integration, &r.integration.commit, &options),
+        |_, receipt, recovering| {
+            git::deliver(
+                &r.project,
+                &r.integration,
+                &r.integration.commit,
+                &options,
+                receipt,
+                recovering,
+            )?;
+            anyhow::bail!("stop before receipt")
+        },
+    );
+    assert_eq!(stopped.unwrap_err().to_string(), "stop before receipt");
+    r.assert_state("applying", rev)?;
+    let squash = git_at(&r.project.root, &["rev-parse", target])?;
+    assert_eq!(
+        git_at(&r.project.root, &["show", "-s", "--format=%P", target])?,
+        r.project.base
+    );
+    assert_eq!(
+        git_at(
+            &r.project.root,
+            &["show", "-s", "--format=%an <%ae>", target]
+        )?,
+        "Qiao <qiao@localhost>"
+    );
+    git_at(
+        &r.project.root,
+        &["config", "--local", "user.name", "Changed identity"],
+    )?;
+    fs::rename(&r.integration.worktree, r.tmp.path().join("retired"))?;
+    for (key, value) in [
+        ("message", "substitute"),
+        ("mode", "branch"),
+        ("target_branch", "other"),
+    ] {
+        let mut different = request.clone();
+        different[key] = json!(value);
+        assert!(r.api(different).is_err());
+    }
+    assert_eq!(r.api(request.clone())?["delivered_commit"], squash);
+    assert_eq!(r.api(request)?["delivered_commit"], squash);
+    r.assert_state("approved", rev)?;
+    r.assert_edits(&saved)
+}
+
+#[test]
+fn n3_export_patch_round_trips_the_entire_tested_tree() -> Result<()> {
+    let r = Run::with_worker(|_, worker| {
+        fs::write(worker.join("large text"), "a full line\n".repeat(32 * 1024))?;
+        fs::write(worker.join("image.bin"), [0, 255, 1, 0, 2, 0, 3])?;
+        fs::write(worker.join("no newline"), "最后一行")?;
+        Ok(())
+    })?;
+    let root = &r.project.root;
+    let saved = r.hotfix_and_edit()?;
+    git_at(root, &["config", "diff.noprefix", "true"])?;
+    fs::write(
+        r.integration.worktree.join("untracked-check-output"),
+        "runtime only",
+    )?;
+    let preview = review(&r.db, r.task)?;
+    assert!(preview.artifacts.diff_truncated);
+    let export = r.api(json!({"op":"export_patch","task":r.task}))?;
+    assert_eq!(export["commit"], preview.commit);
+    assert_eq!(export["base"], r.project.base);
+    assert_eq!(export["review_revision"], preview.review_revision.unwrap());
+    let patch = export["patch"].as_str().unwrap();
+    assert!(
+        patch.len() > 256 * 1024 && patch.ends_with('\n') && patch.contains("GIT binary patch")
+    );
+    assert!(!patch.contains("untracked-check-output"));
+    let input = r.tmp.path().join("candidate.patch");
+    fs::write(&input, patch)?;
+    let fresh = git::worktree(&r.project, &r.tmp.path().join("apply-here"))?;
+    git_at(&fresh, &["apply", "--index", input.to_str().unwrap()])?;
+    assert_eq!(
+        git_at(&fresh, &["write-tree"])?,
+        git_at(
+            root,
+            &["rev-parse", &format!("{}^{{tree}}", preview.commit)]
+        )?
+    );
+    assert!(r.api(json!({"op":"export_patch","task":r.code})).is_err());
+    fs::remove_file(r.integration.check_log.as_deref().unwrap())?;
+    assert!(r.api(json!({"op":"export_patch","task":r.task})).is_err());
+    assert!(Inbox::open_read_only(&r.db)?.approval_state()?.is_none());
+    r.assert_edits(&saved)
+}
+
+#[test]
+fn n3_export_patch_preserves_non_utf8_text_and_default_ff_reply() -> Result<()> {
+    let r = Run::with_worker(|_, worker| {
+        fs::write(worker.join("latin1"), b"caf\xe9\n")?;
+        Ok(())
+    })?;
+    let mut bytes = Vec::new();
+    super::export_patch(&r.db, r.task, &mut bytes)?;
+    let wire = r.api(json!({"op":"export_patch","task":r.task}))?;
+    assert!(wire["patch"].is_null());
+    assert_eq!(
+        serde_json::from_value::<Vec<u8>>(wire["patch_bytes"].clone())?,
+        bytes
+    );
+    assert!(bytes.windows(5).any(|w| w == b"caf\xe9\n"));
+    let rev = r.revision()?;
+    let result = r.api(r.approve_request(json!({}))?)?;
+    assert_eq!(
+        result,
+        json!({"approved":r.integration.commit,"review_revision":rev})
+    );
+    assert_eq!(r.head()?, r.integration.commit);
+    r.assert_state("approved", rev)
 }

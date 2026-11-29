@@ -2,7 +2,11 @@ use crate::{RunOptions, background, git, process_tree, project_for, runner};
 use anyhow::{Context, Result, ensure};
 use qiao_core::contracts::{RequiredOutput, TaskRole};
 use qiao_core::retry::{ModelChoice, NativeLineage, ProcessCheck, ReasoningEffortChoice};
-use qiao_core::{Inbox, Task, pipeline::Pipeline};
+use qiao_core::review::{DeliveryMode, DeliveryOptions, DeliveryReceipt};
+use qiao_core::{
+    Inbox, Task,
+    pipeline::{Pipeline, Project},
+};
 use std::{collections::BTreeMap, path::Path};
 
 pub fn existing(db: &Path) -> Result<Inbox> {
@@ -254,9 +258,7 @@ pub struct Review {
 pub fn review(db: &Path, id: i64) -> Result<Review> {
     let (project, record, attempt, review_revision) =
         Inbox::open_read_only(db)?.review_candidate_with_revision(id)?;
-    let change: git::Change =
-        serde_json::from_str(record.result.as_deref().context("no candidate result")?)
-            .context("task has no Git candidate")?;
+    let change = task_change(&record)?;
     let artifacts = git::review_artifacts(&project, &change)?;
     Ok(Review {
         task_id: id,
@@ -264,6 +266,44 @@ pub fn review(db: &Path, id: i64) -> Result<Review> {
         commit: change.commit,
         review_revision,
         artifacts,
+    })
+}
+
+fn task_change(record: &Task) -> Result<git::Change> {
+    serde_json::from_str(record.result.as_deref().context("no candidate result")?)
+        .context("task has no Git candidate")
+}
+
+fn verify_included(inbox: &Inbox, project: &Project, task: i64, expect: &str) -> Result<()> {
+    let workers = inbox
+        .coding_ancestors(task)?
+        .iter()
+        .map(task_change)
+        .collect::<Result<Vec<_>>>()?;
+    git::ensure_included(project, expect, &workers)
+}
+
+pub struct ExportedPatch {
+    pub base: String,
+    pub commit: String,
+    pub review_revision: i64,
+}
+
+pub fn export_patch(
+    db: &Path,
+    task: i64,
+    writer: &mut impl std::io::Write,
+) -> Result<ExportedPatch> {
+    let inbox = Inbox::open_read_only(db)?;
+    let (project, record, _, revision) = inbox.review_candidate_with_revision(task)?;
+    let review_revision = revision.context("select the active tested integration candidate")?;
+    let change = task_change(&record)?;
+    verify_included(&inbox, &project, task, &change.commit)?;
+    git::export_patch(&project, &change, writer)?;
+    Ok(ExportedPatch {
+        base: project.base,
+        commit: change.commit,
+        review_revision,
     })
 }
 
@@ -280,47 +320,59 @@ pub fn revise(
     let mut inbox = existing(db)?;
     let choice = model_choice(&inbox, id, model, default_model)?;
     let effort = effort_choice(effort, default_effort)?;
-    inbox.revise_with_choices(id, attempt, feedback, choice, effort, |pinned| {
+    inbox.revise_git_candidate(id, attempt, feedback, choice, effort, |pinned, commit| {
         ensure!(
-            git::project(&pinned.root)? == *pinned,
-            "target branch or baseline changed; submit a new pipeline"
+            git::project_root(&pinned.root)? == pinned.root,
+            "project checkout moved"
         );
-        Ok(())
+        git::validate_commit(pinned, commit)
     })
 }
 
-pub fn approve(db: &Path, path: &Path, id: i64, expect: &str, review_revision: i64) -> Result<()> {
+#[derive(serde::Serialize)]
+pub struct Approved<'a> {
+    approved: &'a str,
+    review_revision: i64,
+    #[serde(flatten)]
+    pub delivery: Option<DeliveryReceipt>,
+}
+
+pub fn approve<'a>(
+    db: &Path,
+    path: &Path,
+    id: i64,
+    expect: &'a str,
+    review_revision: i64,
+    mut options: DeliveryOptions,
+) -> Result<Approved<'a>> {
     let mut inbox = existing(db)?;
     let project = project_for(&inbox, path)?;
-    // The core owns approve.lock from begin_approval_in_db through finalization.
-    // No SQLite writer is held while this callback inspects or changes Git.
-    inbox.approve_review_revision(id, expect, review_revision, |record, was_applying| {
-        let head = git::approval_head(&project)?;
-        ensure!(
-            head == expect || head == project.base,
-            "approval paused in applying: target HEAD {head} is neither baseline {} nor candidate {expect}; no merge performed",
-            project.base
-        );
-        let workers = Inbox::open_read_only(db)?
-            .coding_ancestors(id)?
-            .into_iter()
-            .map(|task| -> Result<git::Change> {
-                Ok(serde_json::from_str(
-                    task.result
-                        .as_deref()
-                        .context("missing upstream Git result")?,
-                )?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        git::ensure_included(&project, expect, &workers)?;
-        if was_applying && head == expect {
-            // The fast-forward is durable. Repairs to SQLite must not depend on a
-            // disposable candidate worktree, or disturb later uncommitted edits.
-            ensure!(git::approval_head(&project)? == expect, "target changed during recovery; leaving approval applying");
-            return Ok(());
-        }
-        let change = serde_json::from_str(record.result.as_deref().context("no integration result")?)?;
-        git::approve(&project, &change, expect)
+    if options.mode == DeliveryMode::Branch && options.target_branch.is_none() {
+        options.target_branch = Some(inbox.default_delivery_branch()?);
+    }
+    git::validate_delivery_options(&project.root, &options)?;
+    let delivery = inbox.approve_with_delivery(
+        id,
+        expect,
+        review_revision,
+        &options,
+        |record| git::prepare_delivery(&project, &task_change(record)?, expect, &options),
+        |record, receipt, recovering| {
+            verify_included(&Inbox::open_read_only(db)?, &project, id, expect)?;
+            git::deliver(
+                &project,
+                &task_change(record)?,
+                expect,
+                &options,
+                receipt,
+                recovering,
+            )
+        },
+    )?;
+    Ok(Approved {
+        approved: expect,
+        review_revision,
+        delivery,
     })
 }
 

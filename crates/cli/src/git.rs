@@ -8,6 +8,7 @@ use qiao_core::{
     crypto::sha256_hex,
     pipeline::Project,
     retry::CheckLogIdentity,
+    review::{DeliveryMode, DeliveryOptions, DeliveryReceipt},
 };
 use qiao_sys::supervisor::ExecutionTimeouts;
 use serde::{Deserialize, Serialize};
@@ -85,20 +86,41 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
             "commit.gpgSign=false",
             "-c",
             "merge.gpgSign=false",
-            "-c",
-            "user.name=Qiao",
-            "-c",
-            "user.email=qiao@localhost",
         ])
         .args(args);
     cmd
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
-    git_command(root, args).output().context("start local git")
+    let mut cmd = git_command(root, args);
+    if matches!(
+        args.first(),
+        Some(&("commit" | "commit-tree" | "merge" | "tag"))
+    ) {
+        for (key, author, committer, fallback) in [
+            ("user.name", "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME", "Qiao"),
+            (
+                "user.email",
+                "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_EMAIL",
+                "qiao@localhost",
+            ),
+        ] {
+            let config = git_command(root, &["config", "--get", key]).output()?;
+            let value = match config.status.code() {
+                Some(0) if !config.stdout.trim_ascii().is_empty() => {
+                    OsStr::from_bytes(config.stdout.trim_ascii())
+                }
+                Some(0 | 1) => OsStr::new(fallback),
+                _ => bail!("cannot read Git configuration for {key}"),
+            };
+            cmd.env(author, value).env(committer, value);
+        }
+    }
+    cmd.output().context("start local git")
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = run_git(root, args)?;
     ensure!(
         output.status.success(),
@@ -107,7 +129,11 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
         root.display(),
         String::from_utf8_lossy(&output.stderr).trim_end()
     );
-    Ok(String::from_utf8(output.stdout)?
+    Ok(output.stdout)
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git_bytes(root, args)?)?
         .trim_end_matches('\n')
         .to_owned())
 }
@@ -144,8 +170,12 @@ pub fn default_database() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(".qiao/run.sqlite"))
 }
 
+pub fn project_root(path: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?).canonicalize()?)
+}
+
 pub fn project(path: &Path) -> Result<Project> {
-    let root = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?).canonicalize()?;
+    let root = project_root(path)?;
     let base = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     oid(&base)?;
     Ok(Project {
@@ -202,7 +232,7 @@ fn validate_stored_commit(source: &Project, change: &Change) -> Result<()> {
     validate_commit(source, &change.commit)
 }
 
-fn validate_commit(source: &Project, commit: &str) -> Result<()> {
+pub fn validate_commit(source: &Project, commit: &str) -> Result<()> {
     check_ancestor(&source.root, &source.base, commit)?;
     ensure!(
         git(&source.root, &["cat-file", "-t", commit])? == "commit",
@@ -1272,43 +1302,383 @@ pub fn review_artifacts(source: &Project, candidate: &Change) -> Result<ReviewAr
     })
 }
 
-/// Only the pinned checkout and branch can witness an approval, even if a
-/// different branch or a detached HEAD happens to point at the same commit.
-pub fn approval_head(source: &Project) -> Result<String> {
-    let current = project(&source.root)?;
-    ensure!(
-        source.branch.is_some() && current.branch == source.branch && current.root == source.root,
-        "approval paused: target is not the pinned branch and checkout"
-    );
-    Ok(current.base)
-}
-
-pub fn approve(source: &Project, candidate: &Change, expect: &str) -> Result<()> {
+fn tested_candidate(source: &Project, candidate: &Change, expect: &str) -> Result<()> {
     oid(expect)?;
     ensure!(
         expect == candidate.commit,
         "approval hash differs from the candidate"
     );
-    let (path, _) = check_candidate(source, candidate, candidate.check_log.is_some())?;
+    let (path, _) = check_candidate(source, candidate, true)?;
+    ensure!(
+        candidate.check_log.as_deref() == Some(&admin(&path)?.join("qiao-check.log")),
+        "expected the tested integration candidate"
+    );
     verified_log(source, &path, expect)?;
-    clean(&source.root)?;
-    let head = approval_head(source)?;
-    if head != expect {
+    Ok(())
+}
+
+pub fn export_patch(source: &Project, candidate: &Change, writer: &mut impl Write) -> Result<()> {
+    tested_candidate(source, candidate, &candidate.commit)?;
+    let mut child = git_command(
+        &source.root,
+        &[
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            &source.base,
+            &candidate.commit,
+            "--",
+        ],
+    )
+    .stdout(Stdio::piped())
+    .spawn()
+    .context("start Git patch export")?;
+    let copied = std::io::copy(&mut child.stdout.take().expect("requested a pipe"), writer);
+    if copied.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    copied?;
+    ensure!(status.success(), "Git patch export failed ({status})");
+    Ok(())
+}
+
+pub fn validate_delivery_options(root: &Path, options: &DeliveryOptions) -> Result<()> {
+    if let Some(name) = &options.target_branch {
         ensure!(
-            head == source.base,
-            "approval paused: target HEAD {head} is neither baseline {} nor candidate {expect}",
-            source.base
+            options.mode != DeliveryMode::FfOnly,
+            "--target-branch requires branch or squash mode"
         );
+        ensure!(
+            !name.starts_with("refs/")
+                && git(root, &["check-ref-format", "--branch", name])? == *name,
+            "expected a literal short Git branch name"
+        );
+    }
+    if let Some(message) = &options.message {
+        ensure!(
+            options.mode == DeliveryMode::Squash,
+            "--message requires squash mode"
+        );
+        ensure!(
+            !message.trim().is_empty() && !message.contains('\0'),
+            "expected a nonempty Git commit message"
+        );
+    }
+    Ok(())
+}
+
+pub fn prepare_delivery(
+    source: &Project,
+    candidate: &Change,
+    expect: &str,
+    options: &DeliveryOptions,
+) -> Result<Option<DeliveryReceipt>> {
+    tested_candidate(source, candidate, expect)?;
+    if options.mode == DeliveryMode::FfOnly {
+        let dest = Destination::resolve(source, expect, options, None)?;
+        dest.check_move(source, dest.tip(source)?.as_deref())?;
+        return Ok(None);
+    }
+    let target_branch = match &options.target_branch {
+        Some(name) => name.clone(),
+        None => branch(&source.root)?
+            .as_deref()
+            .and_then(|r| r.strip_prefix("refs/heads/"))
+            .context("squash requires a checked-out branch or --target-branch")?
+            .to_owned(),
+    };
+    let delivered_commit = if options.mode == DeliveryMode::Squash {
+        let tree = git(
+            &source.root,
+            &["rev-parse", "--verify", &format!("{expect}^{{tree}}")],
+        )?;
+        let default_message = format!("Apply Qiao candidate {}", &expect[..12]);
         git(
             &source.root,
-            &["merge", "--ff-only", "--no-overwrite-ignore", expect],
-        )?;
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &source.base,
+                "-m",
+                options.message.as_deref().unwrap_or(&default_message),
+            ],
+        )?
+    } else {
+        expect.to_owned()
+    };
+    let receipt = DeliveryReceipt {
+        mode: options.mode,
+        target_branch,
+        delivered_commit,
+    };
+    let dest = Destination::resolve(source, expect, options, Some(&receipt))?;
+    dest.check_move(source, dest.tip(source)?.as_deref())?;
+    Ok(Some(receipt))
+}
+
+fn checkout_head(source: &Project, target: &str) -> Result<String> {
+    let current = project(&source.root)?;
+    ensure!(
+        current.root == source.root && current.branch.as_deref() == Some(target),
+        "approval paused: target is not the pinned branch and checkout"
+    );
+    Ok(current.base)
+}
+
+fn ref_tip(root: &Path, target: &str) -> Result<Option<String>> {
+    ensure!(
+        !run_git(root, &["symbolic-ref", "--quiet", target])?
+            .status
+            .success(),
+        "delivery target must be a direct branch"
+    );
+    let output = run_git(root, &["rev-parse", "--verify", "--quiet", target])?;
+    match output.status.code() {
+        Some(0) => {
+            // On a case-insensitive filesystem rev-parse and update-ref may both
+            // resolve MAIN to main, including when main is checked out. Require
+            // the actual ref spelling before treating its tip as replaceable.
+            let matches = git_bytes(root, &["for-each-ref", "--format=%(refname)", target])?;
+            ensure!(
+                matches
+                    .split(|b| *b == b'\n')
+                    .any(|r| r == target.as_bytes()),
+                "delivery target {target} aliases a differently named ref"
+            );
+            let tip = String::from_utf8(output.stdout)?.trim_end().to_owned();
+            oid(&tip)?;
+            Ok(Some(tip))
+        }
+        Some(1) => Ok(None),
+        _ => bail!("cannot read target branch {target}"),
+    }
+}
+
+fn branch_in_use(root: &Path, reference: &str) -> Result<bool> {
+    let trees = git_bytes(root, &["worktree", "list", "--porcelain", "-z"])?;
+    let entry = format!("branch {reference}");
+    if trees
+        .split(|b| *b == 0)
+        .any(|field| field == entry.as_bytes())
+    {
+        return Ok(true);
+    }
+    // An unborn branch has no ref to enumerate yet. Honor the repository's
+    // filesystem case rules before creating a spelling variant under its HEAD.
+    if trees
+        .split(|b| *b == 0)
+        .any(|field| field.eq_ignore_ascii_case(entry.as_bytes()))
+        && git(
+            root,
+            &[
+                "config",
+                "--type=bool",
+                "--default=false",
+                "--get",
+                "core.ignoreCase",
+            ],
+        )? == "true"
+    {
+        return Ok(true);
+    }
+
+    // Rebase and bisect detach HEAD while reserving a branch. Include the
+    // original checkout and linked worktree admin directories, even if moved.
+    let reserved = |dir: &Path| -> Result<bool> {
+        for (file, name) in [
+            ("rebase-merge/head-name", reference),
+            ("rebase-merge/update-refs", reference),
+            ("rebase-apply/head-name", reference),
+            ("BISECT_START", reference.trim_start_matches("refs/heads/")),
+        ] {
+            match qiao_sys::fs_private::read_regular_bounded(&dir.join(file), 1024 * 1024) {
+                Ok(bytes)
+                    if bytes
+                        .split(|b| *b == b'\n')
+                        .any(|line| line == name.as_bytes()) =>
+                {
+                    return Ok(true);
+                }
+                Ok(_) => (),
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+                {
+                    ()
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    };
+    let common = common_dir(root)?;
+    if reserved(&common)? {
+        return Ok(true);
+    }
+    match fs::read_dir(common.join("worktrees")) {
+        Ok(dirs) => {
+            for dir in dirs {
+                let dir = dir?;
+                if dir.file_type()?.is_dir() && reserved(&dir.path())? {
+                    return Ok(true);
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(false)
+}
+
+struct Destination<'a> {
+    reference: String,
+    commit: &'a str,
+    checkout: bool,
+}
+
+impl<'a> Destination<'a> {
+    fn resolve(
+        source: &Project,
+        expect: &'a str,
+        options: &DeliveryOptions,
+        receipt: Option<&'a DeliveryReceipt>,
+    ) -> Result<Self> {
+        let (reference, commit) = match receipt {
+            Some(r) => (
+                format!("refs/heads/{}", r.target_branch),
+                r.delivered_commit.as_str(),
+            ),
+            None => (
+                source
+                    .branch
+                    .clone()
+                    .context("ff-only requires a pinned branch")?,
+                expect,
+            ),
+        };
+        let checkout = options.mode == DeliveryMode::FfOnly
+            || (options.mode == DeliveryMode::Squash
+                && (options.target_branch.is_none()
+                    || branch(&source.root)?.as_ref() == Some(&reference)));
+        Ok(Self {
+            reference,
+            commit,
+            checkout,
+        })
+    }
+
+    fn tip(&self, source: &Project) -> Result<Option<String>> {
+        if self.checkout {
+            checkout_head(source, &self.reference).map(Some)
+        } else {
+            ref_tip(&source.root, &self.reference)
+        }
+    }
+
+    fn check_move(&self, source: &Project, head: Option<&str>) -> Result<()> {
+        let Self {
+            reference,
+            commit,
+            checkout,
+        } = self;
+        if *checkout {
+            ensure!(
+                head == Some(source.base.as_str()) || head == Some(*commit),
+                "target is neither baseline {} nor delivery commit {commit}",
+                source.base
+            );
+            clean(&source.root)?;
+        } else if head != Some(*commit) {
+            ensure!(
+                !branch_in_use(&source.root, reference)?,
+                "delivery target {reference} is in use by a worktree"
+            );
+            if let Some(old) = head {
+                ensure!(
+                    is_ancestor(&source.root, old, commit)?,
+                    "delivery would overwrite commits on {reference}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&self, source: &Project, head: Option<&str>) -> Result<()> {
+        self.check_move(source, head)?;
+        if head == Some(self.commit) {
+            return Ok(());
+        }
+        if self.checkout {
+            ensure!(
+                self.tip(source)?.as_deref() == head,
+                "checkout changed during approval"
+            );
+            git(
+                &source.root,
+                &["merge", "--ff-only", "--no-overwrite-ignore", self.commit],
+            )?;
+        } else {
+            // Compare and swap the previous tip, including an absent branch.
+            let absent = "0".repeat(self.commit.len());
+            git(
+                &source.root,
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    "Qiao approval",
+                    &self.reference,
+                    self.commit,
+                    head.unwrap_or(&absent),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub fn deliver(
+    source: &Project,
+    candidate: &Change,
+    expect: &str,
+    options: &DeliveryOptions,
+    receipt: Option<&DeliveryReceipt>,
+    recovering: bool,
+) -> Result<()> {
+    let dest = Destination::resolve(source, expect, options, receipt)?;
+    let head = dest.tip(source)?;
+    if !(recovering && head.as_deref() == Some(dest.commit)) {
+        tested_candidate(source, candidate, expect)?;
+        dest.update(source, head.as_deref())
+            .map_err(|e| anyhow::anyhow!("approval paused in applying: {e:#}"))?;
     }
     ensure!(
-        approval_head(source)? == expect,
-        "target HEAD changed during approval; leaving approval applying"
+        dest.tip(source)?.as_deref() == Some(dest.commit),
+        "target changed during approval; leaving approval applying"
     );
     Ok(())
+}
+
+#[cfg(test)]
+pub fn approve(source: &Project, candidate: &Change, expect: &str) -> Result<()> {
+    deliver(
+        source,
+        candidate,
+        expect,
+        &DeliveryOptions::default(),
+        None,
+        false,
+    )
 }
 
 #[cfg(test)]

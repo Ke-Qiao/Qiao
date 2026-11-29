@@ -15,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use qiao_core::Inbox;
 use qiao_core::pipeline::{Pipeline, Project};
+use qiao_core::review::{DeliveryMode, DeliveryOptions};
 use serde::Serialize;
 use std::fs;
 use std::io::{Read, Write};
@@ -253,6 +254,17 @@ enum Action {
     Cancel,
     /// Read the actual candidate diff and integration check log.
     Review { task: i64 },
+    /// Write the full, git-apply compatible patch for a tested integration task to stdout.
+    ExportPatch {
+        #[arg(
+            value_name = "TASK",
+            required_unless_present = "task",
+            conflicts_with = "task"
+        )]
+        task_id: Option<i64>,
+        #[arg(long, value_name = "TASK")]
+        task: Option<i64>,
+    },
     /// Request changes from a completed coding task and invalidate affected downstream results.
     Revise {
         task: i64,
@@ -283,7 +295,7 @@ enum Action {
         task: i64,
         attempt: u32,
     },
-    /// Fast-forward the reviewed project to a tested integration commit.
+    /// Deliver the reviewed integration candidate.
     Approve {
         #[arg(long)]
         project: PathBuf,
@@ -294,6 +306,15 @@ enum Action {
         /// Candidate revision from the same review response as --expect.
         #[arg(long)]
         review_revision: i64,
+        /// Delivery mode: ff-only, branch or squash.
+        #[arg(long, default_value = "ff-only")]
+        mode: DeliveryMode,
+        /// Local branch name for branch or squash delivery.
+        #[arg(long)]
+        target_branch: Option<String>,
+        /// Commit message for squash delivery.
+        #[arg(long)]
+        message: Option<String>,
     },
 }
 
@@ -338,16 +359,15 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 }
 
 fn project_for(inbox: &Inbox, path: &Path) -> Result<Project> {
-    let current = git::project(path)?;
     if let Some(pinned) = inbox.project()? {
         ensure!(
-            pinned.root == current.root,
+            pinned.root == git::project_root(path)?,
             "run belongs to {}",
             pinned.root.display()
         );
         Ok(pinned)
     } else {
-        Ok(current)
+        git::project(path)
     }
 }
 
@@ -639,6 +659,13 @@ fn main() -> Result<ExitCode> {
             print_json(&serde_json::json!({"changed": backend::existing(&db)?.cancel_run()?}))
         }
         Action::Review { task } => print_json(&backend::review(&db, task)?),
+        Action::ExportPatch { task_id, task } => {
+            let task = task
+                .or(task_id)
+                .context("expected an integration task ID")?;
+            backend::export_patch(&db, task, &mut std::io::stdout().lock())?;
+            Ok(())
+        }
         Action::Revise {
             task,
             expected_attempt,
@@ -662,9 +689,30 @@ fn main() -> Result<ExitCode> {
             task,
             expect,
             review_revision,
+            mode,
+            target_branch,
+            message,
         } => {
-            backend::approve(&db, &project, task, &expect, review_revision)?;
-            println!("Approved {expect} (review revision {review_revision})");
+            let approved = backend::approve(
+                &db,
+                &project,
+                task,
+                &expect,
+                review_revision,
+                DeliveryOptions {
+                    mode,
+                    target_branch,
+                    message,
+                },
+            )?;
+            if let Some(delivery) = approved.delivery {
+                println!(
+                    "Approved {expect} (review revision {review_revision}) on {} at {}",
+                    delivery.target_branch, delivery.delivered_commit
+                );
+            } else {
+                println!("Approved {expect} (review revision {review_revision})");
+            }
             Ok(())
         }
     }?;

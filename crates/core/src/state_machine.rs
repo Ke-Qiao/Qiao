@@ -3363,6 +3363,23 @@ impl Inbox {
         expect_commit: &str,
         review_revision: i64,
     ) -> Result<ApprovalBeginOutcome> {
+        self.begin_delivery_in_db(
+            id,
+            expect_commit,
+            review_revision,
+            &Default::default(),
+            None,
+        )
+    }
+
+    pub(crate) fn begin_delivery_in_db(
+        &mut self,
+        id: i64,
+        expect_commit: &str,
+        review_revision: i64,
+        options: &crate::review::DeliveryOptions,
+        delivery: Option<&crate::review::DeliveryReceipt>,
+    ) -> Result<ApprovalBeginOutcome> {
         ensure!(
             matches!(expect_commit.len(), 40 | 64)
                 && expect_commit
@@ -3374,6 +3391,10 @@ impl Inbox {
         let project = self
             .project()?
             .context("approval requires a pinned Git pipeline")?;
+        ensure!(
+            options.mode != crate::review::DeliveryMode::FfOnly || project.branch.is_some(),
+            "ff-only approval requires a pinned branch"
+        );
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3400,6 +3421,8 @@ impl Inbox {
                 stored_rev,
                 stored_commit
             );
+            ensure!(crate::review::delivery_options(&tx)? == *options,
+                "approval already pinned to different delivery options");
             if state == "approved" {
                 tx.commit()?;
                 return Ok(ApprovalBeginOutcome::AlreadyApproved);
@@ -3497,6 +3520,7 @@ impl Inbox {
              VALUES (1, 'applying', ?1, ?2, ?3)",
             params![review_revision, id, expect_commit],
         )?;
+        crate::review::pin_delivery_options(&tx, options, delivery)?;
         tx.commit()?;
         Ok(ApprovalBeginOutcome::Proceed {
             was_applying: false,
@@ -3638,7 +3662,7 @@ impl Inbox {
             feedback,
             ModelChoice::Inherit,
             ReasoningEffortChoice::Inherit,
-            |_| Ok(()),
+            |_, _| Ok(()),
         )?;
         let updated_contract = load_task_contract(&tx, task_id)?;
         tx.execute(
