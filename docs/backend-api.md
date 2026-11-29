@@ -61,7 +61,9 @@
 | `id`、`adapter` | 角色名与内置接入方式。Codex、Claude 为 `native`，AGY 和自定义外部角色为 `mcp`，Aider 为 `discovery_only`，集成节点为 `builtin` |
 | `executable`、`desktop_app` | 找到的本机 CLI 路径与 macOS 应用路径。各字段独立，缺失时为 `null`。非标准路径的 AGY CLI 可用 `QIAO_AGY_BIN` 指定 |
 | `tasks` | 选中运行分给此角色的任务编号和持久化状态，例如 `{"id":4,"status":"claimed"}`。领取状态在执行者意外断开后也会保留 |
-| `sessions` | 这一运行中完成握手且连接仍存活的 MCP 宿主。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |
+| `sessions` | 完成握手且连接仍存活的 MCP 宿主。托管运行还包含其所在运行库的在线宿主。`scope` 为 `run` 或 `library`。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |
+
+使用 `qiao sessions --library <Runs>` 或 `qiao inventory --library <Runs>` 可汇总整个库的在线连接。同一库连接只计一次。
 
 ## 查看同一项目的多个运行
 

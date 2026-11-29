@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, path::Path};
 
 pub fn existing(db: &Path) -> Result<Inbox> {
     ensure!(db.is_file(), "select an existing run database");
-    Inbox::open(db)
+    Inbox::open_existing(db)
 }
 
 pub fn select_model(
@@ -92,7 +92,12 @@ pub fn retry(
         let record = inbox.get(task)?;
         let owns_worktree = if is_local(&record.agent) {
             true
-        } else if record.agent == "agy" {
+        } else if inbox
+            .service_adapter(&record.agent)?
+            .is_some_and(|adapter| {
+                adapter.transport == qiao_core::contracts::TransportKind::McpStdio
+            })
+        {
             let contract = inbox.task_contract(task)?;
             contract.required_role == TaskRole::Code
                 && contract.required_output == RequiredOutput::GitCandidate

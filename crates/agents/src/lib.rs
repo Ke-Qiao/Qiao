@@ -7,7 +7,7 @@ mod process;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use claude::ClaudeToolsProfile;
-pub use discovery::{Agent, desktop_app, discover, executable};
+pub use discovery::{Agent, desktop_app, discover, doctor, executable};
 use qiao_protocol::activity::Observation;
 pub use qiao_sys::supervisor::ExecutionTimeouts;
 use std::{path::Path, time::Duration};

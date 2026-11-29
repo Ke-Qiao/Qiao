@@ -1,10 +1,27 @@
 # 在 AGY 和其他 MCP 宿主中接入 Qiao
 
-Qiao 提供一个本地 stdio MCP 服务。AGY 或其他宿主启动 `qiao` 子进程，通过它领取任务、交回结果。每个服务实例固定使用一个 SQLite 文件和一个收件人名称。派单和领单需要使用同一个数据库与收件人，并让工作会话打开目标项目。安装插件后，在已打开的会话中调用一次工作技能，处理一项任务。空队列立即返回，后续调用由用户或宿主发起。
+宿主启动一个固定角色的本地 Qiao 进程，即可在同一连接里查看任务、收取规划任务和交付代码。运行库的结构是 `<Runs>/<运行名>/run.sqlite`。同一角色可以在不同运行中领取任务。
+
+## 配置一个宿主
+
+```sh
+qiao setup cursor --library "/absolute/path/to/Qiao/Runs" --dry-run
+qiao setup cursor --library "/absolute/path/to/Qiao/Runs" --write
+qiao doctor --library "/absolute/path/to/Qiao/Runs" --check-auth
+```
+
+`setup` 支持 `agy`、`claude-desktop`、`cursor`、`codex`。默认角色与宿主同名，Codex 使用 `codex-mcp`，可用 `--agent agy-fe` 等名称覆盖。管线中的 `agent` 须与该名称一致。要分配编码任务，节点需声明 `"role":"code"` 并绑定 Git 项目。
+
+默认调用创建私有的 `0700` 运行库，通过真实 stdio 握手核对九项工具，然后输出配置和目标路径。`--write` 将 `qiao` 条目合入现有宿主配置。`--dry-run` 使用临时库检查工具，只输出预览。已有库权限不符时，`doctor` 的 `runs.mode` 会显示当前权限。确认目录归自己独用后可用 `chmod 700 "/absolute/path/to/Qiao/Runs"` 修正。安装后可用 `qiao sessions --library "/absolute/path/to/Qiao/Runs"` 查看已连接的宿主。
+
+- AGY 使用 `~/.gemini/config/mcp_config.json`。[AGY MCP 配置](https://antigravity.google/docs/mcp)
+- macOS 上的 Claude Desktop 使用 `~/Library/Application Support/Claude/claude_desktop_config.json`。[Claude Desktop 配置](https://py.sdk.modelcontextprotocol.io/get-started/real-host/)
+- Cursor 使用 `~/.cursor/mcp.json`。[Cursor MCP 配置](https://cursor.com/docs/mcp)
+- Codex 使用 `$CODEX_HOME/config.toml`，默认路径是 `~/.codex/config.toml`。生成的表名是 `[mcp_servers.qiao]`。
 
 ## 安装到 Antigravity
 
-1. 构建 `qiao` 可执行文件，例如在仓库根目录运行 `cargo build --release`。记录 `target/release/qiao` 的绝对路径和派单使用的数据库绝对路径。
+1. 构建 `qiao` 可执行文件，例如在仓库根目录运行 `cargo build --release`。记录 `target/release/qiao` 的绝对路径和运行库的绝对路径。
 2. 在支持插件的 AGY CLI 中，从仓库根目录验证并安装本地插件。
 
    ```sh
@@ -12,14 +29,14 @@ Qiao 提供一个本地 stdio MCP 服务。AGY 或其他宿主启动 `qiao` 子�
    agy plugin install ./plugins/qiao-worker
    ```
 
-3. 打开 AGY 的 `/plugin` 或应用的 Customizations 面板，启用 **Qiao Worker**。按提示填写可执行文件、数据库和收件人，例如 `agy`。后续编排须使用完全相同的收件人名称。
+3. 打开 AGY 的 `/plugin` 或应用的 Customizations 面板，启用 **Qiao Worker**。按提示填写可执行文件、运行库和收件人，例如 `agy`。后续编排须使用完全相同的收件人名称。
 4. 打开目标工作目录并输入「用 qiao-work 处理一项任务」。插件内的技能调用本地 MCP 工具。安装本身不会启动一个自动工作的模型会话。
 
-可用一条小任务验证连接。在模型会话外派单，把下面的数据库路径替换成插件启用时所填的路径，再调用一次技能。随后用 `status` 检查任务状态和回答。
+可用一条小任务验证连接。在模型会话外派单，在插件配置的运行库下选择一个子目录，再调用一次技能。随后用 `status` 检查任务状态和回答。
 
 ```sh
-target/release/qiao --db /absolute/path/to/qiao.sqlite submit --agent agy "用一句话描述当前项目"
-target/release/qiao --db /absolute/path/to/qiao.sqlite status
+target/release/qiao --db /absolute/path/to/Qiao/Runs/demo/run.sqlite submit --agent agy "用一句话描述当前项目"
+target/release/qiao --db /absolute/path/to/Qiao/Runs/demo/run.sqlite status
 ```
 
 本地插件封装使用 Google 支持的 `plugin.json`、`mcp_config.json` 和 `skills/<name>/SKILL.md`。安装路径变量由宿主在启用插件时填写。[Google 插件文档](https://antigravity.google/docs/build-plugins)
@@ -33,13 +50,17 @@ target/release/qiao --db /absolute/path/to/qiao.sqlite status
 ```json
 {
   "mcpServers": {
-    "qiao-coding": {
+    "qiao": {
       "command": "/absolute/path/to/qiao",
-      "args": ["mcp", "--agent", "agy", "--coding-library", "/absolute/path/to/Qiao/Runs"]
+      "args": ["mcp", "--agent", "agy", "--library", "/absolute/path/to/Qiao/Runs"]
     }
   }
 }
 ```
+
+用 `list_runs` 读取运行名称，用 `list_ready_tasks` 查看当前角色的 `run`、`id`、`key`、`attempt`、指令摘要和适用的领取工具。可传 `{"run":"backend-demo"}` 筛选任务。收件箱的 `claim_task` 按运行名和任务编号顺序领取，成功时返回所属 `run`。后续 `preview_plan` 和 `complete_task` 接受同一 `run`，省略时由收件人、任务编号和原回执共同定位。编码工具在运行库模式下需要明确传入 `run`。
+
+提交代码前可调用 `preview_code_diff`，传入领取时的 `run`、`id`、`attempt`、`token`。`status` 包含未跟踪文件，`diffstat` 比较已跟踪文件与冻结基线，包含已提交、已暂存和未暂存的更改。预览保留索引和 HEAD。
 
 每个运行使用 `<运行库>/<运行名>/run.sqlite` 和同目录的 `worktrees`。在 AGY 原聊天里亲自发出一次请求，例如「做 Qiao 运行 `backend-demo` 的 `backend`，第 1 次尝试。请在分配的工作目录写代码、跑测试，把实际改动交回，并在这里汇报」。AGY 按以下顺序操作：
 
@@ -51,9 +72,9 @@ target/release/qiao --db /absolute/path/to/qiao.sqlite status
 
 `code_status` 的 `wait_seconds` 可省略，取值为 0–30 秒，默认 0（立即返回）。返回编码任务的 `id`、`attempt`、`status`、`commit` 和下游集成数组 `integrations`。每个集成条目也包含 `id`、`attempt`、`status`、`commit`。没有可报告的提交时 `commit` 为 `null`，没有下游集成时 `integrations` 为空数组。
 
-对已有的单库运行，MCP 命令可设为 `qiao --db /absolute/path/to/run.sqlite mcp --agent agy --coding-work-dir /absolute/path/to/worktrees`，工具调用省略 `run`。旧的规划、审查和汇报任务继续使用下面的收件箱工具。
+对已有的单库运行，MCP 命令可设为 `qiao --db /absolute/path/to/run.sqlite mcp --agent agy --coding-work-dir /absolute/path/to/worktrees`，工具调用省略 `run`。原有的 `--coding-library` 仍提供三项编码工具。单库收件箱的启动方式见下节。
 
-## 在其他宿主复用
+## 连接单个收件箱
 
 在宿主的 MCP 设置中添加本地 stdio 服务。使用下列可执行文件和独立参数数组，替换示例路径与收件人。支持 `mcpServers` 结构的宿主可直接采用这段配置。其他宿主的设置界面可填入相同的命令、参数。
 

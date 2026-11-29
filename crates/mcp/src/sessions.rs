@@ -10,8 +10,20 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+const LIBRARY_REGISTRY: &str = ".qiao-library-sessions";
+
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionScope {
+    #[default]
+    Run,
+    Library,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Session {
+    #[serde(default)]
+    pub scope: SessionScope,
     pub session_id: String,
     pub agent: String,
     pub client_name: String,
@@ -74,16 +86,29 @@ fn lock_registry(dir: &Path, wait: bool) -> std::io::Result<File> {
     Ok(lock)
 }
 
-pub(crate) struct RunSessions(PathBuf);
+pub struct SessionRegistry {
+    dir: PathBuf,
+    scope: SessionScope,
+}
 
-impl RunSessions {
-    pub(crate) fn for_database(db: &Path) -> Result<Self> {
-        Ok(Self(registry(db)?))
+impl SessionRegistry {
+    pub fn for_database(db: &Path) -> Result<Self> {
+        Ok(Self {
+            dir: registry(db)?,
+            scope: SessionScope::Run,
+        })
+    }
+
+    pub fn for_library(library: &Path) -> Result<Self> {
+        Ok(Self {
+            dir: library.canonicalize()?.join(LIBRARY_REGISTRY),
+            scope: SessionScope::Library,
+        })
     }
 
     pub(crate) fn register(&self, agent: &str, client_name: &str) -> Result<Registration> {
         validate_agent(agent)?;
-        let dir = &self.0;
+        let dir = &self.dir;
         match DirBuilder::new().mode(0o700).create(dir) {
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -103,6 +128,7 @@ impl RunSessions {
         registered._lock.lock()?;
         let connected_at_ms = now_ms()?;
         let session = Session {
+            scope: self.scope,
             session_id,
             agent: agent.to_owned(),
             client_name: client_name
@@ -120,23 +146,61 @@ impl RunSessions {
 }
 
 pub fn list(db: &Path) -> Result<Vec<Session>> {
-    live_sessions(db, true)
+    for_run(db, true)
 }
 
 /// Project overviews sample live locks without waiting on another observer or cleaning stale files.
 pub fn live_count(db: &Path) -> Result<usize> {
-    Ok(live_sessions(db, false)?.len())
+    Ok(for_run(db, false)?.len())
 }
 
-fn live_sessions(db: &Path, cleanup: bool) -> Result<Vec<Session>> {
-    let dir = registry(db)?;
-    let _guard = match lock_registry(&dir, cleanup) {
+fn for_run(db: &Path, cleanup: bool) -> Result<Vec<Session>> {
+    let (db, mut sessions, exists) = match fs::symlink_metadata(db) {
+        Ok(_) => (
+            db.canonicalize()?,
+            live_sessions(&registry(db)?, cleanup)?,
+            true,
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => (std::path::absolute(db)?, Vec::new(), false),
+        Err(e) => return Err(e.into()),
+    };
+    if db.file_name().is_some_and(|name| name == "run.sqlite")
+        && let Some(run) = db.parent()
+        && let (Some(library), Some(name)) =
+            (run.parent(), run.file_name().and_then(|n| n.to_str()))
+        && crate::library::valid_name(name)
+        && (!exists || crate::library::run_paths(library, name).is_ok())
+    {
+        sessions.extend(live_sessions(&library.join(LIBRARY_REGISTRY), cleanup)?);
+    }
+    sort(&mut sessions);
+    Ok(sessions)
+}
+
+/// Include each library host once, plus the single-run connections in this library.
+pub fn list_library(library: &Path) -> Result<Vec<Session>> {
+    let mut sessions = live_sessions(&SessionRegistry::for_library(library)?.dir, true)?;
+    for (_, db) in crate::library::databases(library, None)? {
+        sessions.extend(live_sessions(&registry(&db)?, true)?);
+    }
+    sort(&mut sessions);
+    Ok(sessions)
+}
+
+fn sort(sessions: &mut [Session]) {
+    sessions.sort_by(|a, b| {
+        (a.connected_at_ms, &a.session_id).cmp(&(b.connected_at_ms, &b.session_id))
+    });
+}
+
+fn live_sessions(dir: &Path, cleanup: bool) -> Result<Vec<Session>> {
+    let _guard = match lock_registry(dir, cleanup) {
         Ok(guard) => guard,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
     let mut sessions = Vec::new();
-    for (index, entry) in fs::read_dir(&dir)?.enumerate() {
+    for (index, entry) in fs::read_dir(dir)?.enumerate() {
         ensure!(
             cleanup || index < 1024,
             "too many session records to sample"
@@ -186,9 +250,6 @@ fn live_sessions(db: &Path, cleanup: bool) -> Result<Vec<Session>> {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }
-    sessions.sort_by(|a, b| {
-        (a.connected_at_ms, &a.session_id).cmp(&(b.connected_at_ms, &b.session_id))
-    });
     Ok(sessions)
 }
 
@@ -204,10 +265,10 @@ mod tests {
         let other = temp.path().join("other/run.sqlite");
         Inbox::open(&db)?;
         Inbox::open(&other)?;
-        let run = RunSessions::for_database(&db)?;
+        let run = SessionRegistry::for_database(&db)?;
         let a = run.register("agy", "planner")?;
         let b = run.register("claude", "reviewer")?;
-        let stale = run.0.join("f".repeat(32));
+        let stale = run.dir.join("f".repeat(32));
         OpenOptions::new()
             .create_new(true)
             .mode(0o600)
@@ -215,7 +276,7 @@ mod tests {
             .open(&stale)?;
         assert_eq!(live_count(&db)?, 2);
         assert!(stale.exists());
-        let busy = lock_registry(&run.0, true)?;
+        let busy = lock_registry(&run.dir, true)?;
         assert!(live_count(&db).is_err());
         drop(busy);
         assert_eq!(list(&db)?.len(), 2);

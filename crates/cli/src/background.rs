@@ -91,6 +91,12 @@ fn private_dir(dir: &Path, create: bool) -> Result<bool> {
     Ok(true)
 }
 
+pub(crate) fn existing_directory(db: &Path) -> Result<PathBuf> {
+    let dir = directory(db)?;
+    ensure!(private_dir(&dir, false)?, "missing run control directory");
+    Ok(dir)
+}
+
 fn private_file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     let file = options
         .mode(0o600)

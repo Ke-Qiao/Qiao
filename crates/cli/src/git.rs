@@ -467,7 +467,7 @@ impl ManagedTree {
         })
     }
 
-    pub fn capture(&self, source: &Project, summary: &str) -> Result<Change> {
+    fn checked_path(&self, source: &Project) -> Result<PathBuf> {
         ensure!(
             self.path.canonicalize()? == self.path
                 && directory_identity(&self.path)? == self.root_identity
@@ -483,7 +483,33 @@ impl ManagedTree {
         );
         let head = git(&path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         check_ancestor(&path, &self.base, &head)?;
-        capture_changes(source, path, summary, Some(&self.base))
+        Ok(path)
+    }
+
+    pub fn preview(&self, source: &Project) -> Result<(String, String)> {
+        let path = self.checked_path(source)?;
+        let status = git(&path, &["status", "--short", "--untracked-files=all"])?;
+        let diffstat = git(
+            &path,
+            &[
+                "diff",
+                "--stat",
+                "--no-ext-diff",
+                "--no-textconv",
+                &self.base,
+                "--",
+            ],
+        )?;
+        Ok((status, diffstat))
+    }
+
+    pub fn capture(&self, source: &Project, summary: &str) -> Result<Change> {
+        capture_changes(
+            source,
+            self.checked_path(source)?,
+            summary,
+            Some(&self.base),
+        )
     }
 }
 

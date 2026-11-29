@@ -439,9 +439,20 @@ impl Inbox {
         })
     }
 
-    /// Shows the current direct AGY attempt and its downstream builtin checks, not approval.
-    /// A retired lease can still read its current attempt after delivery or cancellation.
+    /// The original AGY-only receipt query.
     pub fn coding_status(&self, id: i64, attempt: u32, token: &str) -> Result<CodingStatus> {
+        self.coding_status_for("agy", id, attempt, token)
+    }
+
+    /// Shows the current direct MCP coding attempt and its downstream builtin checks, not approval.
+    /// A retired lease can still read its current attempt after delivery or cancellation.
+    pub fn coding_status_for(
+        &self,
+        agent: &str,
+        id: i64,
+        attempt: u32,
+        token: &str,
+    ) -> Result<CodingStatus> {
         const UNAVAILABLE: &str = "coding attempt or receipt does not match";
         ensure!(
             id > 0
@@ -454,16 +465,14 @@ impl Inbox {
         ensure!(has_task_contracts(&tx)?, "{UNAVAILABLE}");
         let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
         let task = tx.query_row(
-            "SELECT t.id, l.attempt, t.status, CASE WHEN t.status='completed' THEN t.result END
-             FROM inbox_tasks t JOIN qiao_task_contracts c ON c.task_id=t.id
-             JOIN qiao_claim_leases l ON l.task_id=t.id
+            &format!("SELECT t.id, l.attempt, t.status, CASE WHEN t.status='completed' THEN t.result END
+             FROM inbox_tasks t JOIN qiao_claim_leases l ON l.task_id=t.id
              WHERE t.id=?1 AND l.attempt=?2 AND l.token_hash=?3
                AND l.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id)
-               AND t.agent='agy' AND c.original_agent='agy' AND l.executor_service='agy'
-               AND c.node_slug IS NOT NULL AND c.required_role='code' AND c.required_output='git_candidate'
+               AND t.agent=?4 AND l.executor_service=t.agent AND {}
                AND NOT EXISTS(SELECT 1 FROM qiao_idempotency_keys k
-                              WHERE k.claim_seq_ref=l.claim_seq AND k.op_kind IN ('claim','takeover'))",
-            params![id, attempt, crate::crypto::sha256_hex(token.as_bytes())],
+                              WHERE k.claim_seq_ref=l.claim_seq AND k.op_kind IN ('claim','takeover'))", crate::inbox::MANAGED_CODE),
+            params![id, attempt, crate::crypto::sha256_hex(token.as_bytes()), agent],
             row,
         ).optional()?.context(UNAVAILABLE)?;
         let integrations = tx.prepare(

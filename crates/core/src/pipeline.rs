@@ -366,9 +366,10 @@ impl Inbox {
         ensure!(
             project.is_some()
                 || !flow.nodes.iter().any(|node| {
-                    node.agent == "agy" && resolved.node_contracts[&node.id].0 == TaskRole::Code
+                    resolved.services[&node.agent].0.adapter.transport == TransportKind::McpStdio
+                        && resolved.node_contracts[&node.id].0 == TaskRole::Code
                 }),
-            "AGY coding requires a pinned Git project"
+            "MCP coding requires a pinned Git project"
         );
         validate_text(request, "request")?;
         let summary = crate::view::request_summary(request);

@@ -4,14 +4,44 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
+/// Only direct, private run directories containing a readable Qiao database participate.
+/// An explicit name reports errors. A scan skips unrelated files and invalid runs.
+pub fn databases(library: &Path, run: Option<&str>) -> Result<Vec<(String, PathBuf)>> {
+    let resolve = |name: &str| -> Result<(String, PathBuf)> {
+        let (db, _) = run_paths(library, name)?;
+        qiao_core::Inbox::open_read_only_with_timeout(&db, Duration::from_millis(100))?;
+        Ok((name.to_owned(), db))
+    };
+    if let Some(name) = run {
+        return Ok(vec![resolve(name)?]);
+    }
+    let mut runs = Vec::new();
+    for entry in fs::read_dir(library)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && let Some(name) = entry.file_name().to_str()
+            && let Ok(run) = resolve(name)
+        {
+            runs.push(run);
+        }
+    }
+    runs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(runs)
+}
+
+pub(crate) fn valid_name(run: &str) -> bool {
+    Path::new(run).file_name() == Some(OsStr::new(run))
+        && !run.starts_with('.')
+        && !run.chars().any(char::is_control)
+}
+
 /// Resolve one named desktop run. The MCP client chooses a name, never a database path.
-pub(crate) fn run_paths(library: &Path, run: &str) -> Result<(PathBuf, PathBuf)> {
+pub fn run_paths(library: &Path, run: &str) -> Result<(PathBuf, PathBuf)> {
     ensure!(
-        Path::new(run).file_name() == Some(OsStr::new(run))
-            && !run.starts_with('.')
-            && !run.chars().any(char::is_control),
+        valid_name(run),
         "expected one run directory name, for example backend-demo"
     );
     let library = library
