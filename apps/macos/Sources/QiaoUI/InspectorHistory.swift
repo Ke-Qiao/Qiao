@@ -46,6 +46,7 @@ struct AttemptRow: View {
                     Text(style.label)
                         .font(.caption)
                         .foregroundStyle(style.tint)
+                    AttemptDurationLabel(attempt: attempt)
                 }
                 if let model = attempt.requestedModel {
                     Label(model, systemImage: "cpu")

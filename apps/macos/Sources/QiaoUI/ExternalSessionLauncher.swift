@@ -40,7 +40,7 @@ extension ExternalAgentSession {
 
 extension Platform {
     @MainActor
-    static func openExternalSession(_ session: ExternalAgentSession, in store: WorkbenchStore) async {
+    static func openExternalSession(_ session: ExternalAgentSession, in store: WorkbenchStore, ui: UIState) async {
         guard !store.isPreview else { return }
         let workspace = NSWorkspace.shared
         do {
@@ -49,8 +49,8 @@ extension Platform {
                     store.bannerErrorMessage = "找不到 Antigravity 应用。"
                     return
                 }
+                guard ui.copy(session.title, feedback: "已复制会话标题，打开 AGY 后按 ⌘K 粘贴") else { return }
                 _ = try await workspace.openApplication(at: app, configuration: .init())
-                copy(session.title)
                 return
             }
             if let thread = session.codexThreadURL, workspace.urlForApplication(toOpen: thread) != nil,

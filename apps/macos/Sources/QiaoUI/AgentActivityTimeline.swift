@@ -4,6 +4,8 @@ import SwiftUI
 /// Compact live/recorded native coding agent activity timeline (`turn`, `tool`, `message` events).
 struct AgentActivityTimeline: View {
     let stream: TaskActivityStreamState
+    var attempt: AttemptWire?
+    @State private var expanded = false
 
     struct MappedActivityItem {
         let label: String
@@ -31,10 +33,17 @@ struct AgentActivityTimeline: View {
         }
     }
 
+    static func summary(for event: AgentActivityEventWire) -> String {
+        let label = mapKind(event.kind).label
+        guard event.kind == "tool_started" || event.kind == "tool_completed" else { return label }
+        return ([label] + [event.toolName, event.detail].compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 SectionLabel("实时动态（第 \(stream.attempt) 次尝试）")
+                if let attempt { AttemptDurationLabel(attempt: attempt) }
                 Spacer()
                 if let usage = stream.usage, usage.hasAnyReportedField {
                     Text(UsageFormatter.attemptSummary(usage))
@@ -50,8 +59,8 @@ struct AgentActivityTimeline: View {
                     .foregroundStyle(.tertiary)
                     .padding(.vertical, 4)
             } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(stream.events.suffix(12)) { event in
+                LazyVStack(alignment: .leading, spacing: 5) {
+                    ForEach(expanded ? stream.events[...] : stream.events.suffix(12)) { event in
                         let mapped = Self.mapKind(event.kind)
                         HStack(spacing: 8) {
                             Text(TimeFormat.date(event.timestamp).map(TimeFormat.clock) ?? "")
@@ -64,19 +73,20 @@ struct AgentActivityTimeline: View {
                                 .foregroundStyle(mapped.tint)
                                 .frame(width: 14)
 
-                            Text(mapped.label)
+                            Text(Self.summary(for: event))
                                 .font(.system(size: 12))
                                 .foregroundStyle(event.kind == "turn_failed" ? .red : .primary)
+                                .lineLimit(expanded ? nil : 1)
 
                             Spacer(minLength: 0)
                         }
-                        .help(mapped.isUnknown ? "原始类型：\(event.kind)" : event.kind)
+                        .help(mapped.isUnknown ? "原始类型：\(event.kind)" : Self.summary(for: event))
                     }
 
                     if stream.events.count > 12 {
-                        Text("仅展示最近 12 条（已接收 \(stream.events.count) 条）")
+                        Button(expanded ? "收起到最近 12 条" : "展开全部 \(stream.events.count) 条") { expanded.toggle() }
+                            .buttonStyle(.link)
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
                     }
                     if stream.truncated {
                         Text("超过 512 条，后续动态已省略。")
@@ -88,5 +98,27 @@ struct AgentActivityTimeline: View {
                 .background(Palette.well, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
         }
+    }
+}
+
+struct AttemptDurationLabel: View {
+    let attempt: AttemptWire
+
+    var body: some View {
+        if let duration = attempt.duration {
+            durationText(duration)
+        } else if attempt.status == "claimed", let start = attempt.startedAtMs, start >= 0, attempt.endedAtMs == nil {
+            TimelineView(.periodic(from: .now, by: 1)) { tick in
+                let elapsed = tick.date.timeIntervalSince1970 - Double(start) / 1000
+                if elapsed >= 0 { durationText(.seconds(elapsed)) }
+            }
+        }
+    }
+
+    private func durationText(_ duration: Duration) -> some View {
+        let units: Set<Duration.UnitsFormatStyle.Unit> = duration < .seconds(1) ? [.milliseconds] : [.hours, .minutes, .seconds]
+        return Text("耗时 \(duration.formatted(.units(allowed: units, width: .abbreviated)))")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
     }
 }

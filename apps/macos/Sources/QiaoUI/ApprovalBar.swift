@@ -7,7 +7,8 @@ struct ApprovalBar: View {
     let integrator: TaskWire
     let project: ProjectWire?
 
-    private struct ApprovalTarget {
+    fileprivate struct ApprovalTarget: Identifiable {
+        let id = UUID()
         let runID: UUID
         let taskID: Int64
         let commit: String
@@ -35,11 +36,6 @@ struct ApprovalBar: View {
                     Image(systemName: "arrow.right")
                         .imageScale(.small)
                     Text(review.map { String($0.commit.prefix(7)) } ?? "读取中…")
-                    if let review, case .passed = TestOutcome.parse(review.checkLog ?? "") {
-                        Text("·")
-                        Text("快进合入 \(branch)")
-                            .font(.caption)
-                    }
                 }
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
@@ -56,7 +52,7 @@ struct ApprovalBar: View {
             }
             .controlSize(.large)
 
-            Button("合入 \(branch)") {
+            Button("交付…") {
                 if let runID = store.selectedRunID, let review, let revision = review.reviewRevision {
                     approval = ApprovalTarget(runID: runID, taskID: integrator.id, commit: review.commit,
                                               reviewRevision: revision, branch: branch)
@@ -74,25 +70,78 @@ struct ApprovalBar: View {
         .task(id: store.snapshot?.activeReviewRevision) {
             await store.loadReview(taskID: integrator.id)
         }
-        .confirmationDialog(
-            "合入到 \(approval?.branch ?? branch)？",
-            isPresented: Binding(get: { approval != nil }, set: { if !$0 { approval = nil } }),
-            titleVisibility: .visible, presenting: approval
-        ) { target in
-            Button("合入 \(String(target.commit.prefix(7)))") {
-                Task {
-                    guard store.selectedRunID == target.runID else { return }
-                    do {
-                        try await store.approveIntegrationCandidate(taskID: target.taskID, expectedCommit: target.commit,
-                                                                    reviewRevision: target.reviewRevision)
-                    } catch {
-                        if store.selectedRunID == target.runID { store.bannerErrorMessage = error.localizedDescription }
+        .sheet(item: $approval) { target in
+            ApprovalDeliverySheet(store: store, target: target)
+        }
+    }
+}
+
+private struct ApprovalDeliverySheet: View {
+    let store: WorkbenchStore
+    let target: ApprovalBar.ApprovalTarget
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: DeliveryMode = .ffOnly
+    @State private var branch = ""
+    @State private var message = ""
+    @State private var submitting = false
+    @State private var error: String?
+
+    private var delivery: ApprovalDelivery { .init(mode: mode, targetBranch: branch, message: message) }
+    private var reviewIsCurrent: Bool {
+        store.selectedRunID == target.runID && store.snapshot?.activeReviewRevision == target.reviewRevision
+            && store.taskReviews[target.taskID]?.commit == target.commit
+            && store.taskReviews[target.taskID]?.reviewRevision == target.reviewRevision
+    }
+
+    private var summary: String {
+        switch mode {
+        case .ffOnly: "将干净的原分支 \(target.branch) 从基线快进到受测提交。"
+        case .branch: "将受测提交交付到 \(delivery.targetBranch ?? "自动命名的 qiao/… 分支")，主仓可继续工作。"
+        case .squash: "将受测改动压为一个提交，交付到 \(delivery.targetBranch ?? target.branch)。"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("交付集成结果").font(.headline)
+            Text("受测提交 \(target.commit.prefix(12)) · 审阅版本 \(target.reviewRevision)")
+                .font(.callout.monospacedDigit()).textSelection(.enabled)
+            Picker("交付方式", selection: $mode) {
+                ForEach(DeliveryMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            if mode != .ffOnly {
+                TextField(mode == .branch ? "目标分支（留空自动命名）" : "目标分支（留空使用原分支）", text: $branch)
+            }
+            if mode == .squash { TextField("提交说明（可选）", text: $message, axis: .vertical).lineLimit(1...4) }
+            Text(summary).font(.callout).foregroundStyle(.secondary)
+            if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if !reviewIsCurrent { Text("审阅版本已更新，请关闭后重新查看候选。").foregroundStyle(.orange) }
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }
+                Button("确认交付") {
+                    let choice = delivery
+                    guard reviewIsCurrent, !submitting else { return }
+                    submitting = true
+                    Task {
+                        defer { submitting = false }
+                        guard store.selectedRunID == target.runID else { return }
+                        do {
+                            try await store.approveIntegrationCandidate(taskID: target.taskID, expectedCommit: target.commit,
+                                                                        reviewRevision: target.reviewRevision, delivery: choice)
+                            dismiss()
+                        } catch { self.error = error.localizedDescription }
                     }
                 }
+                .buttonStyle(.borderedProminent)
+                .disabled(!reviewIsCurrent || store.isPerformingAction)
             }
-            Button("取消", role: .cancel) {}
-        } message: { target in
-            Text("\(target.branch) 将快进到通过测试的提交。合入前会再次确认源仓库工作区干净、基线未变。")
         }
+        .textFieldStyle(.roundedBorder)
+        .padding(22)
+        .frame(width: 440)
+        .disabled(submitting)
+        .interactiveDismissDisabled(submitting)
     }
 }

@@ -298,10 +298,16 @@ public struct EdgeWire: Codable, Sendable, Equatable, Hashable {
 public struct ApprovalWire: Codable, Sendable, Equatable, Hashable {
     public let taskID: Int64
     public let commit: String
+    public var mode: String?
+    public var targetBranch: String?
+    public var deliveredCommit: String?
 
     enum CodingKeys: String, CodingKey {
         case taskID = "task_id"
         case commit
+        case mode
+        case targetBranch = "target_branch"
+        case deliveredCommit = "delivered_commit"
     }
 
     public var shortCommit: String {
@@ -334,6 +340,15 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
         if let taskID { return integrators.first { $0.id == taskID } }
         return integrators.count == 1 ? integrators.first : nil
     }
+
+    public var readyTasks: [TaskWire] {
+        guard status != "cancelled", approval == nil else { return [] }
+        let completed = Set(tasks.lazy.filter { $0.status == "completed" }.map(\.id))
+        let blocked = Set(edges.lazy.filter { !completed.contains($0.from) }.map(\.to))
+        return tasks.filter { $0.status == "queued" && !blocked.contains($0.id) }
+    }
+
+    public var readyExternalTasks: [TaskWire] { readyTasks.filter { $0.adapterKind == "mcp" } }
 }
 
 // MARK: - Events, Attempts, Review & Driver Wire Models
@@ -405,6 +420,13 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
     public let modelSelected: Bool?
     public let nativeProcess: NativeProcessWire?
     public let usage: TokenUsageWire?
+    public let startedAtMs: Int64?
+    public let endedAtMs: Int64?
+
+    public var duration: Duration? {
+        guard let start = startedAtMs, let end = endedAtMs, start >= 0, end >= start else { return nil }
+        return .milliseconds(end - start)
+    }
 
     public var id: UInt32 { number }
 
@@ -415,7 +437,9 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         requestedModel: String? = nil,
         modelSelected: Bool? = nil,
         nativeProcess: NativeProcessWire? = nil,
-        usage: TokenUsageWire? = nil
+        usage: TokenUsageWire? = nil,
+        startedAtMs: Int64? = nil,
+        endedAtMs: Int64? = nil
     ) {
         self.number = number
         self.status = status
@@ -424,6 +448,8 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         self.modelSelected = modelSelected
         self.nativeProcess = nativeProcess
         self.usage = usage
+        self.startedAtMs = startedAtMs
+        self.endedAtMs = endedAtMs
     }
 
     enum CodingKeys: String, CodingKey {
@@ -433,6 +459,8 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         case requestedModel = "requested_model"
         case modelSelected = "model_selected"
         case nativeProcess = "native_process"
+        case startedAtMs = "started_at_ms"
+        case endedAtMs = "ended_at_ms"
         case usage
     }
 }
@@ -652,13 +680,22 @@ public struct AgentActivityEventWire: Codable, Sendable, Equatable, Identifiable
     public let seq: Int64
     public let kind: String
     public let timestamp: String
+    public let toolName: String?
+    public let detail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case seq, kind, timestamp, detail
+        case toolName = "tool_name"
+    }
 
     public var id: Int64 { seq }
 
-    public init(seq: Int64, kind: String, timestamp: String) {
+    public init(seq: Int64, kind: String, timestamp: String, toolName: String? = nil, detail: String? = nil) {
         self.seq = seq
         self.kind = kind
         self.timestamp = timestamp
+        self.toolName = toolName
+        self.detail = detail
     }
 }
 
@@ -804,6 +841,10 @@ public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
     public let driverState: String?
     public let liveSessions: Int?
     public let usage: RunUsageWire?
+    public let createdAt: String?
+    public let latestActivity: String?
+    public let requestSummary: String?
+    public let approved: Bool?
 
     public init(
         database: String,
@@ -813,7 +854,11 @@ public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
         taskCounts: [String: UInt64],
         driverState: String? = nil,
         liveSessions: Int? = nil,
-        usage: RunUsageWire? = nil
+        usage: RunUsageWire? = nil,
+        createdAt: String? = nil,
+        latestActivity: String? = nil,
+        requestSummary: String? = nil,
+        approved: Bool? = nil
     ) {
         self.database = database
         self.base = base
@@ -823,6 +868,10 @@ public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
         self.driverState = driverState
         self.liveSessions = liveSessions
         self.usage = usage
+        self.createdAt = createdAt
+        self.latestActivity = latestActivity
+        self.requestSummary = requestSummary
+        self.approved = approved
     }
 
     enum CodingKeys: String, CodingKey {
@@ -833,6 +882,10 @@ public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
         case taskCounts = "task_counts"
         case driverState = "driver_state"
         case liveSessions = "live_sessions"
+        case createdAt = "created_at"
+        case latestActivity = "latest_activity"
+        case requestSummary = "request_summary"
+        case approved
         case usage
     }
 

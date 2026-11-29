@@ -151,6 +151,7 @@ struct TaskInspector: View {
         workProgressSection
         codingActivitySection
         PromptInspectorCard(
+            ui: ui,
             task: task,
             snapshot: snapshot,
             isExpanded: $isPromptExpanded,
@@ -165,7 +166,8 @@ struct TaskInspector: View {
            store.backendCapabilities.contains(.activity),
            let stream = store.taskActivityStreams[task.id],
            (!stream.events.isEmpty || task.status == "claimed") {
-            AgentActivityTimeline(stream: stream)
+            AgentActivityTimeline(stream: stream, attempt: store.taskAttempts[task.id]?.first { $0.number == stream.attempt })
+                .id("\(task.id)-\(stream.attempt)")
         }
     }
 
@@ -406,10 +408,10 @@ struct TaskInspector: View {
                         .fixedSize(horizontal: false, vertical: true)
                     VStack(alignment: .leading, spacing: 6) {
                         if let config = store.agyCodingMCPConfig(for: run) {
-                            Button("复制 AGY 编码 MCP 配置") { Platform.copy(config) }
+                            Button("复制 AGY 编码 MCP 配置") { ui.copy(config, feedback: "已复制 AGY 编码配置") }
                             if let attempt = activeAttempt?.number,
                                let prompt = store.agyCodingPrompt(for: run, task: task, attempt: attempt) {
-                                Button("复制本次 AGY 任务提示") { Platform.copy(prompt) }
+                                Button("复制本次 AGY 任务提示") { ui.copy(prompt, feedback: "已复制本次 AGY 任务提示") }
                             } else {
                                 Text("正在读取尝试编号…").foregroundStyle(.secondary)
                             }
@@ -434,7 +436,7 @@ struct TaskInspector: View {
                         .foregroundStyle(.secondary)
                     Button("复制 MCP 连接命令") {
                         if let command = store.mcpCommandString(forRole: task.agent) {
-                            Platform.copy(command)
+                            ui.copy(command, feedback: "已复制 MCP 连接命令")
                         }
                     }
                     .buttonStyle(.link)
@@ -461,7 +463,7 @@ struct TaskInspector: View {
         case .gitChange(let change):
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel(task.isIntegrator ? "集成结果与候选提交" : "完成的工作")
-                CommitCard(task: task, change: change, review: store.taskReviews[task.id]) {
+                CommitCard(ui: ui, task: task, change: change, review: store.taskReviews[task.id]) {
                     ui.inspectorTab = .changes
                 }
             }
@@ -869,6 +871,7 @@ struct LiveTouchedFileList: View {
 }
 
 struct CommitCard: View {
+    let ui: UIState
     let task: TaskWire
     let change: GitChangeRecord
     let review: ReviewWire?
@@ -885,7 +888,7 @@ struct CommitCard: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                iconButton("doc.on.doc", help: "复制完整提交号") { Platform.copy(change.commit) }
+                iconButton("doc.on.doc", help: "复制完整提交号") { ui.copy(change.commit, feedback: "已复制完整提交号") }
                 iconButton("folder", help: "在访达中显示工作树") { Platform.reveal(change.worktree) }
                 iconButton("terminal", help: "在终端中打开工作树") { Platform.openTerminal(at: change.worktree) }
             }

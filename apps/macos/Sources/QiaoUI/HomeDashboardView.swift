@@ -7,6 +7,7 @@ import SwiftUI
 struct HomeDashboardView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
+    @Environment(\.openSettings) private var openSettings
 
     @State private var quickPrompt = ""
     @State private var selectedProjectPath: String = ""
@@ -53,6 +54,7 @@ struct HomeDashboardView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
+                environmentBar
                 heroHeader
                 quickLaunchCard
                 externalSessionsSection
@@ -74,6 +76,55 @@ struct HomeDashboardView: View {
                 selectedProjectPath = first
             }
         }
+    }
+
+    private var environmentBar: some View {
+        let inventory = store.isPreview ? store.inventory : store.environmentInventory
+        let agy = inventory?.agents.first { $0.id == "agy" }
+        return HStack(spacing: 10) {
+            Text("环境就绪").font(.callout.weight(.medium))
+            environmentItem("qiao", status: store.resolvedExecutableURL == nil ? "未找到" : (store.backendVersion == nil ? "待检测" : "可用"),
+                            ready: store.backendVersion != nil, category: .general)
+            environmentItem("AGY MCP", status: agy.map { $0.sessions.isEmpty ? "待连接" : "在线" } ?? "待检测",
+                            ready: agy?.sessions.isEmpty == false, category: .agents)
+            ForEach(["claude", "codex"], id: \.self) { role in
+                let tool = inventory?.agents.first { $0.id == role }
+                let found = store.discoveredTools.first { $0.id == role }
+                let ready = tool?.executable != nil || found?.executable != nil
+                environmentItem(role.capitalized, status: ready ? "可用" : (tool == nil && found == nil ? "待检测" : "未找到"),
+                                ready: ready, category: .agents)
+            }
+            Spacer(minLength: 0)
+            Button {
+                store.refreshExecutableLocation()
+                Task { await store.refreshEnvironmentDiagnostics() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .help("重新检测环境")
+            .accessibilityLabel("重新检测环境")
+        }
+        .buttonStyle(.plain)
+        .padding(10)
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func environmentItem(_ name: String, status: String, ready: Bool, category: QiaoSettingsCategory) -> some View {
+        Button {
+            ui.requestedSettingsCategory = category
+            openSettings()
+        } label: {
+            HStack(spacing: 4) {
+                Circle().fill(ready ? Color.green : Color.secondary).frame(width: 6, height: 6)
+                Text(name).fontWeight(.medium)
+                Text(status).foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(Palette.well, in: Capsule())
+        }
+        .help("打开「\(category.rawValue)」设置")
     }
 
     // MARK: - 1. Hero Header with Horizontal Pipeline Strip
@@ -407,7 +458,7 @@ struct HomeDashboardView: View {
                     ExternalSessionRow(
                         session: session,
                         referenceNow: referenceNow,
-                        onOpen: { Task { await Platform.openExternalSession(session, in: store) } },
+                        onOpen: { Task { await Platform.openExternalSession(session, in: store, ui: ui) } },
                         onCreateRun: {
                             ui.openComposer(
                                 forProjectPath: session.projectPath,
