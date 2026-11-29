@@ -3,11 +3,12 @@
 //! receipt leaves a task claimed so an ambiguous attempt is never reissued.
 //! The private database and its parent path must be controlled by the user.
 
+use crate::contracts::TaskRole;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -21,6 +22,10 @@ pub struct Task {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     pub result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<TaskRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_key: Option<String>,
 }
 
 pub struct Inbox {
@@ -28,7 +33,7 @@ pub struct Inbox {
 }
 
 const APP_ID: i32 = i32::from_be_bytes(*b"QIAO");
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const NEXT_READY_TASK: &str =
     "SELECT t.id,(SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id) FROM inbox_tasks t
      WHERE t.agent=?1 AND t.status='queued'
@@ -39,14 +44,79 @@ const NEXT_READY_TASK: &str =
      AND NOT EXISTS (
          SELECT 1 FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
          WHERE d.child_id=t.id AND p.status<>'completed'
-     ) ORDER BY t.id LIMIT 1";
+     ) AND (?3 IS NULL OR t.id=?3)";
+const AGY_CODE_FILTER: &str = " AND ?4=EXISTS (
+         SELECT 1 FROM qiao_task_contracts c
+         WHERE c.task_id=t.id AND c.node_slug IS NOT NULL
+             AND c.required_role='code' AND c.required_output='git_candidate'
+     )";
 
-fn next_ready(conn: &Connection, agent: &str, one_per_role: bool) -> Result<Option<(i64, u32)>> {
+pub(crate) fn next_ready(
+    conn: &Connection,
+    agent: &str,
+    one_per_role: bool,
+) -> Result<Option<(i64, u32)>> {
+    find_ready(conn, agent, one_per_role, None, None)
+}
+
+fn find_ready(
+    conn: &Connection,
+    agent: &str,
+    one_per_role: bool,
+    task_id: Option<i64>,
+    agy_code: Option<bool>,
+) -> Result<Option<(i64, u32)>> {
+    let row = |r: &Row<'_>| Ok((r.get(0)?, r.get(1)?));
+    if let Some(agy_code) = agy_code {
+        if has_task_contracts(conn)? {
+            return Ok(conn
+                .query_row(
+                    &format!("{NEXT_READY_TASK}{AGY_CODE_FILTER} ORDER BY t.id LIMIT 1"),
+                    params![agent, one_per_role, task_id, agy_code],
+                    row,
+                )
+                .optional()?);
+        }
+        if agy_code {
+            return Ok(None);
+        }
+    }
     Ok(conn
-        .query_row(NEXT_READY_TASK, params![agent, one_per_role], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            &format!("{NEXT_READY_TASK} ORDER BY t.id LIMIT 1"),
+            params![agent, one_per_role, task_id],
+            row,
+        )
         .optional()?)
+}
+
+pub(crate) fn has_task_contracts(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[derive(Clone, Copy)]
+enum DirectClaim {
+    Next,
+    Offered(i64, u32),
+    AgyCode(i64, u32),
+}
+
+impl DirectClaim {
+    fn ready(self, conn: &Connection, agent: &str) -> Result<Option<(i64, u32)>> {
+        let legacy = (agent == "agy").then_some(false);
+        match self {
+            Self::Next => find_ready(conn, agent, false, None, legacy),
+            Self::Offered(id, attempt) => {
+                Ok(find_ready(conn, agent, true, None, legacy)?.filter(|&p| p == (id, attempt)))
+            }
+            Self::AgyCode(id, attempt) => Ok(find_ready(conn, agent, false, Some(id), Some(true))?
+                .filter(|&p| p == (id, attempt))),
+        }
+    }
 }
 
 fn read_task(conn: &Connection, id: i64) -> Result<Task> {
@@ -57,6 +127,30 @@ fn read_task(conn: &Connection, id: i64) -> Result<Task> {
     )
     .optional()?
     .context("unknown task id")
+}
+
+fn external_code_base(
+    conn: &Connection,
+    id: i64,
+    attempt: u32,
+    token: &str,
+    allow_completed: bool,
+) -> Result<String> {
+    conn.query_row(
+        "SELECT s.base_commit_oid
+         FROM inbox_tasks t JOIN qiao_task_contracts c ON c.task_id=t.id
+         JOIN qiao_claim_leases l ON l.task_id=t.id
+         JOIN qiao_input_snapshots s ON s.snapshot_id=l.snapshot_id
+         WHERE t.id=?1 AND l.attempt=?2 AND t.token=?3 AND l.token_hash=?4
+           AND t.agent='agy' AND l.executor_service='agy'
+           AND c.node_slug IS NOT NULL AND c.required_role='code' AND c.required_output='git_candidate'
+           AND ((t.status='claimed' AND l.active=1) OR (?5 AND t.status='completed'))",
+        params![id, attempt, token, crate::crypto::sha256_hex(token.as_bytes()), allow_completed],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()?
+    .flatten()
+    .context("AGY code task, attempt or receipt has no matching frozen Git baseline")
 }
 
 fn schema_version(db: &Connection) -> Result<(i32, i32)> {
@@ -95,7 +189,7 @@ impl Inbox {
             "inbox requires owner-only permissions"
         );
         let mut db = Connection::open_with_flags(
-            path,
+            &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(Duration::from_secs(5))?;
@@ -117,7 +211,10 @@ impl Inbox {
             if version < 3 {
                 crate::dispatch::migrate(&tx)?;
             }
-            crate::models::migrate(&tx)?;
+            if version < 4 {
+                crate::models::migrate(&tx)?;
+            }
+            crate::state_machine::migrate_v5(&tx, Some(&path))?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(Self { conn: db });
@@ -165,6 +262,7 @@ impl Inbox {
         crate::review::migrate(&tx)?;
         crate::dispatch::migrate(&tx)?;
         crate::models::migrate(&tx)?;
+        crate::state_machine::migrate_v5(&tx, Some(&path))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn: db })
@@ -173,33 +271,70 @@ impl Inbox {
     pub fn enqueue(&self, agent: &str, instruction: &str) -> Result<Task> {
         validate_agent(agent)?;
         validate_text(instruction, "instruction")?;
-        self.conn.query_row(
+        let tx = self.conn.unchecked_transaction()?;
+        let task = tx.query_row(
             "INSERT INTO inbox_tasks (agent,instruction)
              SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='qiao_project' AND type='table')
              AND NOT EXISTS(SELECT 1 FROM qiao_deps)
              RETURNING id,agent,instruction,status,NULL,result",
             params![agent, instruction],
             task_from_row,
-        ).optional()?.context("cannot append a standalone task to a submitted pipeline")
+        ).optional()?.context("cannot append a standalone task to a submitted pipeline")?;
+        let has_v5: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_v5 {
+            crate::state_machine::ensure_run_meta_and_default_policy(&tx)?;
+            crate::state_machine::ensure_default_service_and_contract_in_tx(
+                &tx, task.id, None, agent, None, false, false, None,
+            )?;
+        }
+        tx.commit()?;
+        Ok(task)
     }
 
     /// Check readiness without claiming a task or changing its attempt.
     pub fn has_ready_task(&self, agent: &str) -> Result<bool> {
         validate_agent(agent)?;
-        Ok(next_ready(&self.conn, agent, false)?.is_some())
+        Ok(DirectClaim::Next.ready(&self.conn, agent)?.is_some())
     }
 
     /// Identifies one dispatchable attempt without passing a prompt or receipt to the scheduler.
     pub fn ready_attempt(&self, agent: &str) -> Result<Option<(i64, u32)>> {
         validate_agent(agent)?;
-        next_ready(&self.conn, agent, true)
+        find_ready(
+            &self.conn,
+            agent,
+            true,
+            None,
+            (agent == "agy").then_some(false),
+        )
     }
 
     /// A delayed worker may claim only the offered attempt, with one active local worker per role.
     pub fn claim_attempt(&mut self, agent: &str, id: i64, attempt: u32) -> Result<Option<Task>> {
         ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
         Ok(self
-            .claim_ready(agent, Some((id, attempt)), |_| Ok(()))?
+            .claim_ready(agent, DirectClaim::Offered(id, attempt), |_| Ok(()))?
+            .map(|(task, ())| task))
+    }
+
+    /// Checks a specific AGY coding node without claiming it or sharing its receipt.
+    pub fn ready_external_code_attempt(&self, id: i64) -> Result<Option<u32>> {
+        ensure!(id > 0, "task id must be positive");
+        if self.is_cancelled()? {
+            return Ok(None);
+        }
+        Ok(find_ready(&self.conn, "agy", false, Some(id), Some(true))?.map(|(_, n)| n))
+    }
+
+    /// Claims only the specified AGY coding attempt, even if another ready task sorts first.
+    pub fn claim_external_code(&mut self, id: i64, attempt: u32) -> Result<Option<Task>> {
+        ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
+        Ok(self
+            .claim_ready("agy", DirectClaim::AgyCode(id, attempt), |_| Ok(()))?
             .map(|(task, ())| task))
     }
 
@@ -216,50 +351,75 @@ impl Inbox {
         agent: &str,
         guard: impl FnMut(i64) -> Result<G>,
     ) -> Result<Option<(Task, G)>> {
-        self.claim_ready(agent, None, guard)
+        self.claim_ready(agent, DirectClaim::Next, guard)
     }
 
     fn claim_ready<G>(
         &mut self,
         agent: &str,
-        expected: Option<(i64, u32)>,
+        selection: DirectClaim,
         mut guard: impl FnMut(i64) -> Result<G>,
     ) -> Result<Option<(Task, G)>> {
         validate_agent(agent)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         loop {
-            let ready = next_ready(&tx, agent, expected.is_some())?;
-            let Some((id, _)) = ready.filter(|&key| expected.is_none_or(|pinned| pinned == key))
-            else {
-                tx.commit()?;
-                return Ok(None);
+            let (basis, policy) = {
+                let read = self.conn.unchecked_transaction()?;
+                let Some((id, attempt)) = selection.ready(&read, agent)? else {
+                    read.commit()?;
+                    return Ok(None);
+                };
+                crate::state_machine::require_direct_transport(&read, agent)?;
+                let basis = crate::frozen_git::Basis::read(&read, id, attempt, agent)?;
+                let policy = crate::export::ExportPolicy::load(&read, basis.policy_id)?;
+                read.commit()?;
+                (basis, policy)
             };
-            let mut task = read_task(&tx, id)?;
-            let mut bytes = [0_u8; 32];
-            File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-            let mut token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            // V2 used lowercase hex; V3 used D + lowercase. Triggers protect newer handoffs.
-            token.replace_range(..2, "DB");
-            match crate::pipeline::with_inputs(&tx, task.id, &task.instruction) {
-                Ok(instruction) => task.instruction = instruction,
+            let prepared = crate::frozen_git::Prepared::build(&basis, &policy);
+            let _ref_guard = match &prepared {
+                Ok(data) => data.reserve(&self.conn, &basis)?,
+                Err(_) => None,
+            };
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (id, attempt) = (basis.task_id, basis.attempt);
+            if selection.ready(&tx, agent)? != Some((id, attempt))
+                || crate::frozen_git::Basis::read(&tx, id, attempt, agent)? != basis
+            {
+                tx.commit()?;
+                continue;
+            }
+            crate::state_machine::require_direct_transport(&tx, agent)?;
+            let token = crate::crypto::new_v5_claim_token()?;
+            let prepared = match prepared {
+                Ok(data) => data,
                 Err(error) if error.is::<crate::pipeline::InputTooLarge>() => {
                     tx.execute(
                         "UPDATE inbox_tasks SET status='failed',result=?2,token=?3 WHERE id=?1",
-                        params![task.id, error.to_string(), token],
+                        params![id, error.to_string(), token],
                     )?;
-                    block_descendants(&tx, task.id)?;
+                    block_descendants(&tx, id)?;
+                    tx.commit()?;
                     continue;
                 }
                 Err(error) => return Err(error),
-            }
+            };
+            let mut task = read_task(&tx, id)?;
             let owner = guard(id)?;
             tx.execute(
                 "UPDATE inbox_tasks SET status='claimed',token=?2 WHERE id=?1",
-                params![task.id, token],
+                params![id, token],
+            )?;
+            crate::state_machine::record_direct_claim_lease_in_tx(
+                &tx,
+                &basis,
+                &prepared,
+                agent,
+                &token,
+                crate::state_machine::now_epoch_ms(),
             )?;
             tx.commit()?;
+            task.instruction = prepared.instruction;
             task.status = "claimed".into();
             task.token = Some(token);
             return Ok(Some((task, owner)));
@@ -268,15 +428,38 @@ impl Inbox {
 
     /// A receipt authorizes exactly one result. Identical retries are accepted.
     pub fn finish(&mut self, id: i64, token: &str, result: &str) -> Result<Task> {
-        self.resolve(id, token, "completed", result)
+        self.resolve(id, token, "completed", result, None)
     }
 
     /// Records a failed attempt, keeping its dependents from becoming runnable.
     pub fn fail(&mut self, id: i64, token: &str, error: &str) -> Result<Task> {
-        self.resolve(id, token, "failed", error)
+        self.resolve(id, token, "failed", error, None)
     }
 
-    fn resolve(&mut self, id: i64, token: &str, status: &str, result: &str) -> Result<Task> {
+    /// Reads the exact frozen Git baseline bound to this live AGY worktree receipt.
+    pub fn claimed_external_code_base(&self, id: i64, attempt: u32, token: &str) -> Result<String> {
+        external_code_base(&self.conn, id, attempt, token, false)
+    }
+
+    /// Only the worktree-owning host may publish its verified Git change record here.
+    pub fn finish_external_code(
+        &mut self,
+        id: i64,
+        attempt: u32,
+        token: &str,
+        result: &str,
+    ) -> Result<Task> {
+        self.resolve(id, token, "completed", result, Some(attempt))
+    }
+
+    fn resolve(
+        &mut self,
+        id: i64,
+        token: &str,
+        status: &str,
+        result: &str,
+        external_code_attempt: Option<u32>,
+    ) -> Result<Task> {
         ensure!(id > 0, "task id must be positive");
         ensure!(
             token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -286,7 +469,44 @@ impl Inbox {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_leases: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_claim_leases')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_leases {
+            // Direct worker receipts still work. A service-issued receipt must not bypass
+            // credential, lease and submission checks by using the legacy finish/fail API.
+            let service_issued: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM qiao_claim_leases l
+                 JOIN qiao_idempotency_keys k ON k.claim_seq_ref=l.claim_seq
+                 WHERE l.task_id=?1 AND l.token_hash=?2 AND k.op_kind IN ('claim','takeover'))",
+                params![id, crate::crypto::sha256_hex(token.as_bytes())],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !service_issued,
+                "service claim requires an authenticated submission"
+            );
+        }
         if status == "completed" {
+            if let Some(attempt) = external_code_attempt {
+                external_code_base(&tx, id, attempt, token, true)?;
+            } else if has_leases {
+                let external_code: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM inbox_tasks t JOIN qiao_task_contracts c ON c.task_id=t.id
+                         WHERE t.id=?1 AND t.token=?2 AND t.agent='agy'
+                         AND c.required_role='code' AND c.required_output='git_candidate'
+                     )",
+                    params![id, token],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    !external_code,
+                    "AGY code requires a verified worktree result"
+                );
+            }
             crate::dispatch::expand(&tx, id, token, result)?;
         }
         let task = tx
@@ -301,8 +521,22 @@ impl Inbox {
             .context(
                 "task or claim receipt does not match, or task already has a different result",
             )?;
+        if has_leases {
+            tx.execute(
+                "UPDATE qiao_claim_leases SET active=0 WHERE task_id=?1 AND active=1",
+                [id],
+            )?;
+        }
         if status == "failed" {
             block_descendants(&tx, id)?;
+        } else if status == "completed" {
+            crate::state_machine::maybe_publish_review_candidate_in_tx(
+                &tx,
+                id,
+                result,
+                crate::state_machine::now_epoch_ms(),
+                true,
+            )?;
         }
         tx.commit()?;
         Ok(task)
@@ -312,6 +546,28 @@ impl Inbox {
     pub fn get(&self, id: i64) -> Result<Task> {
         ensure!(id > 0, "task id must be positive");
         read_task(&self.conn, id)
+    }
+
+    /// Use a persisted node key, not text attributed to a worker or stored in the prompt.
+    pub fn task_id_for_key(&self, key: &str) -> Result<i64> {
+        validate_agent(key).context("node key")?;
+        ensure!(
+            has_task_contracts(&self.conn)?,
+            "this run has no persisted node keys; use the numeric task ID"
+        );
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id FROM qiao_task_contracts WHERE node_slug=?1 ORDER BY task_id LIMIT 2",
+        )?;
+        let mut matches = stmt.query([key])?;
+        let id = matches
+            .next()?
+            .context("unknown node key; use the numeric task ID for legacy runs")?
+            .get(0)?;
+        ensure!(
+            matches.next()?.is_none(),
+            "node key is ambiguous; use the numeric task ID"
+        );
+        Ok(id)
     }
 
     /// Opens an existing Qiao run for viewing, without creating or migrating it.
@@ -362,6 +618,10 @@ impl Inbox {
     }
 }
 
+pub(crate) fn block_descendants_pub(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    block_descendants(tx, id)
+}
+
 fn block_descendants(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
     tx.execute(
         "WITH RECURSIVE descendants(id) AS (
@@ -383,6 +643,8 @@ pub(crate) fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         status: row.get(3)?,
         token: row.get(4)?,
         result: row.get(5)?,
+        role: None,
+        node_key: None,
     })
 }
 

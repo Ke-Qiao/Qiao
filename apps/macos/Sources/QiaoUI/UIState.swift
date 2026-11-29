@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import QiaoKit
 import SwiftUI
 
@@ -17,16 +18,86 @@ public enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+public enum ActivityEventFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "全部"
+    case transitions = "状态流转"
+    case issues = "异常与返工"
+    case modelsAndMerge = "模型与合入"
+
+    public var id: String { rawValue }
+
+    public func matches(_ event: RunEventWire) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .transitions:
+            return ["task_created", "task_status", "task_taken_over", "snapshot"].contains(event.kind)
+        case .issues:
+            return ["failed", "blocked", "abandoned"].contains(event.status)
+                || ["review_requested", "candidate_invalidated", "run_cancelled"].contains(event.kind)
+        case .modelsAndMerge:
+            return ["model_selected", "model_policy_changed", "review_ready", "candidate_invalidated", "review_approved"].contains(event.kind)
+        }
+    }
+}
+
 public struct DiffSheetItem: Identifiable, Sendable {
     public let id: Int64
     public let runID: UUID
+
+    public init(id: Int64, runID: UUID) {
+        self.id = id
+        self.runID = runID
+    }
 }
 
-public enum SplitSide: String, Sendable {
+public struct PipelineTemplateDraftItem: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let suggestedName: String
+    public let pipeline: PipelineWire
+
+    public init(id: UUID = UUID(), suggestedName: String, pipeline: PipelineWire) {
+        self.id = id
+        self.suggestedName = suggestedName
+        self.pipeline = pipeline
+    }
+}
+
+public enum SplitSide: String, Sendable, Equatable {
     case leading
     case trailing
 }
 
+public enum ActivePane: String, Sendable, Equatable {
+    case primary
+    case split
+}
+
+public enum SidebarRunFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "全部"
+    case needsAttention = "需我处理"
+    case running = "运行中"
+    case unread = "未读"
+
+    public var id: String { rawValue }
+
+    public func matches(_ run: RunRecord) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .needsAttention:
+            return run.lastKnownStatus == "failed"
+                || (run.lastKnownStatus == "completed" && !run.isApproved)
+        case .running:
+            return run.lastKnownStatus == "running"
+        case .unread:
+            return run.isUnread
+        }
+    }
+}
+
+// D1: SplitPane MUST be @Observable so mutating `side` triggers immediate SwiftUI layout invalidation.
+@Observable
 @MainActor
 public final class SplitPane: Identifiable {
     public let id: UUID
@@ -54,10 +125,23 @@ public final class SplitPane: Identifiable {
             previewStore.taskReviews = sourceStore.taskReviews
             previewStore.taskAttempts = sourceStore.taskAttempts
             previewStore.liveTaskWork = sourceStore.liveTaskWork
+            previewStore.runUsage = sourceStore.runUsage
+            previewStore.taskActivityStreams = sourceStore.taskActivityStreams
+            previewStore.taskCheckLogStreams = sourceStore.taskCheckLogStreams
             self.store = previewStore
         } else {
             let secondaryStore = WorkbenchStore(persistsIndex: false)
             secondaryStore.resolvedExecutableURL = sourceStore?.resolvedExecutableURL ?? BackendLocator.resolve()
+            if let sourceStore {
+                secondaryStore.onMetadataSync = { [weak sourceStore] runID, status, approved, proj in
+                    sourceStore?.applyForwardedRunMetadata(
+                        runID: runID,
+                        status: status,
+                        isApproved: approved,
+                        projectPath: proj
+                    )
+                }
+            }
             secondaryStore.runs = [run]
             secondaryStore.selectedRunID = run.id
             self.store = secondaryStore
@@ -71,22 +155,41 @@ public final class SplitPane: Identifiable {
 public final class UIState {
     public var isPresentingComposer = false
     public var prefilledProjectPath: String?
+    public var prefilledRequest: String = ""
+    public var prefilledOrchestrationMode: String?
     public var startingRun: RunRecord?
     public var cancellingRun: RunRecord?
     public var isShowingInspector = false
     public var inspectorWidth: CGFloat = 384
     public var mode: FlowMode = .flow
+    public var activityFilter: ActivityEventFilter = .all
     public var inspectorTab: InspectorTab = .overview
     public var revisePreviewTaskID: Int64?
     public var diffSheet: DiffSheetItem?
+    public var templateEditorDraft: PipelineTemplateDraftItem?
 
-    // Sidebar conversation management & split workspace state
+    // Sidebar conversation management, search/filter & split workspace state
+    public var sidebarSearchQuery = ""
+    public var sidebarFilter: SidebarRunFilter = .all
+    public var sidebarSearchFocusToken = 0
     public var renamingRunID: UUID?
     public var deletingRun: RunRecord?
     public var splitPane: SplitPane?
     public var splitFraction: CGFloat = 0.5
+    public var activePane: ActivePane = .primary
 
     public init() {}
+
+    public func focusSidebarSearch() {
+        sidebarSearchFocusToken += 1
+    }
+
+    public func activeWorkspace(primaryStore: WorkbenchStore) -> (store: WorkbenchStore, ui: UIState) {
+        if activePane == .split, let split = splitPane {
+            return (split.store, split.ui)
+        }
+        return (primaryStore, self)
+    }
 
     /// Opens the detail panel for an agent, or closes it if clicking the already-open agent card.
     public func selectAgent(_ taskID: Int64, in store: WorkbenchStore) {
@@ -98,7 +201,7 @@ public final class UIState {
         }
     }
 
-    /// Dismisses the right panel and clears agent selection (triggered by clicking blank canvas, Esc, or close button).
+    /// Dismisses the right panel and clears agent selection.
     public func dismissInspector(in store: WorkbenchStore) {
         guard isShowingInspector || store.selectedTaskID != nil else { return }
         store.selectedTaskID = nil
@@ -106,9 +209,29 @@ public final class UIState {
         isShowingInspector = false
     }
 
-    public func openComposer(forProjectPath path: String? = nil) {
+    public func openComposer(
+        forProjectPath path: String? = nil,
+        initialRequest: String = "",
+        initialMode: String? = nil
+    ) {
         prefilledProjectPath = path
+        prefilledRequest = initialRequest
+        prefilledOrchestrationMode = initialMode
         isPresentingComposer = true
+    }
+
+    public func openTemplateExtractor(for run: RunRecord, in store: WorkbenchStore) {
+        Task {
+            do {
+                let extracted = try await store.extractPipelineDraft(for: run)
+                templateEditorDraft = PipelineTemplateDraftItem(
+                    suggestedName: run.title,
+                    pipeline: extracted
+                )
+            } catch {
+                store.bannerErrorMessage = "无法从该运行提取管线模板：\(error.localizedDescription)"
+            }
+        }
     }
 
     public func openSplit(run: RunRecord, side: SplitSide, in primaryStore: WorkbenchStore) {
@@ -120,18 +243,23 @@ public final class UIState {
         if let existing = splitPane {
             if existing.id == run.id {
                 existing.side = side
+                activePane = .split
                 return
             }
             let oldStore = existing.store
             Task { await oldStore.detach() }
         }
         primaryStore.markRunRead(run.id)
+        primaryStore.activeSecondaryRunID = run.id
         splitPane = SplitPane(run: run, side: side, sourceStore: primaryStore)
+        activePane = .split
     }
 
-    public func closeSplit() {
+    public func closeSplit(in primaryStore: WorkbenchStore? = nil) {
         guard let existing = splitPane else { return }
         splitPane = nil
+        activePane = .primary
+        primaryStore?.activeSecondaryRunID = nil
         let oldStore = existing.store
         Task { await oldStore.detach() }
     }
@@ -139,7 +267,7 @@ public final class UIState {
     public func promoteSplitToPrimary(into primaryStore: WorkbenchStore) {
         guard let existing = splitPane else { return }
         let targetID = existing.id
-        closeSplit()
+        closeSplit(in: primaryStore)
         primaryStore.selectedRunID = targetID
         primaryStore.markRunRead(targetID)
     }

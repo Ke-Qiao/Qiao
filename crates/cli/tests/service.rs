@@ -30,6 +30,64 @@ fn wait_for(mut check: impl FnMut() -> Result<bool>) -> Result<()> {
 }
 
 #[test]
+fn submit_auto_uses_the_goal_with_or_without_a_project() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("text.sqlite");
+    let ids = request(
+        &db,
+        json!({"op":"submit_auto","request":"Explain the release"}),
+    )?;
+    let mut host = mcp::Host::start(&db);
+    host.initialize("text-planner");
+    let task = host.call("claim_task", json!({}))?["task"].clone();
+    assert_eq!(task["id"], ids["auto"]);
+    assert!(
+        task["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Explain the release")
+    );
+    host.call(
+        "complete_task",
+        json!({"id":task["id"], "token":task["token"], "result":"Release notes"}),
+    )?;
+    let snapshot = request(&db, json!({"op":"snapshot"}))?;
+    assert!(snapshot["project"].is_null());
+    assert_eq!(snapshot["status"], "completed");
+
+    let repo = project(root.path())?;
+    let db = root.path().join("coding.sqlite");
+    let goal = json!({"op":"submit_auto","request":"Update the settings window","project":repo});
+    let ids = request(&db, goal.clone())?;
+    assert!(request(&db, goal).is_err());
+    let mut host = mcp::Host::start(&db);
+    host.initialize("coding-planner");
+    let planner = host.call("claim_task", json!({}))?["task"].clone();
+    assert_eq!(planner["id"], ids["plan"]);
+    assert!(
+        planner["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Update the settings window")
+    );
+    let plan = json!({"summary":"Settings only","tasks":[{"id":"settings","agent":"claude","instruction":"Update settings"}]});
+    host.call(
+        "complete_task",
+        json!({"id":planner["id"],"token":planner["token"],"result":plan.to_string()}),
+    )?;
+    let snapshot = request(&db, json!({"op":"snapshot"}))?;
+    assert_eq!(snapshot["project"]["root"], json!(repo.canonicalize()?));
+    let tasks = snapshot["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 4);
+    let worker = tasks.iter().find(|task| task["agent"] == "claude").unwrap();
+    let edges = snapshot["edges"].as_array().unwrap();
+    assert!(edges.contains(&json!({"from":ids["plan"],"to":worker["id"]})));
+    assert!(edges.contains(&json!({"from":worker["id"],"to":ids["test"]})));
+    assert!(edges.contains(&json!({"from":ids["test"],"to":ids["report"]})));
+    Ok(())
+}
+
+#[test]
 fn observe_live_workers_and_read_each_check_log_after_retry() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

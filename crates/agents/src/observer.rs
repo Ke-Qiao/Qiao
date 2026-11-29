@@ -1,5 +1,5 @@
 use anyhow::Result;
-use qiao_core::activity::{ActivityKind, Observation, TokenUsage};
+use qiao_protocol::activity::{ActivityKind, Observation, TokenUsage};
 use serde_json::Value;
 
 pub(super) struct Stream<'a> {

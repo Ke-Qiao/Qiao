@@ -10,6 +10,8 @@ nix = { version = "0.29", features = ["signal", "process"] }
 qiao-agents = { path = "../agents" }
 qiao-core = { path = "../core" }
 qiao-mcp = { path = "../mcp" }
+qiao-protocol = { path = "../protocol" }
+qiao-sys = { path = "../sys" }
 serde.workspace = true
 serde_json.workspace = true
 

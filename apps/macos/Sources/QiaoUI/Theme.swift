@@ -125,31 +125,33 @@ enum NodeNaming {
         "ui": "界面", "api": "接口"
     ]
 
-    static func title(for task: TaskWire) -> String {
-        let parsed = ParsedTaskInstruction.parse(task.instruction)
-        if let slug = parsed.nodeSlug {
+    @MainActor
+    static func title(for task: TaskWire, cached parsed: ParsedTaskInstruction? = nil) -> String {
+        let resolved = parsed ?? ParsedTaskInstruction.parse(task.instruction)
+        if let slug = resolved.nodeSlug {
             return known[slug] ?? slug.capitalized
         }
         return "\(RoleStyle.name(task.agent)) 子任务"
     }
 
     /// One calm line describing where a task stands, in the user's language.
-    static func detail(for task: TaskWire) -> String {
-        let result = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status)
+    @MainActor
+    static func detail(for task: TaskWire, cached parsed: ParsedTaskInstruction? = nil) -> String {
+        let result = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role)
         switch (task.status, result) {
         case ("completed", .gitChange(let change)) where task.isIntegrator:
             if let stat = DiffStat.parse(change.diffstat) {
                 return "合并后的候选提交，共修改 \(stat.files) 个文件"
             }
             return "合并后的候选提交"
-        case ("completed", let parsed), ("failed", let parsed):
-            if let brief = parsed.briefSummary { return humanize(brief) }
-        case ("blocked", let parsed):
-            if let brief = parsed.briefSummary { return humanize(brief) }
+        case ("completed", let parsedResult), ("failed", let parsedResult):
+            if let brief = parsedResult.briefSummary { return humanize(brief) }
+        case ("blocked", let parsedResult):
+            if let brief = parsedResult.briefSummary { return humanize(brief) }
         default:
             break
         }
-        return ParsedTaskInstruction.parse(task.instruction).displaySubtitle
+        return (parsed ?? ParsedTaskInstruction.parse(task.instruction)).displaySubtitle
     }
 
     static func humanize(_ text: String) -> String {
@@ -298,7 +300,12 @@ extension WorkbenchStore {
     }
 
     var userRequest: String? {
-        snapshot?.tasks.lazy.compactMap { ParsedTaskInstruction.parse($0.instruction).userRequest }.first
+        if let derived { return derived.userRequest }
+        return snapshot?.tasks.lazy.compactMap { ParsedTaskInstruction.parse($0.instruction).userRequest }.first
+    }
+
+    func nodeTitle(for task: TaskWire) -> String {
+        NodeNaming.title(for: task, cached: parsedInstruction(for: task))
     }
 }
 

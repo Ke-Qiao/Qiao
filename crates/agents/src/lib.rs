@@ -7,7 +7,7 @@ mod process;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use discovery::{Agent, desktop_app, discover, executable};
-use qiao_core::activity::Observation;
+use qiao_protocol::activity::Observation;
 use std::{path::Path, time::Duration};
 
 const LIMIT: Duration = Duration::from_secs(300);
@@ -170,7 +170,7 @@ async fn execute(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -313,7 +313,7 @@ printf "%s\n" "$result"
 
     #[test]
     fn streamed_tool_activity_reaches_the_caller_before_the_worker_can_finish() -> Result<()> {
-        use qiao_core::activity::ActivityKind;
+        use qiao_protocol::activity::ActivityKind;
         use std::cell::RefCell;
 
         let dir = tempfile::tempdir()?;

@@ -63,6 +63,13 @@ struct QiaoKitIntegrationTests {
         } else {
             Issue.record("Expected .dispatchPlan")
         }
+        let published = try JSONDecoder().decode(DispatchPlanRecord.self, from: Data("""
+        {"summary":"Shared contract","tasks":[{"agent":"codex","instruction":"Fix API","id":"api",
+        "needs":["schema"],"stage":2,"task_id":8}]}
+        """.utf8))
+        #expect(published.tasks.first?.stage == 2)
+        #expect(published.tasks.first?.needs == ["schema"])
+        #expect(published.tasks.first?.taskID == 8)
     }
 
     @Test("DAGLayoutEngine handles unexpanded dispatch placeholder and expanded transitive edges")
@@ -279,6 +286,10 @@ struct QiaoKitIntegrationTests {
         #expect(try await client.modelPolicy().requireChoice == true)
 
         let planID = try #require(nodeIDs["plan"])
+        let ready = try await client.readiness()
+        #expect(ready.tasks.first { $0.id == planID }?.nextForRole == true)
+        #expect(ready.tasks.contains { $0.waitingOn.contains(planID) && !$0.nextForRole })
+        #expect(try await client.dispatchPlan(task: planID) == nil)
         let attempts = try await client.attempts(task: planID)
         #expect(attempts.count == 1)
         #expect(attempts[0].number == 1)
@@ -292,6 +303,34 @@ struct QiaoKitIntegrationTests {
         #expect(cancelled == true)
         let afterCancel = try await client.snapshot()
         #expect(afterCancel.status == "cancelled")
+    }
+
+    @Test("Automatic project runs save the chosen check and model policy before a deferred start")
+    @MainActor
+    func createAutoProjectRun() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let repo = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try runGit(["init", "-b", "main"], in: repo)
+        try runGit(["-c", "user.name=Test", "-c", "user.email=test@localhost", "-c", "commit.gpgSign=false",
+                    "commit", "--allow-empty", "-m", "Baseline"], in: repo)
+
+        let store = WorkbenchStore(customStorageRoot: root.appendingPathComponent("Qiao"))
+        try await store.createAutoOrchestratedRun(
+            title: "", request: "Review the settings window", projectPath: repo.path,
+            checkCommand: ["swift", "test"], requireModelChoice: true, autoStartDriver: false
+        )
+        let run = try #require(store.selectedRun)
+        #expect(run.checkCommand == ["swift", "test"])
+        let client = QiaoIPCClient(executableURL: try #require(store.resolvedExecutableURL),
+                                   databaseURL: URL(fileURLWithPath: run.databasePath))
+        let snapshot = try await client.snapshot()
+        #expect(snapshot.tasks.contains { ParsedTaskInstruction.parse($0.instruction).isDispatchPlanner })
+        #expect(try await client.modelPolicy().requireChoice)
+        #expect(try await client.driver().state == "idle")
+        await client.close()
+        await store.detach()
     }
 
     private func runGit(_ args: [String], in directory: URL) throws {

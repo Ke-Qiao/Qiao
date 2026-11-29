@@ -1,11 +1,33 @@
 use super::{Inspection, ProcessInstance, Row};
 #[cfg(target_os = "linux")]
+use super::ContainmentLevel;
+#[cfg(target_os = "linux")]
 use anyhow::ensure;
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(target_os = "linux")]
-pub(crate) fn boot_id() -> Result<String> {
+pub fn containment_capability() -> ContainmentLevel {
+    if delegated_cgroup_root().is_some() {
+        ContainmentLevel::StrictCgroupV2
+    } else {
+        ContainmentLevel::BestEffortSession
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn delegated_cgroup_root() -> Option<std::path::PathBuf> {
+    let raw = std::env::var_os("QIAO_CGROUP_ROOT")?;
+    let dir = std::path::PathBuf::from(raw);
+    if dir.is_absolute() && dir.join("cgroup.procs").is_file() && dir.join("cgroup.controllers").is_file() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn boot_id() -> Result<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let id = id.trim();
     ensure!(id.len() == 36, "invalid Linux boot ID");
@@ -13,20 +35,18 @@ pub(crate) fn boot_id() -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn host_id() -> Result<String> {
+pub fn host_id() -> Result<String> {
     let value = std::fs::read_to_string("/etc/machine-id").unwrap_or_default();
     let id = value.trim();
     if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0')
     {
         return Ok(id.to_ascii_lowercase());
     }
-    // Minimal containers may not have a machine ID. This fallback only permits
-    // comparisons within the same boot, never an inference across reboots.
     Ok(format!("boot:{}", boot_id()?))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn observer_id() -> Result<String> {
+pub fn observer_id() -> Result<String> {
     use std::os::unix::fs::MetadataExt;
     let self_pid = std::fs::read_link("/proc/self")?;
     ensure!(
@@ -35,7 +55,7 @@ pub(crate) fn observer_id() -> Result<String> {
     );
     let pid = std::fs::metadata("/proc/self/ns/pid")?;
     let user = std::fs::metadata("/proc/self/ns/user")?;
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = unsafe { libc::geteuid() };
     Ok(format!(
         "uid:{uid}:pid:{}:{}:user:{}:{}",
         pid.dev(),
@@ -45,32 +65,41 @@ pub(crate) fn observer_id() -> Result<String> {
     ))
 }
 
-fn parse_stat(pid: u32, stat: &[u8]) -> Result<Row> {
-    // comm is parenthesized and can contain spaces, ')' and non-UTF-8 bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_stat(pid: u32, stat: &[u8]) -> Result<Option<Row>> {
     let end = stat
         .iter()
         .rposition(|&b| b == b')')
         .context("malformed proc stat")?;
     let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_ascii_whitespace();
     let state = fields.next().context("missing process state")?;
-    let parent: u32 = fields.next().context("missing parent PID")?.parse()?;
-    let session = fields.nth(1).context("missing session ID")?.parse()?;
+    let parent: u32 = fields
+        .next()
+        .context("missing parent PID")?
+        .parse()
+        .context("invalid parent PID in proc stat")?;
+    let sid = fields.nth(1).context("missing session ID")?;
+    if sid == "-1" {
+        return Ok(None);
+    }
+    let session = sid.parse().context("invalid session ID in proc stat")?;
     let generation = fields
         .nth(15)
         .context("missing process start ticks")?
-        .parse()?;
-    Ok(Row {
+        .parse()
+        .context("invalid start ticks in proc stat")?;
+    Ok(Some(Row {
         instance: ProcessInstance { pid, generation },
         parent: parent.into(),
         session: Some(session),
         zombie: matches!(state, "Z" | "X" | "x"),
-    })
+    }))
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn read(pid: u32) -> Result<Option<Row>> {
     match std::fs::read(format!("/proc/{pid}/stat")) {
-        Ok(data) => Ok(Some(parse_stat(pid, &data)?)),
+        Ok(data) => parse_stat(pid, &data),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err).context("read process identity"),
     }
@@ -80,7 +109,7 @@ pub(super) fn read(pid: u32) -> Result<Option<Row>> {
 pub(super) fn pids() -> Result<Vec<u32>> {
     use std::os::unix::fs::MetadataExt;
     let mut pids = Vec::new();
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = unsafe { libc::geteuid() };
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
@@ -90,7 +119,6 @@ pub(super) fn pids() -> Result<Vec<u32>> {
             Ok(meta) if meta.uid() == uid => pids.push(pid),
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // The caller will reject this partial sample when the stat is absent.
                 pids.push(pid);
             }
             Err(err) => return Err(err).context("enumerate process identities"),
@@ -99,6 +127,7 @@ pub(super) fn pids() -> Result<Vec<u32>> {
     Ok(pids)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn classify(
     root: ProcessInstance,
     known: &[ProcessInstance],
@@ -110,19 +139,15 @@ pub(super) fn classify(
         .collect();
     let mut related: BTreeSet<_> = known.iter().copied().collect();
     related.insert(root);
-    // The native CLI starts a new session. Its descendants can create another
-    // session but cannot join one with a member born before the CLI.
     let older_sessions: BTreeSet<_> = rows
         .iter()
         .filter(|r| r.instance.generation < root.generation)
         .filter_map(|r| r.session)
         .collect();
     let in_older_session = |r: &Row| r.session.is_some_and(|sid| older_sessions.contains(&sid));
-    // A PID alone never links an orphan to an earlier instance of its parent.
     let mut children = BTreeMap::<ProcessInstance, Vec<ProcessInstance>>::new();
     for row in rows {
         if in_older_session(row) {
-            // PID and /proc start ticks may both collide on fast reuse.
             related.remove(&row.instance);
             continue;
         }
@@ -151,8 +176,6 @@ pub(super) fn classify(
         if related.contains(&row.instance) {
             result.live.push(row.instance);
         } else if !in_older_session(row) {
-            // PPID may be an arbitrary subreaper; /proc cannot identify the birth
-            // parent after adoption. A later-born process can therefore remain ambiguous.
             result.unresolved.push(row.instance);
         }
     }
@@ -175,7 +198,8 @@ mod tests {
     #[test]
     fn proc_stat_uses_start_ticks_and_tolerates_non_utf8_names() -> Result<()> {
         let data = b"5 (test\xff)x)) Z 1 123 123 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 42 0";
-        let row = parse_stat(5, data)?;
+        assert!(parse_stat(5, b"5 (exiting) X 1 123 -1 0 0 0")?.is_none());
+        let row = parse_stat(5, data)?.unwrap();
         assert!(row.zombie);
         assert_eq!(row.parent, 1);
         assert_eq!(row.session, Some(123));
@@ -194,13 +218,13 @@ mod tests {
             generation: 11,
         };
         let rows = [
-            row(2, 20, 1, 9), // recycled PID inside an older session
-            row(3, 11, 1, 3), // known child with a detached session
+            row(2, 20, 1, 9),
+            row(3, 11, 1, 3),
             row(4, 23, 2, 9),
             row(5, 13, 3, 3),
-            row(9, 1, 1, 9),    // old terminal or API client
-            row(12, 25, 9, 9),  // recovery caller, spawned after the task
-            row(14, 27, 1, 14), // orphan in a new session with no birth parent evidence
+            row(9, 1, 1, 9),
+            row(12, 25, 9, 9),
+            row(14, 27, 1, 14),
         ];
         let result = classify(root, &[known], &rows);
         assert_eq!(result.live, [known, rows[3].instance]);
@@ -224,7 +248,6 @@ mod tests {
             let result = classify(root, &[detached.instance], &[controller, replacement]);
             assert!(result.live.is_empty() && result.unresolved.is_empty());
         }
-        // An orphan in a new session might still descend from the old task.
         let uncertain = row(root.pid, 11, 1, root.pid);
         assert_eq!(
             classify(root, &[], &[controller, uncertain]).unresolved,

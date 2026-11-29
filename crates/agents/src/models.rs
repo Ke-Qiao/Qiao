@@ -4,9 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    env, fs,
-    io::Read,
-    os::unix::fs::OpenOptionsExt,
+    env,
     path::Path,
     time::Duration,
 };
@@ -145,17 +143,8 @@ fn operator_models(path: &Path, agent: &str) -> Result<Vec<String>> {
         path.is_absolute(),
         "QIAO_MODEL_CATALOG must be an absolute path"
     );
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(path)?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "QIAO_MODEL_CATALOG must be a regular JSON file"
-    );
-    let mut bytes = Vec::new();
-    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1024 * 1024, "model catalog exceeds 1 MiB");
+    let bytes = qiao_sys::fs_private::read_regular_bounded(path, 1024 * 1024)
+        .context("QIAO_MODEL_CATALOG must be a regular JSON file within 1 MiB")?;
     let mut catalog: BTreeMap<String, Vec<String>> =
         serde_json::from_slice(&bytes).map_err(|_| {
             anyhow::anyhow!("expected model catalog JSON mapping agent IDs to arrays of model IDs")
@@ -284,7 +273,7 @@ mod tests {
         assert_eq!(claude_models(raw)?, ["sonnet"]);
         let temp = tempfile::tempdir()?;
         let file = temp.path().join("models.json");
-        fs::write(&file, br#"{"claude":["one"],"codex":["two"]}"#)?;
+        std::fs::write(&file, br#"{"claude":["one"],"codex":["two"]}"#)?;
         assert_eq!(operator_models(&file, "claude")?, ["one"]);
         assert!(operator_models(&file, "other")?.is_empty());
         for id in ["-flag", "two words", "", "line\nbreak"] {

@@ -94,7 +94,7 @@ public struct EffectiveAgentPrompt: Sendable, Equatable {
             let delivered: String?
             if parent.status == "completed", let rawResult = parent.result {
                 // Dispatch planners pass `summary` to downstream nodes (`COALESCE(plan.summary, p.result)` in pipeline.rs)
-                if case .dispatchPlan(let plan) = ParsedTaskResult.parse(raw: rawResult, agent: parent.agent, status: parent.status) {
+                if case .dispatchPlan(let plan) = ParsedTaskResult.parse(raw: rawResult, agent: parent.agent, status: parent.status, role: parent.role) {
                     delivered = plan.summary
                 } else {
                     delivered = rawResult
@@ -161,7 +161,7 @@ public enum LiveWorkProbe {
         if task.isIntegrator {
             return base.appendingPathComponent("\(task.id)-integration-\(attempt)").path(percentEncoded: false)
         }
-        if task.isCodingRole {
+        if task.isNativeCodingRole {
             return base.appendingPathComponent("\(task.id)-\(task.agent)-\(attempt)").path(percentEncoded: false)
         }
         return nil
@@ -172,9 +172,10 @@ public enum LiveWorkProbe {
         attempt: UInt32,
         workDir: String,
         baseCommit: String?,
-        recordedCWD: String? = nil
+        recordedCWD: String? = nil,
+        includeCheckLogFromDisk: Bool = true
     ) async -> LiveTaskWorkSnapshot {
-        let parsedResult = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status)
+        let parsedResult = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role)
         let candidatePath = expectedWorktreePath(
             workDir: workDir,
             task: task,
@@ -270,15 +271,16 @@ public enum LiveWorkProbe {
                 }
             }
 
-            // 4. Live or retained `qiao-check.log` inside worktree's git admin dir
+            // 4. Fallback `qiao-check.log` inside worktree's git admin dir when `check_log` IPC is unavailable
             var checkLogContent: String?
-            if task.isIntegrator,
+            if includeCheckLogFromDisk, task.isIntegrator,
                let gitDirRaw = runGit(["rev-parse", "--absolute-git-dir"], in: path)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !gitDirRaw.isEmpty {
                 let logURL = URL(fileURLWithPath: gitDirRaw).appendingPathComponent("qiao-check.log")
                 if let data = try? Data(contentsOf: logURL), !data.isEmpty {
-                    let slice = data.suffix(maxLogBytes)
-                    checkLogContent = String(decoding: slice, as: UTF8.self)
+                    let isTruncated = data.count > maxLogBytes
+                    let slice = Data(data.suffix(maxLogBytes))
+                    checkLogContent = UTF8ChunkDecoder.decodeTailSlice(slice, skipLeadingContinuations: isTruncated)
                 }
             }
 
@@ -331,5 +333,90 @@ public enum LiveWorkProbe {
         proc.waitUntilExit()
         guard data.count == limit || proc.terminationStatus == 0 else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+}
+
+// MARK: - Background Driver Log Tail Probe
+
+public struct DriverLogTail: Sendable, Equatable {
+    public let path: String
+    public let content: String
+    public let isTruncated: Bool
+    public let updatedAt: Date?
+    public let fileSize: UInt64
+
+    public init(
+        path: String,
+        content: String,
+        isTruncated: Bool,
+        updatedAt: Date? = nil,
+        fileSize: UInt64 = 0
+    ) {
+        self.path = path
+        self.content = content
+        self.isTruncated = isTruncated
+        self.updatedAt = updatedAt
+        self.fileSize = fileSize
+    }
+}
+
+public enum DriverLogProbe {
+    /// Lightweight `stat` signature (`size + mtime`) used to throttle redundant 128 KiB reads.
+    public static func fileSignature(at path: String) -> (size: UInt64, updatedAt: Date?)? {
+        guard !path.isEmpty,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = (attrs[.size] as? NSNumber)?.uint64Value else {
+            return nil
+        }
+        return (size, attrs[.modificationDate] as? Date)
+    }
+
+    /// Reads at most the trailing `maxBytes` (default 128 KiB) of a driver log on a background utility task,
+    /// aligning the slice start and end to valid UTF-8 character boundaries so CJK/emoji characters never corrupt.
+    public static func readTail(at path: String, maxBytes: Int = 128 * 1024) async -> DriverLogTail? {
+        guard !path.isEmpty, maxBytes > 0 else { return nil }
+        return await Task.detached(priority: .utility) {
+            readTailSync(at: path, maxBytes: maxBytes)
+        }.value
+    }
+
+    static func readTailSync(at path: String, maxBytes: Int) -> DriverLogTail? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path) else { return nil }
+        let attrs = try? fm.attributesOfItem(atPath: path)
+        let updatedAt = attrs?[.modificationDate] as? Date
+        let url = URL(fileURLWithPath: path)
+
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        let totalSize: UInt64
+        if let attrSize = (attrs?[.size] as? NSNumber)?.uint64Value {
+            totalSize = attrSize
+        } else if let endPos = try? handle.seekToEnd() {
+            totalSize = endPos
+            try? handle.seek(toOffset: 0)
+        } else {
+            return nil
+        }
+
+        let cap = UInt64(maxBytes)
+        let isTruncated = totalSize > cap
+        if isTruncated {
+            try? handle.seek(toOffset: totalSize - cap)
+        }
+        guard let raw = try? handle.readToEnd() else { return nil }
+        let cleanText = UTF8ChunkDecoder.decodeTailSlice(raw, skipLeadingContinuations: isTruncated)
+        return DriverLogTail(
+            path: path,
+            content: cleanText,
+            isTruncated: isTruncated,
+            updatedAt: updatedAt,
+            fileSize: totalSize
+        )
+    }
+
+    static func decodeUTF8Aligned(_ data: Data, skipLeadingContinuations: Bool) -> String {
+        UTF8ChunkDecoder.decodeTailSlice(data, skipLeadingContinuations: skipLeadingContinuations)
     }
 }

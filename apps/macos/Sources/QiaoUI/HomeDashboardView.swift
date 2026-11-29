@@ -1,0 +1,526 @@
+import AppKit
+import QiaoKit
+import SwiftUI
+
+/// Qiao Homepage: quick goal launcher + automatic read-only discovery of existing local
+/// Codex, Claude Code, and Antigravity (AGY) projects & sessions.
+struct HomeDashboardView: View {
+    @Bindable var store: WorkbenchStore
+    @Bindable var ui: UIState
+
+    @State private var quickPrompt = ""
+    @State private var selectedProjectPath: String = ""
+    @State private var agentFilter: String = "all"
+    @State private var expandedProjects: Set<String> = []
+
+    private var availableProjectPaths: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for ext in store.externalAgentProjects {
+            if seen.insert(ext.projectPath).inserted {
+                result.append(ext.projectPath)
+            }
+        }
+        for run in store.runs {
+            if let p = run.projectPath, !p.isEmpty, seen.insert(p).inserted {
+                result.append(p)
+            }
+        }
+        return result
+    }
+
+    private var filteredExternalProjects: [ExternalAgentProject] {
+        guard agentFilter != "all" else { return store.externalAgentProjects }
+        return store.externalAgentProjects.compactMap { proj in
+            let matching = proj.sessions.filter { $0.agent == agentFilter }
+            guard !matching.isEmpty else { return nil }
+            return ExternalAgentProject(
+                projectPath: proj.projectPath,
+                projectName: proj.projectName,
+                agents: proj.agents,
+                latestBranch: proj.latestBranch,
+                lastActiveAt: matching[0].updatedAt,
+                sessions: matching,
+                localQiaoDatabasePath: proj.localQiaoDatabasePath
+            )
+        }
+    }
+
+    private var totalSessionCount: Int {
+        store.externalAgentProjects.reduce(0) { $0 + $1.sessions.count }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                heroHeader
+                quickLaunchCard
+                externalSessionsSection
+            }
+            .padding(.horizontal, 36)
+            .padding(.top, 30)
+            .padding(.bottom, 48)
+            .frame(maxWidth: 1020, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Palette.canvas)
+        .onAppear {
+            if selectedProjectPath.isEmpty, let first = availableProjectPaths.first {
+                selectedProjectPath = first
+            }
+        }
+        .onChange(of: store.externalAgentProjects) { _, updated in
+            if selectedProjectPath.isEmpty, let first = updated.first?.projectPath {
+                selectedProjectPath = first
+            }
+        }
+    }
+
+    // MARK: - 1. Hero Header with Horizontal Pipeline Strip
+
+    private var heroHeader: some View {
+        HStack(alignment: .center, spacing: 20) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("把一次改动交给一个团队")
+                    .font(.system(size: 24, weight: .semibold))
+                Text("直接描述目标由程序自主设计编排，或在下方接续本机已有的 Codex、Claude 与 AGY 项目会话。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 16)
+
+            horizontalPipelineEmblem
+        }
+    }
+
+    private var horizontalPipelineEmblem: some View {
+        HStack(spacing: 8) {
+            emblemPill("规划", agent: "agy")
+            Image(systemName: "arrow.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+            HStack(spacing: 4) {
+                RoleGlyph(agent: "claude", size: 20)
+                RoleGlyph(agent: "codex", size: 20)
+                Text("并行")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Palette.well, in: Capsule())
+            Image(systemName: "arrow.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+            emblemPill("集成", agent: "integrator")
+            Image(systemName: "arrow.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.seal")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("合入")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Palette.well, in: Capsule())
+        }
+    }
+
+    private func emblemPill(_ label: String, agent: String) -> some View {
+        HStack(spacing: 5) {
+            RoleGlyph(agent: agent, size: 20)
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(Palette.well, in: Capsule())
+    }
+
+    // MARK: - 2. Quick Goal Launcher Card
+
+    private var quickLaunchCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            TextField(
+                "描述你要完成的事情（例如：重构鉴权中间件并补齐集成测试），可直接交由程序自主设计编排…",
+                text: $quickPrompt,
+                axis: .vertical
+            )
+            .lineLimit(2...5)
+            .textFieldStyle(.plain)
+            .font(.system(size: 14))
+            .padding(.horizontal, 4)
+            .padding(.top, 2)
+
+            Divider().opacity(0.6)
+
+            HStack(spacing: 10) {
+                Menu {
+                    Button("不绑定 Git 仓库（独立运行）") {
+                        selectedProjectPath = ""
+                    }
+                    if !availableProjectPaths.isEmpty {
+                        Divider()
+                        ForEach(availableProjectPaths, id: \.self) { path in
+                            Button(URL(fileURLWithPath: path).lastPathComponent + "  (\(path.abbreviatingHome))") {
+                                selectedProjectPath = path
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("选择其他仓库文件夹…") {
+                        if let url = Platform.chooseDirectory(title: "选择 Git 仓库") {
+                            selectedProjectPath = url.path(percentEncoded: false)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: selectedProjectPath.isEmpty ? "tray" : "folder")
+                            .font(.system(size: 11))
+                        Text(selectedProjectPath.isEmpty ? "未选择仓库" : URL(fileURLWithPath: selectedProjectPath).lastPathComponent)
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                }
+                .controlSize(.small)
+                .fixedSize()
+
+                Button("打开数据库…") {
+                    Platform.openDatabase(into: store)
+                }
+                .controlSize(.small)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    ui.openComposer(
+                        forProjectPath: selectedProjectPath.isEmpty ? nil : selectedProjectPath,
+                        initialRequest: quickPrompt,
+                        initialMode: "custom"
+                    )
+                } label: {
+                    Label("新建与自定义编排…", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+                .controlSize(.regular)
+
+                Button {
+                    ui.openComposer(
+                        forProjectPath: selectedProjectPath.isEmpty ? nil : selectedProjectPath,
+                        initialRequest: quickPrompt,
+                        initialMode: "auto"
+                    )
+                } label: {
+                    Label("自主编排", systemImage: "wand.and.stars")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+            }
+        }
+        .padding(16)
+        .background(Palette.tile, in: shape)
+        .overlay {
+            shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+        }
+        .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
+    }
+
+    // MARK: - 3. Discovered Local Agent Projects & Sessions
+
+    private var externalSessionsSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("本机已有 Agent 项目与会话")
+                            .font(.headline)
+                        if !store.externalAgentProjects.isEmpty {
+                            Text("\(store.externalAgentProjects.count) 个项目 · \(totalSessionCount) 条会话")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Palette.well, in: Capsule())
+                        }
+                    }
+                    Text("点选会话可打开原 Agent。右键可用会话标题在同一项目新建 Qiao 运行。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 12)
+
+                HStack(spacing: 4) {
+                    filterPill(id: "all", label: "全部")
+                    filterPill(id: "agy", label: "AGY")
+                    filterPill(id: "claude", label: "Claude")
+                    filterPill(id: "codex", label: "Codex")
+                }
+                .padding(3)
+                .background(Palette.well, in: Capsule())
+
+                Button {
+                    Task { await store.refreshExternalAgentProjects() }
+                } label: {
+                    if store.isScanningExternalAgents {
+                        ProgressView().controlSize(.mini)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(width: 24, height: 24)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .help("重新扫描本机 Agent 项目与会话")
+            }
+
+            if filteredExternalProjects.isEmpty {
+                emptyDiscoveryCard
+            } else {
+                VStack(spacing: 14) {
+                    ForEach(filteredExternalProjects) { project in
+                        externalProjectCard(project)
+                    }
+                }
+            }
+        }
+    }
+
+    private func filterPill(id: String, label: String) -> some View {
+        let active = agentFilter == id
+        return Button {
+            withAnimation(.snappy(duration: 0.16)) {
+                agentFilter = id
+            }
+        } label: {
+            Text(label)
+                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? .primary : .secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(active ? Palette.tile : Color.clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var emptyDiscoveryCard: some View {
+        let enabled = UserDefaults.standard.object(forKey: WorkbenchStore.externalDiscoveryEnabledKey) as? Bool ?? true
+        return HStack(spacing: 12) {
+            Image(systemName: enabled ? "sparkle.magnifyingglass" : "eye.slash")
+                .font(.system(size: 18))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(enabled ? "暂未读取到匹配的本机 Agent 会话" : "已在设置中关闭本机 Agent 会话自动读取")
+                    .font(.callout.weight(.medium))
+                Text(enabled ? "当你在本机使用 Codex、Claude Code 或 AGY 打开项目后，对应工作区与近期对话会自动呈现在这里。" : "可在「设置 → 会话发现」中重新开启。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(18)
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func externalProjectCard(_ project: ExternalAgentProject) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let isExpanded = expandedProjects.contains(project.id)
+        let visibleSessions = isExpanded ? project.sessions : Array(project.sessions.prefix(3))
+        let referenceNow = store.isPreview ? (project.sessions.first?.updatedAt.addingTimeInterval(600) ?? Date()) : Date()
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // Project Header Row
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+
+                Text(project.projectName)
+                    .font(.system(size: 14, weight: .semibold))
+
+                if let branch = project.latestBranch {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10))
+                        Text(branch)
+                            .font(.system(size: 11, design: .monospaced))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Palette.well, in: Capsule())
+                }
+
+                Text(project.projectPath.abbreviatingHome)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 3) {
+                    ForEach(project.agents, id: \.self) { agent in
+                        RoleGlyph(agent: agent, size: 19)
+                    }
+                }
+
+                if let localDB = project.localQiaoDatabasePath {
+                    Button("导入仓库运行库") {
+                        Task {
+                            do {
+                                try await store.openExistingDatabase(at: URL(fileURLWithPath: localDB))
+                            } catch {
+                                store.bannerErrorMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                Button {
+                    ui.openComposer(forProjectPath: project.projectPath, initialMode: "auto")
+                } label: {
+                    Label("在此仓库新建运行", systemImage: "plus")
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider().opacity(0.6)
+
+            // Recent Sessions List
+            VStack(spacing: 0) {
+                ForEach(Array(visibleSessions.enumerated()), id: \.element.listID) { index, session in
+                    if index > 0 {
+                        Divider().padding(.leading, 46).opacity(0.45)
+                    }
+                    ExternalSessionRow(
+                        session: session,
+                        referenceNow: referenceNow,
+                        onOpen: { Task { await Platform.openExternalSession(session, in: store) } },
+                        onCreateRun: {
+                            ui.openComposer(
+                                forProjectPath: session.projectPath,
+                                initialRequest: session.title,
+                                initialMode: "auto"
+                            )
+                        }
+                    )
+                }
+            }
+
+            if project.sessions.count > 3 {
+                Divider().opacity(0.45)
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        if isExpanded {
+                            expandedProjects.remove(project.id)
+                        } else {
+                            expandedProjects.insert(project.id)
+                        }
+                    }
+                } label: {
+                    Text(isExpanded ? "收起会话列表" : "查看其余 \(project.sessions.count - 3) 条会话")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 46)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .background(Palette.tile, in: shape)
+        .overlay {
+            shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+        }
+    }
+}
+
+private struct ExternalSessionRow: View {
+    let session: ExternalAgentSession
+    let referenceNow: Date
+    let onOpen: () -> Void
+    let onCreateRun: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: onOpen) {
+            rowLabel
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(session.openActionHelp)
+        .accessibilityHint(session.openActionHelp)
+        .contextMenu {
+            Button(session.openActionTitle, action: onOpen)
+            Button("以标题新建 Qiao 运行…", action: onCreateRun)
+            Divider()
+            Button("复制会话标题") { Platform.copy(session.title) }
+            Button("复制项目路径") { Platform.copy(session.projectPath) }
+            Button("在访达中打开项目") { Platform.reveal(session.projectPath) }
+            Button("在终端中打开项目") { Platform.openTerminal(at: session.projectPath) }
+        }
+    }
+
+    private var rowLabel: some View {
+        HStack(spacing: 10) {
+            RoleGlyph(agent: session.agent, size: 22)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(session.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if session.isRunning {
+                        HStack(spacing: 4) {
+                            Circle().fill(.green).frame(width: 5.5, height: 5.5)
+                            Text("活跃中")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text(RoleStyle.name(session.agent))
+                    if let model = session.model, !model.isEmpty {
+                        Text("·")
+                        Text(model)
+                            .font(.system(size: 10.5, design: .monospaced))
+                    }
+                    Text("·")
+                    Text(TimeFormat.relative(session.updatedAt, now: referenceNow))
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+            }
+
+            Spacer(minLength: 8)
+
+            if hovering {
+                Text(session.openActionTitle)
+                    .font(.caption)
+                    .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(hovering ? Palette.sidebarHover : Color.clear)
+        .contentShape(Rectangle())
+    }
+}

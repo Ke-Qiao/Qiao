@@ -1,11 +1,18 @@
 pub mod activity;
+pub mod contracts;
+pub mod crypto;
 mod dispatch;
 pub mod events;
+pub mod export;
+pub(crate) mod frozen_git;
+pub mod observation;
+pub mod snapshot_read;
 pub mod inbox;
 pub mod models;
 pub mod pipeline;
 pub mod retry;
 pub mod review;
+pub mod state_machine;
 pub mod view;
 
 pub use events::RunEvent;

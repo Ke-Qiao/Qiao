@@ -3,7 +3,7 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use qiao_core::{pipeline::Project, retry::CheckLogIdentity};
+use qiao_core::{crypto::sha256_hex, pipeline::Project, retry::CheckLogIdentity};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
@@ -49,6 +49,7 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -353,7 +354,30 @@ fn change(
 
 pub fn capture(source: &Project, path: &Path, summary: &str) -> Result<Change> {
     let path = scratch(source, path)?;
+    capture_changes(source, path, summary, None)
+}
+
+fn capture_changes(
+    source: &Project,
+    path: PathBuf,
+    summary: &str,
+    input: Option<&str>,
+) -> Result<Change> {
     git(&path, &["add", "-A", "--", "."])?;
+    if let Some(input) = input {
+        let staged = run_git(
+            &path,
+            &["diff", "--cached", "--no-ext-diff", "--quiet", input, "--"],
+        )?;
+        match staged.status.code() {
+            Some(1) => {}
+            Some(0) => bail!("no Git changes against this task's frozen input"),
+            _ => bail!(
+                "cannot compare staged changes with the frozen input: {}",
+                String::from_utf8_lossy(&staged.stderr).trim()
+            ),
+        }
+    }
     let diff = run_git(&path, &["diff", "--cached", "--quiet", "--exit-code", "--"])?;
     match diff.status.code() {
         Some(1) => {
@@ -367,6 +391,74 @@ pub fn capture(source: &Project, path: &Path, summary: &str) -> Result<Change> {
     }
     clean(&path)?;
     change(source, path, summary, None)
+}
+
+/// Identifies a single host-created worktree, not any checkout that shares its repository.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ManagedTree {
+    pub path: PathBuf,
+    pub base: String,
+    root_identity: (u64, u64),
+    admin_path: PathBuf,
+    admin_identity: (u64, u64),
+    git_link_hash: String,
+}
+
+fn directory_identity(path: &Path) -> Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(metadata.is_dir(), "expected original worktree directory");
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn git_link_hash(path: &Path) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path.join(".git"))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "expected a Git worktree pointer"
+    );
+    let mut link = Vec::new();
+    file.take(8193).read_to_end(&mut link)?;
+    ensure!(link.len() <= 8192, "invalid Git worktree pointer");
+    Ok(sha256_hex(&link))
+}
+
+impl ManagedTree {
+    pub fn create(source: &Project, path: &Path, base: String) -> Result<Self> {
+        validate_commit(source, &base)?;
+        let path = worktree_at(source, path, &base)?;
+        let admin_path = admin(&path)?;
+        Ok(Self {
+            root_identity: directory_identity(&path)?,
+            admin_identity: directory_identity(&admin_path)?,
+            git_link_hash: git_link_hash(&path)?,
+            admin_path,
+            path,
+            base,
+        })
+    }
+
+    pub fn capture(&self, source: &Project, summary: &str) -> Result<Change> {
+        ensure!(
+            self.path.canonicalize()? == self.path
+                && directory_identity(&self.path)? == self.root_identity
+                && self.admin_path.canonicalize()? == self.admin_path
+                && directory_identity(&self.admin_path)? == self.admin_identity
+                && git_link_hash(&self.path)? == self.git_link_hash,
+            "managed worktree identity changed"
+        );
+        let path = scratch(source, &self.path)?;
+        ensure!(
+            admin(&path)? == self.admin_path,
+            "Git administration path changed"
+        );
+        let head = git(&path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        check_ancestor(&path, &self.base, &head)?;
+        capture_changes(source, path, summary, Some(&self.base))
+    }
 }
 
 fn check_candidate(source: &Project, candidate: &Change) -> Result<PathBuf> {
@@ -433,13 +525,11 @@ fn check_command(
         .mode(0o600)
         .open(log)?;
     let meta = file.metadata()?;
-    let mut random = [0; 16];
-    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     let identity = CheckLogIdentity {
         path: log.to_owned(),
         device: meta.dev(),
         inode: meta.ino(),
-        nonce: u128::from_ne_bytes(random),
+        nonce: qiao_protocol::crypto::random_u128()?,
     };
     file.write_all(log_header(identity.nonce).as_bytes())?;
     writeln!(file, "Command {}", serde_json::to_string(check)?)?;
@@ -678,25 +768,7 @@ fn check_log_directory(source: &Project, log: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn bound_check_log(source: &Project, identity: &CheckLogIdentity) -> Result<fs::File> {
-    check_log_directory(source, &identity.path)?;
-    // Read from the same open descriptor whose identity was checked. The
-    // worktree's editable .git pointer never selects the file for a new attempt.
-    let mut file = open_evidence(&identity.path)?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.dev() == identity.device && meta.ino() == identity.inode,
-        "integration log file was replaced"
-    );
-    // Filesystems can reuse an inode after a worktree is deleted.
-    let header = log_header(identity.nonce);
-    let mut observed = vec![0; header.len()];
-    file.read_exact(&mut observed)?;
-    ensure!(
-        observed == header.as_bytes(),
-        "integration log belongs to another check"
-    );
-    file.rewind()?;
-    Ok(file)
+    qiao_core::snapshot_read::open_bound_check_log(source, identity)
 }
 
 pub(super) fn legacy_check_log(source: &Project, change: &Change) -> Result<Option<fs::File>> {
@@ -784,6 +856,17 @@ pub fn review_artifacts(source: &Project, candidate: &Change) -> Result<ReviewAr
     })
 }
 
+/// Only the pinned checkout and branch can witness an approval, even if a
+/// different branch or a detached HEAD happens to point at the same commit.
+pub fn approval_head(source: &Project) -> Result<String> {
+    let current = project(&source.root)?;
+    ensure!(
+        source.branch.is_some() && current.branch == source.branch && current.root == source.root,
+        "approval paused: target is not the pinned branch and checkout"
+    );
+    Ok(current.base)
+}
+
 pub fn approve(source: &Project, candidate: &Change, expect: &str) -> Result<()> {
     oid(expect)?;
     ensure!(
@@ -792,22 +875,23 @@ pub fn approve(source: &Project, candidate: &Change, expect: &str) -> Result<()>
     );
     let path = check_candidate(source, candidate)?;
     verified_log(source, &path, expect)?;
-    let current = project(&source.root)?;
-    ensure!(
-        source.branch.is_some()
-            && current.branch == source.branch
-            && current.root == source.root
-            && (current.base == source.base || current.base == expect),
-        "target branch or baseline changed; re-integrate and review"
-    );
     clean(&source.root)?;
-    if current.base == expect {
-        return Ok(());
+    let head = approval_head(source)?;
+    if head != expect {
+        ensure!(
+            head == source.base,
+            "approval paused: target HEAD {head} is neither baseline {} nor candidate {expect}",
+            source.base
+        );
+        git(
+            &source.root,
+            &["merge", "--ff-only", "--no-overwrite-ignore", expect],
+        )?;
     }
-    git(
-        &source.root,
-        &["merge", "--ff-only", "--no-overwrite-ignore", expect],
-    )?;
+    ensure!(
+        approval_head(source)? == expect,
+        "target HEAD changed during approval; leaving approval applying"
+    );
     Ok(())
 }
 
@@ -1122,6 +1206,39 @@ mod tests {
         assert!(change.diffstat.contains("version-one") && change.diffstat.contains("version-two"));
         let (_other_repo, other) = fixture()?;
         assert!(worktree_from_change(&other, &tmp.path().join("wrong-repo"), &prev).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn managed_capture_requires_new_changes_against_frozen_input_and_its_own_worktree() -> Result<()>
+    {
+        let (tmp, source) = fixture()?;
+        let upstream = worktree(&source, &tmp.path().join("upstream"))?;
+        fs::write(upstream.join("upstream.txt"), "inherited")?;
+        let upstream_change = capture(&source, &upstream, "upstream applied")?;
+        let here = ManagedTree::create(
+            &source,
+            &tmp.path().join("managed"),
+            upstream_change.commit.clone(),
+        )?;
+        assert!(here.path.is_absolute());
+        assert!(here.capture(&source, "upstream alone is not work").is_err());
+
+        let original = fs::read(here.path.join(".git"))?;
+        fs::copy(upstream.join(".git"), here.path.join(".git"))?;
+        assert!(here.capture(&source, "another worktree").is_err());
+        fs::write(here.path.join(".git"), original)?;
+
+        fs::write(here.path.join("new.txt"), "real edit")?;
+        let captured = here.capture(&source, "real action")?;
+        ensure_included(&source, &captured.commit, &[upstream_change])?;
+        assert!(captured.diffstat.contains("new.txt"));
+        assert!(!source.root.join("new.txt").exists());
+        assert_eq!(
+            captured.commit,
+            here.capture(&source, "real action")?.commit
+        );
+        assert_eq!(project(&source.root)?, source);
         Ok(())
     }
 

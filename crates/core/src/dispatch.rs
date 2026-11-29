@@ -1,31 +1,119 @@
 use crate::{
+    Inbox,
     inbox::{validate_agent, validate_text},
-    pipeline::with_inputs,
+    pipeline::{InputTooLarge, append_inputs},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dispatch {
     pub agents: Vec<String>,
     pub max_tasks: usize,
+    #[serde(default)]
+    pub worker_allow_takeover: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
-    summary: String,
-    tasks: Vec<Assignment>,
+pub struct DispatchPlan {
+    pub summary: String,
+    pub tasks: Vec<DispatchTask>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Assignment {
-    agent: String,
-    instruction: String,
+pub struct DispatchTask {
+    pub id: Option<String>,
+    pub agent: String,
+    pub instruction: String,
+    #[serde(default)]
+    pub needs: Vec<String>,
+    #[serde(skip_deserializing)]
+    pub stage: usize,
+    #[serde(skip_deserializing)]
+    pub task_id: Option<i64>,
+}
+
+impl DispatchTask {
+    fn worker_prompt(&self, request: &str) -> String {
+        format!("{}\n\nUser request\n{}", self.instruction, request)
+    }
+}
+
+impl DispatchPlan {
+    fn parse(result: &str, dispatch: &Dispatch) -> Result<Self> {
+        validate_text(result, "result")?;
+        let mut plan: Self = serde_json::from_str(result).context(
+            "invalid dispatch result (expected summary and tasks with agent and instruction)",
+        )?;
+        validate_text(&plan.summary, "dispatch summary")?;
+        ensure!(
+            (1..=dispatch.max_tasks).contains(&plan.tasks.len()),
+            "dispatch requires 1–{} tasks",
+            dispatch.max_tasks
+        );
+        let mut names = HashMap::new();
+        for (index, task) in plan.tasks.iter().enumerate() {
+            validate_agent(&task.agent)?;
+            ensure!(
+                dispatch.agents.contains(&task.agent),
+                "role {} is not permitted by this dispatch planner",
+                task.agent
+            );
+            validate_text(&task.instruction, "dispatched instruction")?;
+            if let Some(name) = &task.id {
+                validate_agent(name).context("dispatch task id")?;
+                ensure!(
+                    names.insert(name.clone(), index).is_none(),
+                    "duplicate dispatch task id {name}"
+                );
+            }
+        }
+        for task in &plan.tasks {
+            let mut seen = HashSet::new();
+            for need in &task.needs {
+                ensure!(
+                    names.contains_key(need),
+                    "unknown dispatch dependency {need}"
+                );
+                ensure!(
+                    task.id.as_ref() != Some(need),
+                    "dispatch task {need} depends on itself"
+                );
+                ensure!(seen.insert(need), "duplicate dispatch dependency {need}");
+            }
+        }
+        let mut remaining = plan.tasks.len();
+        let mut stage = 1;
+        let mut stages = vec![0; remaining];
+        while remaining > 0 {
+            let before = remaining;
+            for (index, task) in plan.tasks.iter().enumerate() {
+                if stages[index] == 0
+                    && task
+                        .needs
+                        .iter()
+                        .all(|name| (1..stage).contains(&stages[names[name]]))
+                {
+                    stages[index] = stage;
+                    remaining -= 1;
+                }
+            }
+            ensure!(
+                remaining < before,
+                "dispatch plan contains a dependency cycle"
+            );
+            stage += 1;
+        }
+        for (task, stage) in plan.tasks.iter_mut().zip(stages) {
+            task.stage = stage;
+        }
+        Ok(plan)
+    }
 }
 
 impl Dispatch {
@@ -51,7 +139,9 @@ impl Dispatch {
         format!(
             "\n\nDispatch result contract\nReturn one JSON object as the result string: \
              {{\"summary\":\"shared context\",\"tasks\":[{{\"agent\":\"<role>\",\"instruction\":\"specific assignment\"}}]}}. \
-             Return 1–{} tasks. Choose each role from [{}]. Workers receive the summary, the user request and their own assignment.",
+             Return 1–{} tasks. Choose each role from [{}]. Give a task an optional unique id and add needs:[\"id\"] to any task that depends on it. \
+             References can point forward or backward in this plan. Independent tasks can run concurrently. \
+             Workers receive the summary, the user request, their own assignment and the results of their direct dependencies.",
             self.max_tasks,
             self.agents.join(", ")
         )
@@ -90,31 +180,119 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+struct Planner {
+    agent: String,
+    config: Dispatch,
+    request: String,
+}
+
+impl Planner {
+    fn live(tx: &Transaction<'_>, id: i64, token: &str) -> Result<Option<Self>> {
+        let row = tx.query_row(
+            "SELECT t.agent,d.config,d.request FROM qiao_dispatch d JOIN inbox_tasks t ON t.id=d.task_id
+             WHERE t.id=?1 AND t.status='claimed' AND t.token=?2 AND d.summary IS NULL",
+            params![id, token], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)),
+        ).optional()?;
+        row.map(|(agent, config, request)| {
+            Ok(Self {
+                agent,
+                config: serde_json::from_str(&config)?,
+                request,
+            })
+        })
+        .transpose()
+    }
+
+    fn prepare(&self, id: i64, result: &str) -> Result<DispatchPlan> {
+        let plan = DispatchPlan::parse(result, &self.config)?;
+        // Future worker results are size-checked at claim time. The planner's
+        // known handoff, including JSON escaping, must already fit at publication.
+        let handoff = serde_json::json!({"task_id":id,"agent":self.agent,"result":plan.summary});
+        let added_bytes = append_inputs("", [Ok(handoff)])?.len();
+        for task in &plan.tasks {
+            let instruction = task.worker_prompt(&self.request);
+            validate_text(&instruction, "combined dispatched instruction")?;
+            if instruction.len() + added_bytes > 1024 * 1024 {
+                return Err(InputTooLarge.into());
+            }
+        }
+        Ok(plan)
+    }
+}
+
+impl Inbox {
+    /// Validate a draft against this role's current planner receipt without publishing work.
+    pub fn preview_dispatch(
+        &self,
+        task: i64,
+        agent: &str,
+        token: &str,
+        result: &str,
+    ) -> Result<DispatchPlan> {
+        let tx = self.conn.unchecked_transaction()?;
+        let planner = Planner::live(&tx, task, token)?
+            .filter(|p| p.agent == agent)
+            .context("no active dispatch claim matches the task, role and receipt")?;
+        let plan = planner.prepare(task, result)?;
+        tx.commit()?;
+        Ok(plan)
+    }
+
+    /// Old executors persisted the accepted plan without explicit worker bindings.
+    pub fn dispatch_plan(&self, task: i64) -> Result<Option<DispatchPlan>> {
+        ensure!(task > 0, "task id must be positive");
+        let tx = self.conn.unchecked_transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_tasks WHERE id=?1)",
+            [task],
+            |r| r.get(0),
+        )?;
+        ensure!(exists, "unknown task id");
+        let (dispatch, bindings): (bool, bool) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_dispatch'),
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_dispatch_workers')",
+            [], |r| Ok((r.get(0)?, r.get(1)?))
+        )?;
+        if !dispatch {
+            return Ok(None);
+        }
+        let accepted = tx
+            .query_row(
+                "SELECT d.config,t.result FROM qiao_dispatch d JOIN inbox_tasks t ON t.id=d.task_id
+             WHERE t.id=?1 AND t.status='completed' AND d.summary IS NOT NULL",
+                [task],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((config, result)) = accepted else {
+            return Ok(None);
+        };
+        let mut plan = DispatchPlan::parse(&result, &serde_json::from_str(&config)?)?;
+        if bindings {
+            let mut stmt = tx.prepare("SELECT position,worker FROM qiao_dispatch_workers WHERE planner=?1 ORDER BY position")?;
+            let mut bound = 0;
+            let mut rows = stmt.query([task])?;
+            while let Some(r) = rows.next()? {
+                ensure!(
+                    r.get::<_, usize>(0)? == bound && bound < plan.tasks.len(),
+                    "invalid dispatch binding"
+                );
+                plan.tasks[bound].task_id = Some(r.get(1)?);
+                bound += 1;
+            }
+            ensure!(bound == plan.tasks.len(), "incomplete dispatch bindings");
+        }
+        tx.commit()?;
+        Ok(Some(plan))
+    }
+}
+
 /// Expand only a live claim under the same write lock as its completion.
 pub(crate) fn expand(tx: &Transaction<'_>, id: i64, token: &str, result: &str) -> Result<()> {
-    let config: Option<(String, String)> = tx
-        .query_row(
-            "SELECT d.config,d.request FROM qiao_dispatch d JOIN inbox_tasks t ON t.id=d.task_id
-             WHERE t.id=?1 AND t.status='claimed' AND t.token=?2 AND d.summary IS NULL",
-            params![id, token],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((config, request)) = config else {
+    let Some(planner) = Planner::live(tx, id, token)? else {
         return Ok(());
     };
-    let dispatch: Dispatch = serde_json::from_str(&config)?;
-    let plan: Plan = serde_json::from_str(result).map_err(|err| {
-        anyhow!(
-            "invalid dispatch result (expected summary and tasks with agent and instruction): {err}"
-        )
-    })?;
-    validate_text(&plan.summary, "dispatch summary")?;
-    ensure!(
-        (1..=dispatch.max_tasks).contains(&plan.tasks.len()),
-        "dispatch requires 1–{} tasks",
-        dispatch.max_tasks
-    );
+    let plan = planner.prepare(id, result)?;
     // Capture original successors before adding edges back to the planner.
     let successors = tx
         .prepare("SELECT child_id FROM qiao_deps WHERE parent_id=?1")?
@@ -124,31 +302,67 @@ pub(crate) fn expand(tx: &Transaction<'_>, id: i64, token: &str, result: &str) -
         "UPDATE qiao_dispatch SET summary=?2 WHERE task_id=?1",
         params![id, plan.summary],
     )?;
-    for assignment in plan.tasks {
-        validate_agent(&assignment.agent)?;
-        ensure!(
-            dispatch.agents.contains(&assignment.agent),
-            "role {} is not permitted by this dispatch planner",
-            assignment.agent
-        );
-        validate_text(&assignment.instruction, "dispatched instruction")?;
-        let instruction = format!("{}\n\nUser request\n{}", assignment.instruction, request);
-        validate_text(&instruction, "combined dispatched instruction")?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qiao_dispatch_workers (
+             planner INTEGER NOT NULL REFERENCES qiao_dispatch(task_id),
+             position INTEGER NOT NULL,
+             worker INTEGER NOT NULL UNIQUE REFERENCES inbox_tasks(id),
+             PRIMARY KEY(planner,position)
+         )",
+    )?;
+    let has_contracts: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
+        [],
+        |r| r.get(0),
+    )?;
+    let origin_base: Option<String> = if has_contracts {
+        tx.query_row(
+            "SELECT origin_base_commit_oid FROM qiao_task_contracts WHERE task_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten()
+    } else {
+        None
+    };
+    let mut workers = Vec::with_capacity(plan.tasks.len());
+    let mut named = HashMap::new();
+    for (index, task) in plan.tasks.iter().enumerate() {
         tx.execute(
             "INSERT INTO inbox_tasks(agent,instruction) VALUES (?1,?2)",
-            params![assignment.agent, instruction],
+            params![task.agent, task.worker_prompt(&planner.request)],
         )?;
         let worker = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO qiao_deps(parent_id,child_id) VALUES (?1,?2)",
-            [id, worker],
-        )?;
-        with_inputs(tx, worker, &instruction)?;
-        for successor in &successors {
-            tx.execute(
-                "INSERT INTO qiao_deps(parent_id,child_id) VALUES (?1,?2)",
-                [worker, *successor],
+        if has_contracts {
+            crate::state_machine::ensure_default_service_and_contract_in_tx(
+                tx,
+                worker,
+                task.id.as_deref(),
+                &task.agent,
+                None,
+                false,
+                planner.config.worker_allow_takeover,
+                origin_base.as_deref(),
             )?;
+        }
+        workers.push(worker);
+        if let Some(name) = &task.id {
+            named.insert(name, worker);
+        }
+        tx.execute(
+            "INSERT INTO qiao_dispatch_workers(planner,position,worker) VALUES (?1,?2,?3)",
+            params![id, index, worker],
+        )?;
+    }
+    let mut edge = tx.prepare("INSERT INTO qiao_deps(parent_id,child_id) VALUES (?1,?2)")?;
+    for (task, worker) in plan.tasks.iter().zip(workers) {
+        edge.execute([id, worker])?;
+        for parent in &task.needs {
+            edge.execute([named[parent], worker])?;
+        }
+        for successor in &successors {
+            edge.execute([worker, *successor])?;
         }
     }
     Ok(())

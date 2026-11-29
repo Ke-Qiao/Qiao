@@ -1,0 +1,951 @@
+import QiaoKit
+import SwiftUI
+
+struct TaskInspector: View {
+    @Bindable var store: WorkbenchStore
+    @Bindable var ui: UIState
+    let task: TaskWire
+    let snapshot: SnapshotWire
+
+    @State private var feedback = ""
+    @State private var reviseChoice: ModelSelectionChoice = .inherit
+    @State private var retryChoice: ModelSelectionChoice = .inherit
+    @State private var queuedChoice: ModelSelectionChoice = .nativeDefault
+    @State private var isPromptExpanded = false
+    @State private var showRawPrompt = false
+
+    private var liveWork: LiveTaskWorkSnapshot? {
+        store.liveTaskWork[task.id]
+    }
+
+    private var checkLogStream: CheckLogStreamState? {
+        guard store.backendCapabilities.contains(.checkLog),
+              let stream = store.taskCheckLogStreams[task.id],
+              stream.availability != .loading else {
+            return nil
+        }
+        return stream
+    }
+
+    private var hasAnyDiffOrLog: Bool {
+        if task.isReviewableGitTask { return true }
+        if checkLogStream != nil { return true }
+        if let liveWork {
+            return !liveWork.liveDiff.isEmpty || (liveWork.checkLog?.isEmpty == false)
+        }
+        return false
+    }
+
+    private var tabs: [InspectorTab] {
+        hasAnyDiffOrLog ? InspectorTab.allCases : [.overview, .history]
+    }
+
+    private var tab: InspectorTab {
+        tabs.contains(ui.inspectorTab) ? ui.inspectorTab : .overview
+    }
+
+    private var runIsLive: Bool {
+        snapshot.status != "cancelled" && snapshot.approval == nil
+    }
+
+    private var activeAttempt: AttemptWire? {
+        guard let last = store.taskAttempts[task.id]?.last, last.status == task.status else { return nil }
+        return last
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+                .padding(.horizontal, 18)
+                .padding(.top, 16)
+                .padding(.bottom, 12)
+
+            Picker("面板", selection: $ui.inspectorTab) {
+                ForEach(tabs) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 18)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    switch tab {
+                    case .overview:
+                        overview
+                    case .changes:
+                        InspectorChangesSection(store: store, ui: ui, task: task)
+                    case .history:
+                        InspectorHistorySection(store: store, task: task)
+                    }
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .task(id: task.id) {
+            if task.isReviewableGitTask {
+                await store.loadReview(taskID: task.id)
+            }
+            await store.refreshSelectedTaskDetails()
+        }
+        .onChange(of: activeAttempt, initial: true) { _, attempt in
+            if let model = attempt?.requestedModel {
+                queuedChoice = .specific(model)
+            } else {
+                queuedChoice = .nativeDefault
+            }
+        }
+    }
+
+    // MARK: Header
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            RoleGlyph(agent: task.agent, size: 38)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(store.nodeTitle(for: task))
+                    .font(.title3.weight(.semibold))
+                Text("\(RoleStyle.name(task.agent)) · \(task.isAGYCodingRole ? "编码 / MCP" : RoleStyle.kind(task.adapterKind)) · #\(task.id)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    StatusPill(status: task.status)
+                    if task.status == "claimed", let since = store.lastChange(for: task.id) {
+                        ElapsedBadge(
+                            since: since,
+                            frozenNow: store.isPreview ? store.events.last.flatMap { TimeFormat.date($0.timestamp) } : nil
+                        )
+                    } else if store.attemptCount(for: task.id) > 1 {
+                        Text("第 \(store.attemptCount(for: task.id)) 次尝试")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.top, 2)
+            }
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                    ui.dismissInspector(in: store)
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(Palette.well, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("关闭面板 (Esc 或点击空白处)")
+        }
+    }
+
+    // MARK: Overview
+
+    @ViewBuilder
+    private var overview: some View {
+        decisionBanner
+        workProgressSection
+        codingActivitySection
+        PromptInspectorCard(
+            task: task,
+            snapshot: snapshot,
+            isExpanded: $isPromptExpanded,
+            showRawPrompt: $showRawPrompt
+        )
+        revise
+    }
+
+    @ViewBuilder
+    private var codingActivitySection: some View {
+        if task.isNativeCodingRole,
+           store.backendCapabilities.contains(.activity),
+           let stream = store.taskActivityStreams[task.id],
+           (!stream.events.isEmpty || task.status == "claimed") {
+            AgentActivityTimeline(stream: stream)
+        }
+    }
+
+    @ViewBuilder
+    private var decisionBanner: some View {
+        if task.status == "failed" && runIsLive {
+            VStack(alignment: .leading, spacing: 12) {
+                Callout(tint: .red, symbol: "exclamationmark.triangle.fill") {
+                    Text("执行失败")
+                        .font(.callout.weight(.semibold))
+                    Text(task.result ?? "没有记录原因。")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(10)
+                }
+                if task.isNativeCodingRole { modelCatalogStatus }
+                HStack {
+                    if task.isNativeCodingRole {
+                        ModelMenu(title: "模型", models: models, selection: $retryChoice, allowInherit: true)
+                    }
+                    Spacer()
+                    Button("重试") {
+                        guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
+                        Task {
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
+                            await store.retryTask(
+                                task.id,
+                                expectedAttempt: number,
+                                choice: task.isNativeCodingRole ? retryChoice : .inherit
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(activeAttempt == nil || store.isPerformingAction)
+                }
+            }
+        } else if task.status == "queued" && task.isNativeCodingRole && runIsLive {
+            VStack(alignment: .leading, spacing: 12) {
+                Callout(tint: .orange, symbol: "cpu") {
+                    Text(isAwaitingModel ? "等待你选择模型" : "执行模型")
+                        .font(.callout.weight(.semibold))
+                    Text(requestedModelLabel.map { "该次尝试已选择\($0)。" }
+                         ?? (store.modelPolicy?.requireChoice == true ? "领取任务前需要选定模型。" : "可以在任务被领取前指定本次模型。"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                modelCatalogStatus
+                HStack {
+                    ModelMenu(title: "模型", models: models, selection: $queuedChoice, allowInherit: false)
+                    Spacer()
+                    Button("确认") {
+                        guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
+                        Task {
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
+                            await store.selectModelForTask(taskID: task.id, expectedAttempt: number, choice: queuedChoice)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(activeAttempt == nil || store.isPerformingAction || !queuedModelAvailable)
+                }
+            }
+        }
+    }
+
+    // MARK: Work Progress / Output
+
+    @ViewBuilder
+    private var workProgressSection: some View {
+        switch task.status {
+        case "claimed":
+            claimedLiveWorkView
+        case "queued":
+            queuedWorkPreview
+        case "completed":
+            completedWorkView
+        default:
+            stoppedOrFailedWorkView
+        }
+    }
+
+    @ViewBuilder
+    private var claimedLiveWorkView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                SectionLabel("正在进行的工作")
+                if task.isCodingRole || task.isIntegrator {
+                    Button {
+                        Task { await store.refreshSelectedTaskDetails() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("刷新实时工作树状态")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.8)
+                    Text("任务已领取，等待交付")
+                        .font(.callout.weight(.medium))
+                    Spacer(minLength: 4)
+                    if let wt = liveWork?.worktreePath, liveWork?.worktreeExists == true {
+                        worktreeButtons(path: wt)
+                    }
+                }
+
+                if let model = requestedModelLabel {
+                    Label(model, systemImage: "cpu")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .labelStyle(CompactLabelStyle())
+                }
+
+                if task.isNativeCodingRole {
+                    if let liveWork, !liveWork.touchedFiles.isEmpty {
+                        Divider().opacity(0.6)
+                        Text("已触碰 \(liveWork.touchedFiles.count) 个文件")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        LiveTouchedFileList(files: liveWork.touchedFiles)
+
+                        if !liveWork.liveDiff.isEmpty {
+                            Button("展开实时代码差异") {
+                                ui.inspectorTab = .changes
+                            }
+                            .buttonStyle(.link)
+                            .font(.callout)
+                        }
+                    } else {
+                        let base = snapshot.project?.shortBase ?? "HEAD"
+                        Text(liveWork?.worktreeExists == true
+                             ? "工作目录中尚未观察到相对基线 \(base) 的改动。"
+                             : "尚未找到本次尝试的工作目录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else if task.isIntegrator {
+                    if let cmd = (store.savedRunConfig?.check ?? store.selectedRun?.checkCommand), !cmd.isEmpty {
+                        Text(PipelinePresets.displayCommand(cmd))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let stream = checkLogStream {
+                        CheckLogStreamContentView(
+                            store: store,
+                            stream: stream,
+                            height: 180,
+                            followsTail: true,
+                            showsOutcome: false
+                        )
+                    } else if let log = liveWork?.checkLog, !log.isEmpty {
+                        LogBox(text: log, height: 180, followsTail: true)
+                    } else {
+                        Text("尚未读取到集成测试日志。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if task.isAGYCodingRole {
+                    Text("AGY 已领取这次编码任务，等待它通过 finish_code 交付隔离工作树里的改动。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    let online = store.sessions.filter { $0.agent == task.agent }
+                    Text(online.isEmpty
+                         ? "任务已被领取，正在等待外部代理回传结果（当前未检测到在线会话）。"
+                         : "\(online.map(\.clientName).joined(separator: "、")) 已领取该任务，正在思考并生成结果…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .tileSurface(cornerRadius: 11)
+
+            if runIsLive, let runID = store.selectedRunID, let attempt = activeAttempt {
+                ClaimRecoveryView(store: store, runID: runID, task: task, attempt: attempt)
+                    .id(attempt.number)
+                    .id(runID)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var queuedWorkPreview: some View {
+        let parents = parentTasks
+        let readiness = store.queuedTaskReadiness.flatMap { $0.id == task.id ? $0 : nil }
+        let unfinishedParents = parents.filter { parent in
+            readiness?.waitingOn.contains(parent.id) ?? (parent.status != "completed")
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            SectionLabel("当前工作状态")
+
+            VStack(alignment: .leading, spacing: 10) {
+                if snapshot.status == "cancelled" {
+                    Text("运行已取消。")
+                } else if !unfinishedParents.isEmpty {
+                    Text("正在等待上游任务完成：")
+                        .font(.callout.weight(.medium))
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(unfinishedParents) { parent in
+                            Button {
+                                ui.selectAgent(parent.id, in: store)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    RoleGlyph(agent: parent.agent, size: 20)
+                                    Text(store.nodeTitle(for: parent))
+                                        .font(.callout)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    StatusPill(status: parent.status)
+                                }
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else if readiness?.awaitingModel ?? isAwaitingModel {
+                    Text("等待选择执行模型。")
+                } else if readiness?.nextForRole == false && !task.isAGYCodingRole {
+                    Text("已进入 \(RoleStyle.name(task.agent)) 的队列，等待轮到此任务。")
+                } else if task.isAGYCodingRole, let run = store.selectedRun, runIsLive {
+                    Text("已就绪，等待 AGY 领取此编码任务")
+                        .font(.callout.weight(.medium))
+                    Text("首次使用时将 MCP 配置加入 AGY。随后把本次提示贴到 AGY；它只领取这一个任务，并在 Qiao 指定的隔离工作树里修改代码。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let config = store.agyCodingMCPConfig(for: run) {
+                            Button("复制 AGY 编码 MCP 配置") { Platform.copy(config) }
+                            if let attempt = activeAttempt?.number,
+                               let prompt = store.agyCodingPrompt(for: run, task: task, attempt: attempt) {
+                                Button("复制本次 AGY 任务提示") { Platform.copy(prompt) }
+                            } else {
+                                Text("正在读取尝试编号…").foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("此运行未配置工作目录，无法生成 AGY 编码连接。")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                } else if task.adapterKind == "mcp" {
+                    let online = store.sessions.filter { $0.agent == task.agent }
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(online.isEmpty ? Color.orange : Color.green)
+                            .frame(width: 7, height: 7)
+                        Text(online.isEmpty ? "就绪，等待 \(RoleStyle.name(task.agent)) 代理连接并领取" : "\(online.map(\.clientName).joined(separator: "、")) 在线，等待领取")
+                            .font(.callout.weight(.medium))
+                    }
+                    Text("在代理会话中调用一次 qiao-work 技能即可开始执行。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("复制 MCP 连接命令") {
+                        if let command = store.mcpCommandString(forRole: task.agent) {
+                            Platform.copy(command)
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                } else {
+                    let driverActive = ["running", "starting"].contains(store.driverStatus?.state ?? "idle")
+                    Text(driverActive ? "上游已就绪，即将分配隔离工作树开始执行…" : "上游已就绪，启动后台执行器后将立即运行。")
+                        .font(.callout.weight(.medium))
+                    Text(plannedTaskSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private var completedWorkView: some View {
+        let parsed = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role)
+        switch parsed {
+        case .gitChange(let change):
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel(task.isIntegrator ? "集成结果与候选提交" : "完成的工作")
+                CommitCard(task: task, change: change, review: store.taskReviews[task.id]) {
+                    ui.inspectorTab = .changes
+                }
+            }
+        case .dispatchPlan(let recorded):
+            let published = store.dispatchPlans[task.id]
+            let plan = published ?? recorded
+            let assignments = published?.tasks.sorted { ($0.stage ?? 0) < ($1.stage ?? 0) } ?? recorded.tasks
+            VStack(alignment: .leading, spacing: 12) {
+                SectionLabel("完成的拆分方案")
+                RichText(plan.summary)
+                    .font(.callout)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(assignments.enumerated()), id: \.offset) { index, item in
+                        if index > 0 { Divider().padding(.leading, 34) }
+                        HStack(alignment: .top, spacing: 12) {
+                            RoleGlyph(agent: item.agent, size: 22)
+                            VStack(alignment: .leading, spacing: 3) {
+                                if published != nil, let stage = item.stage {
+                                    HStack {
+                                        Text("第 \(stage) 阶段")
+                                        if let id = item.id { Text(id) }
+                                        if let target = item.taskID {
+                                            Button("查看 #\(target)") { ui.selectAgent(target, in: store) }
+                                                .buttonStyle(.link)
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    if let needs = item.needs, !needs.isEmpty {
+                                        Text("依赖 " + needs.joined(separator: "、"))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text(item.instruction)
+                                    .font(.callout)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 9)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        case .text(let text):
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel("完成的工作内容")
+                RichText(text)
+                    .font(.callout)
+                    .lineSpacing(3.5)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        case .none:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var stoppedOrFailedWorkView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionLabel("工作现场")
+
+            if task.status == "blocked" {
+                Callout(tint: .secondary, symbol: "pause.circle") {
+                    Text(NodeNaming.humanize(task.result ?? "任务未执行"))
+                        .font(.callout.weight(.medium))
+                    Text(ParsedTaskInstruction.parse(task.instruction).displaySubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let liveWork, liveWork.worktreeExists {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("保留的工作树现场")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        if let wt = liveWork.worktreePath {
+                            worktreeButtons(path: wt)
+                        }
+                    }
+
+                    if !liveWork.touchedFiles.isEmpty {
+                        LiveTouchedFileList(files: liveWork.touchedFiles)
+                        if !liveWork.liveDiff.isEmpty {
+                            Button("查看现场改动差异") {
+                                ui.inspectorTab = .changes
+                            }
+                            .buttonStyle(.link)
+                            .font(.callout)
+                        }
+                    } else if liveWork.checkLog == nil && checkLogStream == nil {
+                        Text("工作树中未留下未提交的文件改动。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if task.isIntegrator, let stream = checkLogStream {
+                        CheckLogStreamContentView(
+                            store: store,
+                            stream: stream,
+                            height: 180,
+                            followsTail: false,
+                            showsOutcome: true
+                        )
+                    } else if let log = liveWork.checkLog, !log.isEmpty {
+                        TestOutcomeRow(outcome: TestOutcome.parse(log))
+                        LogBox(text: log, height: 180)
+                    }
+                }
+                .padding(12)
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if task.isIntegrator, let stream = checkLogStream {
+                VStack(alignment: .leading, spacing: 10) {
+                    CheckLogStreamContentView(
+                        store: store,
+                        stream: stream,
+                        height: 180,
+                        followsTail: false,
+                        showsOutcome: true
+                    )
+                }
+                .padding(12)
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    // MARK: Revise
+
+    @ViewBuilder
+    private var revise: some View {
+        if canRevise, let expected = store.taskReviews[task.id]?.attempt {
+            let affected = DAGLayoutEngine.affectedDescendants(of: task.id, edges: snapshot.edges)
+            let chain = snapshot.tasks.filter { affected.contains($0.id) }
+
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel("请求修改")
+                TextField("哪里需要调整？", text: $feedback, axis: .vertical)
+                    .lineLimit(3...8)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: feedback) { _, value in
+                        let active = !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ui.revisePreviewTaskID = active ? task.id : nil
+                    }
+                HStack(spacing: 6) {
+                    Text("将重新执行")
+                        .foregroundStyle(.secondary)
+                    ForEach(chain) { item in
+                        HStack(spacing: 4) {
+                            RoleGlyph(agent: item.agent, size: 15)
+                            Text(store.nodeTitle(for: item))
+                        }
+                    }
+                }
+                .font(.caption)
+                if task.isNativeCodingRole { modelCatalogStatus }
+                HStack {
+                    if task.isNativeCodingRole {
+                        ModelMenu(title: "模型", models: models, selection: $reviseChoice, allowInherit: true)
+                    }
+                    Spacer()
+                    Button("退回修改") {
+                        guard let runID = store.selectedRunID else { return }
+                        Task {
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
+                            do {
+                                try await store.reviseCodingTask(
+                                    taskID: task.id,
+                                    expectedAttempt: expected,
+                                    feedback: feedback,
+                                    choice: task.isNativeCodingRole ? reviseChoice : .inherit
+                                )
+                                feedback = ""
+                                ui.revisePreviewTaskID = nil
+                            } catch {
+                                store.bannerErrorMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                    .disabled(feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isPerformingAction)
+                }
+            }
+        }
+    }
+
+    // MARK: Helpers
+
+    private var plannedTaskSummary: String {
+        if task.isIntegrator { return "合并全部上游编码候选提交并运行集成校验命令。" }
+        return ParsedTaskInstruction.parse(task.instruction).displaySubtitle
+    }
+
+    private var requestedModelLabel: String? {
+        guard let latest = store.taskAttempts[task.id]?.last else { return nil }
+        if let m = latest.requestedModel { return m }
+        if latest.modelSelected == true { return "CLI 默认模型" }
+        return nil
+    }
+
+    private var parentTasks: [TaskWire] {
+        let byID = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) })
+        return snapshot.edges
+            .filter { $0.to == task.id }
+            .map(\.from)
+            .sorted()
+            .compactMap { byID[$0] }
+    }
+
+    @ViewBuilder
+    private func worktreeButtons(path: String) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                Platform.reveal(path)
+            } label: {
+                Image(systemName: "folder")
+                    .font(.system(size: 11.5))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .help("在访达中打开工作树")
+
+            Button {
+                Platform.openTerminal(at: path)
+            } label: {
+                Image(systemName: "terminal")
+                    .font(.system(size: 11.5))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .help("在终端中打开工作树")
+        }
+    }
+
+    private var models: [String] {
+        store.modelCatalogs[task.agent]?.models ?? []
+    }
+
+    private var queuedModelAvailable: Bool {
+        if case .specific(let model) = queuedChoice { return models.contains(model) }
+        return true
+    }
+
+    private var isAwaitingModel: Bool {
+        store.modelPolicy?.awaiting.contains { $0.taskID == task.id } ?? false
+    }
+
+    @ViewBuilder
+    private var modelCatalogStatus: some View {
+        if let error = store.modelCatalogErrors[task.agent] {
+            Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+        }
+        HStack {
+            if let source = store.modelCatalogs[task.agent]?.source {
+                Text("目录来源 · \(source)").font(.caption).foregroundStyle(.secondary)
+            }
+            Button("刷新模型目录") {
+                Task { await store.refreshModelCatalog(for: task.agent) }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+        }
+    }
+
+    private var canRevise: Bool {
+        guard task.isCodingRole, task.status == "completed", runIsLive else { return false }
+        let descendants = DAGLayoutEngine.affectedDescendants(of: task.id, edges: snapshot.edges)
+        let byID = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) })
+        return descendants.contains { byID[$0]?.isIntegrator == true }
+            && descendants.allSatisfy { byID[$0]?.status != "claimed" }
+    }
+}
+
+// MARK: - Supporting Subviews
+
+struct ClaimRecoveryView: View {
+    @Bindable var store: WorkbenchStore
+    let runID: UUID
+    let task: TaskWire
+    let attempt: AttemptWire
+    @State private var confirmed = false
+
+    var body: some View {
+        DisclosureGroup("回收第 \(attempt.number) 次领取") {
+            VStack(alignment: .leading, spacing: 10) {
+                if let process = attempt.nativeProcess {
+                    NativeLaunchDetails(process: process)
+                    if let live = store.liveTaskWork[task.id], live.attempt == attempt.number,
+                       live.worktreePath == process.cwd, let head = live.headCommit, !head.isEmpty {
+                        Text("工作目录 HEAD · \(head)")
+                            .font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                if task.isNativeCodingRole && attempt.nativeProcess == nil {
+                    Text("本次尝试尚无原生启动记录。后端会保留领取，等待原执行者交付。")
+                } else {
+                    Text(task.isNativeCodingRole
+                         ? "提交后，后端会核对原执行者、原生 CLI 与子进程。有进程存活或身份无法确认时，会保留本次领取。"
+                         : "请先核对旧执行者已经停止。回收成功后，旧领取凭据失效，任务重新排队。")
+                    Toggle("我已核对任务 #\(task.id) 的第 \(attempt.number) 次尝试", isOn: $confirmed)
+                        .toggleStyle(.checkbox)
+                    Button("回收并重试", role: .destructive) {
+                        Task {
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id,
+                                  store.taskAttempts[task.id]?.last == attempt else { return }
+                            await store.retryTask(task.id, abandonClaim: true, expectedAttempt: attempt.number)
+                        }
+                    }
+                    .disabled(!confirmed || store.isPerformingAction)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 8)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}
+
+struct NativeLaunchDetails: View {
+    let process: NativeProcessWire
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("启动时 PID · Qiao 工作进程 \(String(process.workerPID)) · 原生 CLI \(String(process.nativePID))")
+            Text("工作目录 · \(process.cwd)")
+        }
+        .font(.caption.monospaced())
+        .foregroundStyle(.secondary)
+        .textSelection(.enabled)
+    }
+}
+
+struct ElapsedBadge: View {
+    let since: Date
+    var frozenNow: Date? = nil
+
+    var body: some View {
+        if let frozenNow {
+            badgeText(for: frozenNow)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                badgeText(for: context.date)
+            }
+        }
+    }
+
+    private func badgeText(for referenceDate: Date) -> some View {
+        let elapsed = max(0, Int(referenceDate.timeIntervalSince(since)))
+        let mins = elapsed / 60
+        let secs = elapsed % 60
+        return Text(String(format: "%02d:%02d", mins, secs))
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(.secondary)
+    }
+}
+
+struct LiveTouchedFileList: View {
+    let files: [LiveTouchedFile]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(files.prefix(12)) { file in
+                HStack(spacing: 7) {
+                    Text(badge(file.kind).text)
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(badge(file.kind).color)
+                        .frame(width: 14)
+                    Text(file.path)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+            }
+            if files.count > 12 {
+                Text("还有 \(files.count - 12) 个文件…")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func badge(_ kind: LiveTouchedFile.ChangeKind) -> (text: String, color: Color) {
+        switch kind {
+        case .added, .untracked: return ("+", .green)
+        case .modified: return ("M", .accentColor)
+        case .deleted: return ("−", .red)
+        case .conflict: return ("!", .orange)
+        }
+    }
+}
+
+struct CommitCard: View {
+    let task: TaskWire
+    let change: GitChangeRecord
+    let review: ReviewWire?
+    let showChanges: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                CommitChip(commit: change.commit)
+                if let stat = DiffStat.parse(change.diffstat) {
+                    DiffStatLabel(insertions: stat.insertions, deletions: stat.deletions)
+                    Text("\(stat.files) 个文件")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                iconButton("doc.on.doc", help: "复制完整提交号") { Platform.copy(change.commit) }
+                iconButton("folder", help: "在访达中显示工作树") { Platform.reveal(change.worktree) }
+                iconButton("terminal", help: "在终端中打开工作树") { Platform.openTerminal(at: change.worktree) }
+            }
+
+            if task.isIntegrator {
+                if let log = review?.checkLog {
+                    TestOutcomeRow(outcome: TestOutcome.parse(log))
+                }
+            } else if !change.summary.isEmpty {
+                RichText(change.summary)
+                    .font(.callout)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button("查看变更", action: showChanges)
+                .buttonStyle(.link)
+                .font(.callout)
+        }
+        .padding(12)
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12))
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .help(help)
+    }
+}
+
+struct ModelMenu: View {
+    let title: String
+    let models: [String]
+    @Binding var selection: ModelSelectionChoice
+    let allowInherit: Bool
+
+    var body: some View {
+        Picker(title, selection: $selection) {
+            if allowInherit {
+                Text("沿用上次").tag(ModelSelectionChoice.inherit)
+            }
+            Text("CLI 默认").tag(ModelSelectionChoice.nativeDefault)
+            if case .specific(let model) = selection, !models.contains(model) {
+                Text("\(model)（已记录）").tag(selection).disabled(true)
+            }
+            if !models.isEmpty {
+                Divider()
+                ForEach(models, id: \.self) { model in
+                    Text(model).tag(ModelSelectionChoice.specific(model))
+                }
+            }
+        }
+        .pickerStyle(.menu)
+        .fixedSize()
+    }
+}

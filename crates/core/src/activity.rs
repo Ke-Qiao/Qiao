@@ -1,49 +1,10 @@
 //! Per-attempt observations contain normalized activity and provider-reported counts only.
 use crate::Inbox;
 use anyhow::{Context, Result, ensure};
+pub use qiao_protocol::activity::{ACTIVITY_LIMIT, ActivityKind, Observation, TokenUsage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
-
-pub const ACTIVITY_LIMIT: usize = 512;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActivityKind {
-    TurnStarted,
-    ToolStarted,
-    ToolCompleted,
-    Message,
-    TurnCompleted,
-    TurnFailed,
-}
-
-impl ActivityKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::TurnStarted => "turn_started",
-            Self::ToolStarted => "tool_started",
-            Self::ToolCompleted => "tool_completed",
-            Self::Message => "message",
-            Self::TurnCompleted => "turn_completed",
-            Self::TurnFailed => "turn_failed",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TokenUsage {
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub cache_read_tokens: Option<u64>,
-    pub cache_write_tokens: Option<u64>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct Observation {
-    pub kind: ActivityKind,
-    pub usage: Option<TokenUsage>,
-}
 
 #[derive(Debug, Serialize)]
 pub struct ActivityEvent {

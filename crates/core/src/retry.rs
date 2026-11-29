@@ -1,5 +1,8 @@
 use crate::{Inbox, Task};
 use anyhow::{Context, Result, ensure};
+pub use qiao_protocol::lineage::{
+    CleanupStatus, ContainmentLevel, NativeLineage, ProcessCheck, ProcessInstance,
+};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -24,27 +27,6 @@ pub struct NativeProcess {
     pub cwd: String,
     pub worker_pid: u32,
     pub native_pid: u32,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct ProcessInstance {
-    pub pid: u32,
-    pub generation: u64,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct NativeLineage {
-    pub host: String,
-    pub boot: String,
-    #[serde(default)]
-    pub observer: String,
-    pub root: ProcessInstance,
-    pub descendants: Vec<ProcessInstance>,
-}
-
-pub struct ProcessCheck {
-    pub observed: Vec<ProcessInstance>,
-    pub refusal: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -350,14 +332,26 @@ impl Inbox {
                 expected_attempt.is_some(),
                 "selecting a retry model requires the expected attempt"
             );
+            let supports_choice: bool = tx.query_row(
+                "SELECT COALESCE(
+                    (SELECT supports_model_choice FROM qiao_run_services WHERE service_id=?1),
+                    ?2
+                 )",
+                params![agent, matches!(agent.as_str(), "claude" | "codex")],
+                |r| r.get(0),
+            )?;
             ensure!(
-                matches!(agent.as_str(), "claude" | "codex"),
-                "model selection requires a native coding task"
+                supports_choice,
+                "model selection requires a task whose service supports model choice"
             );
         }
         ensure!(
             status == "failed" || (status == "claimed" && abandon_claim),
             "retry requires a failed task or explicit abandonment of a claimed task"
+        );
+        ensure!(
+            !crate::state_machine::has_approval_or_applying(&tx)?,
+            "run is entering or has completed approval"
         );
         if status == "claimed" && matches!(agent.as_str(), "claude" | "codex" | "integrator") {
             let has_guards: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_native_guards')", [], |r| r.get(0))?;
@@ -409,6 +403,22 @@ impl Inbox {
                 }
             ],
         )?;
+        let has_v5: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_v5 {
+            tx.execute(
+                "UPDATE qiao_claim_leases SET active=0 WHERE task_id=?1 AND active=1",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE qiao_task_contracts SET task_rev=task_rev+1 WHERE task_id=?1",
+                [id],
+            )?;
+            crate::state_machine::invalidate_review_candidates_in_tx(&tx, id)?;
+        }
         tx.execute(
             "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
             [id],

@@ -579,6 +579,8 @@ dependencies = [
  "qiao-agents",
  "qiao-core",
  "qiao-mcp",
+ "qiao-protocol",
+ "qiao-sys",
  "serde",
  "serde_json",
  "tempfile",
@@ -589,8 +591,8 @@ name = "qiao-agents"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "nix",
- "qiao-core",
+ "qiao-protocol",
+ "qiao-sys",
  "serde",
  "serde_json",
  "tempfile",
@@ -602,6 +604,8 @@ name = "qiao-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "qiao-protocol",
+ "qiao-sys",
  "rusqlite",
  "serde",
  "serde_json",
@@ -620,6 +624,30 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "qiao-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "qiao-sys"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "nix",
+ "qiao-protocol",
+ "serde",
+ "tempfile",
+ "tokio",
+ "windows-sys",
 ]
 
 [[package]]

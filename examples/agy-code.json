@@ -1,0 +1,16 @@
+{
+  "nodes": [
+    {
+      "id": "backend",
+      "agent": "agy",
+      "role": "code",
+      "instruction": "Implement the requested backend change in the assigned worktree, run the project tests and report the result."
+    },
+    {
+      "id": "verify",
+      "agent": "integrator",
+      "needs": ["backend"],
+      "instruction": "Verify the delivered code with the configured integration check."
+    }
+  ]
+}

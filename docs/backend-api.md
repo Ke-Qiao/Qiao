@@ -29,12 +29,16 @@
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
 | `submit` | `pipeline`、`request`（需求文字）、`project`（有原生节点或允许派出原生节点时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
+| `submit_auto` | `request`（需求文字）、可选的 `project` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，AGY 领取规划任务后按目标发布分工和依赖。启动本地执行器需要集成测试命令。没有仓库时创建一项由 AGY 领取并交付文本的任务。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
 | `start` | `project`、`work_dir`、`check` | 返回已经取得执行锁的后台进程状态。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
 | `run_config` | 无 | 返回上次后台启动保存的 `{project,work_dir,check}`。两个路径均为绝对路径，`check` 为原测试程序及逐个参数。现有运行库尚无配置时返回 `null` |
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
-| `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval`。边为 `{"from":1,"to":2}`，编号与任务表一致 |
+| `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval` 和 `can_enqueue`。边为 `{"from":1,"to":2}`。存在有效审查候选时，`active_review_task_id` 和 `active_review_revision` 给出同一候选的集成任务编号和版本。合入前仍需读取该任务的 `review` |
+| `readiness` | 无 | 返回运行的 `status` 和各任务的 `id`、`agent`、`status`、`waiting_on`（未完成的直接依赖编号）、`awaiting_model`、`requested_model`、`model_selected`、`next_for_role`。最后一项表示按当前队列和模型选择，该任务是否轮到对应角色领取 |
+| `dispatch_plan` | `task`（规划任务编号） | 规划发布后返回 `summary` 和 `tasks`。每项含 `agent`、`instruction`、可选名称 `id`、依赖名称 `needs`、从 1 开始的 `stage` 和实际任务编号 `task_id`。旧运行缺少绑定时编号为 `null`。任务尚未发布拆分方案时整个结果为 `null` |
+| `pipeline_template` | 无 | 返回提交时的管线定义，可重新编辑并保存为模板。运行时派发的子任务不写入模板。旧运行和独立收件箱返回 `null` |
 | `events` | `after`（非负游标）、`limit`（1–1000） | 返回按序递增的事件页及 `next_cursor`。没有新事件时游标保持原值 |
 | `cancel` | 无 | 首次取消返回 `{"changed":true}`，重复取消返回 false。取消整次运行，已完成产物可继续查看 |
 | `attempts` | `task` | 当前和历史尝试的编号、状态、结果及模型选择。编号从 1 开始。已登记的 Claude、Codex 和集成测试尝试还含 `native_process`。`cwd` 是实际工作目录，`worker_pid` 是 Qiao 工作进程号，`native_pid` 是原生 CLI 或集成测试命令的启动进程号 |
@@ -42,9 +46,11 @@
 | `usage` | 无 | 按原生 Agent 返回尝试总数、上报过用量的尝试数和各 token 字段的已知小计 |
 | `check_log` | `task`、`attempt`，可选字节位置 `offset`（默认 0）、`limit`（默认 4096，1–65536） | 分页读取指定集成尝试的测试日志，可在测试进行中轮询 |
 | `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`abandon_claim` | 重排一个失败任务。换模型或显式改回默认值时须提供失败尝试的编号。省略选模字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
-| `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
+| `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。同时返回 `review_revision`：可批准的集成候选为正整数，普通开发任务或尚未发布的集成结果为 `null`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` 或 `default_model:true` | 退回一个已完成的开发节点，重新排队受影响的后续节点。从已有提交继续修改，保留其他分支和旧尝试。选模与反馈在同一事务生效，省略选模字段会继承上一次选择 |
-| `approve` | `project`、集成任务的 `task`、`expect` | 使用审查回复中的完整提交号批准快进合入，成功返回 `{"approved":"<完整提交号>"}` |
+| `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`（必填） | 提交同一份 `review` 回复里的提交号和版本，成功返回 `{"approved":"<完整提交号>","review_revision":N}`。相同提交号的新审查版本也必须重新确认 |
+
+审批先持有本次运行的 `approve.lock`，在短事务中固定任务、提交和版本并记为 `applying`，再在事务外操作 Git。若中途退出，以原请求重试：目标分支已到候选时只补记批准；仍在基线时校验证据和干净工作区后快进；在其他提交或分支时保留 `applying` 并报错，不重置仓库。最终批准及其事件只写一次。[Phase 1 故障验收与复验命令](service-phase1-acceptance.md)
 
 ## 工具和会话清单
 

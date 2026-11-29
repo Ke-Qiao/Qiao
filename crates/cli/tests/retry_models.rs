@@ -331,7 +331,12 @@ esac
     inbox.finish(report.id, &report.token.unwrap(), "Both changes passed")?;
     assert!(active.wait()?.success());
     assert_eq!(snapshot()?["status"], "completed");
-    request(json!({"op":"approve","project":repo,"task":ids["test"],"expect":commit}))?;
+    let ready = request(json!({"op":"review","task":ids["test"]}))?;
+    assert_eq!(ready["commit"], commit);
+    request(
+        json!({"op":"approve","project":repo,"task":ids["test"],"expect":ready["commit"],
+                  "review_revision":ready["review_revision"]}),
+    )?;
     assert_eq!(fs::read_to_string(repo.join("code"))?, "backend\n");
     assert_eq!(fs::read_to_string(repo.join("body"))?, "frontend\n");
     Ok(())

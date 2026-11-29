@@ -237,6 +237,72 @@ struct RunStoreRecoveryTests {
         #expect(!fm.fileExists(atPath: queuedDB))
     }
 
+    @Test("Completed activity and integration logs reach their final page without a new run event")
+    func terminalInspectorStreams() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = try makeProject(in: root)
+        let binary = try #require(BackendLocator.resolve())
+        let db = root.appendingPathComponent("run.sqlite")
+        let client = QiaoIPCClient(executableURL: binary, databaseURL: db)
+        defer { Task { await client.close() } }
+        let ids = try await client.submit(pipeline: PipelineWire(nodes: [
+            .init(id: "code", agent: "codex", instruction: "Write a file"),
+            .init(id: "check", agent: "integrator", instruction: "Check", needs: ["code"])
+        ]), request: "test", projectPath: project.path)
+        let code = try #require(ids["code"])
+        let check = try #require(ids["check"])
+        let store = WorkbenchStore(customStorageRoot: root, preview: true)
+        store.activeClient = client
+        store.selectedTaskID = code
+        store.snapshot = try await client.snapshot()
+        let queued = try #require(store.selectedTask)
+        store.taskAttempts[code] = try await client.attempts(task: code)
+        await store.refreshTaskActivity(for: queued, attempt: 1, using: client)
+
+        let worker = root.appendingPathComponent("fixture-codex")
+        try """
+        #!/bin/sh
+        if [ "$1" = "mcp" ]; then echo '[]'; exit; fi
+        cat >/dev/null
+        echo done > result
+        /usr/bin/perl -e 'print qq({"type":"item.completed","item":{"type":"agent_message","text":"done"}}\\n) x 450'
+        echo '{"type":"turn.completed"}'
+        """.write(to: worker, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: worker.path)
+        func execute(_ args: [String]) throws {
+            let proc = Process()
+            proc.executableURL = binary
+            proc.arguments = ["--db", db.path] + args
+            var environment = ProcessInfo.processInfo.environment
+            environment["QIAO_CODEX_BIN"] = worker.path
+            proc.environment = environment
+            proc.standardOutput = FileHandle.nullDevice
+            try proc.run()
+            proc.waitUntilExit()
+            try #require(proc.terminationStatus == 0)
+        }
+        try execute(["work", "--agent", "codex", "--project", project.path, "--worktree", root.appendingPathComponent("code").path])
+        try execute(["integrate", "--project", project.path, "--worktree", root.appendingPathComponent("check").path,
+                     "--", "/usr/bin/perl", "-e", #"print "line\n" x 60000, "LAST LINE\n""#])
+
+        store.snapshot = try await client.snapshot()
+        let done = try #require(store.selectedTask)
+        #expect(done.status == "completed")
+        store.taskAttempts[code] = try await client.attempts(task: code)
+        await store.refreshTaskActivity(for: done, attempt: 1, using: client)
+        let activity = try #require(store.taskActivityStreams[code])
+        #expect(activity.events.count == 451)
+        #expect(activity.events.last?.kind == "turn_completed")
+        store.selectedTaskID = check
+        await store.refreshRun(using: client, full: true)
+        #expect(store.taskCheckLogStreams[check]?.reachedTerminalEOF == false)
+        await store.refreshRun(using: client, full: false)
+        let log = try #require(store.taskCheckLogStreams[check])
+        #expect(log.reachedTerminalEOF && log.isTrimmed)
+        #expect(log.text.contains("LAST LINE"))
+    }
+
     private func tempRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,

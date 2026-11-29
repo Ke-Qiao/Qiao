@@ -1,3 +1,4 @@
+import AppKit
 import QiaoKit
 import SwiftUI
 
@@ -9,6 +10,45 @@ private func applyBackendConfiguration(to store: WorkbenchStore) {
     Task { await store.reloadBackendConfiguration() }
 }
 
+public enum QiaoAppearanceMode: String, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    public static let storageKey = "io.qiao.appearance"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    @MainActor
+    public func applyToApplication() {
+        guard NSApp != nil else { return }
+        switch self {
+        case .system:
+            NSApp.appearance = nil
+        case .light:
+            NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 extension View {
     func observeBackendConfiguration(for store: WorkbenchStore) -> some View {
         onReceive(NotificationCenter.default.publisher(for: backendConfigurationChanged)) { change in
@@ -16,208 +56,988 @@ extension View {
             Task { await store.reloadBackendConfiguration() }
         }
     }
+
+    public func applyQiaoAppearance(_ rawValue: String) -> some View {
+        let mode = QiaoAppearanceMode(rawValue: rawValue) ?? .system
+        return self
+            .preferredColorScheme(mode.colorScheme)
+            .onAppear { mode.applyToApplication() }
+            .onChange(of: rawValue) { _, updated in
+                (QiaoAppearanceMode(rawValue: updated) ?? .system).applyToApplication()
+            }
+    }
+}
+
+// MARK: - Magpie-Style Settings Window
+
+public enum QiaoSettingsCategory: String, CaseIterable, Identifiable, Sendable {
+    case general = "常规"
+    case agents = "代理与服务"
+    case models = "模型"
+    case discovery = "会话发现"
+    case notifications = "通知与数据"
+    case about = "关于"
+
+    public var id: String { rawValue }
 }
 
 public struct QiaoSettingsView: View {
     @Bindable var store: WorkbenchStore
+    @State private var selectedCategory: QiaoSettingsCategory
+    @State private var searchQuery = ""
+    @State private var copiedTag: String?
 
-    public init(store: WorkbenchStore) {
+    // Stored preferences
+    @AppStorage(QiaoAppearanceMode.storageKey) private var appearanceRaw = QiaoAppearanceMode.system.rawValue
+    @AppStorage(WorkbenchStore.launchDestinationKey) private var launchDestination = "home"
+    @AppStorage("io.qiao.reduceFlowMotion") private var reduceFlowMotion = false
+    @AppStorage(BackendLocator.userDefaultsKey) private var customExecutablePath = ""
+    @AppStorage(WorkbenchStore.externalDiscoveryEnabledKey) private var externalDiscoveryEnabled = true
+    @AppStorage(RunAttentionNotifier.notificationsEnabledKey) private var notificationsEnabled = true
+    @AppStorage(RunAttentionNotifier.dockBadgeEnabledKey) private var dockBadgeEnabled = true
+
+    // Model catalog state
+    @State private var savedCatalog = ModelCatalogConfiguration.load()
+    @State private var draftCatalog = ModelCatalogConfiguration.load()
+    @State private var catalogError: String?
+    @State private var catalogPreviews: [String: CatalogPreviewEntry] = [:]
+    @State private var isProbingCatalog = false
+    @State private var mcpCopyFormat = "cli"
+
+    private enum CatalogPreviewEntry {
+        case ok(ModelCatalogWire)
+        case failed(String)
+    }
+
+    public init(store: WorkbenchStore, initialCategory: QiaoSettingsCategory = .general) {
         self.store = store
+        self._selectedCategory = State(initialValue: initialCategory)
+    }
+
+    private var trimmedSearch: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearching: Bool {
+        !trimmedSearch.isEmpty
+    }
+
+    private func matches(_ keywords: String...) -> Bool {
+        guard isSearching else { return true }
+        return keywords.contains { $0.localizedStandardContains(trimmedSearch) }
     }
 
     public var body: some View {
-        TabView {
-            GeneralSettings(store: store)
-                .tabItem { Label("通用", systemImage: "gearshape") }
-            EnvironmentSettings(store: store)
-                .tabItem { Label("代理", systemImage: "person.2") }
+        VStack(spacing: 0) {
+            topNavigationBar
+
+            Divider()
+                .overlay(Palette.hairline)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if isSearching {
+                        searchResultsBody
+                    } else {
+                        switch selectedCategory {
+                        case .general:
+                            generalSections
+                        case .agents:
+                            agentsSections
+                        case .models:
+                            modelsSections
+                        case .discovery:
+                            discoverySections
+                        case .notifications:
+                            notificationsSections
+                        case .about:
+                            aboutSections
+                        }
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 18)
+            }
         }
-        .frame(width: 540)
+        .frame(minWidth: 760, idealWidth: 820, minHeight: 540, idealHeight: 600)
+        .background(Palette.canvas)
+        .task {
+            if !store.isPreview {
+                await RunAttentionNotifier.shared.refreshAuthorizationStatus()
+            }
+            await refreshCatalogPreview()
+        }
+        .onChange(of: customExecutablePath) { _, _ in
+            guard !store.isPreview else { return }
+            applyBackendConfiguration(to: store)
+        }
+        .onChange(of: externalDiscoveryEnabled) { _, _ in
+            guard !store.isPreview else { return }
+            Task { await store.refreshExternalAgentProjects() }
+        }
+        .onChange(of: notificationsEnabled) { _, enabled in
+            guard !store.isPreview else { return }
+            if enabled {
+                Task { await RunAttentionNotifier.shared.requestAuthorizationInForeground() }
+            }
+        }
+        .onChange(of: dockBadgeEnabled) { _, _ in
+            guard !store.isPreview else { return }
+            RunAttentionNotifier.shared.syncDockBadge(for: store.runs)
+        }
+        .onChange(of: draftCatalog) { _, _ in
+            catalogError = nil
+        }
     }
-}
 
-private struct GeneralSettings: View {
-    @Bindable var store: WorkbenchStore
-    @AppStorage(BackendLocator.userDefaultsKey) private var customPath = ""
+    // MARK: - Top Navigation Bar (Category Pills + Search Box)
 
-    var body: some View {
-        Form {
-            Section {
-                LabeledContent("qiao 可执行文件") {
-                    HStack {
-                        Text(store.resolvedExecutableURL?.path(percentEncoded: false).abbreviatingHome ?? "未找到")
+    private var topNavigationBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                ForEach(QiaoSettingsCategory.allCases) { category in
+                    let isActive = !isSearching && selectedCategory == category
+                    Button {
+                        searchQuery = ""
+                        selectedCategory = category
+                    } label: {
+                        Text(category.rawValue)
+                            .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+                            .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                isActive ? Color.primary.opacity(0.10) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer(minLength: 12)
+
+            // Search box ("查找设置")
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                TextField("查找设置", text: $searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .frame(width: 196)
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 11)
+        .background(Palette.canvas)
+    }
+
+    @ViewBuilder
+    private var searchResultsBody: some View {
+        let anyMatch =
+            matches("外观", "浅色", "深色", "跟随系统", "启动", "主页", "动画", "动态效果", "横向", "可执行文件", "qiao", "后端")
+            || matches("代理", "AGY", "Claude", "Codex", "MCP", "连接", "服务器")
+            || matches("模型", "目录", "Magpie", "CLI", "JSON")
+            || matches("会话", "发现", "自动读取", "项目", "Antigravity")
+            || matches("通知", "角标", "数据", "访达", "重置", "清理")
+            || matches("关于", "版本", "Swift", "架构")
+
+        if !anyMatch {
+            ContentUnavailableView.search(text: trimmedSearch)
+                .padding(.top, 48)
+        } else {
+            generalSections
+            agentsSections
+            modelsSections
+            discoverySections
+            notificationsSections
+            aboutSections
+        }
+    }
+
+    // MARK: - 1. 常规 (General)
+
+    @ViewBuilder
+    private var generalSections: some View {
+        let showInterface = matches("外观", "浅色", "深色", "跟随系统", "启动", "主页", "上次运行", "减弱动态效果", "动画", "横向", "管线")
+        let showBackend = matches("后端", "可执行文件", "qiao", "路径", "自动检测")
+
+        if showInterface {
+            SettingsSectionGroup(title: isSearching ? "常规 · 界面与交互" : nil) {
+                if matches("外观", "浅色", "深色", "跟随系统") {
+                    SettingsRow(title: "外观") {
+                        SettingsSegmentedPill(
+                            options: QiaoAppearanceMode.allCases.map { ($0.rawValue, $0.label) },
+                            selection: $appearanceRaw
+                        )
+                    }
+                }
+
+                if matches("启动", "默认页", "主页", "上次运行") {
+                    SettingsRow(
+                        title: "启动时打开",
+                        subtitle: "主页聚合展示本机已有 Agent 会话与自主编排快捷入口"
+                    ) {
+                        SettingsSegmentedPill(
+                            options: [("home", "主页"), ("lastRun", "上次运行")],
+                            selection: $launchDestination
+                        )
+                    }
+                }
+
+                if matches("管线", "横向", "方向", "拓扑") {
+                    SettingsRow(
+                        title: "多角色管线拓扑方向",
+                        subtitle: "单 Agent 活动时间线保持纵向阅读，多阶段协作管线固定从左至右推进"
+                    ) {
+                        SettingsStaticBadge(symbol: "arrow.left.and.right", text: "横向（左 → 右）")
+                    }
+                }
+
+                if matches("减弱动态效果", "动画", "脉冲") {
+                    SettingsRow(title: "减弱动态效果") {
+                        SettingsBooleanPill(isOn: $reduceFlowMotion)
+                    }
+                }
+            }
+        }
+
+        if showBackend {
+            SettingsSectionGroup(title: "后端引擎") {
+                SettingsRow(
+                    title: "qiao 可执行文件",
+                    actionLinkTitle: customExecutablePath.isEmpty ? nil : "恢复自动检测",
+                    onActionLink: customExecutablePath.isEmpty ? nil : { customExecutablePath = "" },
+                    subtitle: "留空时依次查找应用内置、当前 Cargo 工作区与系统 PATH"
+                ) {
+                    let resolved = store.resolvedExecutableURL?.path(percentEncoded: false).abbreviatingHome ?? "未找到可执行文件"
+                    HStack(spacing: 8) {
+                        Text(resolved)
                             .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(store.resolvedExecutableURL == nil ? .red : .secondary)
+                            .foregroundStyle(store.resolvedExecutableURL == nil ? Color.red : Color.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .textSelection(.enabled)
-                        Button("选择…") {
+                        SettingsCopyIconButton(
+                            copied: copiedTag == "qiao-bin",
+                            disabled: store.resolvedExecutableURL == nil
+                        ) {
+                            if let path = store.resolvedExecutableURL?.path(percentEncoded: false) {
+                                copyWithFeedback(path, tag: "qiao-bin")
+                            }
+                        }
+                        SettingsActionPill(title: "选择…") {
                             if let url = Platform.chooseFile(title: "选择 qiao 可执行文件") {
-                                customPath = url.path(percentEncoded: false)
+                                customExecutablePath = url.path(percentEncoded: false)
                             }
                         }
                     }
                 }
-                if !customPath.isEmpty {
-                    LabeledContent("") {
-                        Button("恢复自动检测") { customPath = "" }
-                            .buttonStyle(.link)
-                    }
-                }
-            } footer: {
-                Text("留空时依次查找应用内置、当前 Cargo 工作区和 PATH。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-
-            Section {
-                LabeledContent("运行数据") {
-                    Button("在访达中显示") {
-                        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                            .appendingPathComponent("Qiao", isDirectory: true)
-                        Platform.reveal(base.path(percentEncoded: false))
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .frame(height: 260)
-        .onChange(of: customPath) { _, _ in
-            applyBackendConfiguration(to: store)
         }
     }
-}
 
-private struct EnvironmentSettings: View {
-    @Bindable var store: WorkbenchStore
+    // MARK: - 2. 代理与服务 (Agents & MCP)
 
-    var body: some View {
-        Form {
-            Section {
-                ForEach(rows, id: \.id) { row in
-                    HStack(spacing: 12) {
-                        RoleGlyph(agent: row.id, size: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(RoleStyle.name(row.id))
-                                .font(.callout.weight(.medium))
-                            Text(row.detail)
-                                .font(.system(size: 11, design: row.isPath ? .monospaced : .default))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Spacer()
-                        Text(row.status)
-                            .font(.caption)
-                            .foregroundStyle(row.ok ? .green : .secondary)
+    @ViewBuilder
+    private var agentsSections: some View {
+        let showAdapters = matches("代理", "AGY", "Claude", "Codex", "Aider", "连接", "安装")
+        let showMCP = matches("MCP", "服务器", "AGY", "连接命令", "JSON")
+
+        if showAdapters {
+            SettingsSectionGroup(title: "编码代理与运行时") {
+                ForEach(agentRows, id: \.id) { row in
+                    SettingsRow(
+                        title: RoleStyle.name(row.id),
+                        subtitle: row.detail,
+                        isMonospacedSubtitle: row.isPath,
+                        leadingIcon: { RoleGlyph(agent: row.id, size: 26) }
+                    ) {
+                        SettingsStatusCapsule(
+                            ok: row.ok,
+                            text: "\(RoleStyle.kind(row.adapter)) · \(row.status)"
+                        )
                     }
-                    .padding(.vertical, 2)
                 }
-            } footer: {
-                HStack {
-                    Text("Codex 与 Claude 由 Qiao 直接调用；AGY 通过 MCP 主动领取任务。")
-                    Spacer()
-                    Button("重新检测") {
+
+                SettingsRow(
+                    title: "环境诊断",
+                    subtitle: "Codex 与 Claude 由后台执行器直接调度；AGY 通过 MCP 协议主动领取阶段任务"
+                ) {
+                    SettingsActionPill(title: "重新检测") {
                         store.refreshExecutableLocation()
                         Task { await store.refreshEnvironmentDiagnostics() }
                     }
-                    .controlSize(.small)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
-            CatalogSettings(store: store)
         }
-        .formStyle(.grouped)
-        .frame(height: 510)
+
+        if showMCP {
+            let sampleCommand = store.mcpCommandString(forRole: "agy")
+                ?? "\(store.resolvedExecutableURL?.path(percentEncoded: false).abbreviatingHome ?? "qiao") --db <运行数据库> mcp --agent agy"
+            let sampleJSON = store.selectedRun.flatMap { store.mcpServerJSONSnippet(for: $0, role: "agy") } ?? sampleCommand
+
+            SettingsSectionGroup(title: "MCP 接入服务") {
+                SettingsRow(
+                    title: "AGY 规划与汇报 MCP",
+                    actionLinkTitle: store.selectedRun != nil ? "复制当前运行「\(store.selectedRun?.title ?? "")」的 MCP 配置…" : nil,
+                    onActionLink: store.selectedRun != nil ? {
+                        let payload = mcpCopyFormat == "json" ? sampleJSON : sampleCommand
+                        copyWithFeedback(payload, tag: "mcp-link")
+                    } : nil,
+                    subtitle: store.selectedRun == nil ? "选中具体运行后可生成绑定该运行账本的精确命令" : nil
+                ) {
+                    HStack(spacing: 8) {
+                        SettingsSegmentedPill(
+                            options: [("cli", "命令行"), ("json", "JSON")],
+                            selection: $mcpCopyFormat
+                        )
+                        Text(sampleCommand)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 270, alignment: .trailing)
+                        SettingsCopyIconButton(copied: copiedTag == "mcp-cmd") {
+                            let payload = mcpCopyFormat == "json" ? sampleJSON : sampleCommand
+                            copyWithFeedback(payload, tag: "mcp-cmd")
+                        }
+                    }
+                }
+                if let codingConfig = store.agyCodingMCPConfig() {
+                    SettingsRow(
+                        title: "AGY 编码 MCP",
+                        subtitle: "Qiao 新建的运行共用这份配置。每次把任务详情的提示贴到 AGY 即可。"
+                    ) {
+                        SettingsCopyIconButton(copied: copiedTag == "agy-coding-mcp") {
+                            copyWithFeedback(codingConfig, tag: "agy-coding-mcp")
+                        }
+                        .help("复制 AGY 编码 MCP 的 JSON 配置")
+                    }
+                }
+            }
+        }
     }
 
-    private struct Row {
+    private struct AgentDiagRow {
         let id: String
+        let adapter: String
         let detail: String
         let isPath: Bool
         let status: String
         let ok: Bool
     }
 
-    private var rows: [Row] {
+    private var agentRows: [AgentDiagRow] {
         if let agents = store.inventory?.agents, !agents.isEmpty {
             return agents.filter { $0.adapter != "builtin" }.map { agent in
                 if agent.adapter == "mcp" {
                     let online = !agent.sessions.isEmpty
-                    return Row(
+                    return AgentDiagRow(
                         id: agent.id,
-                        detail: agent.executable?.abbreviatingHome ?? RoleStyle.kind(agent.adapter),
+                        adapter: agent.adapter,
+                        detail: agent.executable?.abbreviatingHome ?? "通过标准输入输出提供 MCP 工具集",
                         isPath: agent.executable != nil,
-                        status: online ? "已连接" : "未连接",
+                        status: online ? "已连接" : "待连接",
                         ok: online
                     )
                 }
-                return Row(
+                return AgentDiagRow(
                     id: agent.id,
-                    detail: agent.executable?.abbreviatingHome ?? "未安装",
+                    adapter: agent.adapter,
+                    detail: agent.executable?.abbreviatingHome ?? "本机 PATH 中未检测到可执行文件",
                     isPath: agent.executable != nil,
-                    status: agent.executable != nil ? "可用" : "缺失",
+                    status: agent.executable != nil ? "可用" : "未安装",
                     ok: agent.executable != nil
                 )
             }
         }
-        return store.discoveredTools.map {
-            Row(id: $0.id, detail: $0.executable?.abbreviatingHome ?? "未安装", isPath: $0.executable != nil,
-                status: $0.executable != nil ? "可用" : "缺失", ok: $0.executable != nil)
+        return store.discoveredTools.map { tool in
+            AgentDiagRow(
+                id: tool.id,
+                adapter: tool.id == "agy" ? "mcp" : "cli",
+                detail: tool.executable?.abbreviatingHome ?? "未安装",
+                isPath: tool.executable != nil,
+                status: tool.executable != nil ? "可用" : "未安装",
+                ok: tool.executable != nil
+            )
         }
     }
-}
 
-private struct CatalogSettings: View {
-    let store: WorkbenchStore
-    @State private var saved = ModelCatalogConfiguration.load()
-    @State private var draft = ModelCatalogConfiguration.load()
-    @State private var error: String?
+    // MARK: - 3. 模型 (Models & Catalog)
 
-    var body: some View {
-        Section("模型目录") {
-            Picker("来源", selection: $draft.source) {
-                Text("跟随启动环境").tag(ModelCatalogConfiguration.Source.environment)
-                Text("原生 CLI").tag(ModelCatalogConfiguration.Source.native)
-                Text("Magpie").tag(ModelCatalogConfiguration.Source.magpie)
-                Text("自定义 JSON").tag(ModelCatalogConfiguration.Source.file)
-            }
-            if draft.source == .magpie || draft.source == .file {
-                LabeledContent(draft.source == .magpie ? "Magpie CLI" : "目录文件") {
-                    TextField("绝对路径", text: $draft.path)
-                        .textFieldStyle(.roundedBorder)
-                    Button("选择…") {
-                        let title = draft.source == .magpie ? "选择 Magpie 可执行文件" : "选择模型目录 JSON"
-                        if let url = Platform.chooseFile(title: title) {
-                            draft.path = url.path(percentEncoded: false)
+    @ViewBuilder
+    private var modelsSections: some View {
+        if matches("模型", "目录", "来源", "Magpie", "CLI", "JSON", "Codex", "Claude") {
+            let sourceBinding = Binding<String>(
+                get: { draftCatalog.source.rawValue },
+                set: { raw in
+                    if let parsed = ModelCatalogConfiguration.Source(rawValue: raw) {
+                        draftCatalog.source = parsed
+                    }
+                }
+            )
+
+            SettingsSectionGroup(title: "模型目录解析") {
+                SettingsRow(
+                    title: "模型目录来源",
+                    subtitle: "新启动的后台执行器将采用此目录配置；运行中的执行器保持启动时快照"
+                ) {
+                    SettingsSegmentedPill(
+                        options: [
+                            (ModelCatalogConfiguration.Source.environment.rawValue, "跟随环境"),
+                            (ModelCatalogConfiguration.Source.native.rawValue, "原生 CLI"),
+                            (ModelCatalogConfiguration.Source.magpie.rawValue, "Magpie"),
+                            (ModelCatalogConfiguration.Source.file.rawValue, "自定义 JSON")
+                        ],
+                        selection: sourceBinding
+                    )
+                }
+
+                if draftCatalog.source == .magpie || draftCatalog.source == .file {
+                    SettingsRow(
+                        title: draftCatalog.source == .magpie ? "Magpie CLI 路径" : "自定义目录 JSON 文件",
+                        subtitle: catalogError
+                    ) {
+                        HStack(spacing: 8) {
+                            TextField("输入绝对路径…", text: $draftCatalog.path)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+                                .frame(width: 240)
+                            SettingsActionPill(title: "选择…") {
+                                let title = draftCatalog.source == .magpie ? "选择 Magpie 可执行文件" : "选择模型目录 JSON"
+                                if let url = Platform.chooseFile(title: title) {
+                                    draftCatalog.path = url.path(percentEncoded: false)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if draftCatalog != savedCatalog || catalogError != nil {
+                    SettingsRow(
+                        title: "未应用的更改",
+                        subtitle: catalogError ?? "点击右侧「应用」保存并刷新模型解析预览"
+                    ) {
+                        HStack(spacing: 8) {
+                            SettingsActionPill(title: "还原") {
+                                draftCatalog = savedCatalog
+                                catalogError = nil
+                            }
+                            SettingsActionPill(title: "应用", prominent: true) {
+                                do {
+                                    try draftCatalog.save()
+                                    savedCatalog = .load()
+                                    draftCatalog = savedCatalog
+                                    catalogError = nil
+                                    if !store.isPreview {
+                                        applyBackendConfiguration(to: store)
+                                    }
+                                    Task { await refreshCatalogPreview() }
+                                } catch {
+                                    catalogError = error.localizedDescription
+                                }
+                            }
                         }
                     }
                 }
             }
-            if let error {
-                Text(error).font(.caption).foregroundStyle(.red)
-            }
-            HStack {
-                Text("新启动的执行器会使用这个目录，已启动的执行器沿用原设置。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("应用") {
-                    do {
-                        try draft.save()
-                        saved = .load()
-                        draft = saved
-                        error = nil
-                        applyBackendConfiguration(to: store)
-                    } catch {
-                        self.error = error.localizedDescription
+
+            SettingsSectionGroup(title: "角色可见模型") {
+                ForEach(["codex", "claude"], id: \.self) { role in
+                    SettingsRow(
+                        title: "\(RoleStyle.name(role)) 可选模型",
+                        subtitle: role == "codex" ? "用于后端、系统组件与命令验证阶段" : "用于前端界面、交互与文档归纳阶段",
+                        leadingIcon: { RoleGlyph(agent: role, size: 24) }
+                    ) {
+                        HStack(spacing: 8) {
+                            catalogCapsule(for: role)
+                            SettingsActionPill(title: isProbingCatalog ? "刷新中…" : "刷新") {
+                                Task { await refreshCatalogPreview() }
+                            }
+                        }
                     }
                 }
-                .disabled(draft == saved)
             }
         }
-        .onChange(of: draft) { _, _ in error = nil }
+    }
+
+    @ViewBuilder
+    private func catalogCapsule(for role: String) -> some View {
+        switch catalogPreviews[role] {
+        case .ok(let catalog):
+            let top = Array(catalog.models.prefix(2))
+            let extra = max(0, catalog.models.count - top.count)
+            let summary = top.isEmpty
+                ? "默认"
+                : top.joined(separator: " · ") + (extra > 0 ? " +\(extra)" : "")
+            SettingsStatusCapsule(
+                ok: true,
+                text: "\(catalog.source) · \(summary)"
+            )
+        case .failed(let message):
+            SettingsStatusCapsule(ok: false, text: message)
+        case .none:
+            if store.isPreview {
+                SettingsStatusCapsule(
+                    ok: true,
+                    text: role == "codex" ? "cli · gpt-5-codex · o3 +2" : "cli · claude-sonnet-4-5 +2"
+                )
+            } else {
+                SettingsStatusCapsule(ok: false, text: isProbingCatalog ? "正在探测…" : "待探测")
+            }
+        }
+    }
+
+    private func refreshCatalogPreview() async {
+        guard !store.isPreview else { return }
+        isProbingCatalog = true
+        defer { isProbingCatalog = false }
+        let results = await store.probeModelCatalogs(configuration: savedCatalog)
+        var mapped: [String: CatalogPreviewEntry] = [:]
+        for (role, res) in results {
+            switch res {
+            case .success(let cat):
+                mapped[role] = .ok(cat)
+            case .failure(let err):
+                mapped[role] = .failed(err.localizedDescription)
+            }
+        }
+        catalogPreviews = mapped
+    }
+
+    // MARK: - 4. 会话发现 (Local Agent Session Discovery)
+
+    @ViewBuilder
+    private var discoverySections: some View {
+        if matches("会话", "发现", "自动读取", "本机", "Codex", "Claude", "Antigravity", "AGY", "项目") {
+            let roots = ExternalAgentDiscovery.SearchRoots()
+            let claudeProjects = roots.claudeDirectory.appendingPathComponent("projects", isDirectory: true)
+            let fm = FileManager.default
+
+            SettingsSectionGroup(title: "主页与侧栏会话聚合") {
+                SettingsRow(
+                    title: "自动读取本机已有 Agent 项目与会话",
+                    subtitle: "以纯只读方式读取本机 Agent 历史与进行中会话，绝不修改任何外部数据库或日志"
+                ) {
+                    SettingsBooleanPill(isOn: $externalDiscoveryEnabled)
+                }
+
+                SettingsRow(
+                    title: "已发现的活跃仓库与会话",
+                    subtitle: "当前共聚合 \(store.externalAgentProjects.count) 个项目仓库"
+                ) {
+                    SettingsActionPill(title: store.isScanningExternalAgents ? "扫描中…" : "立即重新扫描") {
+                        Task { await store.refreshExternalAgentProjects() }
+                    }
+                }
+            }
+
+            SettingsSectionGroup(title: "本机数据源状态") {
+                discoverySourceRow(
+                    agent: "agy",
+                    title: "Antigravity (AGY)",
+                    pathURL: roots.antigravityDirectory,
+                    exists: fm.fileExists(atPath: roots.antigravityDirectory.path(percentEncoded: false))
+                )
+                discoverySourceRow(
+                    agent: "claude",
+                    title: "Claude Code",
+                    pathURL: claudeProjects,
+                    exists: fm.fileExists(atPath: claudeProjects.path(percentEncoded: false))
+                )
+                discoverySourceRow(
+                    agent: "codex",
+                    title: "Codex",
+                    pathURL: roots.codexDirectory,
+                    exists: fm.fileExists(atPath: roots.codexDirectory.path(percentEncoded: false))
+                )
+            }
+        }
+    }
+
+    private func discoverySourceRow(agent: String, title: String, pathURL: URL, exists: Bool) -> some View {
+        let displayPath = pathURL.path(percentEncoded: false).abbreviatingHome
+        return SettingsRow(
+            title: title,
+            subtitle: displayPath,
+            isMonospacedSubtitle: true,
+            leadingIcon: { RoleGlyph(agent: agent, size: 24) }
+        ) {
+            SettingsStatusCapsule(ok: exists, text: exists ? "已就绪" : "未检测到目录")
+        }
+    }
+
+    // MARK: - 5. 通知与数据 (Notifications & Storage)
+
+    @ViewBuilder
+    private var notificationsSections: some View {
+        if matches("通知", "提醒", "角标", "程序坞", "数据", "访达", "模板", "存储") {
+            SettingsSectionGroup(title: "系统通知") {
+                SettingsRow(
+                    title: "后台运行需介入时发送通知",
+                    actionLinkTitle: RunAttentionNotifier.shared.authorizationStatus == .denied ? "系统通知权限已关闭，前往系统设置开启…" : nil,
+                    onActionLink: RunAttentionNotifier.shared.authorizationStatus == .denied ? {
+                        RunAttentionNotifier.shared.openSystemNotificationSettings()
+                    } : nil,
+                    subtitle: "当运行进入待审阅合入、待选模型或集成失败时推送桌面提醒"
+                ) {
+                    SettingsBooleanPill(isOn: $notificationsEnabled)
+                }
+
+                SettingsRow(title: "程序坞图标待处理数量角标") {
+                    SettingsBooleanPill(isOn: $dockBadgeEnabled)
+                }
+            }
+
+            SettingsSectionGroup(title: "本地数据与模板") {
+                let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("Qiao", isDirectory: true)
+                    .path(percentEncoded: false)
+
+                SettingsRow(
+                    title: "托管运行数据库与自定义管线目录",
+                    subtitle: appSupport.abbreviatingHome,
+                    isMonospacedSubtitle: true
+                ) {
+                    SettingsActionPill(title: "在访达中显示") {
+                        Platform.reveal(appSupport)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 6. 关于 (About)
+
+    @ViewBuilder
+    private var aboutSections: some View {
+        if matches("关于", "版本", "Qiao", "架构", "Swift", "macOS") {
+            SettingsSectionGroup(title: "关于 Qiao") {
+                SettingsRow(
+                    title: "Qiao 多代理编排工作台",
+                    subtitle: "原生 Swift 6 + SwiftUI 构建 · 兼容 macOS 15+"
+                ) {
+                    SettingsStaticBadge(symbol: "sparkles", text: "v0.2 Workbench")
+                }
+
+                SettingsRow(
+                    title: "核心协作范式",
+                    subtitle: "横向多阶段 DAG 管线 · 独立 Git 工作树并发编码 · 确定性集成校验与一键合入"
+                ) {
+                    SettingsStaticBadge(symbol: "checkmark.shield", text: "本地优先")
+                }
+            }
+        }
+    }
+
+    private func copyWithFeedback(_ text: String, tag: String) {
+        Platform.copy(text)
+        copiedTag = tag
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            if copiedTag == tag {
+                copiedTag = nil
+            }
+        }
+    }
+}
+
+// MARK: - Magpie-Style Reusable Building Blocks
+
+private struct SettingsSectionGroup<Content: View>: View {
+    var title: String? = nil
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        VStack(alignment: .leading, spacing: 8) {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 4)
+            }
+
+            _VariadicView.Tree(SettingsCardLayout()) {
+                content()
+            }
+            .background(Palette.tile, in: shape)
+            .overlay {
+                shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+            }
+            .clipShape(shape)
+        }
+    }
+}
+
+private struct SettingsCardLayout: _VariadicView_MultiViewRoot {
+    @ViewBuilder
+    func body(children: _VariadicView.Children) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(children.enumerated()), id: \.element.id) { index, child in
+                child
+                if index < children.count - 1 {
+                    Rectangle()
+                        .fill(Palette.hairline)
+                        .frame(height: 1)
+                }
+            }
+        }
+    }
+}
+
+private struct SettingsRow<Leading: View, Trailing: View>: View {
+    let title: String
+    var actionLinkTitle: String? = nil
+    var onActionLink: (() -> Void)? = nil
+    var subtitle: String? = nil
+    var isMonospacedSubtitle: Bool = false
+    var leadingIcon: (() -> Leading)?
+    @ViewBuilder var trailing: () -> Trailing
+
+    init(
+        title: String,
+        actionLinkTitle: String? = nil,
+        onActionLink: (() -> Void)? = nil,
+        subtitle: String? = nil,
+        isMonospacedSubtitle: Bool = false,
+        @ViewBuilder leadingIcon: @escaping () -> Leading,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
+        self.title = title
+        self.actionLinkTitle = actionLinkTitle
+        self.onActionLink = onActionLink
+        self.subtitle = subtitle
+        self.isMonospacedSubtitle = isMonospacedSubtitle
+        self.leadingIcon = leadingIcon
+        self.trailing = trailing
+    }
+
+    init(
+        title: String,
+        actionLinkTitle: String? = nil,
+        onActionLink: (() -> Void)? = nil,
+        subtitle: String? = nil,
+        isMonospacedSubtitle: Bool = false,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) where Leading == EmptyView {
+        self.title = title
+        self.actionLinkTitle = actionLinkTitle
+        self.onActionLink = onActionLink
+        self.subtitle = subtitle
+        self.isMonospacedSubtitle = isMonospacedSubtitle
+        self.leadingIcon = nil
+        self.trailing = trailing
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            if let leadingIcon {
+                leadingIcon()
+            }
+
+            VStack(alignment: .leading, spacing: 3.5) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.primary)
+
+                if let actionLinkTitle, let onActionLink {
+                    Button(action: onActionLink) {
+                        Text(actionLinkTitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11.5, design: isMonospacedSubtitle ? .monospaced : .default))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer(minLength: 16)
+
+            trailing()
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+        .frame(minHeight: 48)
+    }
+}
+
+private struct SettingsSegmentedPill: View {
+    let options: [(value: String, label: String)]
+    @Binding var selection: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let trackShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        HStack(spacing: 2) {
+            ForEach(options, id: \.value) { option in
+                let isSelected = selection == option.value
+                let itemShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                Button {
+                    withAnimation(.snappy(duration: 0.14)) {
+                        selection = option.value
+                    }
+                } label: {
+                    Text(option.label)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 4.5)
+                        .background {
+                            if isSelected {
+                                itemShape
+                                    .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Palette.tile)
+                                    .overlay {
+                                        itemShape.strokeBorder(Palette.tileStroke, lineWidth: 0.5)
+                                    }
+                            }
+                        }
+                        .contentShape(itemShape)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2.5)
+        .background(Palette.well, in: trackShape)
+        .overlay {
+            trackShape.strokeBorder(Palette.hairline, lineWidth: 0.6)
+        }
+    }
+}
+
+private struct SettingsBooleanPill: View {
+    @Binding var isOn: Bool
+
+    var body: some View {
+        let stringBinding = Binding<String>(
+            get: { isOn ? "on" : "off" },
+            set: { isOn = ($0 == "on") }
+        )
+        SettingsSegmentedPill(
+            options: [("off", "关闭"), ("on", "开启")],
+            selection: stringBinding
+        )
+    }
+}
+
+private struct SettingsActionPill: View {
+    let title: String
+    var prominent: Bool = false
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: prominent ? .semibold : .medium))
+                .foregroundStyle(prominent ? Color.accentColor : Color.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(
+                    prominent
+                        ? Color.accentColor.opacity(hovering ? 0.18 : 0.12)
+                        : (hovering ? Color.primary.opacity(0.09) : Palette.well),
+                    in: shape
+                )
+                .overlay {
+                    shape.strokeBorder(prominent ? Color.accentColor.opacity(0.55) : Palette.tileStroke, lineWidth: 0.6)
+                }
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct SettingsStatusCapsule: View {
+    let ok: Bool
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(ok ? Color.green : Color.secondary.opacity(0.55))
+                .frame(width: 6.5, height: 6.5)
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.88))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Palette.well, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+        }
+    }
+}
+
+private struct SettingsStaticBadge: View {
+    let symbol: String
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Palette.well, in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Palette.hairline, lineWidth: 0.6)
+        }
+    }
+}
+
+private struct SettingsCopyIconButton: View {
+    let copied: Bool
+    var disabled: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(copied ? Color.green : Color.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(copied ? "已复制" : "复制")
     }
 }
 
@@ -253,11 +1073,15 @@ public struct QiaoCommands: Commands {
             Button("新建运行…") { context?.ui.openComposer() }
                 .keyboardShortcut("n")
                 .disabled(context?.hasSidebar != true)
+            Button("自主编排运行…") { context?.ui.openComposer(initialMode: "auto") }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(context?.hasSidebar != true)
+            Divider()
             Button("打开运行数据库…") {
                 if let context { Platform.openDatabase(into: context.store) }
             }
-                .keyboardShortcut("o")
-                .disabled(context?.hasSidebar != true)
+            .keyboardShortcut("o")
+            .disabled(context?.hasSidebar != true)
         }
 
         CommandMenu("运行") {
@@ -266,32 +1090,66 @@ public struct QiaoCommands: Commands {
 
         CommandGroup(after: .sidebar) {
             if let context {
-                let ui = context.ui
-                Button("流程") { ui.mode = .flow }
+                let active = context.ui.activeWorkspace(primaryStore: context.store)
+                Button("回到主页") {
+                    context.ui.activePane = .primary
+                    context.store.selectedRunID = nil
+                }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+                .disabled(!context.hasSidebar)
+
+                Button("搜索运行…") {
+                    context.ui.focusSidebarSearch()
+                }
+                .keyboardShortcut("f")
+                .disabled(!context.hasSidebar)
+                Divider()
+                Button("流程") { active.ui.mode = .flow }
                     .keyboardShortcut("1")
-                Button("活动") { ui.mode = .activity }
+                Button("活动") { active.ui.mode = .activity }
                     .keyboardShortcut("2")
                 Divider()
-                Button(ui.isShowingInspector ? "隐藏详情面板" : "显示详情面板") {
-                    if ui.isShowingInspector {
-                        ui.dismissInspector(in: context.store)
+                Button(active.ui.isShowingInspector ? "隐藏详情面板" : "显示详情面板") {
+                    if active.ui.isShowingInspector {
+                        active.ui.dismissInspector(in: active.store)
                     } else {
-                        ui.isShowingInspector = true
+                        active.ui.isShowingInspector = true
                     }
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
+
+                Button("在窗口中查看差异…") {
+                    if let taskID = active.store.selectedTaskID,
+                       let runID = active.store.selectedRunID {
+                        active.ui.diffSheet = DiffSheetItem(id: taskID, runID: runID)
+                    }
+                }
+                .keyboardShortcut("d")
+                .disabled(!canOpenDiff(in: active.store))
             }
         }
     }
 
+    private func canOpenDiff(in store: WorkbenchStore) -> Bool {
+        guard let tid = store.selectedTaskID else { return false }
+        if store.taskReviews[tid] != nil { return true }
+        if let live = store.liveTaskWork[tid], !live.liveDiff.isEmpty { return true }
+        return false
+    }
+
     @ViewBuilder
     private func runActions(_ context: QiaoCommandContext) -> some View {
-        let store = context.store
-        let ui = context.ui
+        let primaryStore = context.store
+        let primaryUI = context.ui
+        let active = primaryUI.activeWorkspace(primaryStore: primaryStore)
+        let store = active.store
+        let ui = active.ui
+
         Group {
             Button("刷新") { Task { await store.manualRefresh() } }
                 .keyboardShortcut("r")
                 .disabled(store.selectedRun == nil)
+            Button("重新扫描本机 Agent 会话") { Task { await primaryStore.refreshExternalAgentProjects() } }
             Button("启动后台执行器…") { ui.startingRun = store.selectedRun }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(store.snapshot?.project == nil)
@@ -301,34 +1159,34 @@ public struct QiaoCommands: Commands {
         if context.hasSidebar {
             Divider()
             Button("重命名…") {
-                if let id = store.selectedRunID {
-                    ui.renamingRunID = id
+                if let id = primaryStore.selectedRunID {
+                    primaryUI.renamingRunID = id
                 }
             }
-            .disabled(store.selectedRun == nil)
-            Button(store.selectedRun?.isPinned == true ? "取消置顶" : "置顶") {
-                if let id = store.selectedRunID {
-                    store.togglePinRun(id)
+            .disabled(primaryStore.selectedRun == nil)
+            Button(primaryStore.selectedRun?.isPinned == true ? "取消置顶" : "置顶") {
+                if let id = primaryStore.selectedRunID {
+                    primaryStore.togglePinRun(id)
                 }
             }
             .keyboardShortcut("p", modifiers: [.command, .option])
-            .disabled(store.selectedRun == nil)
-            Button(store.selectedRun?.isUnread == true ? "标为已读" : "标为未读") {
-                if let id = store.selectedRunID {
-                    store.toggleUnreadRun(id)
+            .disabled(primaryStore.selectedRun == nil)
+            Button(primaryStore.selectedRun?.isUnread == true ? "标为已读" : "标为未读") {
+                if let id = primaryStore.selectedRunID {
+                    primaryStore.toggleUnreadRun(id)
                 }
             }
-            .disabled(store.selectedRun == nil)
-            Button(store.selectedRun?.isArchived == true ? "取消归档" : "归档") {
-                if let run = store.selectedRun {
-                    if !run.isArchived && ui.splitPane?.id == run.id {
-                        ui.closeSplit()
+            .disabled(primaryStore.selectedRun == nil)
+            Button(primaryStore.selectedRun?.isArchived == true ? "取消归档" : "归档") {
+                if let run = primaryStore.selectedRun {
+                    if !run.isArchived && primaryUI.splitPane?.id == run.id {
+                        primaryUI.closeSplit(in: primaryStore)
                     }
-                    store.toggleArchiveRun(run.id)
+                    primaryStore.toggleArchiveRun(run.id)
                 }
             }
             .keyboardShortcut("a", modifiers: [.command, .option])
-            .disabled(store.selectedRun == nil)
+            .disabled(primaryStore.selectedRun == nil)
         }
         Group {
             Divider()
@@ -339,9 +1197,9 @@ public struct QiaoCommands: Commands {
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
             .disabled(store.selectedRun == nil)
-            if ui.splitPane != nil {
+            if primaryUI.splitPane != nil {
                 Button("关闭分屏") {
-                    ui.closeSplit()
+                    primaryUI.closeSplit(in: primaryStore)
                 }
             }
             Divider()
@@ -350,9 +1208,9 @@ public struct QiaoCommands: Commands {
                 .disabled(!["pending", "running", "failed"].contains(store.snapshot?.status ?? ""))
             if context.hasSidebar {
                 Button("删除运行…", role: .destructive) {
-                    ui.deletingRun = store.selectedRun
+                    primaryUI.deletingRun = primaryStore.selectedRun
                 }
-                .disabled(store.selectedRun == nil)
+                .disabled(primaryStore.selectedRun == nil)
             }
         }
     }

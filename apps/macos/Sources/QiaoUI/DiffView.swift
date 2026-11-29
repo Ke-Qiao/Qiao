@@ -108,11 +108,28 @@ struct DiffFileList: View {
     let files: [DiffFile]
     var wraps = true
     var lineBudget = Int.max
+    var collapsedIDs: Binding<Set<Int>>? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ForEach(visibleFiles) { file in
-                DiffFileBlock(file: file, wraps: wraps)
+                DiffFileBlock(
+                    file: file,
+                    wraps: wraps,
+                    externalCollapsed: collapsedIDs.map { binding in
+                        Binding(
+                            get: { binding.wrappedValue.contains(file.id) },
+                            set: { isCollapsed in
+                                if isCollapsed {
+                                    binding.wrappedValue.insert(file.id)
+                                } else {
+                                    binding.wrappedValue.remove(file.id)
+                                }
+                            }
+                        )
+                    }
+                )
+                .id("diff-file-\(file.id)")
             }
             if hiddenLineCount > 0 {
                 Text("还有 \(hiddenLineCount) 行未显示")
@@ -143,19 +160,32 @@ struct DiffFileList: View {
 private struct DiffFileBlock: View {
     let file: DiffFile
     let wraps: Bool
-    @State private var collapsed = false
+    var externalCollapsed: Binding<Bool>? = nil
+    @State private var localCollapsed = false
+
+    private var isCollapsed: Bool {
+        externalCollapsed?.wrappedValue ?? localCollapsed
+    }
+
+    private func toggleCollapsed() {
+        if let externalCollapsed {
+            externalCollapsed.wrappedValue.toggle()
+        } else {
+            localCollapsed.toggle()
+        }
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) { collapsed.toggle() }
+                withAnimation(.snappy(duration: 0.2)) { toggleCollapsed() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(collapsed ? 0 : 90))
+                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
                     Text(file.directory)
                         .foregroundStyle(.secondary)
                     + Text(file.fileName)
@@ -165,6 +195,10 @@ private struct DiffFileBlock: View {
                         Text("新文件")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.green)
+                    } else if file.isDeleted {
+                        Text("已删除")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.red)
                     }
                     Spacer(minLength: 8)
                     DiffStatLabel(insertions: file.added, deletions: file.removed)
@@ -177,7 +211,7 @@ private struct DiffFileBlock: View {
             }
             .buttonStyle(.plain)
 
-            if !collapsed {
+            if !isCollapsed {
                 Divider().opacity(0.6)
                 if wraps {
                     lines
@@ -278,18 +312,68 @@ private struct DiffLineRow: View {
 struct LogBox: View {
     let text: String
     var height: CGFloat = 220
+    var followsTail: Bool = false
+
+    @State private var isPinnedToBottom = true
 
     var body: some View {
-        ScrollView([.vertical, .horizontal]) {
-            Text(text.isEmpty ? "（没有输出）" : text)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: true, vertical: true)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        ScrollViewReader { scrollProxy in
+            ScrollView([.vertical, .horizontal]) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(text.isEmpty ? "（没有输出）" : text)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .padding(10)
+
+                    Color.clear
+                        .frame(width: 1, height: 1)
+                        .id("log-tail-bottom")
+                }
+                .frame(maxWidth: .infinity, minHeight: max(0, height), alignment: .topLeading)
+            }
+            .defaultScrollAnchor(followsTail ? .bottom : .topLeading)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                if geo.contentSize.height <= geo.containerSize.height + 4 {
+                    return true
+                }
+                return geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 28
+            } action: { _, nearBottom in
+                if followsTail {
+                    isPinnedToBottom = nearBottom
+                }
+            }
+            .onChange(of: text) { _, _ in
+                if followsTail && isPinnedToBottom {
+                    scrollProxy.scrollTo("log-tail-bottom", anchor: .bottom)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if followsTail && !isPinnedToBottom && !text.isEmpty {
+                    Button {
+                        isPinnedToBottom = true
+                        withAnimation(.snappy(duration: 0.18)) {
+                            scrollProxy.scrollTo("log-tail-bottom", anchor: .bottom)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("回到最新")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay { Capsule().strokeBorder(Palette.hairline, lineWidth: 0.5) }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(10)
+                }
+            }
         }
-        .frame(height: height)
+        .frame(height: height, alignment: .topLeading)
         .background(Palette.well, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 }
@@ -328,15 +412,71 @@ struct TestOutcomeRow: View {
 
 // MARK: - Full Window Diff
 
-struct DiffSheet: View {
+enum DiffPresentationSource {
+    case committedReview(ReviewWire)
+    case liveWorktree(LiveTaskWorkSnapshot, taskStatus: String)
+
+    var rawDiff: String {
+        switch self {
+        case .committedReview(let review): return review.diff
+        case .liveWorktree(let live, _): return live.liveDiff
+        }
+    }
+
+    var isTruncated: Bool {
+        switch self {
+        case .committedReview(let review): return review.diffTruncated
+        case .liveWorktree: return false
+        }
+    }
+
+    var isLive: Bool {
+        if case .liveWorktree = self { return true }
+        return false
+    }
+
+    func subtitle(fileCount: Int) -> String {
+        switch self {
+        case .committedReview(let review):
+            return "\(fileCount) 个文件 · 提交 \(String(review.commit.prefix(7)))"
+        case .liveWorktree(_, let status):
+            if status == "claimed" {
+                return "\(fileCount) 个文件 · 实时工作树改动（未提交）"
+            }
+            return "\(fileCount) 个文件 · 失败现场（未提交）"
+        }
+    }
+}
+
+public struct DiffSheet: View {
     let store: WorkbenchStore
     let taskID: Int64
     @Environment(\.dismiss) private var dismiss
 
-    var body: some View {
+    @State private var collapsedFileIDs: Set<Int> = []
+    @State private var selectedFileID: Int?
+
+    public init(store: WorkbenchStore, taskID: Int64) {
+        self.store = store
+        self.taskID = taskID
+    }
+
+    private var source: DiffPresentationSource? {
+        if let review = store.taskReviews[taskID] {
+            return .committedReview(review)
+        }
+        if let live = store.liveTaskWork[taskID] {
+            let status = store.snapshot?.tasks.first { $0.id == taskID }?.status ?? "claimed"
+            return .liveWorktree(live, taskStatus: status)
+        }
+        return nil
+    }
+
+    public var body: some View {
         let task = store.snapshot?.tasks.first { $0.id == taskID }
-        let review = store.taskReviews[taskID]
-        let files = review.map { DiffParser.parse($0.diff) } ?? []
+        let resolvedSource = source
+        let files = resolvedSource.map { DiffParser.parse($0.rawDiff) } ?? []
+        let allCollapsed = !files.isEmpty && collapsedFileIDs.count == files.count
 
         VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -345,18 +485,46 @@ struct DiffSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(NodeNaming.title(for: task))
                             .font(.headline)
-                        if let review {
-                            Text("\(files.count) 个文件 · 提交 \(String(review.commit.prefix(7)))")
+                        if let resolvedSource {
+                            Text(resolvedSource.subtitle(fileCount: files.count))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
                 Spacer()
+
+                if !files.isEmpty {
+                    Button(allCollapsed ? "全部展开" : "全部折叠") {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            if allCollapsed {
+                                collapsedFileIDs.removeAll()
+                            } else {
+                                collapsedFileIDs = Set(files.map(\.id))
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                if resolvedSource?.isLive == true, let task {
+                    Button {
+                        Task { await store.refreshLiveWorkSnapshot(for: task) }
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .labelStyle(.iconOnly)
+                    .help("刷新工作树实时差异")
+                }
+
                 DiffStatLabel(
                     insertions: files.reduce(0) { $0 + $1.added },
                     deletions: files.reduce(0) { $0 + $1.removed }
                 )
+
                 Button("完成") { dismiss() }
                     .keyboardShortcut(.defaultAction)
             }
@@ -364,18 +532,137 @@ struct DiffSheet: View {
 
             Divider()
 
-            ScrollView {
-                DiffFileList(files: files, wraps: false)
-                    .padding(20)
-                if review?.diffTruncated == true {
-                    Text("差异超过 256 KiB，只显示前半部分。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.bottom, 20)
+            ScrollViewReader { scrollProxy in
+                HStack(spacing: 0) {
+                    if files.count >= 3 {
+                        DiffFileJumpSidebar(
+                            files: files,
+                            selectedFileID: selectedFileID ?? files.first?.id,
+                            onSelect: { file in
+                                selectedFileID = file.id
+                                collapsedFileIDs.remove(file.id)
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    scrollProxy.scrollTo("diff-file-\(file.id)", anchor: .top)
+                                }
+                            }
+                        )
+                        .frame(width: 220)
+
+                        Rectangle()
+                            .fill(Palette.hairline)
+                            .frame(width: 1)
+                    }
+
+                    ScrollView {
+                        if files.isEmpty {
+                            ContentUnavailableView(
+                                "暂无可显示的差异",
+                                systemImage: "doc.text.magnifyingglass",
+                                description: Text(resolvedSource?.isLive == true ? "工作树当前尚无未提交文件改动。" : "未找到差异补丁。")
+                            )
+                            .padding(.top, 80)
+                        } else {
+                            DiffFileList(files: files, wraps: false, collapsedIDs: $collapsedFileIDs)
+                                .padding(20)
+                            if resolvedSource?.isTruncated == true {
+                                Text("差异超过 256 KiB，只显示前半部分。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.bottom, 20)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Palette.canvas)
                 }
             }
-            .background(Palette.canvas)
         }
-        .frame(minWidth: 860, idealWidth: 1040, minHeight: 600, idealHeight: 760)
+        .frame(minWidth: 860, idealWidth: 1080, minHeight: 600, idealHeight: 760)
+    }
+}
+
+private struct DiffFileJumpSidebar: View {
+    let files: [DiffFile]
+    let selectedFileID: Int?
+    let onSelect: (DiffFile) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("文件目录 (\(files.count))")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(files) { file in
+                        DiffFileJumpRow(
+                            file: file,
+                            isSelected: selectedFileID == file.id,
+                            action: { onSelect(file) }
+                        )
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 12)
+            }
+        }
+        .background(Palette.inspector)
+    }
+}
+
+private struct DiffFileJumpRow: View {
+    let file: DiffFile
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    private var statusBadge: (text: String, tint: Color) {
+        if file.isNew { return ("+", .green) }
+        if file.isDeleted { return ("−", .red) }
+        return ("M", .accentColor)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Text(statusBadge.text)
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(statusBadge.tint)
+                    .frame(width: 12)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(file.fileName)
+                        .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if !file.directory.isEmpty {
+                        Text(file.directory)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                DiffStatLabel(insertions: file.added, deletions: file.removed)
+                    .scaleEffect(0.92, anchor: .trailing)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                isSelected ? Palette.sidebarSelection : (hovering ? Palette.sidebarHover : Color.clear),
+                in: shape
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }

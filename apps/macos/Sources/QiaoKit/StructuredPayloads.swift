@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Structured Task Result Decoding
 
-/// Matches `git::Change` serialized inside `Task.result` for completed `codex`, `claude`, and `integrator` nodes.
+/// Matches the Git change serialized inside `Task.result` for completed coding and integration nodes.
 public struct GitChangeRecord: Codable, Sendable, Equatable {
     public let project: ProjectWire
     public let worktree: String
@@ -30,6 +30,15 @@ public struct DispatchPlanRecord: Codable, Sendable, Equatable {
     public struct Assignment: Codable, Sendable, Equatable, Hashable {
         public let agent: String
         public let instruction: String
+        public let id: String?
+        public let needs: [String]?
+        public let stage: Int?
+        public let taskID: Int64?
+
+        enum CodingKeys: String, CodingKey {
+            case agent, instruction, id, needs, stage
+            case taskID = "task_id"
+        }
     }
 
     public let summary: String
@@ -42,11 +51,11 @@ public enum ParsedTaskResult: Sendable, Equatable {
     case dispatchPlan(DispatchPlanRecord)
     case text(String)
 
-    public static func parse(raw: String?, agent: String, status: String) -> ParsedTaskResult {
+    public static func parse(raw: String?, agent: String, status: String, role: String? = nil) -> ParsedTaskResult {
         guard let raw, !raw.isEmpty else { return .none }
         let data = Data(raw.utf8)
 
-        if status == "completed", ["codex", "claude", "integrator"].contains(agent),
+        if status == "completed", role == "code" || role == "integrate" || (role == nil && ["codex", "claude", "integrator"].contains(agent)),
            let change = try? JSONDecoder().decode(GitChangeRecord.self, from: data) {
             return .gitChange(change)
         }
@@ -91,6 +100,7 @@ public struct ParsedTaskInstruction: Sendable, Equatable {
     public let userRequest: String?
     public let isDispatchPlanner: Bool
     public let dispatchRangeHint: String?
+    public let dispatch: DispatchWire?
     public let feedbacks: [OperatorFeedbackEntry]
 
     public static func parse(_ raw: String) -> ParsedTaskInstruction {
@@ -117,11 +127,14 @@ public struct ParsedTaskInstruction: Sendable, Equatable {
         let dispatchMarker = "\n\nDispatch result contract\n"
         let isDispatchPlanner = beforeFeedback.contains(dispatchMarker)
         var dispatchRangeHint: String?
+        var dispatch: DispatchWire?
         let beforeDispatch = beforeFeedback.components(separatedBy: dispatchMarker).first ?? beforeFeedback
         if isDispatchPlanner, let contractPart = beforeFeedback.components(separatedBy: dispatchMarker).last {
             // e.g. "Return 1–2 tasks. Choose each role from [codex, claude]."
-            if let rangeMatch = contractPart.range(of: #"Return [0-9]+–[0-9]+ tasks\. Choose each role from \[[^\]]+\]"#, options: .regularExpression) {
-                dispatchRangeHint = String(contractPart[rangeMatch])
+            if let match = contractPart.firstMatch(of: /Return 1–([0-9]+) tasks\. Choose each role from \[([^\]]+)\]/),
+               let maxTasks = Int(match.1) {
+                dispatchRangeHint = String(match.0)
+                dispatch = DispatchWire(agents: match.2.components(separatedBy: ", "), maxTasks: maxTasks)
             }
         }
 
@@ -156,6 +169,7 @@ public struct ParsedTaskInstruction: Sendable, Equatable {
             userRequest: userRequest,
             isDispatchPlanner: isDispatchPlanner,
             dispatchRangeHint: dispatchRangeHint,
+            dispatch: dispatch,
             feedbacks: feedbacks
         )
     }

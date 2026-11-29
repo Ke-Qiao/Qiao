@@ -1,6 +1,11 @@
 //! A pipeline is submitted as one transaction. The inbox uses its edges to
 //! release a node only after all its direct parents have returned results.
-pub use crate::dispatch::Dispatch;
+use crate::contracts::{
+    PipelineAttachment, PipelineServiceOverride, RegisteredService, RequiredOutput,
+    RunAuthorization, TaskRole, TransportKind, VisibleScope, builtin_services,
+    infer_role_and_output, resolve_service_or_external_default,
+};
+pub use crate::dispatch::{Dispatch, DispatchPlan, DispatchTask};
 use crate::inbox::{Inbox, Task, validate_agent, validate_text};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -9,20 +14,34 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pipeline {
+    /// Inline source, never a host path. The exact bytes are saved with the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_policy_toml: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, PipelineServiceOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PipelineAttachment>,
     pub nodes: Vec<Node>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub id: String,
     pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TaskRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_takeover: bool,
     pub instruction: String,
     #[serde(default)]
     pub needs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<Dispatch>,
 }
 
@@ -43,20 +62,125 @@ impl std::fmt::Display for InputTooLarge {
 }
 impl std::error::Error for InputTooLarge {}
 
+struct ResolvedPipelinePlan {
+    services: BTreeMap<String, (RegisteredService, RunAuthorization)>,
+    node_contracts: BTreeMap<String, (TaskRole, RequiredOutput)>,
+}
+
 impl Pipeline {
     pub fn requires_project(&self) -> bool {
-        self.nodes.iter().any(|node| {
-            matches!(node.agent.as_str(), "codex" | "claude" | "integrator")
-                || node
-                    .dispatch
-                    .as_ref()
-                    .is_some_and(|dispatch| dispatch.agents.iter().any(|role| is_coding(role)))
-        })
+        self.requires_project_with_registry(&builtin_services())
+            .unwrap_or(true)
+    }
+
+    pub fn requires_project_with_registry(
+        &self,
+        registry: &BTreeMap<String, RegisteredService>,
+    ) -> Result<bool> {
+        for node in &self.nodes {
+            let svc = resolve_service_or_external_default(&node.agent, registry)?;
+            let (_, output) = infer_role_and_output(&svc, node.role, node.dispatch.is_some())?;
+            if output == RequiredOutput::GitCandidate {
+                return Ok(true);
+            }
+            if let Some(dispatch) = &node.dispatch {
+                for worker_id in &dispatch.agents {
+                    let w_svc = resolve_service_or_external_default(worker_id, registry)?;
+                    let (_, w_out) = infer_role_and_output(&w_svc, None, false)?;
+                    if w_out == RequiredOutput::GitCandidate {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.resolve_with_registry(&builtin_services()).map(|_| ())
+    }
+
+    fn resolve_with_registry(
+        &self,
+        registry: &BTreeMap<String, RegisteredService>,
+    ) -> Result<ResolvedPipelinePlan> {
+        if let Some(body) = &self.export_policy_toml {
+            crate::export::ExportPolicy::parse(crate::state_machine::SCRUBBER_VERSION, body)?;
+        }
         ensure!((1..=64).contains(&self.nodes.len()), "expected 1–64 nodes");
+        let mut resolved_services: BTreeMap<String, (RegisteredService, RunAuthorization)> =
+            BTreeMap::new();
+
+        let load_effective = |id: &str| -> Result<RegisteredService> {
+            let mut svc = resolve_service_or_external_default(id, registry)?;
+            if let Some(ov) = self.services.get(id) {
+                if let Some(hb) = ov.heartbeat_owner {
+                    svc.adapter.heartbeat_owner = hb;
+                }
+                if let Some(ttl) = ov.lease_ttl_secs {
+                    svc.adapter.lease_ttl_secs = Some(ttl);
+                }
+                if let Some(wall) = ov.max_wall_time_secs {
+                    svc.adapter.max_wall_time_secs = Some(wall);
+                }
+                if let Some(mode) = &ov.default_mode {
+                    if let crate::contracts::ModelControl::UiModeSelector {
+                        default_mode, ..
+                    } = &mut svc.adapter.model_control
+                    {
+                        *default_mode = Some(mode.clone());
+                    } else {
+                        anyhow::bail!(
+                            "service {id} does not support default_mode override on {:?}",
+                            svc.adapter.model_control
+                        );
+                    }
+                }
+                svc.validate()?;
+            }
+            Ok(svc)
+        };
+
+        for service_id in self.services.keys() {
+            let svc = load_effective(service_id)?;
+            let grant = svc.default_grant.clone();
+            resolved_services.insert(service_id.clone(), (svc, grant));
+        }
+
+        let mut seen_attachments = HashSet::new();
+        for att in &self.attachments {
+            validate_agent(&att.service)?;
+            ensure!(
+                seen_attachments.insert(att.service.as_str()),
+                "duplicate pipeline attachment {}",
+                att.service
+            );
+            ensure!(
+                !att.modes.is_empty(),
+                "attachment {} requires at least one async mode",
+                att.service
+            );
+            let svc = load_effective(&att.service)?;
+            let entry = resolved_services
+                .entry(att.service.clone())
+                .or_insert_with(|| {
+                    let g = svc.default_grant.clone();
+                    (svc.clone(), g)
+                });
+            entry.1.allowed_async_modes = att.modes.clone();
+            entry.1.subscribed_events = att.events.clone();
+            entry.1.takeover_targets = att.takeover_targets.clone();
+            entry.1.intervention_budget = att.intervention_budget.clone();
+            if let Some(vis) = &att.visible_scope {
+                entry.1.visible_scope = vis.clone();
+            } else if svc.ceiling.allow_all_visible {
+                entry.1.visible_scope = VisibleScope::All;
+            }
+            entry.1.enforce_ceiling(&svc.id, &svc.ceiling)?;
+        }
+
         let mut nodes = BTreeMap::new();
+        let mut node_contracts = BTreeMap::new();
         let mut planner = None;
         for node in &self.nodes {
             validate_agent(&node.id).context("node id")?;
@@ -67,6 +191,42 @@ impl Pipeline {
                 "duplicate node {}",
                 node.id
             );
+
+            let svc = load_effective(&node.agent)?;
+            let (role, output) = infer_role_and_output(&svc, node.role, node.dispatch.is_some())?;
+            let entry = resolved_services
+                .entry(node.agent.clone())
+                .or_insert_with(|| {
+                    let g = svc.default_grant.clone();
+                    (svc.clone(), g)
+                });
+            entry.1.allowed_stage_roles.insert(role);
+            entry.1.enforce_ceiling(&svc.id, &svc.ceiling)?;
+            ensure!(
+                svc.capability.satisfies(role, output),
+                "service {} cannot satisfy {:?} / {:?}",
+                svc.id,
+                role,
+                output
+            );
+            if let Some(model) = &node.model {
+                ensure!(
+                    svc.adapter.supports_model_choice(),
+                    "service {} does not accept explicit model choices",
+                    svc.id
+                );
+                if let crate::contracts::ModelControl::UiModeSelector { modes, .. } =
+                    &svc.adapter.model_control
+                {
+                    ensure!(
+                        modes.contains(model),
+                        "mode {model} is not in {}'s declared UI modes",
+                        svc.id
+                    );
+                }
+            }
+            node_contracts.insert(node.id.clone(), (role, output));
+
             if let Some(dispatch) = &node.dispatch {
                 ensure!(
                     planner.replace(&node.id).is_none(),
@@ -77,10 +237,25 @@ impl Pipeline {
                     "dispatch planner must be a root node"
                 );
                 ensure!(
-                    !is_coding(&node.agent) && node.agent != "integrator",
-                    "dispatch planner requires an external worker role"
+                    !matches!(
+                        svc.adapter.transport,
+                        TransportKind::NativeCli | TransportKind::Builtin
+                    ) && role == TaskRole::Plan,
+                    "dispatch planner requires an external planning service"
                 );
                 dispatch.validate(64 - self.nodes.len())?;
+                for worker_role in &dispatch.agents {
+                    let w_svc = load_effective(worker_role)?;
+                    let (w_task_role, _) = infer_role_and_output(&w_svc, None, false)?;
+                    let w_entry = resolved_services
+                        .entry(worker_role.clone())
+                        .or_insert_with(|| {
+                            let g = w_svc.default_grant.clone();
+                            (w_svc.clone(), g)
+                        });
+                    w_entry.1.allowed_stage_roles.insert(w_task_role);
+                    w_entry.1.enforce_ceiling(&w_svc.id, &w_svc.ceiling)?;
+                }
             }
         }
         if let Some(planner) = planner {
@@ -104,12 +279,17 @@ impl Pipeline {
                     .with_context(|| format!("unknown dependency {parent}"))?;
                 ensure!(parents.insert(parent), "duplicate dependency {parent}");
                 if node.agent == "integrator" {
+                    let (_, up_output) = node_contracts[parent];
+                    let valid_dispatch = upstream.dispatch.as_ref().is_some_and(|dispatch| {
+                        dispatch.agents.iter().all(|role| {
+                            load_effective(role)
+                                .and_then(|s| infer_role_and_output(&s, None, false))
+                                .is_ok_and(|(_, out)| out == RequiredOutput::GitCandidate)
+                        })
+                    });
                     ensure!(
-                        is_coding(&upstream.agent)
-                            || upstream.dispatch.as_ref().is_some_and(|dispatch| dispatch
-                                .agents
-                                .iter()
-                                .all(|role| is_coding(role))),
+                        (up_output == RequiredOutput::GitCandidate && upstream.agent != "integrator")
+                            || valid_dispatch,
                         "integrator {} requires coding parents or a dispatch planner restricted to coding roles; invalid parent {parent}",
                         node.id
                     );
@@ -126,12 +306,11 @@ impl Pipeline {
             }
             ensure!(done.len() > previous, "pipeline contains a cycle");
         }
-        Ok(())
+        Ok(ResolvedPipelinePlan {
+            services: resolved_services,
+            node_contracts,
+        })
     }
-}
-
-fn is_coding(role: &str) -> bool {
-    matches!(role, "codex" | "claude")
 }
 
 impl Inbox {
@@ -142,7 +321,24 @@ impl Inbox {
         request: &str,
         project: Option<&Project>,
     ) -> Result<BTreeMap<String, i64>> {
-        flow.validate()?;
+        self.submit_pipeline_with_registry(flow, request, project, &builtin_services())
+    }
+
+    pub fn submit_pipeline_with_registry(
+        &mut self,
+        flow: &Pipeline,
+        request: &str,
+        project: Option<&Project>,
+        registry: &BTreeMap<String, RegisteredService>,
+    ) -> Result<BTreeMap<String, i64>> {
+        let resolved = flow.resolve_with_registry(registry)?;
+        ensure!(
+            project.is_some()
+                || !flow.nodes.iter().any(|node| {
+                    node.agent == "agy" && resolved.node_contracts[&node.id].0 == TaskRole::Code
+                }),
+            "AGY coding requires a pinned Git project"
+        );
         validate_text(request, "request")?;
         let tx = self
             .conn
@@ -152,15 +348,35 @@ impl Inbox {
         ensure!(!occupied, "choose a new run database for this pipeline");
         // The table also marks a frozen pipeline when no Git project was bound.
         tx.execute_batch(
-            "CREATE TABLE qiao_project(root TEXT NOT NULL, base TEXT NOT NULL, branch TEXT)",
+            "CREATE TABLE qiao_project(root TEXT NOT NULL, base TEXT NOT NULL, branch TEXT);
+             CREATE TABLE qiao_pipeline_template(body TEXT NOT NULL)",
         )?;
-        if let Some(project) = project {
+        tx.execute(
+            "INSERT INTO qiao_pipeline_template(body) VALUES (?1)",
+            [serde_json::to_string(flow)?],
+        )?;
+        let origin_base = if let Some(project) = project {
             let root = project.root.to_str().context("non-UTF8 project path")?;
             tx.execute(
                 "INSERT INTO qiao_project VALUES (?1,?2,?3)",
                 params![root, project.base, project.branch],
             )?;
+            Some(project.base.as_str())
+        } else {
+            None
+        };
+
+        crate::state_machine::ensure_run_meta_and_default_policy(&tx)?;
+        if let Some(body) = &flow.export_policy_toml {
+            tx.execute(
+                "INSERT INTO qiao_export_policies(scrubber_version,policy_toml,policy_digest) VALUES(?1,?2,?3)",
+                params![crate::state_machine::SCRUBBER_VERSION, body, crate::crypto::sha256_hex(body.as_bytes())],
+            )?;
         }
+        for (svc, grant) in resolved.services.values() {
+            crate::state_machine::register_service_in_tx(&tx, svc, grant, "submit")?;
+        }
+
         let mut ids = BTreeMap::new();
         for node in &flow.nodes {
             let mut prompt = format!(
@@ -176,6 +392,30 @@ impl Inbox {
                 params![node.agent, prompt],
             )?;
             let id = tx.last_insert_rowid();
+            let (role, output) = resolved.node_contracts[&node.id];
+            tx.execute(
+                "INSERT INTO qiao_task_contracts(
+                    task_id, node_slug, original_agent, required_role, required_output,
+                    allow_takeover, origin_base_commit_oid, current_input_version, task_rev
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1)",
+                params![
+                    id,
+                    node.id,
+                    node.agent,
+                    role.as_str(),
+                    output.as_str(),
+                    node.allow_takeover,
+                    origin_base,
+                ],
+            )?;
+            let (svc, _) = &resolved.services[&node.agent];
+            let initial_model = node
+                .model
+                .as_deref()
+                .or_else(|| svc.adapter.default_requested_model());
+            if let Some(model_id) = initial_model {
+                crate::models::write_choice(&tx, id, 1, Some(model_id))?;
+            }
             if let Some(dispatch) = &node.dispatch {
                 dispatch.store(&tx, id, request)?;
             }
@@ -191,6 +431,21 @@ impl Inbox {
         }
         tx.commit()?;
         Ok(ids)
+    }
+
+    /// Older runs and standalone inboxes have no submitted template to reopen.
+    pub fn pipeline_template(&self) -> Result<Option<Pipeline>> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_pipeline_template')",
+            [], |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let body: String = self.conn.query_row(
+            "SELECT body FROM qiao_pipeline_template", [], |row| row.get(0),
+        )?;
+        Ok(Some(serde_json::from_str(&body)?))
     }
 
     pub(crate) fn has_pipeline(&self) -> Result<bool> {
@@ -226,10 +481,30 @@ impl Inbox {
             .collect()
     }
 
-    /// Includes code reached through reports or joins, once per task. Sorting
-    /// by longest distance puts a dependency before every task that uses it.
+    /// Includes code reached through reports or joins, once per task. Uses persisted
+    /// `qiao_task_contracts` when available so AGY coding nodes and external takeovers
+    /// remain included alongside native coding tasks.
     pub fn coding_ancestors(&self, id: i64) -> Result<Vec<Task>> {
-        let mut stmt=self.conn.prepare(
+        let has_contracts: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
+            [],
+            |r| r.get(0),
+        )?;
+        let sql = if has_contracts {
+            "WITH RECURSIVE upstream(id,depth) AS (
+                 SELECT parent_id,1 FROM qiao_deps WHERE child_id=?1
+                 UNION SELECT d.parent_id,u.depth+1 FROM qiao_deps d JOIN upstream u ON d.child_id=u.id WHERE u.depth<64
+             ), ranked AS (SELECT id,MAX(depth) AS depth FROM upstream GROUP BY id)
+             SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result
+             FROM ranked r
+             JOIN inbox_tasks t ON t.id=r.id
+             LEFT JOIN qiao_task_contracts c ON c.task_id=t.id
+             WHERE t.status='completed' AND COALESCE(
+                 c.required_role='code' AND c.required_output='git_candidate',
+                 t.agent IN ('codex','claude')
+             )
+             ORDER BY r.depth DESC,t.id"
+        } else {
             "WITH RECURSIVE upstream(id,depth) AS (
                  SELECT parent_id,1 FROM qiao_deps WHERE child_id=?1
                  UNION SELECT d.parent_id,u.depth+1 FROM qiao_deps d JOIN upstream u ON d.child_id=u.id WHERE u.depth<64
@@ -238,7 +513,8 @@ impl Inbox {
              FROM ranked r JOIN inbox_tasks t ON t.id=r.id
              WHERE t.status='completed' AND t.agent IN ('codex','claude')
              ORDER BY r.depth DESC,t.id"
-        )?;
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         Ok(stmt
             .query_map([id], crate::inbox::task_from_row)?
             .collect::<rusqlite::Result<_>>()?)
@@ -251,9 +527,18 @@ pub(crate) fn with_inputs(tx: &Transaction<'_>, id: i64, instruction: &str) -> R
          FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
          LEFT JOIN qiao_dispatch plan ON plan.task_id=p.id WHERE d.child_id=?1 ORDER BY p.id",
     )?;
-    let parents = stmt.query_map([id], |r| Ok(json!({
-        "task_id": r.get::<_,i64>(0)?, "agent":r.get::<_,String>(1)?, "result":r.get::<_,String>(2)?
-    })))?;
+    let parents = stmt.query_map([id], |r| {
+        Ok(json!({
+            "task_id": r.get::<_,i64>(0)?, "agent":r.get::<_,String>(1)?, "result":r.get::<_,String>(2)?
+        }))
+    })?;
+    append_inputs(instruction, parents)
+}
+
+pub(crate) fn append_inputs(
+    instruction: &str,
+    parents: impl IntoIterator<Item = rusqlite::Result<serde_json::Value>>,
+) -> Result<String> {
     let mut output = instruction.to_owned();
     let mut has_parents = false;
     for parent in parents {

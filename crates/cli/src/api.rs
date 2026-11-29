@@ -20,7 +20,15 @@ struct Request {
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Operation {
+pub(super) enum Operation {
+    SnapshotTree { auth: qiao_core::snapshot_read::SnapshotReadAuth, snapshot_id: i64 },
+    SnapshotReadFile { auth: qiao_core::snapshot_read::SnapshotReadAuth, snapshot_id: i64, path: String, start_line: usize, end_line: usize },
+    SnapshotSearch { auth: qiao_core::snapshot_read::SnapshotReadAuth, snapshot_id: i64, query: String, path_prefix: Option<String>, max_matches: usize },
+    SnapshotReadArtifact { auth: qiao_core::snapshot_read::SnapshotReadAuth, snapshot_id: i64, target_task_id: i64, target_attempt: u32, kind: qiao_core::snapshot_read::ArtifactKind, offset: usize, limit: usize },
+    PollServiceEvents { service_token: String, after_seq: Option<i64>, limit: usize },
+    AckServiceEvents { service_token: String, acked_seq: i64 },
+    PostFollowUp { service_token: String, request_id: String, task_id: Option<i64>, severity: String, summary: String, external_ref: Option<String> },
+    FollowUps { after_id: i64, limit: usize },
     Doctor,
     Inventory,
     Models {
@@ -45,11 +53,20 @@ enum Operation {
         request: String,
         project: Option<PathBuf>,
     },
+    SubmitAuto {
+        request: String,
+        project: Option<PathBuf>,
+    },
     Enqueue {
         agent: String,
         instruction: String,
     },
     Snapshot,
+    PipelineTemplate,
+    Readiness,
+    DispatchPlan {
+        task: i64,
+    },
     Sessions,
     Events {
         after: i64,
@@ -102,11 +119,20 @@ enum Operation {
         project: PathBuf,
         task: i64,
         expect: String,
+        review_revision: i64,
     },
 }
 
-fn dispatch(db: &Path, op: Operation) -> Result<Value> {
+pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
     Ok(match op {
+        Operation::SnapshotTree{auth,snapshot_id}=>to_value(Inbox::open_read_only(db)?.snapshot_tree(&auth,snapshot_id)?)?,
+        Operation::SnapshotReadFile{auth,snapshot_id,path,start_line,end_line}=>to_value(Inbox::open_read_only(db)?.snapshot_read_file(&auth,snapshot_id,&path,start_line,end_line)?)?,
+        Operation::SnapshotSearch{auth,snapshot_id,query,path_prefix,max_matches}=>to_value(Inbox::open_read_only(db)?.snapshot_search(&auth,snapshot_id,&query,path_prefix.as_deref(),max_matches)?)?,
+        Operation::SnapshotReadArtifact{auth,snapshot_id,target_task_id,target_attempt,kind,offset,limit}=>to_value(Inbox::open_read_only(db)?.snapshot_read_artifact(&auth,snapshot_id,target_task_id,target_attempt,kind,offset,limit)?)?,
+        Operation::PollServiceEvents{service_token,after_seq,limit}=>to_value(Inbox::open_read_only(db)?.poll_service_events(&service_token,after_seq,limit)?)?,
+        Operation::AckServiceEvents{service_token,acked_seq}=>to_value(backend::existing(db)?.ack_service_events(&service_token,acked_seq)?)?,
+        Operation::PostFollowUp{service_token,request_id,task_id,severity,summary,external_ref}=>to_value(backend::existing(db)?.post_follow_up(&service_token,&request_id,task_id,&severity,&summary,external_ref.as_deref())?)?,
+        Operation::FollowUps{after_id,limit}=>to_value(Inbox::open_read_only(db)?.list_follow_ups(after_id,limit)?)?,
         Operation::Doctor => to_value(qiao_agents::discover())?,
         Operation::Inventory => to_value(inventory::inspect(db)?)?,
         Operation::Models { agent } => to_value(qiao_agents::models::catalog(&agent)?)?,
@@ -142,10 +168,25 @@ fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             &request,
             project.as_deref(),
         )?)?,
+        Operation::SubmitAuto { request, project } => {
+            let pipeline = if project.is_some() {
+                serde_json::from_str(include_str!("../../../examples/dispatch.json"))?
+            } else {
+                serde_json::from_value(json!({"nodes": [{
+                    "id": "auto",
+                    "agent": "agy",
+                    "instruction": "根据用户描述的目标自主规划步骤并完成文本交付。"
+                }]}))?
+            };
+            to_value(backend::submit(db, &pipeline, &request, project.as_deref())?)?
+        }
         Operation::Enqueue { agent, instruction } => {
             to_value(Inbox::open(db)?.enqueue(&agent, &instruction)?)?
         }
         Operation::Snapshot => to_value(Inbox::open_read_only(db)?.snapshot()?)?,
+        Operation::PipelineTemplate => to_value(Inbox::open_read_only(db)?.pipeline_template()?)?,
+        Operation::Readiness => to_value(Inbox::open_read_only(db)?.readiness()?)?,
+        Operation::DispatchPlan { task } => to_value(Inbox::open_read_only(db)?.dispatch_plan(task)?)?,
         Operation::Sessions => to_value(qiao_mcp::sessions::list(db)?)?,
         Operation::Events { after, limit } => {
             let events = Inbox::open_read_only(db)?.events(after, limit)?;
@@ -214,9 +255,10 @@ fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             project,
             task,
             expect,
+            review_revision,
         } => {
-            backend::approve(db, &project, task, &expect)?;
-            json!({"approved":expect})
+            backend::approve(db, &project, task, &expect, review_revision)?;
+            json!({"approved":expect, "review_revision":review_revision})
         }
     })
 }

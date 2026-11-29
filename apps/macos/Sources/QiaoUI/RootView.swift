@@ -18,7 +18,12 @@ public struct QiaoRootView: View {
             RunContainerView(store: store, ui: ui)
         }
         .sheet(isPresented: $ui.isPresentingComposer) {
-            ComposerSheet(store: store, initialProjectPath: ui.prefilledProjectPath)
+            ComposerSheet(
+                store: store,
+                initialProjectPath: ui.prefilledProjectPath,
+                initialRequest: ui.prefilledRequest,
+                initialMode: ui.prefilledOrchestrationMode
+            )
         }
         .confirmationDialog(
             ui.deletingRun.map { "删除「\($0.title)」？" } ?? "删除运行？",
@@ -28,7 +33,7 @@ public struct QiaoRootView: View {
         ) { run in
             Button("删除", role: .destructive) {
                 if ui.splitPane?.id == run.id {
-                    ui.closeSplit()
+                    ui.closeSplit(in: store)
                 }
                 ui.deletingRun = nil
                 Task { await store.deleteRunPermanently(run.id) }
@@ -47,6 +52,23 @@ public struct QiaoRootView: View {
         }
         .onChange(of: store.runs) { _, newRuns in
             ui.syncSplitMetadata(from: newRuns)
+        }
+        .onAppear {
+            guard !store.isPreview else { return }
+            RunAttentionNotifier.shared.onSelectNotificationTarget = { runID, taskID in
+                ui.activePane = .primary
+                store.selectedRunID = runID
+                store.markRunRead(runID)
+                if let taskID {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(120))
+                        if store.selectedRunID == runID {
+                            store.selectedTaskID = taskID
+                            ui.isShowingInspector = true
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -69,6 +91,8 @@ struct SidebarView: View {
     @State private var expandedFullProjects: Set<String> = []
     @State private var isPinnedSectionExpanded = true
     @State private var isArchivedSectionExpanded = false
+    @State private var isExternalSectionExpanded = true
+    @FocusState private var isSearchFocused: Bool
 
     private let collapsedRunLimit = 5
 
@@ -81,42 +105,118 @@ struct SidebarView: View {
         var isStandalone: Bool { projectPath == nil }
     }
 
+    private var trimmedSearchQuery: String {
+        ui.sidebarSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasActiveSearch: Bool {
+        !trimmedSearchQuery.isEmpty
+    }
+
+    private var isFiltering: Bool {
+        hasActiveSearch || ui.sidebarFilter != .all
+    }
+
+    private func matchesSearchAndFilter(_ run: RunRecord) -> Bool {
+        guard ui.sidebarFilter.matches(run) else { return false }
+        let q = trimmedSearchQuery
+        guard !q.isEmpty else { return true }
+        if run.title.localizedStandardContains(q) { return true }
+        if run.projectDisplayName.localizedStandardContains(q) { return true }
+        if let projectPath = run.projectPath, projectPath.localizedStandardContains(q) { return true }
+        return false
+    }
+
     private var pinnedRuns: [RunRecord] {
-        store.runs.filter { $0.isPinned && !$0.isArchived }
+        store.runs.filter { $0.isPinned && !$0.isArchived && matchesSearchAndFilter($0) }
     }
 
     private var archivedRuns: [RunRecord] {
-        store.runs.filter(\.isArchived)
+        store.runs.filter { $0.isArchived && matchesSearchAndFilter($0) }
     }
 
     private var projectGroups: [ProjectGroup] {
         var buckets: [String: [RunRecord]] = [:]
+        var metadataByKey: [String: (name: String, projectPath: String?)] = [:]
         var order: [String] = []
-        for run in store.runs where !run.isPinned && !run.isArchived {
+        for run in store.runs where !run.isPinned && !run.isArchived && matchesSearchAndFilter(run) {
             let key = run.projectGroupKey
             if buckets[key] == nil {
                 order.append(key)
                 buckets[key] = []
+                metadataByKey[key] = (run.projectDisplayName, run.projectPath)
             }
             buckets[key]?.append(run)
         }
+        if !isFiltering {
+            for run in store.runs where !run.isArchived {
+                let key = run.projectGroupKey
+                if buckets[key] == nil, !(store.discoveredProjectRuns[key]?.isEmpty ?? true) {
+                    order.append(key)
+                    buckets[key] = []
+                    metadataByKey[key] = (run.projectDisplayName, run.projectPath)
+                }
+            }
+        }
         return order.compactMap { key in
-            guard let list = buckets[key], let first = list.first else { return nil }
+            guard let list = buckets[key], let meta = metadataByKey[key] else { return nil }
             return ProjectGroup(
                 key: key,
-                name: first.projectDisplayName,
-                projectPath: first.projectPath,
+                name: meta.name,
+                projectPath: meta.projectPath,
                 runs: list
             )
         }
     }
 
+    private var matchingExternalProjects: [ExternalAgentProject] {
+        guard ui.sidebarFilter == .all else { return [] }
+        let q = trimmedSearchQuery
+        guard !q.isEmpty else { return store.externalAgentProjects }
+        return store.externalAgentProjects.compactMap { proj in
+            let projMatches = proj.projectName.localizedStandardContains(q) || proj.projectPath.localizedStandardContains(q)
+            let sessionMatches = proj.sessions.filter { $0.title.localizedStandardContains(q) }
+            if projMatches {
+                return proj
+            }
+            if !sessionMatches.isEmpty {
+                return ExternalAgentProject(
+                    projectPath: proj.projectPath,
+                    projectName: proj.projectName,
+                    agents: proj.agents,
+                    latestBranch: proj.latestBranch,
+                    lastActiveAt: sessionMatches[0].updatedAt,
+                    sessions: sessionMatches,
+                    localQiaoDatabasePath: proj.localQiaoDatabasePath
+                )
+            }
+            return nil
+        }
+    }
+
+    private var hasAnyVisibleMatches: Bool {
+        !pinnedRuns.isEmpty || !projectGroups.isEmpty || !archivedRuns.isEmpty || !matchingExternalProjects.isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    NewRunSidebarButton {
-                        ui.openComposer(forProjectPath: store.selectedRun?.projectPath)
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    VStack(spacing: 4) {
+                        HomeSidebarButton(isSelected: store.selectedRunID == nil) {
+                            store.selectedRunID = nil
+                        }
+
+                        NewRunSidebarButton {
+                            ui.openComposer(forProjectPath: store.selectedRun?.projectPath)
+                        }
+
+                        SidebarSearchAndFilterBar(
+                            query: $ui.sidebarSearchQuery,
+                            filter: $ui.sidebarFilter,
+                            isSearchFocused: $isSearchFocused
+                        )
+                        .padding(.top, 2)
                     }
 
                     if !pinnedRuns.isEmpty {
@@ -125,6 +225,10 @@ struct SidebarView: View {
 
                     if !projectGroups.isEmpty {
                         projectsSection
+                    }
+
+                    if !matchingExternalProjects.isEmpty {
+                        externalProjectsSection
                     }
 
                     if !archivedRuns.isEmpty {
@@ -136,11 +240,26 @@ struct SidebarView: View {
                 .padding(.bottom, 16)
             }
             .overlay {
-                if store.runs.isEmpty {
+                if store.runs.isEmpty && store.externalAgentProjects.isEmpty {
                     Text("还没有运行")
                         .font(.callout)
                         .foregroundStyle(.tertiary)
+                } else if isFiltering && !hasAnyVisibleMatches {
+                    VStack(spacing: 8) {
+                        Text("没有匹配的运行")
+                            .font(.callout)
+                            .foregroundStyle(.tertiary)
+                        Button("清除筛选") {
+                            ui.sidebarSearchQuery = ""
+                            ui.sidebarFilter = .all
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
                 }
+            }
+            .onChange(of: ui.sidebarSearchFocusToken) { _, _ in
+                isSearchFocused = true
             }
 
             BackendFooter(store: store)
@@ -206,15 +325,23 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func projectBlock(_ group: ProjectGroup) -> some View {
-        let isCollapsed = collapsedProjects.contains(group.key)
-        let isExpandedAll = expandedFullProjects.contains(group.key)
+        let isCollapsed = !isFiltering && collapsedProjects.contains(group.key)
+        let isExpandedAll = isFiltering || expandedFullProjects.contains(group.key)
         let visibleRuns = visibleRuns(in: group, showAll: isExpandedAll)
 
         VStack(alignment: .leading, spacing: 2) {
             ProjectHeaderRow(
                 name: group.name,
+                searchQuery: trimmedSearchQuery,
                 isStandalone: group.isStandalone,
                 isCollapsed: isCollapsed,
+                discoveredRuns: isFiltering ? [] : (store.discoveredProjectRuns[group.key] ?? []),
+                onImportDiscovered: { item in
+                    await store.importDiscoveredRun(item)
+                },
+                onIgnoreDiscovered: { item in
+                    store.ignoreDiscoveredDatabase(item.canonicalDatabasePath)
+                },
                 onToggleCollapse: {
                     withAnimation(.snappy(duration: 0.18)) {
                         if isCollapsed {
@@ -244,7 +371,7 @@ struct SidebarView: View {
                     )
                 }
 
-                if group.runs.count > collapsedRunLimit {
+                if !isFiltering && group.runs.count > collapsedRunLimit {
                     Button {
                         withAnimation(.snappy(duration: 0.18)) {
                             if isExpandedAll {
@@ -286,7 +413,7 @@ struct SidebarView: View {
                         .foregroundStyle(.tertiary)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .bold))
-                        .rotationEffect(.degrees(isArchivedSectionExpanded ? 0 : -90))
+                        .rotationEffect(.degrees((isArchivedSectionExpanded || hasActiveSearch) ? 0 : -90))
                 }
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -296,7 +423,7 @@ struct SidebarView: View {
             }
             .buttonStyle(.plain)
 
-            if isArchivedSectionExpanded {
+            if isArchivedSectionExpanded || hasActiveSearch {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(archivedRuns) { run in
                         SidebarRunItem(
@@ -307,6 +434,81 @@ struct SidebarView: View {
                             indented: false,
                             onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: External Local Agent Sessions Section
+
+    private var externalProjectsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.snappy(duration: 0.18)) {
+                    isExternalSectionExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text("本机 Agent 会话")
+                    Text("\(matchingExternalProjects.count)")
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .rotationEffect(.degrees((isExternalSectionExpanded || hasActiveSearch) ? 0 : -90))
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExternalSectionExpanded || hasActiveSearch {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(matchingExternalProjects.prefix(6)) { extProj in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder.badge.gearshape")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 16)
+                                HighlightedText(extProj.projectName, query: trimmedSearchQuery, baseWeight: .medium)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Button {
+                                    ui.openComposer(forProjectPath: extProj.projectPath, initialMode: "auto")
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 18, height: 18)
+                                }
+                                .buttonStyle(.plain)
+                                .help("在 \(extProj.projectName) 中新建运行")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+
+                            ForEach(extProj.sessions.prefix(hasActiveSearch ? 4 : 2), id: \.listID) { session in
+                                SidebarExternalSessionItem(
+                                    session: session,
+                                    searchQuery: trimmedSearchQuery,
+                                    onOpen: { Task { await Platform.openExternalSession(session, in: store) } },
+                                    onCreateRun: {
+                                        ui.openComposer(
+                                            forProjectPath: session.projectPath,
+                                            initialRequest: session.title,
+                                            initialMode: "auto"
+                                        )
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -333,6 +535,78 @@ struct SidebarView: View {
 }
 
 // MARK: - Sidebar Rows
+
+private struct HomeSidebarButton: View {
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: isSelected ? "house.fill" : "house")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .frame(width: 16)
+                Text("主页")
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                isSelected ? Palette.sidebarSelection : (hovering ? Palette.sidebarHover : Color.clear),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct SidebarExternalSessionItem: View {
+    let session: ExternalAgentSession
+    let searchQuery: String
+    let onOpen: () -> Void
+    let onCreateRun: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 7) {
+                RoleGlyph(agent: session.agent, size: 16)
+                HighlightedText(session.title, query: searchQuery)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if session.isRunning {
+                    Circle().fill(.green).frame(width: 5, height: 5)
+                }
+            }
+            .padding(.leading, 26)
+            .padding(.trailing, 8)
+            .padding(.vertical, 4.5)
+            .background(
+                hovering ? Palette.sidebarHover : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(session.openActionHelp)
+        .accessibilityHint(session.openActionHelp)
+        .contextMenu {
+            Button(session.openActionTitle, action: onOpen)
+            Button("以标题新建 Qiao 运行…", action: onCreateRun)
+            Button("复制会话标题") { Platform.copy(session.title) }
+            Button("在访达中显示项目") { Platform.reveal(session.projectPath) }
+        }
+    }
+}
 
 private struct NewRunSidebarButton: View {
     let action: () -> Void
@@ -363,15 +637,95 @@ private struct NewRunSidebarButton: View {
     }
 }
 
+private struct SidebarSearchAndFilterBar: View {
+    @Binding var query: String
+    @Binding var filter: SidebarRunFilter
+    var isSearchFocused: FocusState<Bool>.Binding
+
+    var body: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.tertiary)
+
+                TextField("搜索运行或仓库 (⌘F)", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .focused(isSearchFocused)
+                    .onExitCommand {
+                        query = ""
+                        isSearchFocused.wrappedValue = false
+                    }
+
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空搜索")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            Menu {
+                ForEach(SidebarRunFilter.allCases) { option in
+                    Button {
+                        filter = option
+                    } label: {
+                        if filter == option {
+                            Label(option.rawValue, systemImage: "checkmark")
+                        } else {
+                            Text(option.rawValue)
+                        }
+                    }
+                }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(filter == .all ? Color.secondary : Color.accentColor)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            filter == .all ? Palette.well : Color.accentColor.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                    if filter != .all {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 5, height: 5)
+                            .offset(x: -2, y: 2)
+                    }
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("筛选运行状态：\(filter.rawValue)")
+        }
+    }
+}
+
 private struct ProjectHeaderRow: View {
     let name: String
+    let searchQuery: String
     let isStandalone: Bool
     let isCollapsed: Bool
+    let discoveredRuns: [DiscoveredProjectRun]
+    let onImportDiscovered: (DiscoveredProjectRun) async -> Void
+    let onIgnoreDiscovered: (DiscoveredProjectRun) -> Void
     let onToggleCollapse: () -> Void
     let onNewRunInProject: () -> Void
     let onRevealProject: (() -> Void)?
 
     @State private var hovering = false
+    @State private var isShowingDiscoveredPopover = false
 
     var body: some View {
         HStack(spacing: 7) {
@@ -381,7 +735,7 @@ private struct ProjectHeaderRow: View {
                         .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(.secondary)
                         .frame(width: 16)
-                    Text(name)
+                    HighlightedText(name, query: searchQuery, baseWeight: .medium)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -390,6 +744,26 @@ private struct ProjectHeaderRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if !discoveredRuns.isEmpty {
+                Button {
+                    isShowingDiscoveredPopover.toggle()
+                } label: {
+                    Text("未登记 \(discoveredRuns.count)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Palette.well, in: Capsule())
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .help("发现 \(discoveredRuns.count) 个未登记运行")
+                .popover(isPresented: $isShowingDiscoveredPopover, arrowEdge: .trailing) {
+                    discoveredRunsPopover
+                }
+            }
 
             if hovering {
                 Button(action: onNewRunInProject) {
@@ -418,6 +792,59 @@ private struct ProjectHeaderRow: View {
             Divider()
             Button(isCollapsed ? "展开项目" : "折叠项目", action: onToggleCollapse)
         }
+    }
+
+    private var discoveredRunsPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("未登记的项目运行")
+                .font(.callout.weight(.semibold))
+            Text("以下运行数据库位于应用目录中并绑定了 \(name)，但尚未纳入侧边栏。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(discoveredRuns) { item in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.displayBranch)
+                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                Text(RunStatusStyle.of(status: item.status, approved: false).label)
+                                    .font(.caption2)
+                                    .foregroundStyle(RunStatusStyle.of(status: item.status, approved: false).tint)
+                            }
+                            Text("\(item.completedTasks)/\(item.totalTasks) 完成 · \(URL(fileURLWithPath: item.canonicalDatabasePath).deletingLastPathComponent().lastPathComponent)")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        Button("忽略") {
+                            onIgnoreDiscovered(item)
+                            if discoveredRuns.count <= 1 {
+                                isShowingDiscoveredPopover = false
+                            }
+                        }
+                        .controlSize(.small)
+                        Button("导入") {
+                            Task {
+                                await onImportDiscovered(item)
+                                if discoveredRuns.count <= 1 {
+                                    isShowingDiscoveredPopover = false
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
     }
 
     private var iconName: String {
@@ -477,13 +904,13 @@ private struct SidebarRunItem: View {
                         }
 
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(run.title)
+                            HighlightedText(run.title, query: ui.sidebarSearchQuery, baseWeight: titleWeight)
                                 .font(.system(size: 13, weight: titleWeight))
                                 .foregroundStyle(.primary)
                                 .opacity(isSelected || run.isUnread ? 1.0 : 0.88)
                                 .lineLimit(1)
                             if let subtitle {
-                                Text(subtitle)
+                                HighlightedText(subtitle, query: ui.sidebarSearchQuery)
                                     .font(.system(size: 11))
                                     .foregroundStyle(.tertiary)
                                     .lineLimit(1)
@@ -631,6 +1058,12 @@ private struct SidebarRunItem: View {
             Label("复制", systemImage: "doc.on.doc")
         }
 
+        Button {
+            ui.openTemplateExtractor(for: run, in: store)
+        } label: {
+            Label("存为管线模板…", systemImage: "point.3.connected.trianglepath.dotted")
+        }
+
         Menu {
             Button {
                 ui.openSplit(run: run, side: .trailing, in: store)
@@ -649,7 +1082,7 @@ private struct SidebarRunItem: View {
             if ui.splitPane != nil {
                 Divider()
                 Button {
-                    ui.closeSplit()
+                    ui.closeSplit(in: store)
                 } label: {
                     Label("关闭分屏", systemImage: "rectangle.portrait")
                 }
@@ -693,7 +1126,7 @@ private struct SidebarRunItem: View {
 
     private func toggleArchive() {
         if !run.isArchived && ui.splitPane?.id == run.id {
-            ui.closeSplit()
+            ui.closeSplit(in: store)
         }
         store.toggleArchiveRun(run.id)
     }

@@ -14,6 +14,8 @@ cargo test --locked --workspace
 
 `doctor` 输出能找到的原生可执行文件。支持用 `QIAO_CODEX_BIN`、`QIAO_CLAUDE_BIN` 指定绝对路径。CLI 的登录状态和模型可用性在实际派单时验证。macOS 原生客户端单独构建，见[macOS 客户端说明](apps/macos/README.md)。
 
+**在 AGY 原聊天里做前端或后端。** 把本次实现节点的 Agent 设为 AGY、角色设为编码（`"role":"code"`），给节点起一个好认的名字，例如 `backend`。在官方 AGY 聊天里点名这次运行和节点后，AGY 通过 MCP 拿到独立 Git 工作目录，改代码、测试并交回实际变更。原聊天可用同一张领取凭据调用 `code_status`，确认交付是否入库，并查看 Qiao 独立复测的状态和提交号。[编码模板](examples/agy-code.json) · [连接与点名示例](docs/plugin.md#在原聊天中完成编码任务)
+
 ## 先接一项任务
 
 在 Qiao 仓库下运行以下命令，将数据库路径换成自己要使用的位置。将相同的数据库路径和角色名填入插件。让 AGY 使用一次 `qiao-work` 技能后，第二条命令会显示本次回答。[插件安装与其他 MCP 宿主的配置](docs/plugin.md)
@@ -62,10 +64,10 @@ DB="$RUN_DIR/run.sqlite"
 
 未指定数据库路径时，Qiao 在当前仓库的 Git 管理目录中使用 `qiao/run.sqlite`，在仓库外使用当前目录的 `.qiao/run.sqlite`。跨进程和桌面插件推荐传入同一个绝对路径。
 
-默认模板提交时会返回节点名称与编号的对应表。运行 `review <集成节点编号>` 查看补丁、测试日志和它们对应的确切提交号。确认后执行下面的命令，编号与完整提交号取自本次运行。
+默认模板提交时会返回节点名称与编号的对应表。整次运行完成后，用 `review <集成节点编号>` 查看补丁和测试日志。下面的 `--expect` 和 `--review-revision` 必须分别取自**同一份审查回复**的 `commit` 和 `review_revision`；若版本为 `null`，该结果还不能批准。
 
 ```sh
-"$QIAO" --db "$DB" approve --project "$PROJECT" --task <集成节点编号> --expect <完整候选提交号>
+"$QIAO" --db "$DB" approve --project "$PROJECT" --task <集成节点编号> --expect <完整候选提交号> --review-revision <审查版本号>
 ```
 
 ## 失败时如何继续
@@ -76,7 +78,7 @@ DB="$RUN_DIR/run.sqlite"
 - Git 或测试失败时，保留工作目录与已有日志供检查。合入要求当前目标分支、基线、候选提交和测试记录一致，并且用户工作区干净。
 - 数据库和工作目录属于运行保留物，直到操作者自行清理。运行 `cancel` 可取消尚未完成的工作。`drive` 仍可在前台执行，与后台执行器相互排他。其他 Agent 会话由其 MCP 宿主主动领取任务。
 
-审查时也可以只退回一个已完成的开发任务。先用 `review` 取得它的尝试编号，再执行下面两条命令。集成和 AGY 汇报会针对新提交重新进行，批准时使用新候选的完整提交号。
+审查时也可以只退回一个已完成的开发任务。先用 `review` 取得它的尝试编号，再执行下面两条命令。集成和 AGY 汇报会针对新提交重新进行，批准时使用新审查回复的完整提交号和版本，即使提交号没有变化。
 
 ```sh
 "$QIAO" --db "$DB" revise "$TASK" --expected-attempt "$ATTEMPT" "$FEEDBACK"

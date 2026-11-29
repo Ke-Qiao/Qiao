@@ -1,3 +1,4 @@
+import AppKit
 import QiaoKit
 import SwiftUI
 
@@ -8,170 +9,216 @@ private struct NodeAnchorKey: PreferenceKey {
     }
 }
 
-/// The run as a vertical spine: the baseline at the top, parallel work side by side,
-/// and the merge gate at the bottom. Adapts smoothly when the detail panel opens so
-/// nodes are never clipped or occluded, and dismisses the panel when clicking empty canvas.
+/// The run as a horizontal Left -> Right pipeline: baseline on the left, parallel work stacked
+/// vertically within each stage column, and the merge gate on the right.
 struct FlowView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
     let snapshot: SnapshotWire
+    var onActivatePane: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
+    @FocusState private var isCanvasFocused: Bool
 
-    private let rowGap: CGFloat = 38
+    private let columnGap: CGFloat = 26
+    private let branchGap: CGFloat = 14
+    private let stageHeaderHeight: CGFloat = 22
 
-    private struct CanvasMetrics {
-        let margin: CGFloat
-        let gutter: CGFloat
-        let symmetricGutter: Bool
-        let tileWidth: CGFloat
-        let tileSpacing: CGFloat
-        let rowWidth: CGFloat
-    }
-
-    private func computeMetrics(viewportWidth: CGFloat, widestRowCount: Int) -> CanvasMetrics {
-        let count = CGFloat(max(1, widestRowCount))
-        let isCompact = viewportWidth < 720
-        let margin: CGFloat = isCompact ? 18 : 28
-        let tileSpacing: CGFloat = isCompact ? 12 : 16
-        let gutter: CGFloat = isCompact ? 50 : 68
-        let inner = max(320, viewportWidth - margin * 2)
-
-        // Check if symmetric gutter (pure visual centering relative to whole canvas) fits comfortably
-        let idealSymmetricNeeded = count * 256 + (count - 1) * tileSpacing + gutter * 2
-        if inner >= idealSymmetricNeeded {
-            return CanvasMetrics(
-                margin: margin,
-                gutter: gutter,
-                symmetricGutter: true,
-                tileWidth: 260,
-                tileSpacing: tileSpacing,
-                rowWidth: inner
-            )
-        }
-
-        // Otherwise reserve gutter only on the leading side so no right-side space is wasted
-        let availableForTiles = inner - gutter - 8 - (count - 1) * tileSpacing
-        let fittedTile = floor(availableForTiles / count)
-        let clampedTile = min(260, max(192, fittedTile))
-        let totalNeeded = gutter + 8 + count * clampedTile + (count - 1) * tileSpacing
-
-        return CanvasMetrics(
-            margin: margin,
-            gutter: gutter,
-            symmetricGutter: false,
-            tileWidth: clampedTile,
-            tileSpacing: tileSpacing,
-            rowWidth: max(inner, totalNeeded)
-        )
+    private func computeTileWidth(viewportWidth: CGFloat, columnCount: Int, hasProject: Bool) -> CGFloat {
+        let stages = max(1, columnCount)
+        let bookendEstimate: CGFloat = hasProject ? 198 : 0
+        let available = viewportWidth - 44 - bookendEstimate - CGFloat(max(0, stages + (hasProject ? 1 : -1))) * columnGap
+        let fitted = floor(available / CGFloat(stages))
+        return min(240, max(176, fitted))
     }
 
     var body: some View {
-        let layout = DAGLayoutEngine.compute(tasks: snapshot.tasks, edges: snapshot.edges)
+        let layout = store.derived?.layout ?? DAGLayoutEngine.compute(tasks: snapshot.tasks, edges: snapshot.edges)
         let affected = reviseAffected
         let specs = edgeSpecs(layout, affected: affected)
-        let animate = !reduceMotion && specs.contains { $0.tone == .active || $0.tone == .affected }
-        let widestCount = max(1, layout.columns.map(\.count).max() ?? 1)
+        let animate = !reduceMotion && !appReduceMotion && !store.isPreview
+            && specs.contains { $0.tone == .active || $0.tone == .affected }
 
         GeometryReader { proxy in
-            let metrics = computeMetrics(viewportWidth: proxy.size.width, widestRowCount: widestCount)
+            let tileWidth = computeTileWidth(
+                viewportWidth: proxy.size.width,
+                columnCount: layout.columns.count,
+                hasProject: snapshot.project != nil
+            )
 
-            ScrollView([.vertical, .horizontal]) {
-                ZStack(alignment: .top) {
-                    // Full-bleed blank canvas hit layer: single click anywhere outside a card dismisses the panel
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                                ui.dismissInspector(in: store)
+            ScrollViewReader { scrollProxy in
+                ScrollView([.horizontal, .vertical]) {
+                    ZStack(alignment: .center) {
+                        // Full-bleed blank canvas hit layer: single click anywhere outside a card dismisses the panel
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onActivatePane?()
+                                isCanvasFocused = true
+                                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                                    ui.dismissInspector(in: store)
+                                }
                             }
-                        }
 
-                    VStack(spacing: rowGap) {
-                        if let project = snapshot.project {
-                            stageRow("基线", metrics: metrics) {
-                                PierPill(project: project)
-                                    .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["pier": $0] }
+                        HStack(alignment: .center, spacing: columnGap) {
+                            if let project = snapshot.project {
+                                stageColumn("基线") {
+                                    PierCard(project: project)
+                                        .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["pier": $0] }
+                                }
                             }
-                        }
 
-                        ForEach(Array(layout.columns.enumerated()), id: \.offset) { index, nodes in
-                            stageRow(rowLabel(nodes, index: index, total: layout.columns.count), metrics: metrics) {
-                                ForEach(nodes) { node in
-                                    nodeView(node, affected: affected, tileWidth: metrics.tileWidth)
-                                        .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { [node.id: $0] }
+                            ForEach(Array(layout.columns.enumerated()), id: \.offset) { index, nodes in
+                                stageColumn(columnLabel(nodes, index: index, total: layout.columns.count)) {
+                                    VStack(spacing: branchGap) {
+                                        ForEach(nodes) { node in
+                                            nodeView(node, affected: affected, tileWidth: tileWidth)
+                                                .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { [node.id: $0] }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let project = snapshot.project {
+                                stageColumn("合入") {
+                                    GateCard(project: project, phase: gatePhase)
+                                        .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["gate": $0] }
                                 }
                             }
                         }
-
-                        if let project = snapshot.project {
-                            stageRow("合入", metrics: metrics) {
-                                GatePill(project: project, phase: gatePhase)
-                                    .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["gate": $0] }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 24)
+                        .padding(.bottom, 128)
+                        .backgroundPreferenceValue(NodeAnchorKey.self) { anchors in
+                            GeometryReader { geometry in
+                                EdgeLayer(segments: resolve(specs, anchors: anchors, in: geometry), animate: animate)
                             }
                         }
                     }
-                    .padding(.horizontal, metrics.margin)
-                    .padding(.top, 18)
-                    .padding(.bottom, 132)
-                    .backgroundPreferenceValue(NodeAnchorKey.self) { anchors in
-                        GeometryReader { geometry in
-                            EdgeLayer(segments: resolve(specs, anchors: anchors, in: geometry), animate: animate)
+                    .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .center)
+                }
+                .scrollIndicators(.automatic)
+                .onAppear {
+                    if ui.isShowingInspector, let tid = store.selectedTaskID {
+                        DispatchQueue.main.async {
+                            scrollProxy.scrollTo("flow-node-\(tid)", anchor: .center)
                         }
                     }
                 }
-                .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .top)
+                .onChange(of: store.selectedTaskID) { _, tid in
+                    guard let tid else { return }
+                    withAnimation(.snappy(duration: 0.2, extraBounce: 0)) {
+                        scrollProxy.scrollTo("flow-node-\(tid)", anchor: .center)
+                    }
+                }
+                .onChange(of: ui.isShowingInspector) { _, showing in
+                    guard showing, let tid = store.selectedTaskID else { return }
+                    DispatchQueue.main.async {
+                        withAnimation(.snappy(duration: 0.2, extraBounce: 0)) {
+                            scrollProxy.scrollTo("flow-node-\(tid)", anchor: .center)
+                        }
+                    }
+                }
+                .focusable()
+                .focused($isCanvasFocused)
+                .focusEffectDisabled()
+                .onKeyPress(.upArrow) { moveSelection(.up, in: layout, scrollProxy: scrollProxy) }
+                .onKeyPress(.downArrow) { moveSelection(.down, in: layout, scrollProxy: scrollProxy) }
+                .onKeyPress(.leftArrow) { moveSelection(.left, in: layout, scrollProxy: scrollProxy) }
+                .onKeyPress(.rightArrow) { moveSelection(.right, in: layout, scrollProxy: scrollProxy) }
+                .onKeyPress(.return) { toggleInspectorForSelection(in: layout) }
+                .onKeyPress(.space) { toggleInspectorForSelection(in: layout) }
+                .onKeyPress(.escape) {
+                    guard ui.isShowingInspector,
+                          !(NSApp.keyWindow?.firstResponder is NSText) else { return .ignored }
+                    withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                        ui.dismissInspector(in: store)
+                    }
+                    return .handled
+                }
             }
-            .scrollIndicators(.automatic)
+        }
+        .onAppear {
+            claimCanvasFocusIfIdle()
+        }
+        .onChange(of: store.selectedRunID) { _, _ in
+            claimCanvasFocusIfIdle()
         }
         .background {
             GridDots()
-                .mask(LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.18)))
+                .mask(LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.14)))
         }
     }
 
-    // MARK: Rows
+    private func claimCanvasFocusIfIdle() {
+        guard ui.renamingRunID == nil else { return }
+        DispatchQueue.main.async {
+            guard ui.renamingRunID == nil,
+                  !(NSApp.keyWindow?.firstResponder is NSText) else { return }
+            isCanvasFocused = true
+        }
+    }
 
+    private func moveSelection(
+        _ direction: DAGNavigationDirection,
+        in layout: DAGLayoutResult,
+        scrollProxy: ScrollViewProxy
+    ) -> KeyPress.Result {
+        guard let nextID = layout.neighborTaskID(from: store.selectedTaskID, direction: direction) else {
+            return .ignored
+        }
+        onActivatePane?()
+        withAnimation(.snappy(duration: 0.18, extraBounce: 0)) {
+            store.selectedTaskID = nextID
+            scrollProxy.scrollTo("flow-node-\(nextID)", anchor: .center)
+        }
+        return .handled
+    }
+
+    private func toggleInspectorForSelection(in layout: DAGLayoutResult) -> KeyPress.Result {
+        onActivatePane?()
+        if store.selectedTaskID != nil {
+            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                if ui.isShowingInspector {
+                    ui.dismissInspector(in: store)
+                } else {
+                    ui.isShowingInspector = true
+                }
+            }
+            return .handled
+        }
+        if let firstID = layout.neighborTaskID(from: nil, direction: .right) {
+            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                store.selectedTaskID = firstID
+                ui.isShowingInspector = true
+            }
+            return .handled
+        }
+        return .ignored
+    }
+
+    // MARK: Stage Columns
+
+    /// Every column reserves an identical `stageHeaderHeight + 8` top band above its content,
+    /// guaranteeing that 1-card, 2-card, and bookend columns share the exact same horizontal spine Y!
     @ViewBuilder
-    private func stageRow<Content: View>(
+    private func stageColumn<Content: View>(
         _ label: String,
-        metrics: CanvasMetrics,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        if metrics.symmetricGutter {
-            ZStack(alignment: .leading) {
-                HStack(spacing: metrics.tileSpacing) {
-                    content()
-                }
-                .padding(.horizontal, metrics.gutter)
-                .frame(maxWidth: .infinity)
-                .allowsHitTesting(true)
+        VStack(alignment: .center, spacing: 8) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .frame(height: stageHeaderHeight)
+                .allowsHitTesting(false)
 
-                Text(label)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: metrics.gutter, alignment: .leading)
-                    .allowsHitTesting(false)
-            }
-            .frame(width: metrics.rowWidth)
-        } else {
-            HStack(alignment: .center, spacing: 8) {
-                Text(label)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: metrics.gutter, alignment: .leading)
-                    .allowsHitTesting(false)
-
-                HStack(spacing: metrics.tileSpacing) {
-                    content()
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .frame(width: metrics.rowWidth)
+            content()
         }
     }
 
-    private func rowLabel(_ nodes: [DAGLayoutNode], index: Int, total: Int) -> String {
+    private func columnLabel(_ nodes: [DAGLayoutNode], index: Int, total: Int) -> String {
         var agents: [String] = []
         var placeholder = false
         for node in nodes {
@@ -181,7 +228,7 @@ struct FlowView: View {
             }
         }
         if placeholder && agents.isEmpty { return "派发" }
-        guard !agents.isEmpty else { return "" }
+        guard !agents.isEmpty else { return "阶段 \(index + 1)" }
         if agents.allSatisfy({ $0 == "codex" || $0 == "claude" }) {
             return agents.count > 1 ? "并行编码" : "编码"
         }
@@ -191,7 +238,7 @@ struct FlowView: View {
             if index == 0 { return "规划" }
             if index == total - 1 { return "汇报" }
         }
-        return ""
+        return "阶段 \(index + 1)"
     }
 
     @ViewBuilder
@@ -200,14 +247,20 @@ struct FlowView: View {
         case .task(let task):
             TaskTile(
                 task: task,
+                parsedInstruction: store.parsedInstruction(for: task),
                 attempt: store.attemptCount(for: task.id),
                 isSelected: store.selectedTaskID == task.id && ui.isShowingInspector,
+                isKeyboardFocused: store.selectedTaskID == task.id && !ui.isShowingInspector,
                 isAffected: affected.contains(task.id),
                 lastChange: store.lastChange(for: task.id),
+                referenceNow: store.isPreview ? (store.events.last.flatMap { TimeFormat.date($0.timestamp) } ?? Date()) : Date(),
                 mcpOnline: store.sessions.contains { $0.agent == task.agent },
                 width: tileWidth
             )
+            .id("flow-node-\(task.id)")
             .onTapGesture {
+                onActivatePane?()
+                isCanvasFocused = true
                 withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
                     ui.selectAgent(task.id, in: store)
                 }
@@ -221,7 +274,7 @@ struct FlowView: View {
 
     @ViewBuilder
     private func tileMenu(_ task: TaskWire) -> some View {
-        if case .gitChange(let change) = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status) {
+        if case .gitChange(let change) = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role) {
             Button("复制提交号") { Platform.copy(change.commit) }
             Button("在访达中显示工作树") { Platform.reveal(change.worktree) }
             Button("在终端中打开工作树") { Platform.openTerminal(at: change.worktree) }
@@ -230,16 +283,17 @@ struct FlowView: View {
         Button("复制任务指令") { Platform.copy(task.instruction) }
     }
 
-    // MARK: Edges
+    // MARK: Horizontal Edges (Left -> Right)
 
     private var reviseAffected: Set<Int64> {
         guard let id = ui.revisePreviewTaskID else { return [] }
         return DAGLayoutEngine.affectedDescendants(of: id, edges: snapshot.edges)
     }
 
-    private var gatePhase: GatePill.Phase {
+    private var gatePhase: GateCard.Phase {
         if let approval = snapshot.approval { return .merged(approval.commit) }
-        if snapshot.status == "completed" { return .ready }
+        if snapshot.approvalTask(events: store.events) != nil { return .ready }
+        if !snapshot.tasks.contains(where: \.isIntegrator) { return .unconfigured }
         return .waiting
     }
 
@@ -298,8 +352,8 @@ struct FlowView: View {
             let to = geometry[b]
             return EdgeSegment(
                 id: spec.id,
-                start: CGPoint(x: from.midX, y: from.maxY + 1),
-                end: CGPoint(x: to.midX, y: to.minY - 5),
+                start: CGPoint(x: from.maxX + 1, y: from.midY),
+                end: CGPoint(x: to.minX - 5, y: to.midY),
                 tone: spec.tone
             )
         }
@@ -330,13 +384,13 @@ private struct EdgeLayer: View {
             let phase = animate ? CGFloat(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 60)) * -16 : 0
             Canvas { context, _ in
                 for segment in segments {
-                    let dy = max(16, (segment.end.y - segment.start.y) * 0.55)
+                    let dx = max(20, (segment.end.x - segment.start.x) * 0.54)
                     var path = Path()
                     path.move(to: segment.start)
                     path.addCurve(
                         to: segment.end,
-                        control1: CGPoint(x: segment.start.x, y: segment.start.y + dy),
-                        control2: CGPoint(x: segment.end.x, y: segment.end.y - dy)
+                        control1: CGPoint(x: segment.start.x + dx, y: segment.start.y),
+                        control2: CGPoint(x: segment.end.x - dx, y: segment.end.y)
                     )
                     let (color, style) = appearance(segment.tone, phase: phase)
                     context.stroke(path, with: .color(color), style: style)
@@ -365,14 +419,17 @@ private struct EdgeLayer: View {
     }
 }
 
-// MARK: - Tiles
+// MARK: - Tiles & Bookends
 
 private struct TaskTile: View {
     let task: TaskWire
+    let parsedInstruction: ParsedTaskInstruction
     let attempt: Int
     let isSelected: Bool
+    var isKeyboardFocused: Bool = false
     let isAffected: Bool
     let lastChange: Date?
+    var referenceNow: Date = Date()
     let mcpOnline: Bool
     let width: CGFloat
 
@@ -385,7 +442,7 @@ private struct TaskTile: View {
             HStack(spacing: 10) {
                 RoleGlyph(agent: task.agent, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(NodeNaming.title(for: task))
+                    Text(NodeNaming.title(for: task, cached: parsedInstruction))
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
                     Text(meta)
@@ -397,7 +454,7 @@ private struct TaskTile: View {
                 StatusGlyph(status: task.status, size: 15)
             }
 
-            Text(NodeNaming.detail(for: task))
+            Text(NodeNaming.detail(for: task, cached: parsedInstruction))
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .lineLimit(2, reservesSpace: true)
@@ -426,14 +483,14 @@ private struct TaskTile: View {
         var parts = [RoleStyle.name(task.agent)]
         if attempt > 1 { parts.append("第 \(attempt) 次") }
         if let lastChange, ["claimed", "completed", "failed"].contains(task.status) {
-            parts.append(TimeFormat.relative(lastChange))
+            parts.append(TimeFormat.relative(lastChange, now: referenceNow))
         }
         return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
     private var footer: some View {
-        let result = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status)
+        let result = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role)
         HStack(spacing: 8) {
             switch (task.status, result) {
             case ("completed", .gitChange(let change)):
@@ -468,6 +525,10 @@ private struct TaskTile: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.red)
                     .labelStyle(CompactLabelStyle())
+            case ("queued", _) where task.isAGYCodingRole:
+                Text("待交给 AGY 编码")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             case ("queued", _) where task.adapterKind == "mcp":
                 Circle()
                     .fill(mcpOnline ? Color.green : Color.orange)
@@ -491,12 +552,15 @@ private struct TaskTile: View {
     private var borderColor: Color {
         if isAffected { return .orange }
         if isSelected { return .accentColor }
+        if isKeyboardFocused { return Color.accentColor.opacity(0.65) }
         return Palette.tileStroke
     }
 
     private var borderStyle: StrokeStyle {
         if isAffected { return StrokeStyle(lineWidth: 1.5, dash: [5, 3]) }
-        return StrokeStyle(lineWidth: isSelected ? 2 : 0.5)
+        if isSelected { return StrokeStyle(lineWidth: 2) }
+        if isKeyboardFocused { return StrokeStyle(lineWidth: 1.4) }
+        return StrokeStyle(lineWidth: 0.5)
     }
 }
 
@@ -548,30 +612,38 @@ private struct DispatchSlotTile: View {
     }
 }
 
-private struct PierPill: View {
+private struct PierCard: View {
     let project: ProjectWire
 
     var body: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "arrow.triangle.branch")
-                .foregroundStyle(.secondary)
-            Text(project.displayBranch)
-                .fontWeight(.semibold)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(project.displayBranch)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+            }
             Text(project.shortBase)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .help(project.base)
         }
-        .font(.system(size: 12))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(Palette.well, in: Capsule())
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Palette.tileStroke, lineWidth: 0.5)
+        }
     }
 }
 
-private struct GatePill: View {
+private struct GateCard: View {
     enum Phase: Equatable {
         case waiting
+        case unconfigured
         case ready
         case merged(String)
     }
@@ -580,22 +652,30 @@ private struct GatePill: View {
     let phase: Phase
 
     var body: some View {
-        HStack(spacing: 7) {
-            Image(systemName: symbol)
-                .foregroundStyle(tint)
-            Text(title)
-                .fontWeight(.semibold)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+            }
             Text(subtitle)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 11, design: subtitleDesign))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
-        .font(.system(size: 12))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(background, in: Capsule())
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
+        .background(background, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay {
             if phase == .ready {
-                Capsule().strokeBorder(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            } else {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Palette.tileStroke, lineWidth: 0.5)
             }
         }
     }
@@ -605,27 +685,33 @@ private struct GatePill: View {
         return "arrow.triangle.merge"
     }
 
+    private var subtitleDesign: Font.Design {
+        if case .merged = phase { return .monospaced }
+        return .default
+    }
+
     private var tint: Color {
         switch phase {
         case .merged: return .green
         case .ready: return .accentColor
-        case .waiting: return .secondary
+        case .waiting, .unconfigured: return .secondary
         }
     }
 
     private var title: String {
         switch phase {
         case .merged: return "已合入 \(project.displayBranch)"
-        case .ready: return "等你批准合入 \(project.displayBranch)"
-        case .waiting: return project.displayBranch
+        case .ready: return "待合入 \(project.displayBranch)"
+        case .waiting, .unconfigured: return project.displayBranch
         }
     }
 
     private var subtitle: String {
         switch phase {
         case .merged(let commit): return String(commit.prefix(7))
-        case .ready: return ""
-        case .waiting: return "未就绪"
+        case .ready: return "测试已通过"
+        case .waiting: return "等待集成校验"
+        case .unconfigured: return "此流程未配置集成测试"
         }
     }
 
@@ -633,7 +719,7 @@ private struct GatePill: View {
         switch phase {
         case .merged: return Color.green.opacity(0.12)
         case .ready: return Color.accentColor.opacity(0.08)
-        case .waiting: return Palette.well
+        case .waiting, .unconfigured: return Palette.well
         }
     }
 }

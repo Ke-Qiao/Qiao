@@ -2,11 +2,14 @@ mod api;
 mod backend;
 mod background;
 mod check_log;
+mod coding_host;
+mod coding_library;
 mod git;
 mod inventory;
 mod process_tree;
 mod project_runs;
 mod runner;
+mod service_queries;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -34,6 +37,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(flatten)]
+    ServiceQuery(service_queries::Query),
     /// Discover installed native agent executables.
     Doctor,
     /// Show installed tools and the sessions and task states visible in this run.
@@ -73,6 +78,9 @@ enum Action {
     Pipeline {
         #[arg(long)]
         file: PathBuf,
+        /// Read the export policy once at submission; cannot also set pipeline.export_policy_toml.
+        #[arg(long)]
+        export_policy: Option<PathBuf>,
         #[arg(long)]
         project: Option<PathBuf>,
         request: String,
@@ -81,6 +89,10 @@ enum Action {
     Status { id: Option<i64> },
     /// List the attempts for one task, including earlier errors.
     Attempts { id: i64 },
+    /// Show the named assignments and dependencies published by a dispatch planner.
+    DispatchPlan { task: i64 },
+    /// Show unmet dependencies, model choices and the next assignment for each role.
+    Readiness,
     /// Page through one attempt's recorded native worker activity.
     Activity {
         task: i64,
@@ -123,6 +135,12 @@ enum Action {
     Mcp {
         #[arg(long)]
         agent: String,
+        /// Enable the AGY coding tools for one --db, using this absolute worktree directory.
+        #[arg(long, conflicts_with = "coding_library")]
+        coding_work_dir: Option<PathBuf>,
+        /// Enable the AGY coding tools for explicitly named runs in this absolute directory.
+        #[arg(long)]
+        coding_library: Option<PathBuf>,
     },
     /// Execute the next ready native task. Pass a new worktree path for edits.
     Work {
@@ -213,6 +231,9 @@ enum Action {
         task: i64,
         #[arg(long)]
         expect: String,
+        /// Candidate revision from the same review response as --expect.
+        #[arg(long)]
+        review_revision: i64,
     },
 }
 
@@ -255,6 +276,7 @@ fn project_for(inbox: &Inbox, path: &Path) -> Result<Project> {
 
 fn main() -> Result<ExitCode> {
     let Cli { db, command } = Cli::parse();
+    let explicit_db = db.is_some();
     let db = db.unwrap_or_else(git::default_database);
     match command {
         Action::Doctor => print_json(&qiao_agents::discover()),
@@ -285,18 +307,37 @@ fn main() -> Result<ExitCode> {
             model.as_deref(),
             default_model,
         )?),
-        Action::Mcp { agent } => {
+        Action::Mcp {
+            agent,
+            coding_work_dir,
+            coding_library,
+        } => {
             ensure!(
                 !matches!(agent.as_str(), "codex" | "claude" | "integrator"),
                 "codex, claude and integrator are reserved for local workers; choose a separate MCP role"
             );
-            qiao_mcp::serve(&db, &agent)
+            if let Some(work_dir) = coding_work_dir {
+                ensure!(
+                    agent == "agy" && explicit_db,
+                    "--coding-work-dir requires --agent agy and --db"
+                );
+                coding_host::serve_fixed(&db, work_dir)
+            } else if let Some(library) = coding_library {
+                ensure!(
+                    agent == "agy" && !explicit_db,
+                    "--coding-library requires --agent agy without --db"
+                );
+                coding_host::serve_library(library)
+            } else {
+                qiao_mcp::serve(&db, &agent)
+            }
         }
         Action::Submit { agent, instruction } => {
             print_json(&Inbox::open(&db)?.enqueue(&agent, &instruction)?)
         }
         Action::Pipeline {
             file,
+            export_policy,
             project,
             request,
         } => {
@@ -309,7 +350,20 @@ fn main() -> Result<ExitCode> {
                 bytes.len() <= 1024 * 1024,
                 "pipeline definition must fit within 1 MiB"
             );
-            let flow: Pipeline = serde_json::from_slice(&bytes).context("parse pipeline JSON")?;
+            let mut flow: Pipeline =
+                serde_json::from_slice(&bytes).context("parse pipeline JSON")?;
+            if let Some(path) = export_policy {
+                ensure!(
+                    flow.export_policy_toml.is_none(),
+                    "choose inline export_policy_toml or --export-policy, not both"
+                );
+                let mut body = String::new();
+                fs::File::open(path)?
+                    .take(256 * 1024 + 1)
+                    .read_to_string(&mut body)?;
+                ensure!(body.len() <= 256 * 1024, "export policy exceeds 256 KiB");
+                flow.export_policy_toml = Some(body);
+            }
             print_json(&backend::submit(&db, &flow, &request, project.as_deref())?)
         }
         Action::Status { id } => {
@@ -335,6 +389,10 @@ fn main() -> Result<ExitCode> {
             default_model,
         )?),
         Action::Attempts { id } => print_json(&Inbox::open_read_only(&db)?.attempts(id)?),
+        Action::DispatchPlan { task } => {
+            print_json(&Inbox::open_read_only(&db)?.dispatch_plan(task)?)
+        }
+        Action::Readiness => print_json(&Inbox::open_read_only(&db)?.readiness()?),
         Action::Activity {
             task,
             attempt,
@@ -418,6 +476,7 @@ fn main() -> Result<ExitCode> {
                 ExitCode::from(2)
             });
         }
+        Action::ServiceQuery(query) => query.run(&db),
         Action::Api => api::serve(&db),
         Action::Snapshot => print_json(&Inbox::open_read_only(&db)?.snapshot()?),
         Action::Sessions => print_json(&qiao_mcp::sessions::list(&db)?),
@@ -459,9 +518,10 @@ fn main() -> Result<ExitCode> {
             project,
             task,
             expect,
+            review_revision,
         } => {
-            backend::approve(&db, &project, task, &expect)?;
-            println!("Approved {expect}");
+            backend::approve(&db, &project, task, &expect, review_revision)?;
+            println!("Approved {expect} (review revision {review_revision})");
             Ok(())
         }
     }?;

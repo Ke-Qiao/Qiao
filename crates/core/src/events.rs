@@ -117,6 +117,10 @@ impl Inbox {
         if cancelled {
             return Ok(false);
         }
+        ensure!(
+            !crate::state_machine::has_approval_or_applying(&tx)?,
+            "cannot cancel an approved or applying run"
+        );
         let (any,unfinished):(bool,bool)=tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM inbox_tasks),EXISTS(SELECT 1 FROM inbox_tasks WHERE status<>'completed')",
             [],|r|Ok((r.get(0)?,r.get(1)?))
@@ -128,6 +132,15 @@ impl Inbox {
              WHERE status IN ('queued','claimed')",
             [],
         )?;
+        let has_leases: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_claim_leases')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_leases {
+            tx.execute("UPDATE qiao_claim_leases SET active=0 WHERE active=1", [])?;
+            tx.execute("UPDATE qiao_review_candidates SET active=0 WHERE active=1", [])?;
+        }
         tx.execute(
             "INSERT INTO qiao_events(kind,status) VALUES ('run_cancelled','cancelled')",
             [],

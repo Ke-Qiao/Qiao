@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::env;
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize)]
@@ -19,11 +19,82 @@ pub fn discover() -> Vec<Agent> {
         .collect()
 }
 
+#[cfg(unix)]
 fn executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
     path.is_absolute()
         && path
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn executable_file(path: &Path) -> bool {
+    path.is_absolute()
+        && path.metadata().is_ok_and(|m| m.is_file())
+        && has_windows_exec_extension(path)
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn has_windows_exec_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| {
+            ["exe", "cmd", "bat", "com"]
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn parse_pathext(raw: Option<&OsStr>) -> Vec<String> {
+    let default_exts = || {
+        vec![
+            ".exe".to_owned(),
+            ".cmd".to_owned(),
+            ".bat".to_owned(),
+            ".com".to_owned(),
+        ]
+    };
+    let Some(raw) = raw.and_then(OsStr::to_str) else {
+        return default_exts();
+    };
+    let mut parsed = Vec::new();
+    for item in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = if item.starts_with('.') {
+            item.to_ascii_lowercase()
+        } else {
+            format!(".{}", item.to_ascii_lowercase())
+        };
+        if matches!(normalized.as_str(), ".exe" | ".cmd" | ".bat" | ".com")
+            && !parsed.contains(&normalized)
+        {
+            parsed.push(normalized);
+        }
+    }
+    if parsed.is_empty() {
+        default_exts()
+    } else {
+        parsed
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn find_windows_in_dir(dir: &Path, id: &str, exts: &[String], check: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let direct = dir.join(id);
+    if has_windows_exec_extension(&direct) && check(&direct) {
+        return Some(direct);
+    }
+    for ext in exts {
+        let candidate = dir.join(format!("{id}{ext}"));
+        if check(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn executable(id: &str) -> Option<PathBuf> {
@@ -37,22 +108,50 @@ pub fn executable(id: &str) -> Option<PathBuf> {
     if let Some(value) = env::var_os(override_key) {
         return Some(PathBuf::from(value)).filter(|p| executable_file(p));
     }
-    let path = env::var_os("PATH").unwrap_or_default();
-    if let Some(binary) = env::split_paths(&path)
-        .map(|dir| dir.join(id))
-        .find(|p| executable_file(p))
+
+    #[cfg(windows)]
     {
-        return Some(binary);
+        let exts = parse_pathext(env::var_os("PATHEXT").as_deref());
+        let path = env::var_os("PATH").unwrap_or_default();
+        for dir in env::split_paths(&path) {
+            if let Some(found) = find_windows_in_dir(&dir, id, &exts, executable_file) {
+                return Some(found);
+            }
+        }
+        if let Some(appdata) = env::var_os("APPDATA") {
+            let npm_dir = PathBuf::from(appdata).join("npm");
+            if let Some(found) = find_windows_in_dir(&npm_dir, id, &exts, executable_file) {
+                return Some(found);
+            }
+        }
+        if let Some(profile) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+            let local_bin = PathBuf::from(profile).join(".local").join("bin");
+            if let Some(found) = find_windows_in_dir(&local_bin, id, &exts, executable_file) {
+                return Some(found);
+            }
+        }
+        None
     }
-    let home = PathBuf::from(env::var_os("HOME")?);
-    let local = home.join(".local/bin").join(id);
-    if executable_file(&local) {
-        return Some(local);
+
+    #[cfg(unix)]
+    {
+        let path = env::var_os("PATH").unwrap_or_default();
+        if let Some(binary) = env::split_paths(&path)
+            .map(|dir| dir.join(id))
+            .find(|p| executable_file(p))
+        {
+            return Some(binary);
+        }
+        let home = PathBuf::from(env::var_os("HOME")?);
+        let local = home.join(".local/bin").join(id);
+        if executable_file(&local) {
+            return Some(local);
+        }
+        if cfg!(target_os = "macos") && id == "claude" {
+            return desktop_claude(&home.join("Library/Application Support/Claude/claude-code"));
+        }
+        None
     }
-    if cfg!(target_os = "macos") && id == "claude" {
-        return desktop_claude(&home.join("Library/Application Support/Claude/claude-code"));
-    }
-    None
 }
 
 /// A desktop bundle is separate evidence from a CLI available on PATH.
@@ -74,6 +173,7 @@ pub fn desktop_app(id: &str) -> Option<PathBuf> {
         .find(|bundle| bundle.join("Contents/Info.plist").is_file())
 }
 
+#[cfg(unix)]
 fn desktop_claude(root: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     for version in root.read_dir().ok()?.flatten() {
@@ -104,8 +204,10 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[cfg(unix)]
     #[test]
     fn desktop_discovery_compares_numeric_versions_and_skips_unusable_builds() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         for (version, mode) in [("2.1.9", 0o755), ("2.1.10", 0o755), ("2.1.12", 0o644)] {
             let path = tmp
@@ -120,6 +222,26 @@ mod tests {
             desktop_claude(tmp.path())
                 .unwrap()
                 .starts_with(tmp.path().join("2.1.10"))
+        );
+    }
+
+    #[test]
+    fn windows_pathext_resolves_exe_and_npm_cmd_wrappers_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let cmd_wrapper = dir.join("codex.cmd");
+        fs::write(&cmd_wrapper, b"@echo off\r\n").unwrap();
+        let exts = parse_pathext(Some(OsStr::new(".EXE;.CMD;.VBS")));
+        assert_eq!(exts, [".exe", ".cmd"]);
+        assert_eq!(
+            find_windows_in_dir(&dir, "codex", &exts, |p| p.is_file()),
+            Some(cmd_wrapper)
+        );
+        let native_exe = dir.join("codex.exe");
+        fs::write(&native_exe, b"MZ").unwrap();
+        assert_eq!(
+            find_windows_in_dir(&dir, "codex", &exts, |p| p.is_file()),
+            Some(native_exe)
         );
     }
 }

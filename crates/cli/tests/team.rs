@@ -196,7 +196,15 @@ echo '{"type":"turn.completed"}'
             .unwrap()
             .contains("diff --git a/reviewed b/reviewed")
     );
-    let approve = |expected: &str| {
+    let revision = change["review_revision"]
+        .as_i64()
+        .context("no review revision")?;
+    let old_revision = old["review_revision"]
+        .as_i64()
+        .context("no prior review revision")?;
+    assert!(revision > old_revision);
+    assert!(reviewed_node["review_revision"].is_null());
+    let approve = |expected: &str, rev: i64| {
         cli()
             .arg("approve")
             .arg("--project")
@@ -205,11 +213,22 @@ echo '{"type":"turn.completed"}'
             .arg(id.to_string())
             .arg("--expect")
             .arg(expected)
+            .arg("--review-revision")
+            .arg(rev.to_string())
             .output()
     };
-    assert!(!approve(&base)?.status.success());
-    assert!(!approve(old["commit"].as_str().unwrap())?.status.success());
-    let result = approve(change["commit"].as_str().unwrap())?;
+    assert!(!approve(&base, revision)?.status.success());
+    assert!(
+        !approve(old["commit"].as_str().unwrap(), old_revision)?
+            .status
+            .success()
+    );
+    assert!(
+        !approve(change["commit"].as_str().unwrap(), old_revision)?
+            .status
+            .success()
+    );
+    let result = approve(change["commit"].as_str().unwrap(), revision)?;
     ensure!(
         result.status.success(),
         "{}",

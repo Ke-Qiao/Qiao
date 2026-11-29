@@ -5,6 +5,23 @@ use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tokio::process::Command;
 
+#[cfg_attr(unix, allow(dead_code))]
+fn format_writable_roots_config(roots: &[&Path]) -> Result<String> {
+    let items: Vec<String> = roots
+        .iter()
+        .map(|p| {
+            let s = p
+                .to_str()
+                .context("Codex writable root path must be valid UTF-8")?;
+            Ok(serde_json::to_string(s)?)
+        })
+        .collect::<Result<_>>()?;
+    Ok(format!(
+        "sandbox_workspace_write.writable_roots=[{}]",
+        items.join(",")
+    ))
+}
+
 pub(super) async fn command(
     binary: &Path,
     project: &Path,
@@ -50,15 +67,44 @@ pub(super) async fn command(
         "-c",
         "approval_policy=\"never\"",
         "-c",
-        "sandbox_workspace_write.writable_roots=[]",
-        "-c",
         "sandbox_workspace_write.network_access=false",
-        "-c",
-        "sandbox_workspace_write.exclude_slash_tmp=true",
-        "-c",
-        "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-    ])
-    .args(features);
+    ]);
+
+    #[cfg(unix)]
+    {
+        cmd.args([
+            "-c",
+            "sandbox_workspace_write.writable_roots=[]",
+            "-c",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+            "-c",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+        ]);
+    }
+
+    #[cfg(windows)]
+    {
+        // MSVC link.exe, rustc and PowerShell require a writable TEMP/TMP directory.
+        // Provision an attempt-isolated sibling scratch folder outside the Git worktree
+        // so compiler temporaries work without polluting `git status` or system `%TEMP%`.
+        if edit {
+            let parent = project.parent().unwrap_or_else(|| Path::new("."));
+            let stem = project
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("work");
+            let scratch_tmp = parent.join(format!(".qiao-codex-tmp-{stem}"));
+            qiao_sys::fs_private::create_private_dir_all(&scratch_tmp)?;
+            let roots_cfg = format_writable_roots_config(&[scratch_tmp.as_path()])?;
+            cmd.env("TEMP", &scratch_tmp)
+                .env("TMP", &scratch_tmp)
+                .args(["-c", &roots_cfg]);
+        } else {
+            cmd.args(["-c", "sandbox_workspace_write.writable_roots=[]"]);
+        }
+    }
+
+    cmd.args(features);
     for server in servers {
         ensure!(
             !server.name.is_empty()
@@ -113,6 +159,7 @@ pub(super) fn result(bytes: &[u8]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn codex_requires_message_and_completed_turn() {
         let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#;
@@ -132,5 +179,15 @@ mod tests {
         ] {
             assert!(result(invalid.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn writable_roots_escapes_windows_backslashes_cleanly() -> Result<()> {
+        let cfg = format_writable_roots_config(&[Path::new(r"C:\Temp\qiao-1")])?;
+        assert_eq!(
+            cfg,
+            r#"sandbox_workspace_write.writable_roots=["C:\\Temp\\qiao-1"]"#
+        );
+        Ok(())
     }
 }

@@ -19,6 +19,7 @@ let package = Package(
         .executableTarget(name: "QiaoWorkbench", dependencies: ["QiaoKit", "QiaoUI"]),
         // Renders fixture states off-screen so visual changes can be reviewed without a live run.
         .executableTarget(name: "QiaoSnapshots", dependencies: ["QiaoKit", "QiaoUI"]),
-        .testTarget(name: "QiaoKitTests", dependencies: ["QiaoKit"])
+        .testTarget(name: "QiaoKitTests", dependencies: ["QiaoKit"]),
+        .testTarget(name: "QiaoUITests", dependencies: ["QiaoKit", "QiaoUI"])
     ]
 )

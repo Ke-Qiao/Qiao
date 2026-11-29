@@ -1,6 +1,6 @@
 # Qiao macOS 原生客户端
 
-基于 Swift 6 与 SwiftUI 构建的 macOS 15+ 原生客户端，遵循 Apple Human Interface Guidelines 并采用系统标准控件样式。客户端不直接读写 SQLite 或管理工作进程信号，全部操作通过 `qiao --db <路径> api` 本地行分隔 JSON 协议（v1）完成。
+基于 Swift 6 与 SwiftUI 构建的 macOS 15+ 原生客户端。运行控制通过 `qiao --db <路径> api` 本地 JSON 协议完成。主页以只读方式发现本机 Agent 的项目和会话。
 
 ## 环境要求
 
@@ -15,7 +15,7 @@
 ```sh
 cargo build --locked
 swift build --package-path apps/macos
-swift test --package-path apps/macos
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer QIAO_BIN="$PWD/target/debug/qiao" xcrun swift test --package-path apps/macos
 ```
 
 开发调试可直接启动可执行程序（会自动定位工作区 `target/release/qiao` 或 `target/debug/qiao`）：
@@ -48,10 +48,12 @@ open apps/macos/dist/Qiao.app
 ## 界面结构
 
 - **侧栏**按项目列出运行，也可置顶、归档、左右分栏或在独立窗口打开。托管运行存放在 `~/Library/Application Support/Qiao/Runs`，`⌘O` 可打开外部 `.sqlite`。
-- **流程**：一条纵向的桥。顶部是 Git 基线，中间是规划、并行编码、集成与汇报，底部是合入闸口。动态派发尚未展开时显示虚线占位；返工预览时受影响的节点以橙色虚线标出。测试通过后，底部浮出合入栏。
+- **流程**从左到右显示 Git 基线、执行阶段与合入闸口。同一阶段的并行任务上下排列。方向键左右切换阶段，上下切换分支。
 - **活动**：把事件流写成一句句人话的时间线。
 - **检查器**：按「需要你处理的事 → 结果 → 指令 → 请求修改」排序；变更页内含差异与测试日志，可在独立窗口查看完整差异。
-- **新建运行**：一个大输入框写需求，三种编排方式以卡片选择，仓库支持拖放，其余选项折叠在「更多选项」里。
+- **新建运行**可在自定义编排的画布里编辑或导入管线，也可用自主编排让 AGY 按需求派工。绑定仓库并立即启动时需填写集成测试命令。无仓库的自主编排由 AGY 交付文本。
+- **存为管线模板**会取回新运行最初提交的配置。旧运行根据已有任务记录还原，复用前请核对服务配置、模型和派单规则。
+- **主页和侧栏**提供原会话入口。Codex 和 Claude Code 使用会话编号继续。AGY 会复制会话标题并打开桌面应用，按 `⌘K` 后粘贴标题即可查找。也可以通过会话的右键菜单在 Qiao 新建运行。
 
 ## 在原运行里继续工作
 

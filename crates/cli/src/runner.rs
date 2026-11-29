@@ -1,5 +1,6 @@
 use crate::{background, git, process_tree};
 use anyhow::{Context, Result, bail, ensure};
+use qiao_core::contracts::{RequiredOutput, TaskRole};
 use qiao_core::{Inbox, Task, pipeline::Project};
 use std::collections::BTreeMap;
 use std::fs;
@@ -209,17 +210,20 @@ fn integration_output(
     target: impl FnOnce(i64, u32) -> PathBuf,
     check: &[String],
 ) -> Result<String> {
-    let changes = inbox
-        .parents(task.id)?
-        .into_iter()
-        // A dispatch planner stays attached for context. Only its workers supply Git commits.
-        .filter(|parent| matches!(parent.agent.as_str(), "codex" | "claude"))
-        .map(|parent| {
+    let mut changes = Vec::new();
+    for parent in inbox.parents(task.id)? {
+        // A dispatch planner stays attached for context, not as a Git change.
+        let contract = inbox.task_contract(parent.id)?;
+        if contract.required_role == TaskRole::Code
+            && contract.required_output == RequiredOutput::GitCandidate
+        {
             let output = parent.result.context("missing parent result")?;
-            serde_json::from_str::<git::Change>(&output)
-                .context("parent has no Git change record; use an isolated write worktree")
-        })
-        .collect::<Result<Vec<_>>>()?;
+            changes.push(
+                serde_json::from_str::<git::Change>(&output)
+                    .context("parent has no Git change record; use an isolated write worktree")?,
+            );
+        }
+    }
     ensure!(
         !changes.is_empty(),
         "integrator requires at least one parent change"

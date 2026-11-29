@@ -2,91 +2,117 @@ import QiaoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum Template: String, CaseIterable, Identifiable {
-    case team
-    case dispatch
-    case single
+enum ComposerOrchestrationMode: String, CaseIterable, Identifiable {
+    case customPipeline = "custom"
+    case autoDesign = "auto"
+    case singleTask = "single"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .team: return "并行协作"
-        case .dispatch: return "按需派发"
-        case .single: return "单项任务"
+        case .customPipeline: return "自定义编排"
+        case .autoDesign: return "自主编排"
+        case .singleTask: return "单项任务"
         }
     }
 
     var summary: String {
         switch self {
-        case .team: return "AGY 规划，Claude 与 Codex 同时编写，合并测试后汇报。"
-        case .dispatch: return "AGY 读完需求再决定派给谁、派几项。"
-        case .single: return "直接交给一个角色，不涉及 Git。"
+        case .customPipeline: return "在下方横向画布直接查看、增删阶段或切换协作预设。"
+        case .autoDesign: return "只需描述你想做的事，程序自动设计角色分工与阶段拓扑。"
+        case .singleTask: return "把任务交给 AGY 或自定义 MCP 角色，通过收件箱领取。"
         }
     }
 
     var symbol: String {
         switch self {
-        case .team: return "person.2"
-        case .dispatch: return "arrow.triangle.branch"
-        case .single: return "tray"
+        case .customPipeline: return "point.3.connected.trianglepath.dotted"
+        case .autoDesign: return "wand.and.stars"
+        case .singleTask: return "tray"
         }
     }
+}
+
+private enum BuiltinPresetKind: String, Equatable {
+    case team
+    case dispatch
 }
 
 struct ComposerSheet: View {
     @Bindable var store: WorkbenchStore
     var initialProjectPath: String? = nil
+    var initialRequest: String = ""
+    var initialMode: String? = nil
     var appendingTo: RunRecord? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var request = ""
     @State private var projectPath = ""
-    @State private var template: Template = .team
-    @State private var imported: (name: String, pipeline: PipelineWire)?
+    @State private var mode: ComposerOrchestrationMode = .customPipeline
+
+    // Inline horizontal custom pipeline state (displayed directly in Composer by default)
+    @State private var editorModel = PipelineEditorModel(pipeline: PipelinePresets.teamPipeline)
+    @State private var selectedNodeIndex = 0
+    @State private var validationState: PipelineValidationState = .valid(stages: 4)
+    @State private var activeBuiltinPreset: BuiltinPresetKind? = .team
+    @State private var selectedSavedTemplateID: UUID?
+    @State private var importedFileName: String?
+
+    // Inline "Save as preset" popover state (no full-screen second editor sheet)
+    @State private var isShowingSavePresetPopover = false
+    @State private var presetDraftName = ""
+    @State private var presetDraftSummary = ""
+    @State private var presetSaveNotice: String?
+
     @State private var checkCommand = ""
     @State private var showsAdvanced = false
     @State private var startImmediately = true
     @State private var requireModelChoice = false
-    @State private var allowCodex = true
-    @State private var allowClaude = true
-    @State private var maxTasks = 2
     @State private var singleAgent = "agy"
     @State private var error: String?
     @State private var isSubmitting = false
     @State private var isDropTargeted = false
+    @State private var didInitialize = false
 
     @FocusState private var requestFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    Text(appendingTo.map { "向「\($0.title)」追加任务" } ?? "新建运行")
-                        .font(.title2.weight(.semibold))
+                VStack(alignment: .leading, spacing: 14) {
+                    headerRow
 
                     requestEditor
 
-                    if usesProject {
-                        field("仓库") { projectPicker }
-                    }
-
                     if appendingTo == nil {
-                        field("编排") { templatePicker }
-                    } else {
-                        rolePicker
-                    }
-
-                    if needsCheck {
-                        field("集成测试") { checkField }
-                    }
-
-                    if appendingTo == nil {
-                        DisclosureGroup("更多选项", isExpanded: $showsAdvanced) {
-                            advanced
-                                .padding(.top, 12)
+                        if showsProjectField {
+                            field(mode == .autoDesign ? "目标仓库（可选）" : "仓库") {
+                                projectPicker
+                            }
                         }
-                        .font(.callout)
+
+                        field("编排方式") {
+                            orchestrationSection
+                        }
+
+                        if showsCheckField {
+                            field("集成测试") {
+                                checkField
+                            }
+                        }
+
+                        if mode != .singleTask {
+                            DisclosureGroup("更多运行选项", isExpanded: $showsAdvanced) {
+                                advancedOptions
+                                    .padding(.top, 10)
+                            }
+                            .font(.callout)
+                        }
+                    } else {
+                        field("接单角色") {
+                            singleRoleStrip
+                        }
                     }
 
                     if let error {
@@ -96,103 +122,197 @@ struct ComposerSheet: View {
                             .textSelection(.enabled)
                     }
                 }
-                .padding(28)
+                .padding(20)
             }
 
             Divider()
 
-            HStack(spacing: 10) {
-                Text("⌘↩ 开始")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                Spacer()
-                Button("取消", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button {
-                    guard !isSubmitting else { return }
-                    isSubmitting = true
-                    Task { await submit() }
-                } label: {
-                    if isSubmitting || store.isPerformingAction {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(usesProject ? "开始运行" : "交给 \(RoleStyle.name(singleAgent))")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!canSubmit || store.isPerformingAction)
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            footerBar
         }
-        .frame(width: 620, height: appendingTo == nil ? 640 : 410)
+        .frame(width: appendingTo == nil ? 880 : 560, height: appendingTo == nil ? 760 : 400)
         .disabled(isSubmitting)
         .interactiveDismissDisabled(isSubmitting)
         .onAppear {
-            if let initialProjectPath, !initialProjectPath.isEmpty, projectPath.isEmpty {
+            guard !didInitialize else { return }
+            didInitialize = true
+            store.templateStore.reload()
+
+            if !initialRequest.isEmpty {
+                request = initialRequest
+            }
+            if let initialMode, let parsed = ComposerOrchestrationMode(rawValue: initialMode) {
+                mode = parsed
+            } else {
+                // Default directly to inline custom pipeline editor per user preference
+                mode = .customPipeline
+            }
+            if let initialProjectPath, !initialProjectPath.isEmpty {
                 setProject(URL(fileURLWithPath: initialProjectPath))
             }
-            requestFocused = true
+            requestFocused = request.isEmpty
+        }
+        .onChange(of: editorModel) { _, newValue in
+            // If user edits nodes after picking a preset, clear strict preset highlight if diverged
+            let wire = newValue.toPipelineWire()
+            if activeBuiltinPreset == .team && wire != PipelinePresets.teamPipeline {
+                activeBuiltinPreset = nil
+            } else if activeBuiltinPreset == .dispatch && wire != PipelinePresets.dynamicDispatchPipeline() {
+                activeBuiltinPreset = nil
+            }
+            if let savedID = selectedSavedTemplateID,
+               let saved = store.templateStore.templates.first(where: { $0.id == savedID }),
+               saved.pipeline != wire {
+                selectedSavedTemplateID = nil
+            }
         }
     }
 
-    // MARK: Sections
+    // MARK: - Header & Request Input
+
+    private var headerRow: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(appendingTo.map { "向「\($0.title)」追加任务" } ?? "新建运行")
+                .font(.title2.weight(.semibold))
+            Spacer()
+            if appendingTo == nil {
+                Text(mode == .autoDesign ? "自主规划模式" : (mode == .customPipeline ? "横向管线直编" : "轻量单角色"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Palette.well, in: Capsule())
+            }
+        }
+    }
 
     private var requestEditor: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let placeholderText: String = {
+            if appendingTo != nil {
+                return "描述要追加给该角色的具体任务……"
+            }
+            switch mode {
+            case .autoDesign:
+                return "直接描述你想完成的目标，无需手动拆分阶段……\n例如：梳理当前仓库鉴权链路，补齐刷新令牌过期测试并修复潜在并发竞态。"
+            case .customPipeline:
+                return "描述你想完成的改动……\n例如：为服务添加 /ready 就绪探针，并在状态页实时展示结果。"
+            case .singleTask:
+                return "输入直接交给单个 Agent 处理的问题或任务……"
+            }
+        }()
+
         return ZStack(alignment: .topLeading) {
             TextEditor(text: $request)
-                .font(.system(size: 15))
-                .lineSpacing(4)
+                .font(.system(size: 14.5))
+                .lineSpacing(3.5)
                 .scrollContentBackground(.hidden)
                 .focused($requestFocused)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 12)
+                .padding(.vertical, 10)
             if request.isEmpty {
-                Text("描述你想完成的改动……\n例如：为服务添加 /ready 就绪探针，并在状态页实时展示结果。")
-                    .font(.system(size: 15))
-                    .lineSpacing(4)
+                Text(placeholderText)
+                    .font(.system(size: 14.5))
+                    .lineSpacing(3.5)
                     .foregroundStyle(.tertiary)
                     .padding(.horizontal, 15)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, 10)
                     .allowsHitTesting(false)
             }
         }
-        .frame(height: 140)
+        .frame(height: appendingTo == nil ? 84 : 132)
         .background(Color(nsColor: .textBackgroundColor), in: shape)
-        .overlay { shape.strokeBorder(requestFocused ? Color.accentColor.opacity(0.6) : Palette.tileStroke, lineWidth: requestFocused ? 1.5 : 0.5) }
+        .overlay {
+            shape.strokeBorder(
+                requestFocused ? Color.accentColor.opacity(0.65) : Palette.tileStroke,
+                lineWidth: requestFocused ? 1.5 : 0.6
+            )
+        }
         .animation(.snappy(duration: 0.15), value: requestFocused)
+    }
+
+    // MARK: - Repository Picker (with Discovered Local Projects Quick Menu)
+
+    private var candidateProjectPaths: [(name: String, path: String)] {
+        var seen: Set<String> = []
+        var items: [(String, String)] = []
+        for ext in store.externalAgentProjects {
+            if seen.insert(ext.projectPath).inserted {
+                items.append((ext.projectName, ext.projectPath))
+            }
+        }
+        for run in store.runs {
+            if let path = run.projectPath, !path.isEmpty, seen.insert(path).inserted {
+                items.append((run.projectDisplayName, path))
+            }
+        }
+        return items
     }
 
     private var projectPicker: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let hasAGYCoding = mode == .customPipeline && currentCustomPipeline.nodes.contains { $0.agent == "agy" && $0.role == "code" }
         return HStack(spacing: 12) {
             Image(systemName: projectPath.isEmpty ? "folder.badge.plus" : "folder.fill")
-                .font(.system(size: 18))
+                .font(.system(size: 17))
                 .foregroundStyle(projectPath.isEmpty ? Color.secondary : Color.accentColor)
-                .frame(width: 26)
+                .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
-                Text(projectPath.isEmpty ? "选择一个 Git 仓库" : URL(fileURLWithPath: projectPath).lastPathComponent)
-                    .font(.callout.weight(.medium))
-                Text(projectPath.isEmpty ? "也可以把文件夹拖到这里" : projectPath.abbreviatingHome)
+                Text(
+                    projectPath.isEmpty
+                        ? (mode == .autoDesign ? "未绑定仓库（可选，绑定后支持工作树隔离与自动测试）" : "选择一个 Git 仓库")
+                        : URL(fileURLWithPath: projectPath).lastPathComponent
+                )
+                .font(.callout.weight(.medium))
+                Text(projectPath.isEmpty
+                    ? (hasAGYCoding ? "AGY 编码需要绑定 Git 仓库，才能创建隔离工作树" : "支持拖拽文件夹至此，或从本机已有 Agent 项目快速选择")
+                    : projectPath.abbreviatingHome)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             Spacer()
+
+            if !projectPath.isEmpty && mode == .autoDesign {
+                Button("清除") {
+                    projectPath = ""
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            if !candidateProjectPaths.isEmpty {
+                Menu {
+                    ForEach(candidateProjectPaths, id: \.path) { item in
+                        Button {
+                            setProject(URL(fileURLWithPath: item.path))
+                        } label: {
+                            Text("\(item.name)  (\(item.path.abbreviatingHome))")
+                        }
+                    }
+                } label: {
+                    Label("本机项目", systemImage: "clock.arrow.circlepath")
+                }
+                .controlSize(.small)
+                .fixedSize()
+            }
+
             Button(projectPath.isEmpty ? "选择…" : "更改…") {
                 if let url = Platform.chooseDirectory(title: "选择 Git 仓库", message: "仓库需要至少有一次提交") {
                     setProject(url)
                 }
             }
+            .controlSize(.small)
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background(isDropTargeted ? Color.accentColor.opacity(0.08) : Palette.well, in: shape)
         .overlay {
             if isDropTargeted {
                 shape.strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+            } else {
+                shape.strokeBorder(Palette.hairline, lineWidth: 0.5)
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
@@ -202,29 +322,281 @@ struct ComposerSheet: View {
         } isTargeted: { isDropTargeted = $0 }
     }
 
-    private var templatePicker: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    // MARK: - Orchestration Mode & Inline Workspace
+
+    private var orchestrationSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                ForEach(Template.allCases) { item in
-                    TemplateCard(template: item, isSelected: imported == nil && template == item) {
-                        imported = nil
-                        template = item
+                ForEach(ComposerOrchestrationMode.allCases) { item in
+                    ModeCard(
+                        symbol: item.symbol,
+                        title: item.title,
+                        summary: item.summary,
+                        badge: item == .autoDesign ? "新" : nil,
+                        isSelected: mode == item
+                    ) {
+                        mode = item
                     }
                 }
             }
-            HStack(spacing: 6) {
-                if let imported {
-                    Image(systemName: "doc.text.fill")
-                        .foregroundStyle(.tint)
-                    Text("使用 \(imported.name)（\(imported.pipeline.nodes.count) 个节点）")
-                    Button("移除") { self.imported = nil }
-                        .buttonStyle(.link)
-                } else {
-                    Button("从文件导入管线…", action: importPipeline)
-                        .buttonStyle(.link)
+
+            switch mode {
+            case .customPipeline:
+                inlineCustomPipelineSection
+            case .autoDesign:
+                autoDesignPreviewCard
+            case .singleTask:
+                singleRoleStrip
+            }
+        }
+    }
+
+    private var inlineCustomPipelineSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Quick preset bar directly above the inline horizontal canvas
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text("快速基底：")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+
+                    PresetPillButton(
+                        symbol: "person.2",
+                        title: "并行协作",
+                        subtitle: "4 阶段",
+                        isSelected: activeBuiltinPreset == .team && selectedSavedTemplateID == nil && importedFileName == nil
+                    ) {
+                        loadBuiltinPreset(.team)
+                    }
+
+                    PresetPillButton(
+                        symbol: "arrow.triangle.branch",
+                        title: "按需派发",
+                        subtitle: "动态子任务",
+                        isSelected: activeBuiltinPreset == .dispatch && selectedSavedTemplateID == nil && importedFileName == nil
+                    ) {
+                        loadBuiltinPreset(.dispatch)
+                    }
+
+                    ForEach(store.templateStore.templates) { saved in
+                        SavedTemplateChip(
+                            template: saved,
+                            isSelected: selectedSavedTemplateID == saved.id,
+                            onSelect: {
+                                activeBuiltinPreset = nil
+                                importedFileName = nil
+                                selectedSavedTemplateID = saved.id
+                                editorModel = PipelineEditorModel(pipeline: saved.pipeline)
+                                selectedNodeIndex = 0
+                            },
+                            onReveal: {
+                                Platform.reveal(store.templateStore.fileURL(for: saved).path(percentEncoded: false))
+                            },
+                            onDelete: {
+                                if selectedSavedTemplateID == saved.id {
+                                    selectedSavedTemplateID = nil
+                                }
+                                try? store.templateStore.delete(id: saved.id)
+                            }
+                        )
+                    }
+
+                    if let importedFileName {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.badge.gearshape")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.accentColor)
+                            Text("导入：\(importedFileName)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.1), in: Capsule())
+                    }
+
+                    if let presetSaveNotice {
+                        Label(presetSaveNotice, systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            // Inline Horizontal (`Left -> Right`) Pipeline Canvas + Node Editor (No second window!)
+            HorizontalPipelineEditorWorkspace(
+                store: store,
+                model: $editorModel,
+                selectedIndex: $selectedNodeIndex,
+                validationState: $validationState,
+                canvasHeight: 148,
+                isCompactInline: true,
+                onImportFile: importPipeline,
+                onSaveAsTemplate: {
+                    presetDraftName = selectedSavedTemplate?.meta.name ?? importedFileName ?? ""
+                    presetDraftSummary = selectedSavedTemplate?.meta.summary ?? ""
+                    isShowingSavePresetPopover = true
+                }
+            )
+            .popover(isPresented: $isShowingSavePresetPopover, arrowEdge: .top) {
+                savePresetPopover
+            }
+        }
+    }
+
+    private var savePresetPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("保存当前横向管线为预设")
+                .font(.callout.weight(.semibold))
+            TextField("预设名称（如：前后端双轨审查）", text: $presetDraftName)
+                .textFieldStyle(.roundedBorder)
+            TextField("简短说明（可选）", text: $presetDraftSummary)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("取消") { isShowingSavePresetPopover = false }
+                Button("保存") {
+                    let trimmed = presetDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    do {
+                        let saved = try store.templateStore.save(
+                            id: selectedSavedTemplateID,
+                            name: trimmed,
+                            summary: presetDraftSummary,
+                            symbol: "point.3.connected.trianglepath.dotted",
+                            pipeline: editorModel.toPipelineWire()
+                        )
+                        selectedSavedTemplateID = saved.id
+                        activeBuiltinPreset = nil
+                        importedFileName = nil
+                        presetSaveNotice = "已存为「\(saved.meta.name)」"
+                        isShowingSavePresetPopover = false
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(presetDraftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+    }
+
+    private var autoDesignPreviewCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let stages: [(symbol: String, title: String, detail: String)] = projectPath.isEmpty ? [
+            ("text.magnifyingglass", "读取目标", "AGY 领取你的需求"),
+            ("wand.and.stars", "规划与执行", "AGY 自行安排步骤"),
+            ("text.document", "交付结果", "在任务详情查看文本")
+        ] : [
+            ("text.magnifyingglass", "解析意图", "读取你的目标与仓库结构"),
+            ("wand.and.stars", "自主编排", "自动生成角色节点与横向依赖"),
+            ("arrow.triangle.branch", "并行推进", "按阶段调度 Agent 与隔离工作树"),
+            ("checkmark.seal", "审阅合入", "汇总验证结果与代码变更")
+        ]
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(projectPath.isEmpty ? "AGY 将根据目标规划并交付文本结果" : "AGY 将根据目标选择编码角色并安排依赖")
+                    .font(.callout.weight(.semibold))
+            }
+
+            // Horizontal Left -> Right schematic flow matching Qiao's horizontal pipeline language
+            HStack(spacing: 8) {
+                ForEach(Array(stages.enumerated()), id: \.offset) { idx, stage in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: stage.symbol)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                Text(stage.title)
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            Text(stage.detail)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(Palette.hairline, lineWidth: 0.5)
+                        }
+
+                        if idx < stages.count - 1 {
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
                 }
             }
-            .font(.caption)
+
+            Text("创建后，在运行详情复制 MCP 配置，连接 AGY 并运行 qiao-work 领取任务。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .background(Palette.tile, in: shape)
+        .overlay {
+            shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+        }
+    }
+
+    private var singleRoleStrip: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let roles = Set((store.inventory?.agents.map(\.id) ?? []) + ["agy"])
+            .filter { Self.canAssignInboxTask(to: $0, inventory: store.inventory) }.sorted()
+
+        return HStack(spacing: 8) {
+            Text("MCP 角色")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            ForEach(roles, id: \.self) { role in
+                let active = singleAgent == role
+                Button {
+                    singleAgent = role
+                } label: {
+                    HStack(spacing: 6) {
+                        RoleGlyph(agent: role, size: 18)
+                        Text(RoleStyle.name(role))
+                            .font(.system(size: 12, weight: active ? .semibold : .regular))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        active ? Color.accentColor.opacity(0.12) : Palette.well,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(active ? Color.accentColor : Palette.hairline, lineWidth: active ? 1.2 : 0.5)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+
+            TextField("自定义角色 ID", text: $singleAgent)
+                .font(.system(size: 12, design: .monospaced))
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 128)
+                .help("输入 1 至 128 个英文字母、数字、连字符、下划线或点。Codex、Claude 和集成测试通过项目管线运行。")
+        }
+        .padding(12)
+        .background(Palette.tile, in: shape)
+        .overlay {
+            shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
         }
     }
 
@@ -239,57 +611,79 @@ struct ComposerSheet: View {
                         Button(preset) { checkCommand = preset }
                     }
                 } label: {
-                    Image(systemName: "list.bullet")
+                    Label("常用命令", systemImage: "list.bullet")
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
+                .controlSize(.small)
                 .fixedSize()
-                .help("常用命令")
             }
-            Text("在合并后的工作树中运行，退出码为 0 视为通过。")
+            Text(startImmediately ? "立即启动需要一条测试命令。在合并后的工作树中执行，退出码为 0 视为通过。" : "可以在稍后启动后台执行器时填写。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
 
-    private var rolePicker: some View {
-        HStack {
-            TextField("接单角色", text: $singleAgent)
-                .textFieldStyle(.roundedBorder)
-            Menu("选择角色") {
-                let roles = Set((store.inventory?.agents.map(\.id) ?? []) + ["agy", "codex", "claude"])
-                ForEach(roles.sorted(), id: \.self) { role in
-                    Button(RoleStyle.name(role)) { singleAgent = role }
-                }
-            }
-            .fixedSize()
-        }
-    }
-
-    @ViewBuilder
-    private var advanced: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if template == .single && imported == nil {
-                rolePicker
-            }
-
-            if template == .dispatch && imported == nil {
-                HStack(spacing: 16) {
-                    Toggle("Codex", isOn: $allowCodex)
-                    Toggle("Claude", isOn: $allowClaude)
-                    Divider().frame(height: 16)
-                    Stepper("最多 \(maxTasks) 项", value: $maxTasks, in: 1...8)
-                }
-                .toggleStyle(.checkbox)
-            }
-
-            if usesProject {
-                Toggle("提交后立即启动后台执行器", isOn: $startImmediately)
-                    .disabled(projectPath.isEmpty)
-                Toggle("编码前由我选择模型", isOn: $requireModelChoice)
+    private var advancedOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("提交后立即启动后台执行器", isOn: $startImmediately)
+                .disabled(projectPath.isEmpty)
+            if mode == .customPipeline || !projectPath.isEmpty {
+                Toggle("编码前由我确认各角色所用模型", isOn: $requireModelChoice)
             }
         }
         .font(.callout)
+    }
+
+    // MARK: - Footer
+
+    private var footerBar: some View {
+        HStack(spacing: 12) {
+            Text("⌘↩ 开始")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+
+            if (appendingTo != nil || mode == .singleTask) && !Self.canAssignInboxTask(to: singleAgent, inventory: store.inventory) {
+                Text("请选择 AGY，或输入有效的 MCP 角色 ID。")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if appendingTo == nil, mode == .customPipeline, case .invalid(let reason) = validationState {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer()
+
+            Button("取消", role: .cancel) { dismiss() }
+                .keyboardShortcut(.cancelAction)
+
+            Button {
+                guard !isSubmitting else { return }
+                isSubmitting = true
+                Task { await submit() }
+            } label: {
+                if isSubmitting || store.isPerformingAction {
+                    ProgressView().controlSize(.small)
+                } else {
+                    switch (appendingTo != nil, mode) {
+                    case (true, _):
+                        Text("追加给 \(RoleStyle.name(singleAgent))")
+                    case (false, .autoDesign):
+                        Label(projectPath.isEmpty || !startImmediately ? "创建运行" : "自主编排并运行", systemImage: "wand.and.stars")
+                    case (false, .customPipeline):
+                        Text("开始运行")
+                    case (false, .singleTask):
+                        Text("交给 \(RoleStyle.name(singleAgent))")
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(!canSubmit || store.isPerformingAction)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 13)
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -299,39 +693,73 @@ struct ComposerSheet: View {
         }
     }
 
-    // MARK: Logic
+    // MARK: - Logic & Submission
 
-    private var pipeline: PipelineWire {
-        if let imported { return imported.pipeline }
-        switch template {
-        case .team, .single:
-            return PipelinePresets.teamPipeline
-        case .dispatch:
-            var roles: [String] = []
-            if allowCodex { roles.append("codex") }
-            if allowClaude { roles.append("claude") }
-            return PipelinePresets.dynamicDispatchPipeline(allowedAgents: roles, maxTasks: maxTasks)
+    static func canAssignInboxTask(to role: String, inventory: InventoryWire?) -> Bool {
+        guard role.wholeMatch(of: /[A-Za-z0-9._-]{1,128}/) != nil else { return false }
+        let adapter = inventory?.agents.first { $0.id == role }?.adapter ?? TaskWire.adapterKind(for: role)
+        return adapter == "mcp"
+    }
+
+    private var selectedSavedTemplate: SavedPipelineTemplate? {
+        guard let selectedSavedTemplateID else { return nil }
+        return store.templateStore.templates.first { $0.id == selectedSavedTemplateID }
+    }
+
+    private var currentCustomPipeline: PipelineWire {
+        editorModel.toPipelineWire()
+    }
+
+    private var showsProjectField: Bool {
+        appendingTo == nil && mode != .singleTask
+    }
+
+    private var showsCheckField: Bool {
+        guard appendingTo == nil else { return false }
+        switch mode {
+        case .customPipeline:
+            return currentCustomPipeline.hasIntegrator
+        case .autoDesign:
+            return !projectPath.isEmpty
+        case .singleTask:
+            return false
         }
-    }
-
-    private var usesProject: Bool {
-        appendingTo == nil && (imported != nil || template != .single)
-    }
-
-    private var needsCheck: Bool {
-        usesProject && pipeline.hasIntegrator
     }
 
     private var canSubmit: Bool {
         guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        if let appendingTo, store.selectedRunID != appendingTo.id || store.snapshot?.canEnqueue != true {
+        if let appendingTo {
+            guard store.selectedRunID == appendingTo.id, store.snapshot?.canEnqueue == true else { return false }
+            return Self.canAssignInboxTask(to: singleAgent, inventory: store.inventory)
+        }
+        if showsCheckField && startImmediately && (PipelinePresets.tokenizeCommand(checkCommand).first ?? "").isEmpty {
             return false
         }
-        if !usesProject { return !singleAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if template == .dispatch && imported == nil && !allowCodex && !allowClaude { return false }
-        if pipeline.requiresProject && projectPath.isEmpty { return false }
-        if needsCheck && startImmediately && PipelinePresets.tokenizeCommand(checkCommand).isEmpty { return false }
-        return true
+
+        switch mode {
+        case .singleTask:
+            return Self.canAssignInboxTask(to: singleAgent, inventory: store.inventory)
+        case .autoDesign:
+            return true
+        case .customPipeline:
+            guard validationState.isValid else { return false }
+            let pipe = currentCustomPipeline
+            if pipe.requiresProject && projectPath.isEmpty { return false }
+            return true
+        }
+    }
+
+    private func loadBuiltinPreset(_ kind: BuiltinPresetKind) {
+        activeBuiltinPreset = kind
+        selectedSavedTemplateID = nil
+        importedFileName = nil
+        switch kind {
+        case .team:
+            editorModel = PipelineEditorModel(pipeline: PipelinePresets.teamPipeline)
+        case .dispatch:
+            editorModel = PipelineEditorModel(pipeline: PipelinePresets.dynamicDispatchPipeline())
+        }
+        selectedNodeIndex = 0
     }
 
     private func setProject(_ url: URL) {
@@ -345,8 +773,12 @@ struct ComposerSheet: View {
     private func importPipeline() {
         guard let url = Platform.chooseFile(title: "导入管线 JSON") else { return }
         do {
-            let pipeline = try JSONDecoder().decode(PipelineWire.self, from: Data(contentsOf: url))
-            imported = (url.lastPathComponent, pipeline)
+            let imported = try PipelineTemplateStore.importPipeline(from: url)
+            activeBuiltinPreset = nil
+            selectedSavedTemplateID = nil
+            importedFileName = url.deletingPathExtension().lastPathComponent
+            editorModel = PipelineEditorModel(pipeline: imported)
+            selectedNodeIndex = 0
             error = nil
         } catch {
             self.error = "无法读取管线文件：\(error.localizedDescription)"
@@ -363,21 +795,34 @@ struct ComposerSheet: View {
                     return
                 }
                 try await store.enqueueAdditionalStandaloneTask(agent: singleAgent, instruction: request)
-            } else if !usesProject {
-                try await store.createStandaloneTaskRun(agent: singleAgent, instruction: request)
             } else {
-                if imported != nil {
-                    try await store.validatePipeline(pipeline)
+                switch mode {
+                case .singleTask:
+                    try await store.createStandaloneTaskRun(agent: singleAgent, instruction: request)
+
+                case .autoDesign:
+                    try await store.createAutoOrchestratedRun(
+                        title: "",
+                        request: request,
+                        projectPath: projectPath.isEmpty ? nil : projectPath,
+                        checkCommand: projectPath.isEmpty ? [] : PipelinePresets.tokenizeCommand(checkCommand),
+                        requireModelChoice: !projectPath.isEmpty && requireModelChoice,
+                        autoStartDriver: startImmediately && !projectPath.isEmpty
+                    )
+
+                case .customPipeline:
+                    let pipe = currentCustomPipeline
+                    try await store.validatePipeline(pipe)
+                    try await store.createPipelineRun(
+                        title: "",
+                        pipeline: pipe,
+                        request: request,
+                        projectPath: projectPath.isEmpty ? nil : projectPath,
+                        checkCommand: PipelinePresets.tokenizeCommand(checkCommand),
+                        requireModelChoice: requireModelChoice,
+                        autoStartDriver: startImmediately && !projectPath.isEmpty
+                    )
                 }
-                try await store.createPipelineRun(
-                    title: "",
-                    pipeline: pipeline,
-                    request: request,
-                    projectPath: projectPath.isEmpty ? nil : projectPath,
-                    checkCommand: PipelinePresets.tokenizeCommand(checkCommand),
-                    requireModelChoice: requireModelChoice,
-                    autoStartDriver: startImmediately && !projectPath.isEmpty
-                )
             }
             dismiss()
         } catch {
@@ -386,8 +831,13 @@ struct ComposerSheet: View {
     }
 }
 
-private struct TemplateCard: View {
-    let template: Template
+// MARK: - Supporting Cards & Pills
+
+private struct ModeCard: View {
+    let symbol: String
+    let title: String
+    let summary: String
+    var badge: String? = nil
     let isSelected: Bool
     let select: () -> Void
 
@@ -396,25 +846,39 @@ private struct TemplateCard: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         Button(action: select) {
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: template.symbol)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                    .frame(height: 20)
-                Text(template.title)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .frame(height: 18)
+                    Spacer()
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    }
+                }
+                Text(title)
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.primary)
-                Text(template.summary)
+                Text(summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(3, reservesSpace: true)
+                    .lineLimit(2, reservesSpace: true)
                     .multilineTextAlignment(.leading)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isSelected ? Color.accentColor.opacity(0.08) : (hovering ? Palette.well : Color.clear), in: shape)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.08) : (hovering ? Palette.well : Palette.tile),
+                in: shape
+            )
             .overlay {
-                shape.strokeBorder(isSelected ? Color.accentColor : Palette.hairline, lineWidth: isSelected ? 1.5 : 0.5)
+                shape.strokeBorder(isSelected ? Color.accentColor : Palette.tileStroke, lineWidth: isSelected ? 1.5 : 0.6)
             }
             .contentShape(shape)
         }
@@ -422,6 +886,90 @@ private struct TemplateCard: View {
         .onHover { hovering = $0 }
         .animation(.snappy(duration: 0.15), value: isSelected)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct PresetPillButton: View {
+    let symbol: String
+    let title: String
+    let subtitle: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.1) : (hovering ? Palette.well : Palette.tile),
+                in: shape
+            )
+            .overlay {
+                shape.strokeBorder(isSelected ? Color.accentColor : Palette.hairline, lineWidth: isSelected ? 1.2 : 0.5)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct SavedTemplateChip: View {
+    let template: SavedPipelineTemplate
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onReveal: () -> Void
+    let onDelete: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        Button(action: onSelect) {
+            HStack(spacing: 6) {
+                Image(systemName: template.meta.symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                Text(template.meta.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("\(template.pipeline.nodes.count) 节点")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.1) : (hovering ? Palette.well : Palette.tile),
+                in: shape
+            )
+            .overlay {
+                shape.strokeBorder(isSelected ? Color.accentColor : Palette.hairline, lineWidth: isSelected ? 1.2 : 0.5)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button("在访达中显示 JSON", action: onReveal)
+            Divider()
+            Button("删除预设", role: .destructive, action: onDelete)
+        }
     }
 }
 

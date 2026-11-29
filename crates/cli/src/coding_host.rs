@@ -1,0 +1,325 @@
+use crate::{backend, background, coding_library, git};
+use anyhow::{Context, Result, bail, ensure};
+use qiao_core::{
+    Inbox,
+    crypto::{constant_time_eq, random_hex, sha256_hex},
+    state_machine::control_dir,
+    view::CodingStatus,
+};
+use qiao_mcp::{ClaimCode, CodeStatus, FinishCode, LocalCodingHost};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, DirBuilder, OpenOptions},
+    io::{ErrorKind, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+enum Host {
+    Fixed {
+        db: PathBuf,
+        identity: (u64, u64),
+        work_dir: PathBuf,
+    },
+    Library(PathBuf),
+}
+
+pub(crate) fn serve_fixed(db: &Path, work_dir: PathBuf) -> Result<()> {
+    ensure!(
+        work_dir.is_absolute(),
+        "expected an absolute --coding-work-dir"
+    );
+    Inbox::open_read_only(db)?;
+    let db = db.canonicalize()?;
+    qiao_mcp::serve_coding(
+        Some(&db),
+        Host::Fixed {
+            db: db.clone(),
+            identity: database_identity(&db)?,
+            work_dir,
+        },
+    )
+}
+
+pub(crate) fn serve_library(path: PathBuf) -> Result<()> {
+    ensure!(path.is_absolute(), "expected an absolute --coding-library");
+    let path = path.canonicalize().context("resolve --coding-library")?;
+    ensure!(path.is_dir(), "expected a coding run library directory");
+    qiao_mcp::serve_coding(None, Host::Library(path))
+}
+
+impl Host {
+    fn run_paths(&self, run: Option<&str>) -> Result<(PathBuf, PathBuf)> {
+        match self {
+            Self::Fixed {
+                db,
+                identity,
+                work_dir,
+            } => {
+                ensure!(
+                    run.is_none_or(|name| db
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|n| n == name)),
+                    "run does not match this fixed coding host"
+                );
+                ensure!(
+                    database_identity(db)? == *identity,
+                    "the fixed run database was replaced"
+                );
+                Ok((db.clone(), work_dir.clone()))
+            }
+            Self::Library(library) => coding_library::run_paths(
+                library,
+                run.context("name exactly one run in the coding library")?,
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Binding {
+    receipt_hash: String,
+    tree: git::ManagedTree,
+}
+
+fn database_identity(db: &Path) -> Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(db)?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1 && metadata.mode() & 0o077 == 0,
+        "expected a private run database"
+    );
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn binding_path(db: &Path, id: i64, attempt: u32) -> Result<PathBuf> {
+    let dir = control_dir(db)?;
+    let (device, inode) = database_identity(db)?;
+    Ok(dir.join(format!("agy-{device:x}-{inode:x}-{id}-{attempt}.json")))
+}
+
+fn bind(path: &Path, binding: &Binding) -> Result<()> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    serde_json::to_writer(&file, binding)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn read_binding(path: &Path, token: &str) -> Result<Binding> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .context("no managed coding worktree for this run, task and attempt")?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.mode() & 0o077 == 0
+            && metadata.nlink() == 1
+            && metadata.len() <= 65536,
+        "invalid managed coding worktree evidence"
+    );
+    let binding: Binding = serde_json::from_reader(file.take(65537))?;
+    ensure!(
+        constant_time_eq(
+            binding.receipt_hash.as_bytes(),
+            sha256_hex(token.as_bytes()).as_bytes()
+        ),
+        "claim receipt does not match the managed coding attempt"
+    );
+    Ok(binding)
+}
+
+fn resolve_working_area(dir: &Path, project: &Path) -> Result<PathBuf> {
+    let dir = if dir.try_exists()? {
+        dir.canonicalize()?
+    } else {
+        dir.parent()
+            .context("expected a worktree directory parent")?
+            .canonicalize()?
+            .join(
+                dir.file_name()
+                    .context("expected a worktree directory name")?,
+            )
+    };
+    ensure!(
+        !dir.starts_with(project),
+        "worktrees must be outside the source checkout"
+    );
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => ensure!(meta.is_dir(), "expected a worktree directory"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(dir)
+}
+
+fn create_working_area(dir: &Path) -> Result<()> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    ensure!(
+        fs::symlink_metadata(dir)?.is_dir() && dir.canonicalize()? == dir,
+        "managed worktree directory changed"
+    );
+    Ok(())
+}
+
+impl LocalCodingHost for Host {
+    fn claim(&self, args: ClaimCode) -> Result<Value> {
+        let (db, work_dir) = self.run_paths(args.run.as_deref())?;
+        let mut inbox = backend::existing(&db)?;
+        let id = match (args.id, args.key) {
+            (Some(id), None) => id,
+            (None, Some(key)) => inbox.task_id_for_key(&key)?,
+            _ => bail!("provide exactly one task id or key"),
+        };
+        ensure!(
+            id > 0 && args.attempt > 0,
+            "task and attempt must be positive"
+        );
+        let project = inbox
+            .project()?
+            .context("coding requires a pinned project for this run")?;
+        let key = inbox.task_contract(id)?.node_slug;
+        let work_dir = resolve_working_area(&work_dir, &project.root)?;
+        let Some(_guard) = background::try_task_guard(&db, id)? else {
+            return Ok(json!({"task":null}));
+        };
+        let Some(task) = inbox.claim_external_code(id, args.attempt)? else {
+            return Ok(json!({"task":null}));
+        };
+        let token = task
+            .token
+            .as_deref()
+            .context("claimed coding attempt is missing its receipt")?;
+        let setup = || -> Result<git::ManagedTree> {
+            let base = inbox.claimed_external_code_base(id, args.attempt, token)?;
+            create_working_area(&work_dir)?;
+            let path = work_dir.join(format!("agy-{id}-{}-{}", args.attempt, random_hex(8)?));
+            let tree = git::ManagedTree::create(&project, &path, base)
+                .with_context(|| format!("prepare coding worktree at {}", path.display()))?;
+            let binding = Binding {
+                receipt_hash: sha256_hex(token.as_bytes()),
+                tree,
+            };
+            bind(&binding_path(&db, id, args.attempt)?, &binding)
+                .with_context(|| format!("bind coding worktree at {}", path.display()))?;
+            Ok(binding.tree)
+        };
+        let tree = match setup() {
+            Ok(tree) => tree,
+            Err(error) => {
+                let reason = format!("could not set up the managed coding worktree: {error:#}");
+                inbox
+                    .fail(id, token, &reason)
+                    .with_context(|| format!("{reason}; could not record the failed attempt"))?;
+                return Err(error);
+            }
+        };
+        let mut task = serde_json::to_value(task)?;
+        task["attempt"] = json!(args.attempt);
+        task["key"] = json!(key);
+        Ok(json!({"task":task,"worktree":tree.path}))
+    }
+
+    fn finish(&self, args: FinishCode) -> Result<Value> {
+        ensure!(
+            args.id > 0 && args.attempt > 0,
+            "task and attempt must be positive"
+        );
+        ensure!(
+            !args.summary.trim().is_empty() && args.summary.len() <= 1024 * 1024,
+            "provide a summary within 1 MiB"
+        );
+        ensure!(
+            args.token.len() == 64 && args.token.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid claim receipt"
+        );
+        let (db, _) = self.run_paths(args.run.as_deref())?;
+        let mut inbox = backend::existing(&db)?;
+        let _guard = background::try_task_guard(&db, args.id)?
+            .context("coding attempt is busy; retry shortly")?;
+        let binding = read_binding(&binding_path(&db, args.id, args.attempt)?, &args.token)?;
+        let task = inbox.get(args.id)?;
+        ensure!(
+            task.agent == "agy" && inbox.attempt_number(args.id)? == args.attempt,
+            "coding attempt is no longer current"
+        );
+        if args.failed {
+            let task = inbox.fail(args.id, &args.token, &args.summary)?;
+            return Ok(json!({"id":task.id,"status":task.status,"worktree":binding.tree.path}));
+        }
+        let result = if task.status == "completed" {
+            let result = task
+                .result
+                .context("completed coding attempt has no result")?;
+            let change: git::Change = serde_json::from_str(&result)?;
+            ensure!(
+                change.summary == args.summary,
+                "coding attempt already has a different result"
+            );
+            result
+        } else {
+            let base = inbox.claimed_external_code_base(args.id, args.attempt, &args.token)?;
+            ensure!(
+                base == binding.tree.base,
+                "worktree and frozen task input differ"
+            );
+            let project = inbox
+                .project()?
+                .context("coding requires a pinned project for this run")?;
+            let change = binding
+                .tree
+                .capture(&project, &args.summary)
+                .with_context(|| {
+                    format!(
+                        "cannot capture managed worktree at {}",
+                        binding.tree.path.display()
+                    )
+                })?;
+            serde_json::to_string(&change)?
+        };
+        let task = inbox.finish_external_code(args.id, args.attempt, &args.token, &result)?;
+        let change = serde_json::from_str::<Value>(&result)?;
+        Ok(json!({"id":task.id,"status":task.status,"change":change}))
+    }
+
+    fn status(&self, args: &CodeStatus) -> Result<CodingStatus> {
+        let (db, _) = self.run_paths(args.run.as_deref())?;
+        let inbox = Inbox::open_read_only(&db)?;
+        inbox.coding_status(args.id, args.attempt, &args.token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_host_never_follows_another_run_or_a_replaced_inbox() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?.join("designated");
+        let db = dir.join("run.sqlite");
+        Inbox::open(&db)?;
+        let host = Host::Fixed {
+            db: db.clone(),
+            identity: database_identity(&db)?,
+            work_dir: dir.join("worktrees"),
+        };
+        assert_eq!(host.run_paths(None)?.0, db);
+        assert_eq!(host.run_paths(Some("designated"))?.0, db);
+        assert!(host.run_paths(Some("other")).is_err());
+        fs::rename(&db, dir.join("previous.sqlite"))?;
+        Inbox::open(&db)?;
+        assert!(host.run_paths(None).is_err());
+        Ok(())
+    }
+}

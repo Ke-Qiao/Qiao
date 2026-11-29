@@ -17,13 +17,17 @@ public enum DemoData {
     static let base = "6328d4ca0b4c5610c98119597af97661ee4afdc6"
     static let request = "为服务添加 /ready 就绪探针，并在状态页实时展示服务是否就绪"
     static let runDir = "/Users/ke-qiao/Library/Application Support/Qiao/Runs/2026-11-21T23-02-11-a3f9c1"
+    static let fixedNow = Date(timeIntervalSince1970: 1_795_336_800)
 
     public static func makeStore(_ scenario: Scenario) -> WorkbenchStore {
         let store = WorkbenchStore(preview: true)
         store.resolvedExecutableURL = URL(fileURLWithPath: "/usr/local/bin/qiao")
+        let now = fixedNow
+        let fypRoot = "/Users/ke-qiao/Developer/FYP"
+        let aliaRoot = "/Users/ke-qiao/Developer/project-alia"
+        store.externalAgentProjects = demoExternalAgentProjects(now: now, fypRoot: fypRoot, aliaRoot: aliaRoot)
         guard scenario != .welcome else { return store }
 
-        let now = Date()
         let mainID = UUID()
         let mainTitle = scenario == .dispatch ? "修复探针冷启动时返回 500" : "为服务添加 /ready 就绪探针"
         let mainStatus: String
@@ -32,9 +36,6 @@ public enum DemoData {
         case .running: mainStatus = "running"
         default: mainStatus = "pending"
         }
-
-        let fypRoot = "/Users/ke-qiao/Developer/FYP"
-        let aliaRoot = "/Users/ke-qiao/Developer/project-alia"
 
         store.runs = [
             RunRecord(id: mainID, title: mainTitle, databasePath: "\(runDir)/run.sqlite",
@@ -71,11 +72,21 @@ public enum DemoData {
             RunRecord(title: "研究自然全双工交互方案", databasePath: "/tmp/alia2.sqlite", workDirPath: "/tmp/alia2",
                       projectPath: aliaRoot, checkCommand: ["cargo", "test"],
                       createdAt: now.addingTimeInterval(-3 * 86_400), lastKnownStatus: "completed", isApproved: true),
-            RunRecord(title: "旧版调度原型归档对照", databasePath: "/tmp/arch1.sqlite", workDirPath: "/tmp/arch1",
+            RunRecord(title: "重构旧版调度原型归档对照", databasePath: "/tmp/arch1.sqlite", workDirPath: "/tmp/arch1",
                       projectPath: aliaRoot, checkCommand: ["cargo", "test"],
                       createdAt: now.addingTimeInterval(-6 * 86_400), lastKnownStatus: "completed", isApproved: true, isArchived: true)
         ]
         store.selectedRunID = mainID
+        store.discoveredProjectRuns[(fypRoot as NSString).standardizingPath] = [
+            DiscoveredProjectRun(
+                canonicalDatabasePath: "/Users/ke-qiao/Library/Application Support/Qiao/Runs/cli-fyp-01/tasks.db",
+                projectPath: fypRoot,
+                base: "9edd9d0f4a1c82b3e5d70192837465ab12cd34ef",
+                branch: "refs/heads/feat/cli-sync",
+                status: "completed",
+                taskCounts: ["completed": 5]
+            )
+        ]
 
         switch scenario {
         case .review: fillReview(store, now: now)
@@ -90,6 +101,163 @@ public enum DemoData {
         ComposerSheet(store: store)
     }
 
+    private static func demoExternalAgentProjects(
+        now: Date,
+        fypRoot: String,
+        aliaRoot: String
+    ) -> [ExternalAgentProject] {
+        [
+            ExternalAgentProject(
+                projectPath: root,
+                projectName: "qiao-service",
+                agents: ["agy", "codex"],
+                latestBranch: "main",
+                lastActiveAt: now.addingTimeInterval(-240),
+                sessions: [
+                    ExternalAgentSession(
+                        id: "agy:qiao-1",
+                        agent: "agy",
+                        title: "重构管线拓扑为左至右横向画布并接入自主编排",
+                        projectPath: root,
+                        branch: "main",
+                        model: "claude-opus-4-6",
+                        isRunning: true,
+                        updatedAt: now.addingTimeInterval(-240)
+                    ),
+                    ExternalAgentSession(
+                        id: "codex:qiao-2",
+                        agent: "codex",
+                        title: "补齐 review_revision 校验与跨平台执行器状态同步",
+                        projectPath: root,
+                        branch: "main",
+                        model: "gpt-5.3-codex",
+                        isRunning: false,
+                        updatedAt: now.addingTimeInterval(-920)
+                    )
+                ],
+                localQiaoDatabasePath: "\(runDir)/run.sqlite"
+            ),
+            ExternalAgentProject(
+                projectPath: fypRoot,
+                projectName: "FYP",
+                agents: ["codex", "claude"],
+                latestBranch: "feat/v2-closed-loop",
+                lastActiveAt: now.addingTimeInterval(-2_400),
+                sessions: [
+                    ExternalAgentSession(
+                        id: "codex:fyp-1",
+                        agent: "codex",
+                        title: "实施闭环架构四阶段与回归基准测试",
+                        projectPath: fypRoot,
+                        branch: "feat/v2-closed-loop",
+                        model: "gpt-5.3-codex",
+                        isRunning: false,
+                        updatedAt: now.addingTimeInterval(-2_400)
+                    ),
+                    ExternalAgentSession(
+                        id: "claude:fyp-2",
+                        agent: "claude",
+                        title: "整理实验对照图表与状态机可视化交互",
+                        projectPath: fypRoot,
+                        branch: "feat/v2-closed-loop",
+                        model: "claude-sonnet-4-5",
+                        isRunning: false,
+                        updatedAt: now.addingTimeInterval(-5_100)
+                    )
+                ],
+                localQiaoDatabasePath: nil
+            ),
+            ExternalAgentProject(
+                projectPath: aliaRoot,
+                projectName: "project-alia",
+                agents: ["codex"],
+                latestBranch: "feat/duplex-rust",
+                lastActiveAt: now.addingTimeInterval(-14_400),
+                sessions: [
+                    ExternalAgentSession(
+                        id: "codex:alia-1",
+                        agent: "codex",
+                        title: "研究自然全双工交互方案并优先用 Rust 重构核心链路",
+                        projectPath: aliaRoot,
+                        branch: "feat/duplex-rust",
+                        model: "gpt-5.3-codex",
+                        isRunning: false,
+                        updatedAt: now.addingTimeInterval(-14_400)
+                    )
+                ],
+                localQiaoDatabasePath: nil
+            )
+        ]
+    }
+
+    public static func makePinnedSplitStore() -> WorkbenchStore {
+        let store = makeStore(.running)
+        let fypReq = "实施闭环架构四阶段：拆分编排器、持久化状态机与端到端回归校验"
+        let fypTasks: [[String: Any]] = [
+            task(1, "agy", slug: "plan", "梳理四阶段接口契约与迁移顺序。", "completed", planText, request: fypReq),
+            task(2, "claude", slug: "frontend", "适配状态机面板与实时工作树视图。", "completed", frontendChange, request: fypReq),
+            task(3, "codex", slug: "backend", "实现四阶段状态迁移与原子持久化。", "claimed", nil, request: fypReq),
+            task(4, "integrator", slug: "test", "合并候选提交并运行全套集成校验。", "queued", nil, request: fypReq),
+            task(5, "agy", slug: "report", "输出闭环验收摘要与风险提示。", "queued", nil, request: fypReq)
+        ]
+        store.snapshot = decode([
+            "project": ["root": "/Users/ke-qiao/Developer/FYP", "base": "9edd9d0f4a1c82b3e5d70192837465ab12cd34ef", "branch": "refs/heads/feat/v2-closed-loop"],
+            "tasks": fypTasks,
+            "edges": [(1, 2), (1, 3), (2, 4), (3, 4), (4, 5)].map { ["from": $0.0, "to": $0.1] },
+            "status": "running",
+            "cursor": 10,
+            "approval": NSNull()
+        ])
+        return store
+    }
+
+    public static func makeDriverFailedStore() -> WorkbenchStore {
+        let store = makeStore(.running)
+        store.driverStatus = decode([
+            "state": "failed",
+            "mode": "background",
+            "pid": NSNull(),
+            "started_at": 1_795_280_000_000,
+            "ended_at": 1_795_280_420_000,
+            "error": "git worktree add failed: disk quota exceeded while materializing /worktrees/3-codex-1\nfatal: could not checkout working tree",
+            "log": "\(runDir)/run.sqlite.driver/driver.log"
+        ])
+        store.setPreviewDriverLogTail(
+            DriverLogTail(
+                path: "\(runDir)/run.sqlite.driver/driver.log",
+                content: """
+                [17:01:12] driver initialized pid=48291 mode=background
+                [17:01:14] claimed task #2 (claude -> 2-claude-1)
+                [17:01:49] completed task #2 commit=8a41f02
+                [17:01:50] claiming task #3 (codex -> 3-codex-1)
+                [17:01:52] ERROR: git worktree add failed: disk quota exceeded while materializing /worktrees/3-codex-1
+                [17:01:52] driver exiting with status=failed
+                """,
+                isTruncated: false,
+                updatedAt: fixedNow.addingTimeInterval(-108)
+            )
+        )
+        return store
+    }
+
+    public static func makeMultiFileLiveDiffStore() -> WorkbenchStore {
+        let store = makeStore(.running)
+        store.liveTaskWork[3] = LiveTaskWorkSnapshot(
+            taskID: 3,
+            attempt: 1,
+            worktreePath: "\(runDir)/worktrees/3-codex-1",
+            worktreeExists: true,
+            touchedFiles: [
+                LiveTouchedFile(path: "src/ready.rs", kind: .modified),
+                LiveTouchedFile(path: "src/main.rs", kind: .modified),
+                LiveTouchedFile(path: "web/src/ReadyBadge.tsx", kind: .added),
+                LiveTouchedFile(path: "web/src/StatusPage.tsx", kind: .modified)
+            ],
+            liveDiff: integrationDiff
+        )
+        return store
+    }
+
     // MARK: Scenarios
 
     private static func fillReview(_ store: WorkbenchStore, now: Date) {
@@ -102,6 +270,7 @@ public enum DemoData {
             task(5, "agy", slug: "report", "总结本次集成的改动、测试命令与结果，以及合入前需要核对的要点。", "completed", reportText)
         ]
         store.snapshot = snapshot(tasks, edges: [(1, 2), (1, 3), (2, 4), (3, 4), (4, 5)], status: "completed", cursor: 16)
+        store.snapshot?.activeReviewRevision = 1
         store.events = events(now: now, steps: [
             (1, "task_created", "queued", 1_880), (2, "task_created", "queued", 1_880), (3, "task_created", "queued", 1_880),
             (4, "task_created", "queued", 1_880), (5, "task_created", "queued", 1_880),
@@ -118,7 +287,7 @@ public enum DemoData {
         store.inventory = inventory(now: now, online: true)
         store.modelPolicy = decode(["require_choice": false, "awaiting": [Any]()])
         store.taskReviews[4] = decode([
-            "task_id": 4, "attempt": 1, "commit": "39c05770fdfbff310c20bc5fc51e369e692476ce",
+            "task_id": 4, "attempt": 1, "commit": "39c05770fdfbff310c20bc5fc51e369e692476ce", "review_revision": 1,
             "diff": integrationDiff, "diff_truncated": false, "check_log": checkLog, "log_truncated": false
         ])
         store.taskReviews[3] = decode([
@@ -126,8 +295,32 @@ public enum DemoData {
             "diff": backendDiff, "diff_truncated": false, "log_truncated": false
         ])
         store.taskAttempts[3] = decode([
-            ["number": 1, "status": "completed", "result": backendChangeV1, "requested_model": NSNull(), "model_selected": false],
-            ["number": 2, "status": "completed", "result": backendChange, "requested_model": "gpt-5.3-codex", "model_selected": true]
+            [
+                "number": 1, "status": "completed", "result": backendChangeV1,
+                "requested_model": NSNull(), "model_selected": false,
+                "usage": ["input_tokens": 11_400, "output_tokens": 1_320, "cache_read_tokens": 8_200, "cache_write_tokens": NSNull()]
+            ],
+            [
+                "number": 2, "status": "completed", "result": backendChange,
+                "requested_model": "gpt-5.3-codex", "model_selected": true,
+                "usage": ["input_tokens": NSNull(), "output_tokens": 2_170, "cache_read_tokens": NSNull(), "cache_write_tokens": NSNull()]
+            ]
+        ])
+        store.runUsage = RunUsageWire(agents: [
+            AgentUsageWire(
+                agent: "claude",
+                attempts: 1,
+                reportedAttempts: 1,
+                tokens: TokenUsageWire(inputTokens: 24_600, outputTokens: 2_180, cacheReadTokens: 18_400, cacheWriteTokens: 3_100),
+                fieldAttempts: FieldAttemptsWire(inputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 1)
+            ),
+            AgentUsageWire(
+                agent: "codex",
+                attempts: 2,
+                reportedAttempts: 2,
+                tokens: TokenUsageWire(inputTokens: 11_400, outputTokens: 3_490, cacheReadTokens: 8_200, cacheWriteTokens: nil),
+                fieldAttempts: FieldAttemptsWire(inputTokens: 1, outputTokens: 2, cacheReadTokens: 1, cacheWriteTokens: 0)
+            )
         ])
         store.modelCatalogs["codex"] = decode(["agent": "codex", "source": "codex_cli", "models": ["gpt-5.3-codex", "gpt-5.3-codex-mini"]])
     }
@@ -153,8 +346,41 @@ public enum DemoData {
         store.sessions = [session(now: now)]
         store.inventory = inventory(now: now, online: true)
         store.modelPolicy = decode(["require_choice": false, "awaiting": [Any]()])
-        store.taskAttempts[3] = decode([
-            ["number": 1, "status": "claimed", "result": NSNull(), "requested_model": "gpt-5.3-codex", "model_selected": true]
+        let liveUsage = TokenUsageWire(inputTokens: 18_420, outputTokens: 1_260, cacheReadTokens: 14_200, cacheWriteTokens: 1_800)
+        store.taskAttempts[3] = [
+            AttemptWire(number: 1, status: "claimed", result: nil, requestedModel: "gpt-5.3-codex", modelSelected: true, usage: liveUsage)
+        ]
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        store.taskActivityStreams[3] = TaskActivityStreamState(
+            taskID: 3,
+            attempt: 1,
+            events: [
+                AgentActivityEventWire(seq: 1, kind: "turn_started", timestamp: iso.string(from: now.addingTimeInterval(-310))),
+                AgentActivityEventWire(seq: 2, kind: "tool_started", timestamp: iso.string(from: now.addingTimeInterval(-284))),
+                AgentActivityEventWire(seq: 3, kind: "tool_completed", timestamp: iso.string(from: now.addingTimeInterval(-261))),
+                AgentActivityEventWire(seq: 4, kind: "message", timestamp: iso.string(from: now.addingTimeInterval(-215))),
+                AgentActivityEventWire(seq: 5, kind: "tool_started", timestamp: iso.string(from: now.addingTimeInterval(-168)))
+            ],
+            nextCursor: 5,
+            truncated: false,
+            usage: liveUsage
+        )
+        store.runUsage = RunUsageWire(agents: [
+            AgentUsageWire(
+                agent: "claude",
+                attempts: 1,
+                reportedAttempts: 1,
+                tokens: TokenUsageWire(inputTokens: 24_600, outputTokens: 2_180, cacheReadTokens: 18_400, cacheWriteTokens: 3_100),
+                fieldAttempts: FieldAttemptsWire(inputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 1)
+            ),
+            AgentUsageWire(
+                agent: "codex",
+                attempts: 1,
+                reportedAttempts: 1,
+                tokens: liveUsage,
+                fieldAttempts: FieldAttemptsWire(inputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 1)
+            )
         ])
         store.liveTaskWork[3] = LiveTaskWorkSnapshot(
             taskID: 3,

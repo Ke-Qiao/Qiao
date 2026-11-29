@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc::{Receiver, channel},
+    sync::mpsc::{Receiver, RecvTimeoutError, channel},
     time::Duration,
 };
 
@@ -20,10 +20,16 @@ impl Host {
     }
 
     pub(super) fn start_as(path: &Path, agent: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_qiao"))
-            .arg("--db")
-            .arg(path)
-            .args(["mcp", "--agent", agent])
+        Self::spawn(
+            Command::new(env!("CARGO_BIN_EXE_qiao"))
+                .arg("--db")
+                .arg(path)
+                .args(["mcp", "--agent", agent]),
+        )
+    }
+
+    pub(super) fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -50,12 +56,13 @@ impl Host {
 
     pub(super) fn request(&mut self, method: &str, params: Value) -> Value {
         self.send(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}));
-        let response = self
-            .replies
-            .recv_timeout(Duration::from_secs(5))
-            .expect("MCP response");
+        let response = self.receive(Duration::from_secs(5)).expect("MCP response");
         assert_eq!(response["id"], 1);
         response
+    }
+
+    pub(super) fn receive(&self, timeout: Duration) -> Result<Value, RecvTimeoutError> {
+        self.replies.recv_timeout(timeout)
     }
 
     pub(super) fn initialize(&mut self, name: &str) {

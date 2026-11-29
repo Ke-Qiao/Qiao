@@ -335,6 +335,9 @@ impl Drop for DriverGuard {
             // Foreground drive may return while external work is pending.
             let _ = self.finish("released", None);
         }
+        // Drop is the end of this driver's ownership. A concurrent fork can briefly
+        // inherit the open file description until exec closes its CLOEXEC descriptors.
+        let _ = self._lock.unlock();
     }
 }
 

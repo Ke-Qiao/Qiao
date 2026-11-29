@@ -1,17 +1,24 @@
-use super::{Inspection, ProcessInstance, Row};
+use super::{ContainmentLevel, Inspection, ProcessInstance, Row};
+use std::collections::BTreeMap;
+
+#[cfg(target_os = "macos")]
 use anyhow::{Context, Result, ensure};
-use nix::libc;
+#[cfg(target_os = "macos")]
 use std::{
-    collections::BTreeMap,
     ffi::CStr,
     io,
     mem::{MaybeUninit, size_of, size_of_val},
 };
 
-pub(crate) fn boot_id() -> Result<String> {
+#[cfg(target_os = "macos")]
+pub fn containment_capability() -> ContainmentLevel {
+    ContainmentLevel::StrictKernelGeneration
+}
+
+#[cfg(target_os = "macos")]
+pub fn boot_id() -> Result<String> {
     let mut bytes = [0u8; 64];
     let mut size = bytes.len();
-    // sysctlbyname fills this caller-owned buffer with the NUL-terminated UUID.
     let result = unsafe {
         libc::sysctlbyname(
             c"kern.bootsessionuuid".as_ptr(),
@@ -30,13 +37,13 @@ pub(crate) fn boot_id() -> Result<String> {
     Ok(id.to_owned())
 }
 
-pub(crate) fn host_id() -> Result<String> {
+#[cfg(target_os = "macos")]
+pub fn host_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     let timeout = libc::timespec {
         tv_sec: 1,
         tv_nsec: 0,
     };
-    // gethostuuid writes one 16-byte UUID into this caller-owned buffer.
     if unsafe { libc::gethostuuid(bytes.as_mut_ptr(), &timeout) } != 0 {
         return Err(io::Error::last_os_error()).context("read macOS host UUID");
     }
@@ -44,11 +51,13 @@ pub(crate) fn host_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub(crate) fn observer_id() -> Result<String> {
+#[cfg(target_os = "macos")]
+pub fn observer_id() -> Result<String> {
     Ok(format!("uid:{}", unsafe { libc::geteuid() }))
 }
 
 // Stable XNU layout of proc_bsdinfowithuniqid (bsd/sys/proc_info_private.h).
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct BsdWithId {
     bsd: libc::proc_bsdinfo,
@@ -59,10 +68,10 @@ struct BsdWithId {
     reserved: [u64; 2],
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn read(pid: u32) -> Result<Option<Row>> {
     const PROC_PIDT_BSDINFOWITHUNIQID: i32 = 18;
     let mut info = MaybeUninit::<BsdWithId>::uninit();
-    // arg=1 includes zombies. Status and both generation IDs come from the same process reference.
     let n = unsafe {
         libc::proc_pidinfo(
             pid.try_into()?,
@@ -83,7 +92,6 @@ pub(super) fn read(pid: u32) -> Result<Option<Row>> {
         n as usize == size_of::<BsdWithId>(),
         "incomplete process identity for {pid}"
     );
-    // The preceding byte-count check covers the whole repr(C) struct.
     let info = unsafe { info.assume_init() };
     ensure!(
         info.bsd.pbi_pid == pid && info.unique > info.original_parent,
@@ -100,9 +108,8 @@ pub(super) fn read(pid: u32) -> Result<Option<Row>> {
     }))
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn pids() -> Result<Vec<u32>> {
-    // Qiao and its native workers run as the invoking user. Exclude other users'
-    // processes before requesting metadata, avoiding unrelated permission failures.
     const PROC_UID_ONLY: u32 = 4;
     let uid = unsafe { libc::geteuid() };
     let mut pids = vec![0u32; 1024];
@@ -139,6 +146,7 @@ enum Ancestry {
     Unknown,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn classify(
     root: ProcessInstance,
     known: &[ProcessInstance],
@@ -209,7 +217,6 @@ mod tests {
         let result = classify(root.instance, &[prior_child.instance], &rows);
         assert_eq!(result.live, vec![detached.instance, grandchild.instance]);
         assert_eq!(result.unresolved, vec![orphan.instance]);
-        // A never-seen intermediate parent could have belonged to the attempt.
         assert!(
             classify(root.instance, &[], &rows)
                 .unresolved

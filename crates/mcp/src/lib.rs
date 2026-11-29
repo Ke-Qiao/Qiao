@@ -1,9 +1,14 @@
+mod coding;
 pub mod sessions;
+pub use coding::{ClaimCode, CodeStatus, FinishCode, LocalCodingHost, serve_coding};
 use sessions::{Registration, RunSessions};
 use std::{path::Path, sync::Mutex};
 
 use anyhow::{Result, anyhow, ensure};
-use qiao_core::inbox::{Inbox, validate_agent};
+use qiao_core::{
+    contracts::RequiredOutput,
+    inbox::{Inbox, validate_agent},
+};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, Service, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -21,12 +26,21 @@ use serde_json::{Value, json};
 struct Worker {
     agent: String,
     inbox: Mutex<Inbox>,
+    reader: Mutex<Inbox>,
     tool_router: ToolRouter<Self>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Claim {}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    id: i64,
+    token: String,
+    result: String,
+}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -44,19 +58,42 @@ impl Worker {
         description = "Claim the next waiting task for this worker. A null task means there is no work."
     )]
     fn claim_task(&self, Parameters(_args): Parameters<Claim>) -> CallToolResult {
-        self.with_inbox(|inbox| Ok(json!({ "task": inbox.claim(&self.agent)? })))
+        with_inbox(&self.inbox, |inbox| {
+            Ok(json!({ "task": inbox.claim(&self.agent)? }))
+        })
+    }
+
+    #[tool(
+        description = "Check a proposed dispatch plan for your currently claimed planner task. Pass the same id, token and JSON result string as complete_task. Returns assignments and stages without publishing them.",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    fn preview_plan(&self, Parameters(args): Parameters<Preview>) -> CallToolResult {
+        with_inbox(&self.reader, |inbox| {
+            Ok(serde_json::to_value(inbox.preview_dispatch(
+                args.id,
+                &self.agent,
+                &args.token,
+                &args.result,
+            )?)?)
+        })
     }
 
     #[tool(
         description = "Report a claimed task using its id and token. Set failed to true if the task could not be completed."
     )]
     fn complete_task(&self, Parameters(args): Parameters<Completion>) -> CallToolResult {
-        self.with_inbox(|inbox| {
+        with_inbox(&self.inbox, |inbox| {
             ensure!(
                 inbox
                     .get(args.id)
                     .is_ok_and(|task| task.agent == self.agent),
                 "Task is not assigned to this worker"
+            );
+            ensure!(
+                self.agent != "agy"
+                    || inbox.task_contract(args.id)?.required_output
+                        != RequiredOutput::GitCandidate,
+                "AGY coding attempts must use finish_code"
             );
             let task = if args.failed {
                 inbox.fail(args.id, &args.token, &args.result)?
@@ -68,17 +105,17 @@ impl Worker {
     }
 }
 
-impl Worker {
-    fn with_inbox(&self, action: impl FnOnce(&mut Inbox) -> Result<Value>) -> CallToolResult {
-        let result = self
-            .inbox
-            .lock()
-            .map_err(|_| anyhow!("Inbox unavailable"))
-            .and_then(|mut inbox| action(&mut inbox));
-        match result {
-            Ok(value) => CallToolResult::structured(value),
-            Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
-        }
+fn with_inbox(
+    inbox: &Mutex<Inbox>,
+    action: impl FnOnce(&mut Inbox) -> Result<Value>,
+) -> CallToolResult {
+    let result = inbox
+        .lock()
+        .map_err(|_| anyhow!("Inbox unavailable"))
+        .and_then(|mut inbox| action(&mut inbox));
+    match result {
+        Ok(value) => CallToolResult::structured(value),
+        Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
     }
 }
 
@@ -92,32 +129,30 @@ impl ServerHandler for Worker {
 
 // The stdio server is started before its caller identifies itself. Keep discovery
 // probes and incomplete legacy handshakes out of the live inventory.
-struct Connection {
-    worker: Worker,
-    run: RunSessions,
+struct Connection<T> {
+    worker: T,
+    agent: String,
+    run: Option<RunSessions>,
     registration: Mutex<Option<Registration>>,
 }
 
-impl Connection {
+impl<T> Connection<T> {
     fn register(&self, name: &str) -> Result<(), ErrorData> {
+        let Some(run) = &self.run else { return Ok(()) };
         let mut slot = self
             .registration
             .lock()
             .map_err(|_| ErrorData::internal_error("registration unavailable", None))?;
         if slot.is_none() {
-            *slot = Some(
-                self.run
-                    .register(&self.worker.agent, name)
-                    .map_err(|error| {
-                        ErrorData::internal_error(format!("register worker: {error}"), None)
-                    })?,
-            );
+            *slot = Some(run.register(&self.agent, name).map_err(|error| {
+                ErrorData::internal_error(format!("register worker: {error}"), None)
+            })?);
         }
         Ok(())
     }
 }
 
-impl Service<RoleServer> for Connection {
+impl<T: Service<RoleServer>> Service<RoleServer> for Connection<T> {
     async fn handle_request(
         &self,
         request: ClientRequest,
@@ -152,7 +187,7 @@ impl Service<RoleServer> for Connection {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerHandler::get_info(&self.worker)
+        self.worker.get_info()
     }
 }
 
@@ -162,15 +197,26 @@ pub fn serve(db: &Path, agent: &str) -> Result<()> {
     let worker = Worker {
         agent: agent.to_owned(),
         inbox: Mutex::new(Inbox::open(db)?),
+        reader: Mutex::new(Inbox::open_read_only(db)?),
         tool_router: Worker::tool_router(),
     };
+    serve_worker(worker, agent, Some(db))
+}
+
+fn serve_worker(
+    worker: impl Service<RoleServer> + 'static,
+    agent: &str,
+    db: Option<&Path>,
+) -> Result<()> {
+    let run = db.map(RunSessions::for_database).transpose()?;
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?
         .block_on(async {
             let connection = Connection {
                 worker,
-                run: RunSessions::for_database(db)?,
+                agent: agent.to_owned(),
+                run,
                 registration: Mutex::new(None),
             };
             let service = connection.serve(rmcp::transport::stdio()).await?;
@@ -196,6 +242,7 @@ mod tests {
         let worker = Worker {
             agent: "planner".into(),
             inbox: Mutex::new(inbox),
+            reader: Mutex::new(Inbox::open_read_only(&path)?),
             tool_router: Worker::tool_router(),
         };
 

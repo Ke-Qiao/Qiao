@@ -160,37 +160,7 @@ impl Inbox {
         expected_attempt: u32,
         model: Option<&str>,
     ) -> Result<Task> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let task = tx
-            .query_row(
-                "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",
-                [id],
-                crate::inbox::task_from_row,
-            )
-            .optional()?
-            .context("unknown task id")?;
-        ensure!(
-            matches!(task.agent.as_str(), "claude" | "codex"),
-            "model selection requires a native coding task"
-        );
-        ensure!(
-            task.status == "queued",
-            "model selection requires a queued task"
-        );
-        let number: u32 = tx.query_row(
-            "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
-            [id],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            number == expected_attempt,
-            "model selection refers to a stale attempt"
-        );
-        write_choice(&tx, id, number, model)?;
-        tx.commit()?;
-        Ok(task)
+        self.select_model_cas(id, expected_attempt, None, model)
     }
 
     pub fn claimed_model(&self, id: i64, token: &str) -> Result<Option<String>> {

@@ -1,0 +1,1099 @@
+import AppKit
+import QiaoKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Stable-UID Editor Model (D7: Renaming / Clearing Node IDs Never Drops Upstream References)
+
+struct EditorPipelineNode: Identifiable, Equatable, Sendable {
+    let uid: UUID
+    var id: String
+    var agent: String
+    var instruction: String
+    var dependencyUIDs: [UUID]
+    var dispatch: DispatchWire?
+    var role: String?
+    var model: String?
+    var allowTakeover: Bool?
+
+    var identity: UUID { uid }
+
+    init(
+        uid: UUID = UUID(),
+        id: String,
+        agent: String,
+        instruction: String,
+        dependencyUIDs: [UUID] = [],
+        dispatch: DispatchWire? = nil,
+        role: String? = nil,
+        model: String? = nil,
+        allowTakeover: Bool? = nil
+    ) {
+        self.uid = uid
+        self.id = id
+        self.agent = agent
+        self.instruction = instruction
+        self.dependencyUIDs = dependencyUIDs
+        self.dispatch = dispatch
+        self.role = role
+        self.model = model
+        self.allowTakeover = allowTakeover
+    }
+}
+
+struct PipelineEditorModel: Equatable, Sendable {
+    var nodes: [EditorPipelineNode]
+    private let sourcePipeline: PipelineWire
+    private let originalUIDs: [String: UUID]
+
+    init(pipeline: PipelineWire) {
+        sourcePipeline = pipeline
+        let sourceNodes = pipeline.nodes
+        var uidBySlug: [String: UUID] = [:]
+        var initial: [EditorPipelineNode] = []
+
+        for wire in sourceNodes {
+            let uid = UUID()
+            if uidBySlug[wire.id] == nil {
+                uidBySlug[wire.id] = uid
+            }
+            initial.append(
+                EditorPipelineNode(
+                    uid: uid,
+                    id: wire.id,
+                    agent: wire.agent,
+                    instruction: wire.instruction,
+                    dependencyUIDs: [],
+                    dispatch: wire.dispatch,
+                    role: wire.role,
+                    model: wire.model,
+                    allowTakeover: wire.allowTakeover
+                )
+            )
+        }
+
+        for (index, wire) in sourceNodes.enumerated() {
+            initial[index].dependencyUIDs = wire.needs.compactMap { uidBySlug[$0] }
+        }
+        self.nodes = initial
+        self.originalUIDs = uidBySlug
+    }
+
+    func toPipelineWire() -> PipelineWire {
+        let slugByUID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.uid, $0.id) })
+        let wireNodes = nodes.map { node in
+            let resolvedNeeds = node.dependencyUIDs.compactMap { depUID -> String? in
+                guard let targetSlug = slugByUID[depUID] else { return nil }
+                return targetSlug
+            }
+            return PipelineNodeWire(
+                id: node.id,
+                agent: node.agent,
+                instruction: node.instruction,
+                needs: resolvedNeeds,
+                dispatch: node.dispatch,
+                role: node.role,
+                model: node.model,
+                allowTakeover: node.allowTakeover
+            )
+        }
+        var draft = sourcePipeline
+        draft.nodes = wireNodes
+        let currentIDs = originalUIDs.compactMapValues { slugByUID[$0] }
+        draft.updateAttachmentTargets(renamed: currentIDs.filter { $0.key != $0.value },
+                                      removed: Set(originalUIDs.keys).subtracting(currentIDs.keys))
+        return draft
+    }
+
+    mutating func setAgent(at index: Int, to agent: String) {
+        guard nodes[index].agent != agent else { return }
+        nodes[index].agent = agent
+        nodes[index].role = nil
+        nodes[index].model = nil
+        if ["codex", "claude", "integrator"].contains(agent) {
+            nodes[index].dispatch = nil
+        }
+    }
+
+    mutating func setAGYCoding(at index: Int, enabled: Bool) {
+        guard nodes[index].agent == "agy" else { return }
+        nodes[index].role = enabled ? "code" : nil
+        if enabled { nodes[index].dispatch = nil }
+    }
+
+    func downstreamAndSelfUIDs(of startUID: UUID) -> Set<UUID> {
+        var childrenByParent: [UUID: [UUID]] = [:]
+        for node in nodes {
+            for dep in node.dependencyUIDs {
+                childrenByParent[dep, default: []].append(node.uid)
+            }
+        }
+        var visited: Set<UUID> = [startUID]
+        var queue: [UUID] = [startUID]
+        while !queue.isEmpty {
+            let cur = queue.removeFirst()
+            for child in childrenByParent[cur] ?? [] where !visited.contains(child) {
+                visited.insert(child)
+                queue.append(child)
+            }
+        }
+        return visited
+    }
+
+    mutating func addNode() -> Int {
+        var n = nodes.count + 1
+        let existing = Set(nodes.map(\.id))
+        var newID = "step_\(n)"
+        while existing.contains(newID) {
+            n += 1
+            newID = "step_\(n)"
+        }
+        let parentUID = nodes.last?.uid
+        nodes.append(
+            EditorPipelineNode(
+                id: newID,
+                agent: "agy",
+                instruction: "请说明当前阶段的具体执行要求与交付标准。",
+                dependencyUIDs: parentUID.map { [$0] } ?? []
+            )
+        )
+        return nodes.count - 1
+    }
+
+    mutating func duplicateNode(at index: Int) -> Int {
+        guard nodes.indices.contains(index) else { return 0 }
+        let source = nodes[index]
+        let existing = Set(nodes.map(\.id))
+        let base = source.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "step" : source.id
+        var copyID = "\(base)_copy"
+        var suffix = 2
+        while existing.contains(copyID) {
+            copyID = "\(base)_copy_\(suffix)"
+            suffix += 1
+        }
+        let copy = EditorPipelineNode(
+            id: copyID,
+            agent: source.agent,
+            instruction: source.instruction,
+            dependencyUIDs: source.dependencyUIDs,
+            dispatch: nil,
+            role: source.role,
+            model: source.model,
+            allowTakeover: source.allowTakeover
+        )
+        let insertIndex = min(nodes.count, index + 1)
+        nodes.insert(copy, at: insertIndex)
+        return insertIndex
+    }
+
+    mutating func moveNode(from index: Int, offset: Int) -> Int {
+        let target = index + offset
+        guard nodes.indices.contains(index), nodes.indices.contains(target) else { return index }
+        nodes.swapAt(index, target)
+        return target
+    }
+
+    mutating func deleteNode(at index: Int) {
+        guard nodes.count > 1, nodes.indices.contains(index) else { return }
+        let removedUID = nodes[index].uid
+        nodes.remove(at: index)
+        for i in nodes.indices {
+            nodes[i].dependencyUIDs.removeAll { $0 == removedUID }
+        }
+    }
+
+    mutating func toggleDependency(at index: Int, targetUID: UUID) {
+        guard nodes.indices.contains(index), nodes[index].uid != targetUID else { return }
+        if let pos = nodes[index].dependencyUIDs.firstIndex(of: targetUID) {
+            nodes[index].dependencyUIDs.remove(at: pos)
+        } else {
+            let forbidden = downstreamAndSelfUIDs(of: nodes[index].uid)
+            guard !forbidden.contains(targetUID) else { return }
+            nodes[index].dependencyUIDs.append(targetUID)
+            nodes[index].dispatch = nil
+        }
+    }
+}
+
+enum PipelineValidationState: Equatable {
+    case checking
+    case valid(stages: Int)
+    case invalid(String)
+
+    var isValid: Bool {
+        if case .valid = self { return true }
+        return false
+    }
+}
+
+// MARK: - Shared Horizontal Pipeline Canvas & Node Inspector (Used Inline in Composer + Standalone Editor)
+
+private struct MiniNodeAnchorKey: PreferenceKey {
+    static let defaultValue: [String: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// Reusable horizontal (`Left -> Right`) visual pipeline canvas + node property editor.
+/// Embedded directly inside `ComposerSheet` (`新建运行`) by default, and also used in `PipelineEditorView`.
+struct HorizontalPipelineEditorWorkspace: View {
+    @Bindable var store: WorkbenchStore
+    @Binding var model: PipelineEditorModel
+    @Binding var selectedIndex: Int
+    @Binding var validationState: PipelineValidationState
+    @FocusState private var canvasFocused: Bool
+    var canvasHeight: CGFloat = 176
+    var isCompactInline: Bool = false
+    var onImportFile: (() -> Void)? = nil
+    var onSaveAsTemplate: (() -> Void)? = nil
+
+    private var safeSelectedIndex: Int {
+        guard !model.nodes.isEmpty else { return 0 }
+        return min(max(0, selectedIndex), model.nodes.count - 1)
+    }
+
+    var body: some View {
+        let draftWire = model.toPipelineWire()
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        VStack(spacing: 0) {
+            canvasToolbar(draftWire: draftWire)
+
+            Divider()
+
+            horizontalStageCanvas(for: draftWire)
+                .frame(height: canvasHeight)
+
+            Divider()
+
+            nodeInspectorPane
+                .background(Palette.inspector)
+        }
+        .background(Palette.tile, in: shape)
+        .overlay {
+            shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+        }
+        .clipShape(shape)
+        .task(id: draftWire) {
+            await runDebouncedValidation(for: draftWire)
+        }
+    }
+
+    private func canvasToolbar(draftWire: PipelineWire) -> some View {
+        HStack(spacing: 10) {
+            validationStatusBadge(nodeCount: draftWire.nodes.count)
+
+            Spacer(minLength: 8)
+
+            Menu {
+                Button("载入「并行协作」基底") {
+                    model = PipelineEditorModel(pipeline: PipelinePresets.teamPipeline)
+                    selectedIndex = 0
+                }
+                Button("载入「按需派发」基底") {
+                    model = PipelineEditorModel(pipeline: PipelinePresets.dynamicDispatchPipeline())
+                    selectedIndex = 0
+                }
+                if !store.templateStore.templates.isEmpty {
+                    Divider()
+                    ForEach(store.templateStore.templates) { saved in
+                        Button("载入预设：\(saved.meta.name)") {
+                            model = PipelineEditorModel(pipeline: saved.pipeline)
+                            selectedIndex = 0
+                        }
+                    }
+                }
+                if let onImportFile {
+                    Divider()
+                    Button("从 JSON 文件导入…", action: onImportFile)
+                }
+            } label: {
+                Label("载入基底", systemImage: "square.stack.3d.up")
+            }
+            .controlSize(.small)
+            .fixedSize()
+
+            if let onSaveAsTemplate {
+                Button(action: onSaveAsTemplate) {
+                    Label("存为预设…", systemImage: "bookmark")
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(!validationState.isValid)
+            }
+
+            Button {
+                selectedIndex = model.addNode()
+            } label: {
+                Label("添加节点", systemImage: "plus")
+            }
+            .controlSize(.small)
+            .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(Palette.inspector)
+    }
+
+    private func horizontalStageCanvas(for draftWire: PipelineWire) -> some View {
+        let layout = PipelineDraftAnalyzer.previewLayout(for: draftWire)
+        return ScrollViewReader { scroll in
+            GeometryReader { proxy in
+                ScrollView([.horizontal, .vertical]) {
+                    HStack(alignment: .center, spacing: 36) {
+                        ForEach(Array(layout.columns.enumerated()), id: \.offset) { stageIdx, nodes in
+                            VStack(alignment: .center, spacing: 8) {
+                                Text("阶段 \(stageIdx + 1)")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .frame(height: 16)
+
+                                VStack(spacing: 10) {
+                                    ForEach(nodes) { node in
+                                        miniNodeView(node)
+                                            .id(node.id)
+                                            .anchorPreference(key: MiniNodeAnchorKey.self, value: .bounds) { [node.id: $0] }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 16)
+                    .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .center)
+                    .backgroundPreferenceValue(MiniNodeAnchorKey.self) { anchors in
+                        GeometryReader { geo in
+                            Canvas { context, _ in
+                                for edge in layout.edges where !edge.isTransitive {
+                                    guard let a = anchors[edge.fromNodeID], let b = anchors[edge.toNodeID] else { continue }
+                                    let from = geo[a]
+                                    let to = geo[b]
+                                    let start = CGPoint(x: from.maxX + 1, y: from.midY)
+                                    let end = CGPoint(x: to.minX - 4, y: to.midY)
+                                    let dx = max(14, (end.x - start.x) * 0.54)
+                                    var path = Path()
+                                    path.move(to: start)
+                                    path.addCurve(
+                                        to: end,
+                                        control1: CGPoint(x: start.x + dx, y: start.y),
+                                        control2: CGPoint(x: end.x - dx, y: end.y)
+                                    )
+                                    let style = edge.isPlaceholder
+                                        ? StrokeStyle(lineWidth: 1.1, lineCap: .round, dash: [3, 4])
+                                        : StrokeStyle(lineWidth: 1.3, lineCap: .round)
+                                    let color = Color.secondary.opacity(edge.isPlaceholder ? 0.35 : 0.5)
+                                    context.stroke(path, with: .color(color), style: style)
+                                    let cap = CGRect(x: end.x - 2, y: end.y - 2, width: 4, height: 4)
+                                    context.fill(Path(ellipseIn: cap), with: .color(color))
+                                }
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                }
+                .focusable()
+                .focused($canvasFocused)
+                .focusEffectDisabled()
+                .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { key in
+                    let direction: DAGNavigationDirection
+                    switch key.key {
+                    case .leftArrow: direction = .left
+                    case .rightArrow: direction = .right
+                    case .upArrow: direction = .up
+                    case .downArrow: direction = .down
+                    default: return .ignored
+                    }
+                    guard let next = layout.neighborTaskID(from: Int64(safeSelectedIndex + 1), direction: direction) else {
+                        return .ignored
+                    }
+                    selectedIndex = Int(next - 1)
+                    scroll.scrollTo("task-\(next)", anchor: .center)
+                    return .handled
+                }
+            }
+        }
+        .background {
+            ZStack {
+                Palette.canvas
+                GridDots(spacing: 20)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func miniNodeView(_ node: DAGLayoutNode) -> some View {
+        switch node.kind {
+        case .task(let task):
+            let idx = Int(task.id - 1)
+            let isSelected = idx == safeSelectedIndex
+            let nodeID = idx < model.nodes.count ? model.nodes[idx].id : "\(task.id)"
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+            Button {
+                if model.nodes.indices.contains(idx) {
+                    selectedIndex = idx
+                    canvasFocused = true
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    RoleGlyph(agent: task.agent, size: 24)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(nodeID.trimmingCharacters(in: .whitespaces).isEmpty ? "未命名" : nodeID)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(RoleStyle.name(task.agent))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .frame(minWidth: 118, maxWidth: 148, alignment: .leading)
+                .background(Palette.tile, in: shape)
+                .overlay {
+                    shape.strokeBorder(
+                        isSelected ? Color.accentColor : Palette.tileStroke,
+                        lineWidth: isSelected ? 1.8 : 0.6
+                    )
+                }
+                .shadow(color: .black.opacity(isSelected ? 0.08 : 0.03), radius: 4, y: 1)
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button("复制节点") {
+                    selectedIndex = model.duplicateNode(at: idx)
+                }
+                Button("前移顺序") {
+                    selectedIndex = model.moveNode(from: idx, offset: -1)
+                }
+                .disabled(idx <= 0)
+                Button("后移顺序") {
+                    selectedIndex = model.moveNode(from: idx, offset: 1)
+                }
+                .disabled(idx >= model.nodes.count - 1)
+                Divider()
+                Button("删除节点", role: .destructive) {
+                    model.deleteNode(at: idx)
+                    selectedIndex = min(selectedIndex, max(0, model.nodes.count - 1))
+                }
+                .disabled(model.nodes.count <= 1)
+            }
+
+        case .dispatchPlaceholder:
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            HStack(spacing: 6) {
+                Image(systemName: "square.stack.3d.down.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("动态派发槽")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .overlay {
+                shape.strokeBorder(Color.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var nodeInspectorPane: some View {
+        if model.nodes.isEmpty {
+            ContentUnavailableView("没有节点", systemImage: "square.dashed")
+        } else {
+            let idx = safeSelectedIndex
+            let node = model.nodes[idx]
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    SectionLabel("选中节点属性（\(idx + 1) / \(model.nodes.count)）")
+                    Spacer()
+                    Button {
+                        selectedIndex = model.duplicateNode(at: idx)
+                    } label: {
+                        Label("复制", systemImage: "plus.square.on.square")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+
+                    Button(role: .destructive) {
+                        model.deleteNode(at: idx)
+                        selectedIndex = min(selectedIndex, max(0, model.nodes.count - 1))
+                    } label: {
+                        Label("删除节点", systemImage: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.nodes.count <= 1)
+                }
+
+                // Compact 2-column top row: Node ID on left + Role selector on right
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("节点 ID")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "例如 plan / frontend / test",
+                            text: Binding(
+                                get: { model.nodes[idx].id },
+                                set: { model.nodes[idx].id = $0 }
+                            )
+                        )
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 176)
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("执行代理")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 6) {
+                            ForEach(["agy", "claude", "codex", "integrator"], id: \.self) { presetRole in
+                                let active = node.agent == presetRole
+                                Button {
+                                    model.setAgent(at: idx, to: presetRole)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        RoleGlyph(agent: presetRole, size: 17)
+                                        Text(RoleStyle.name(presetRole))
+                                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4.5)
+                                    .background(
+                                        active ? Color.accentColor.opacity(0.12) : Palette.well,
+                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    )
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(active ? Color.accentColor : Palette.hairline, lineWidth: active ? 1.2 : 0.5)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            TextField(
+                                "自定义角色",
+                                text: Binding(
+                                    get: { model.nodes[idx].agent },
+                                    set: { model.setAgent(at: idx, to: $0) }
+                                )
+                            )
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 96)
+                            .help("自定义 MCP 角色名")
+                        }
+                    }
+                }
+
+                if node.agent == "agy" {
+                    Picker("AGY 职责", selection: Binding(
+                        get: { model.nodes[idx].role == "code" },
+                        set: { model.setAGYCoding(at: idx, enabled: $0) }
+                    )) {
+                        Text("默认（规划 / 汇报）").tag(false)
+                        Text("编码").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if node.role == "code" {
+                        Text("用节点 ID（如 frontend 前端、backend 后端）和下方指令指定这次改哪一部分。需绑定 Git 仓库，发送后到任务详情复制 AGY 提示。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if node.dispatch != nil {
+                        Text("切换到编码会关闭此节点的动态派发。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                // Instruction
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("角色指令 (Instruction)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    TextEditor(
+                        text: Binding(
+                            get: { model.nodes[idx].instruction },
+                            set: { model.nodes[idx].instruction = $0 }
+                        )
+                    )
+                    .font(.system(size: 12.5))
+                    .lineSpacing(2.5)
+                    .scrollContentBackground(.hidden)
+                    .padding(7)
+                    .frame(height: isCompactInline ? 72 : 96)
+                    .background(Color(nsColor: .textBackgroundColor), in: shape)
+                    .overlay { shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6) }
+                }
+
+                // Upstream Dependencies
+                upstreamNeedsEditor(at: idx, node: node)
+
+                // Dynamic Dispatch (root external nodes only)
+                if node.dependencyUIDs.isEmpty && (node.role == nil || node.role == "plan")
+                    && !["codex", "claude", "integrator"].contains(node.agent) {
+                    dispatchEditor(at: idx, node: node)
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    @ViewBuilder
+    private func upstreamNeedsEditor(at idx: Int, node: EditorPipelineNode) -> some View {
+        let forbidden = model.downstreamAndSelfUIDs(of: node.uid)
+        let otherNodes = model.nodes.enumerated().filter { $0.offset != idx }
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text("上游依赖 (needs)")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            if node.dispatch != nil {
+                Text("已启用动态派发，该节点作为起始根节点运行，不设上游依赖。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if otherNodes.isEmpty {
+                Text("当前没有其他可依赖的节点。")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            } else {
+                FlowLayout(spacing: 6) {
+                    ForEach(otherNodes, id: \.element.uid) { otherOffset, candidate in
+                        let displayLabel = candidate.id.trimmingCharacters(in: .whitespaces).isEmpty
+                            ? "未命名 #\(otherOffset + 1)"
+                            : candidate.id
+                        let isChecked = node.dependencyUIDs.contains(candidate.uid)
+                        let causesCycle = !isChecked && forbidden.contains(candidate.uid)
+                        Button {
+                            model.toggleDependency(at: idx, targetUID: candidate.uid)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
+                                Text(displayLabel)
+                                    .font(.system(size: 11.5, weight: isChecked ? .semibold : .regular, design: .monospaced))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                isChecked ? Color.accentColor.opacity(0.12) : Palette.well,
+                                in: Capsule()
+                            )
+                            .opacity(causesCycle ? 0.4 : 1.0)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(causesCycle)
+                        .help(causesCycle ? "勾选「\(displayLabel)」会产生环路依赖" : "依赖「\(displayLabel)」完成后再启动")
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dispatchEditor(at idx: Int, node: EditorPipelineNode) -> some View {
+        let isEnabled = node.dispatch != nil
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(
+                "启用动态派发（由规划角色按需生成编码子任务）",
+                isOn: Binding(
+                    get: { model.nodes[idx].dispatch != nil },
+                    set: { on in
+                        if on {
+                            model.nodes[idx].dependencyUIDs = []
+                            model.nodes[idx].dispatch = DispatchWire(agents: ["codex", "claude"], maxTasks: 2)
+                        } else {
+                            model.nodes[idx].dispatch = nil
+                        }
+                    }
+                )
+            )
+            .font(.callout)
+
+            if isEnabled, let dispatch = node.dispatch {
+                HStack(spacing: 16) {
+                    Toggle(
+                        "Codex",
+                        isOn: Binding(
+                            get: { dispatch.agents.contains("codex") },
+                            set: { toggleDispatchAgent(at: idx, role: "codex", include: $0) }
+                        )
+                    )
+                    Toggle(
+                        "Claude",
+                        isOn: Binding(
+                            get: { dispatch.agents.contains("claude") },
+                            set: { toggleDispatchAgent(at: idx, role: "claude", include: $0) }
+                        )
+                    )
+                    Divider().frame(height: 16)
+                    Stepper(
+                        "最多 \(dispatch.maxTasks) 项",
+                        value: Binding(
+                            get: { model.nodes[idx].dispatch?.maxTasks ?? 2 },
+                            set: { model.nodes[idx].dispatch?.maxTasks = $0 }
+                        ),
+                        in: 1...8
+                    )
+                }
+                .toggleStyle(.checkbox)
+                .font(.callout)
+                .padding(9)
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func validationStatusBadge(nodeCount: Int) -> some View {
+        switch validationState {
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("正在校验管线拓扑…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .valid(let stages):
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("横向管线有效 · \(stages) 阶段 / \(nodeCount) 节点（点击节点编辑）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        case .invalid(let message):
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func toggleDispatchAgent(at index: Int, role: String, include: Bool) {
+        guard var dispatch = model.nodes[index].dispatch else { return }
+        if include {
+            if !dispatch.agents.contains(role) {
+                dispatch.agents.append(role)
+            }
+        } else {
+            dispatch.agents.removeAll { $0 == role }
+        }
+        model.nodes[index].dispatch = dispatch
+    }
+
+    private func runDebouncedValidation(for currentDraft: PipelineWire) async {
+        switch PipelineDraftAnalyzer.validateStructure(currentDraft) {
+        case .failure(let err):
+            validationState = .invalid(err.message)
+            return
+        case .success(let stages):
+            if store.isPreview || store.resolvedExecutableURL == nil {
+                validationState = .valid(stages: stages)
+                return
+            }
+            validationState = .checking
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            do {
+                try await store.validatePipeline(currentDraft)
+                guard !Task.isCancelled else { return }
+                validationState = .valid(stages: stages)
+            } catch {
+                guard !Task.isCancelled else { return }
+                validationState = .invalid(error.localizedDescription)
+            }
+        }
+    }
+}
+
+// MARK: - Standalone Template Editor Sheet (Used for "存为管线模板…" & Editing Saved Templates)
+
+public struct PipelineEditorView: View {
+    @Bindable var store: WorkbenchStore
+    var editingTemplateID: UUID?
+    let initialPipeline: PipelineWire
+    var initialName: String
+    var initialSummary: String
+    var savesAsTemplateOnly: Bool
+    let onApply: (_ name: String, _ pipeline: PipelineWire, _ savedTemplate: SavedPipelineTemplate?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var model: PipelineEditorModel
+    @State private var selectedIndex: Int = 0
+    @State private var validationState: PipelineValidationState = .valid(stages: 4)
+    @State private var isPresentingSavePopover = false
+    @State private var isConfirmingDiscard = false
+    @State private var presetName: String
+    @State private var presetSummary: String
+    @State private var saveError: String?
+
+    public init(
+        store: WorkbenchStore,
+        initialPipeline: PipelineWire = PipelinePresets.teamPipeline,
+        editingTemplateID: UUID? = nil,
+        initialName: String = "",
+        initialSummary: String = "",
+        savesAsTemplateOnly: Bool = false,
+        onApply: @escaping (_ name: String, _ pipeline: PipelineWire, _ savedTemplate: SavedPipelineTemplate?) -> Void = { _, _, _ in }
+    ) {
+        let normalizedInitial = initialPipeline.nodes.isEmpty ? PipelinePresets.teamPipeline : initialPipeline
+        self.store = store
+        self.editingTemplateID = editingTemplateID
+        self.initialPipeline = normalizedInitial
+        self.initialName = initialName
+        self.initialSummary = initialSummary
+        self.savesAsTemplateOnly = savesAsTemplateOnly
+        self.onApply = onApply
+        self._model = State(initialValue: PipelineEditorModel(pipeline: normalizedInitial))
+        self._presetName = State(initialValue: initialName)
+        self._presetSummary = State(initialValue: initialSummary)
+        switch PipelineDraftAnalyzer.validateStructure(normalizedInitial) {
+        case .success(let stages):
+            self._validationState = State(initialValue: .valid(stages: stages))
+        case .failure(let err):
+            self._validationState = State(initialValue: .invalid(err.message))
+        }
+    }
+
+    private var currentWire: PipelineWire {
+        model.toPipelineWire()
+    }
+
+    private var hasUnsavedChanges: Bool {
+        currentWire != initialPipeline
+    }
+
+    public var body: some View {
+        let draftWire = currentWire
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(savesAsTemplateOnly ? "提取并保存管线模板" : (editingTemplateID == nil ? "管线编排工作台" : "编辑管线预设"))
+                        .font(.headline)
+                    Text("按横向阶段（左 → 右）组织角色协作关系，导出的 JSON 与 qiao CLI 完全通用。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(Palette.inspector)
+
+            Divider()
+
+            ScrollView {
+                HorizontalPipelineEditorWorkspace(
+                    store: store,
+                    model: $model,
+                    selectedIndex: $selectedIndex,
+                    validationState: $validationState,
+                    canvasHeight: 196,
+                    isCompactInline: false
+                )
+                .padding(16)
+            }
+            .background(Palette.canvas)
+
+            Divider()
+            footerBar(draftWire: draftWire)
+        }
+        .frame(width: 900, height: 640)
+        .confirmationDialog("放弃未保存的编排修改？", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+            Button("放弃修改", role: .destructive) {
+                dismiss()
+            }
+            Button("继续编辑", role: .cancel) {}
+        } message: {
+            Text("当前对阶段节点或依赖关系的修改尚未应用或保存为预设。")
+        }
+    }
+
+    private func footerBar(draftWire: PipelineWire) -> some View {
+        HStack(spacing: 12) {
+            if let saveError {
+                Text(saveError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+
+            Button("导出 JSON…") {
+                exportJSON(draftWire: draftWire)
+            }
+            .disabled(!validationState.isValid)
+
+            if !savesAsTemplateOnly {
+                Button("另存为预设…") {
+                    saveError = nil
+                    if presetName.isEmpty {
+                        presetName = initialName.isEmpty ? "自定义管线 (\(draftWire.nodes.count) 节点)" : initialName
+                    }
+                    isPresentingSavePopover = true
+                }
+                .disabled(!validationState.isValid)
+                .popover(isPresented: $isPresentingSavePopover, arrowEdge: .top) {
+                    savePresetPopover(draftWire: draftWire)
+                }
+            }
+
+            Button("取消", role: .cancel) {
+                if hasUnsavedChanges {
+                    isConfirmingDiscard = true
+                } else {
+                    dismiss()
+                }
+            }
+            .keyboardShortcut(.cancelAction)
+
+            if savesAsTemplateOnly {
+                Button("保存为模板…") {
+                    saveError = nil
+                    if presetName.isEmpty {
+                        presetName = initialName.isEmpty ? "自定义管线 (\(draftWire.nodes.count) 节点)" : initialName
+                    }
+                    isPresentingSavePopover = true
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!validationState.isValid)
+                .popover(isPresented: $isPresentingSavePopover, arrowEdge: .top) {
+                    savePresetPopover(draftWire: draftWire)
+                }
+            } else {
+                Button("使用此编排") {
+                    let label = presetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "自定义编排"
+                        : presetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    onApply(label, draftWire, nil)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!validationState.isValid)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(Palette.inspector)
+    }
+
+    private func savePresetPopover(draftWire: PipelineWire) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(editingTemplateID == nil ? "保存为本地预设" : "更新本地预设")
+                .font(.callout.weight(.semibold))
+
+            TextField("预设名称（如：前后端双审管线）", text: $presetName)
+                .textFieldStyle(.roundedBorder)
+
+            TextField("简短说明（可选）", text: $presetSummary)
+                .textFieldStyle(.roundedBorder)
+
+            if let saveError {
+                Text(saveError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { isPresentingSavePopover = false }
+                Button("保存") {
+                    do {
+                        let saved = try store.templateStore.save(
+                            id: editingTemplateID,
+                            name: presetName,
+                            summary: presetSummary,
+                            pipeline: draftWire
+                        )
+                        isPresentingSavePopover = false
+                        onApply(saved.meta.name, draftWire, saved)
+                        dismiss()
+                    } catch {
+                        saveError = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(presetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+    }
+
+    private func exportJSON(draftWire: PipelineWire) {
+        let panel = NSSavePanel()
+        panel.title = "导出管线 JSON"
+        panel.nameFieldStringValue = (presetName.isEmpty ? "pipeline" : presetName) + ".json"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try PipelineTemplateStore.export(draftWire, to: url)
+        } catch {
+            saveError = error.localizedDescription
+        }
+    }
+}
+
+/// Simple wrapping horizontal flow layout for upstream dependency capsules.
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            totalWidth = max(totalWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return CGSize(width: totalWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+    }
+}

@@ -3,9 +3,11 @@
 
 use crate::{
     Inbox, Task,
+    contracts::RequiredOutput,
     inbox::{task_from_row, validate_text},
     pipeline::Project,
     retry::ModelChoice,
+    state_machine::ApprovalBeginOutcome,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -15,6 +17,8 @@ use serde::{Deserialize, Serialize};
 pub struct Approval {
     pub task_id: i64,
     pub commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_revision: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -35,18 +39,41 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn receipt(db: &Connection) -> Result<Option<Approval>> {
-    Ok(db
-        .query_row(
-            "SELECT task_id,commit_oid FROM qiao_approval WHERE singleton=1",
-            [],
-            |r| {
-                Ok(Approval {
-                    task_id: r.get(0)?,
-                    commit: r.get(1)?,
-                })
-            },
-        )
-        .optional()?)
+    let has_state: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('qiao_approval') WHERE name='state')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_state {
+        Ok(db
+            .query_row(
+                "SELECT task_id, commit_oid, review_revision
+                 FROM qiao_approval WHERE singleton=1 AND state='approved'",
+                [],
+                |r| {
+                    Ok(Approval {
+                        task_id: r.get(0)?,
+                        commit: r.get(1)?,
+                        review_revision: Some(r.get(2)?),
+                    })
+                },
+            )
+            .optional()?)
+    } else {
+        Ok(db
+            .query_row(
+                "SELECT task_id,commit_oid FROM qiao_approval WHERE singleton=1",
+                [],
+                |r| {
+                    Ok(Approval {
+                        task_id: r.get(0)?,
+                        commit: r.get(1)?,
+                        review_revision: None,
+                    })
+                },
+            )
+            .optional()?)
+    }
 }
 
 fn task(tx: &Transaction<'_>, id: i64) -> Result<Task> {
@@ -63,11 +90,16 @@ fn full_oid(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub(crate) fn checked_commit_pub(item: &Task, project: &Project) -> Result<String> {
+    checked_commit(item, project)
+}
+
 fn checked_commit(item: &Task, project: &Project) -> Result<String> {
-    let result = item
-        .result
-        .as_deref()
-        .context("task has no Git candidate")?;
+    checked_commit_result(item.result.as_deref(), project)
+}
+
+pub(crate) fn checked_commit_result(result: Option<&str>, project: &Project) -> Result<String> {
+    let result = result.context("task has no Git candidate")?;
     let c: Candidate = serde_json::from_str(result).context("invalid Git candidate")?;
     ensure!(
         project.root.is_absolute()
@@ -84,27 +116,167 @@ fn checked_commit(item: &Task, project: &Project) -> Result<String> {
     Ok(c.commit)
 }
 
+pub(crate) fn revise_in_tx(
+    tx: &Transaction<'_>,
+    project: &Project,
+    id: i64,
+    expected_attempt: u32,
+    feedback: &str,
+    choice: ModelChoice<'_>,
+    preflight: impl FnOnce(&Project) -> Result<()>,
+) -> Result<Task> {
+    ensure!(
+        !crate::state_machine::has_approval_or_applying(tx)?,
+        "run is entering or has completed approval"
+    );
+    let cancelled: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM qiao_events WHERE kind='run_cancelled')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(!cancelled, "run is cancelled");
+    let item = task(tx, id)?;
+    let contract = crate::state_machine::load_task_contract(tx, id)?;
+    ensure!(
+        contract.required_role == crate::contracts::TaskRole::Code && item.status == "completed",
+        "choose a completed coding task"
+    );
+    checked_commit(&item, project)?;
+    let attempt: u32 = tx.query_row(
+        "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        attempt == expected_attempt,
+        "review refers to a stale attempt"
+    );
+    let instruction = format!(
+        "{}\n\nOperator feedback after attempt {attempt}\n{feedback}",
+        item.instruction
+    );
+    validate_text(&instruction, "revised instruction")?;
+    crate::pipeline::with_inputs(tx, id, &instruction)?;
+
+    let affected = {
+        let mut s = tx.prepare(
+            "WITH RECURSIVE affected(id) AS (
+                 SELECT ?1 UNION SELECT d.child_id FROM qiao_deps d JOIN affected a ON a.id=d.parent_id
+             ) SELECT t.id,t.agent,t.status FROM inbox_tasks t JOIN affected a ON a.id=t.id ORDER BY t.id",
+        )?;
+        s.query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    ensure!(
+        affected.iter().any(|(_, a, _)| a == "integrator"),
+        "coding task does not feed an integration check"
+    );
+    ensure!(
+        affected.iter().all(|(_, _, s)| s != "claimed"),
+        "an affected task is still claimed"
+    );
+    preflight(project)?;
+    tx.execute(
+        "INSERT INTO qiao_events(task_id,kind,status) VALUES (?1,'review_requested','queued')",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE inbox_tasks SET instruction=?2 WHERE id=?1",
+        params![id, instruction],
+    )?;
+    let has_contracts: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
+        [],
+        |r| r.get(0),
+    )?;
+    for (affected_id, _, status) in &affected {
+        if has_contracts {
+            tx.execute(
+                "UPDATE qiao_task_contracts
+                 SET current_input_version = current_input_version + 1,
+                     task_rev = task_rev + 1
+                 WHERE task_id=?1",
+                [affected_id],
+            )?;
+            tx.execute(
+                "UPDATE qiao_claim_leases SET active=0 WHERE task_id=?1 AND active=1",
+                [affected_id],
+            )?;
+        }
+        if status == "queued" {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO qiao_attempts(task_id,number,status,result)
+             SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),status,result
+             FROM inbox_tasks WHERE id=?1",
+            [affected_id],
+        )?;
+        if status != "blocked" {
+            tx.execute(
+                "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
+                [affected_id],
+            )?;
+        }
+    }
+    if has_contracts {
+        crate::state_machine::invalidate_review_candidates_in_tx(tx, id)?;
+    }
+    choice.apply(tx, id, attempt + 1)?;
+    crate::retry::refresh_blocked(tx, id)?;
+    task(tx, id)
+}
+
 impl Inbox {
-    /// Pins the evidence and its attempt number to the same read transaction.
+    /// Pins the evidence, its attempt number and active `review_revision` to the same read transaction.
     pub fn review_candidate(&self, id: i64) -> Result<(Project, Task, u32)> {
+        let (project, record, attempt, _) = self.review_candidate_with_revision(id)?;
+        Ok((project, record, attempt))
+    }
+
+    pub fn review_candidate_with_revision(
+        &self,
+        id: i64,
+    ) -> Result<(Project, Task, u32, Option<i64>)> {
         let tx = self.conn.unchecked_transaction()?;
         let project = self
             .project()?
             .context("review requires a pinned Git pipeline")?;
         let record = task(&tx, id)?;
+        let contract = crate::state_machine::load_task_contract(&tx, id)?;
         ensure!(
-            record.status == "completed"
-                && matches!(record.agent.as_str(), "codex" | "claude" | "integrator"),
+            record.status == "completed" && contract.required_output == RequiredOutput::GitCandidate,
             "expected a completed Git task"
         );
-        checked_commit(&record, &project)?;
+        let commit = checked_commit(&record, &project)?;
         let attempt = self.attempt_number(id)?;
+        let rev = if record.agent == "integrator" {
+            self.active_review_candidate()?
+                .filter(|c| {
+                    c.integrator_task_id == id
+                        && c.integrator_attempt == attempt
+                        && c.commit_oid == commit
+                })
+                .map(|c| c.review_revision)
+        } else {
+            None
+        };
         tx.commit()?;
-        Ok((project, record, attempt))
+        Ok((project, record, attempt, rev))
     }
 
     pub fn approval(&self) -> Result<Option<Approval>> {
-        let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='qiao_approval' AND type='table')",[],|r|r.get(0))?;
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='qiao_approval' AND type='table')",
+            [],
+            |r| r.get(0),
+        )?;
         if !exists {
             return Ok(None);
         }
@@ -148,153 +320,62 @@ impl Inbox {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(receipt(&tx)?.is_none(), "run was already approved");
-        let cancelled: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM qiao_events WHERE kind='run_cancelled')",
-            [],
-            |r| r.get(0),
-        )?;
-        ensure!(!cancelled, "run is cancelled");
-        let item = task(&tx, id)?;
-        ensure!(
-            matches!(item.agent.as_str(), "codex" | "claude") && item.status == "completed",
-            "choose a completed native coding task"
-        );
-        checked_commit(&item, &project)?;
-        let attempt: u32 = tx.query_row(
-            "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
-            [id],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            attempt == expected_attempt,
-            "review refers to a stale attempt"
-        );
-        let instruction = format!(
-            "{}\n\nOperator feedback after attempt {attempt}\n{feedback}",
-            item.instruction
-        );
-        validate_text(&instruction, "revised instruction")?;
-        crate::pipeline::with_inputs(&tx, id, &instruction)?;
-
-        let affected = {
-            let mut s=tx.prepare(
-                "WITH RECURSIVE affected(id) AS (
-                     SELECT ?1 UNION SELECT d.child_id FROM qiao_deps d JOIN affected a ON a.id=d.parent_id
-                 ) SELECT t.id,t.agent,t.status FROM inbox_tasks t JOIN affected a ON a.id=t.id ORDER BY t.id"
-            )?;
-            s.query_map([id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        ensure!(
-            affected.iter().any(|(_, a, _)| a == "integrator"),
-            "coding task does not feed an integration check"
-        );
-        ensure!(
-            affected.iter().all(|(_, _, s)| s != "claimed"),
-            "an affected task is still claimed"
-        );
-        // An approval can advance Git and exit before committing its receipt.
-        // Recheck the live target after acquiring the same lock as approval.
-        preflight(&project)?;
-        tx.execute(
-            "INSERT INTO qiao_events(task_id,kind,status) VALUES (?1,'review_requested','queued')",
-            [id],
-        )?;
-        tx.execute(
-            "UPDATE inbox_tasks SET instruction=?2 WHERE id=?1",
-            params![id, instruction],
-        )?;
-        for (affected_id, _, status) in affected {
-            if status == "queued" {
-                continue;
-            }
-            tx.execute(
-                "INSERT INTO qiao_attempts(task_id,number,status,result)
-                 SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),status,result
-                 FROM inbox_tasks WHERE id=?1",
-                [affected_id],
-            )?;
-            if status != "blocked" {
-                tx.execute(
-                    "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
-                    [affected_id],
-                )?;
-            }
-        }
-        choice.apply(&tx, id, attempt + 1)?;
-        crate::retry::refresh_blocked(&tx, id)?;
-        let reopened = task(&tx, id)?;
+        let reopened = revise_in_tx(&tx, &project, id, expected_attempt, feedback, choice, preflight)?;
         tx.commit()?;
         Ok(reopened)
     }
 
-    /// The Git operation must be idempotent at the expected OID, so a retry
-    /// can close the gap if the process exits after Git succeeds but before commit.
-    pub fn approve_review(
+    /// Own `approve.lock` across both short SQLite transactions and the Git operation
+    /// between them. Opening/migrating the database must precede taking this lock.
+    pub fn approve_review_revision(
+        &mut self,
+        id: i64,
+        expect: &str,
+        review_revision: i64,
+        apply: impl FnOnce(&Task, bool) -> Result<()>,
+    ) -> Result<()> {
+        let path = self
+            .conn
+            .path()
+            .context("approval needs a file-backed inbox")?;
+        let _approve_lock = crate::state_machine::acquire_approve_lock(std::path::Path::new(path))?;
+        match self.begin_approval_in_db(id, expect, review_revision)? {
+            ApprovalBeginOutcome::AlreadyApproved => Ok(()),
+            ApprovalBeginOutcome::Proceed { was_applying, .. } => {
+                let item = self.get(id)?;
+                apply(&item, was_applying)?;
+                self.finalize_approval_in_db(id, expect, review_revision)
+            }
+        }
+    }
+
+    /// Convenience wrapper for unit tests that resolves the single unrevised candidate (`review_revision = 1`);
+    /// refuses if multiple candidate revisions exist so revised runs must pass an explicit `review_revision`.
+    #[cfg(test)]
+    fn approve_review(
         &mut self,
         id: i64,
         expect: &str,
         apply: impl FnOnce(&Task) -> Result<()>,
     ) -> Result<()> {
-        ensure!(full_oid(expect), "expected a full lowercase commit id");
-        let project = self
-            .project()?
-            .context("approval requires a pinned Git pipeline")?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(prior) = receipt(&tx)? {
-            ensure!(
-                prior.task_id == id && prior.commit == expect,
-                "a different candidate was already approved"
-            );
-            return Ok(());
-        }
-        let item = task(&tx, id)?;
-        ensure!(
-            item.agent == "integrator" && item.status == "completed",
-            "choose a completed integration check"
-        );
-        ensure!(
-            checked_commit(&item, &project)? == expect,
-            "expected commit differs from the tested candidate"
-        );
-        let ready: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM inbox_tasks WHERE status<>'completed')
-               AND NOT EXISTS(SELECT 1 FROM qiao_events WHERE kind='run_cancelled')",
-            [],
-            |r| r.get(0),
-        )?;
-        ensure!(ready, "finish the entire run before approving");
-        let covered:bool=tx.query_row(
-            "WITH RECURSIVE upstream(id) AS (
-                 SELECT parent_id FROM qiao_deps WHERE child_id=?1
-                 UNION SELECT d.parent_id FROM qiao_deps d JOIN upstream u ON d.child_id=u.id
-             ) SELECT NOT EXISTS(SELECT 1 FROM inbox_tasks WHERE agent IN ('codex','claude') AND id NOT IN (SELECT id FROM upstream))",
-            [id],|r|r.get(0)
-        )?;
-        ensure!(
-            covered,
-            "integration candidate does not cover every coding task in this run"
-        );
-        apply(&item)?;
-        tx.execute(
-            "INSERT INTO qiao_approval VALUES(1,?1,?2)",
-            params![id, expect],
-        )?;
-        tx.execute(
-            "INSERT INTO qiao_events(task_id,kind,status) VALUES (?1,'review_approved','approved')",
-            [id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        let rev: i64 = match self.approval_state()? {
+            Some((_, stored_rev, _, _)) => stored_rev,
+            None => {
+                let total: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM qiao_review_candidates",
+                    [],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    total <= 1,
+                    "run has multiple candidate revisions; call approve_review_revision with explicit review_revision"
+                );
+                self.active_review_candidate()?
+                    .map(|c| c.review_revision)
+                    .unwrap_or(1)
+            }
+        };
+        self.approve_review_revision(id, expect, rev, |task, _| apply(task))
     }
 }
 
@@ -369,18 +450,30 @@ mod tests {
         let hash = "2".repeat(40);
         assert!(db.approve_review(3, &"f".repeat(40), |_| panic!()).is_err());
         assert!(
-            db.approve_review(3, &hash, |_| bail!("Git rejected"))
+            db.approve_review_revision(3, &hash, 1, |_, _| bail!("Git rejected"))
                 .is_err()
         );
         assert!(db.approval()?.is_none());
-        db.approve_review(3, &hash, |task| {
+        db.approve_review_revision(3, &hash, 1, |task, was_applying| {
             assert_eq!(task.id, 3);
+            assert!(was_applying);
+            let lock = std::fs::File::open(tmp.path().join("db.driver/approve.lock"))?;
+            assert!(matches!(
+                lock.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            // Competing Git callers are excluded, but SQLite is free during Git I/O.
+            let mut observer = Connection::open(tmp.path().join("db"))?;
+            observer.busy_timeout(std::time::Duration::ZERO)?;
+            observer
+                .transaction_with_behavior(TransactionBehavior::Immediate)?
+                .rollback()?;
             Ok(())
         })?;
         let mut db = Inbox::open(&tmp.path().join("db"))?;
-        db.approve_review(3, &hash, |_| panic!("already applied"))?;
+        db.approve_review_revision(3, &hash, 1, |_, _| panic!("already applied"))?;
         assert_eq!(db.approval()?.unwrap().commit, hash);
-        assert!(db.approve_review(1, &hash, |_| panic!()).is_err());
+        assert!(db.approve_review_revision(1, &hash, 1, |_, _| panic!()).is_err());
         assert!(db.revise(1, 1, "late").is_err());
         assert!(db.cancel_run().is_err());
         assert_eq!(
@@ -401,7 +494,9 @@ mod tests {
         let b = barrier.clone();
         let reviewer = thread::spawn(move || {
             b.wait();
-            other.approve_review(3, &"2".repeat(40), |_| Ok(())).is_ok()
+            other
+                .approve_review_revision(3, &"2".repeat(40), 1, |_, _| Ok(()))
+                .is_ok()
         });
         barrier.wait();
         let revised = db.revise(1, 1, "revise").is_ok();
@@ -510,7 +605,6 @@ mod tests {
     #[test]
     fn partial_integration_cannot_approve_a_whole_run() -> Result<()> {
         let (_tmp, mut db, _) = fixture()?;
-        // Equivalent to two parallel coding nodes with only the first wired to integration.
         db.conn
             .execute("DELETE FROM qiao_deps WHERE child_id=3 AND parent_id=2", [])?;
         let err = db

@@ -1,5 +1,11 @@
 # 真实 Agent 验收记录
 
+## AGY 原聊天的后端编码与复测回查
+
+2026-11-26，运行 `agy-backend-20261126` 中，AGY 在原聊天领取一次 `backend` 第 1 次尝试，只修改了 `backend.py`。服务未就绪时，`GET /ready` 改为返回 503。交付曾因宿主中断而重试；Qiao 最终接收提交 `7d90e18c3879cc19b15c02d7d58405491fafbf89`，在独立工作目录复跑原有三个测试，全部通过。[运行模板](../examples/agy-code.json)
+
+后续的回查验收用本地 MCP 客户端重放了这份真实差异。客户端用原凭据确认交付已入库，再等到独立集成返回已测试的提交号。另一个回归用例让测试命令失败，确认编码任务保留交付提交、集成节点报告失败。AGY 桌面已识别并启用第三项工具 `code_status`。真实聊天中对新工具的调用仍待验证。[MCP 回归](../crates/cli/tests/mcp_stdio.rs) · [原聊天用法](plugin.md#在原聊天中完成编码任务)
+
 ## 原生 CLI 活动与用量验收
 
 2026-11-22，在 macOS 上让 Qiao 并行启动已安装的 Claude Code 2.1.330 和 Codex CLI 0.171.0-alpha.13，各自向本机回环地址的测试服务请求两次。Claude 用 Read 读取临时文件，Codex 用 view_image 打开临时 PNG，第二次请求中分别收到了对应的工具结果。服务返回预设回答与 token 计数，此次验收覆盖真实 CLI 的输出格式和 Qiao 的记录、查询链路。没有使用在线推理额度。
@@ -68,10 +74,10 @@ Linux 内核把旧 Codex 的 PID 分给了一个无关进程。旧子进程还�
    qiao --db "$db" drive --project "$repo" --work-dir "$trees" -- /usr/bin/python3 -c 'from pathlib import Path; data=Path("STATUS.txt").read_bytes(); print(data.hex()); assert data == b"OK"'
    ```
 
-5. 再请 AGY 处理一项任务，将它的汇报写回收件箱。运行 `qiao --db "$db" status`，核对四个状态、候选提交、实际 diff 和集成日志。用本次查询得到的完整提交号作为 `candidate`，执行批准，检查 `HEAD` 及最终字节。
+5. 再请 AGY 处理一项任务，将它的汇报写回收件箱。运行 `qiao --db "$db" status`，核对四个状态、候选提交、实际 diff 和集成日志。用同一次 `qiao --db "$db" review 3` 回复中的 `commit` 和 `review_revision` 分别作为 `candidate` 和 `revision`，执行批准，检查 `HEAD` 及最终字节。
 
    ```sh
-   qiao --db "$db" approve --project "$repo" --task 3 --expect "$candidate"
+   qiao --db "$db" approve --project "$repo" --task 3 --expect "$candidate" --review-revision "$revision"
    git -C "$repo" rev-parse HEAD
    git -C "$repo" status --porcelain
    od -An -tx1 "$repo/STATUS.txt"

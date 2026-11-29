@@ -49,6 +49,12 @@ private struct SubmitOpPayload: Encodable, Sendable {
     let project: String?
 }
 
+private struct SubmitAutoOpPayload: Encodable, Sendable {
+    let op = "submit_auto"
+    let request: String
+    let project: String?
+}
+
 private struct EnqueueOpPayload: Encodable, Sendable {
     let op = "enqueue"
     let agent: String
@@ -121,6 +127,28 @@ private struct ApproveOpPayload: Encodable, Sendable {
     let project: String
     let task: Int64
     let expect: String
+    let reviewRevision: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, task, expect
+        case reviewRevision = "review_revision"
+    }
+}
+
+private struct ActivityOpPayload: Encodable, Sendable {
+    let op = "activity"
+    let task: Int64
+    let attempt: UInt32
+    let after: Int64
+    let limit: Int
+}
+
+private struct CheckLogOpPayload: Encodable, Sendable {
+    let op = "check_log"
+    let task: Int64
+    let attempt: UInt32
+    let offset: UInt64
+    let limit: Int
 }
 
 private struct WireRequestEnvelope<Payload: Encodable>: Encodable {
@@ -240,12 +268,31 @@ public actor QiaoIPCClient {
         try await call(SubmitOpPayload(pipeline: pipeline, request: request, project: projectPath))
     }
 
+    public func submitAuto(
+        request: String,
+        projectPath: String?
+    ) async throws -> [String: Int64] {
+        try await call(SubmitAutoOpPayload(request: request, project: projectPath))
+    }
+
     public func enqueue(agent: String, instruction: String) async throws -> TaskWire {
         try await call(EnqueueOpPayload(agent: agent, instruction: instruction))
     }
 
     public func snapshot() async throws -> SnapshotWire {
         try await call(SimpleOpPayload(op: "snapshot"))
+    }
+
+    public func pipelineTemplate() async throws -> PipelineWire? {
+        try await callOptional(SimpleOpPayload(op: "pipeline_template"))
+    }
+
+    public func readiness() async throws -> ReadinessWire {
+        try await call(SimpleOpPayload(op: "readiness"))
+    }
+
+    public func dispatchPlan(task: Int64) async throws -> DispatchPlanRecord? {
+        try await callOptional(TaskOpPayload(op: "dispatch_plan", task: task))
     }
 
     public func events(after cursor: Int64, limit: Int = 200) async throws -> EventsPageWire {
@@ -319,11 +366,39 @@ public actor QiaoIPCClient {
     }
 
     @discardableResult
-    public func approve(projectPath: String, task: Int64, expectCommit: String) async throws -> String {
+    public func approve(projectPath: String, task: Int64, expectCommit: String, reviewRevision: Int64) async throws -> String {
         let res: ApproveResponseWire = try await call(
-            ApproveOpPayload(project: projectPath, task: task, expect: expectCommit)
+            ApproveOpPayload(project: projectPath, task: task, expect: expectCommit, reviewRevision: reviewRevision)
         )
         return res.approved
+    }
+
+    public func activity(
+        task: Int64,
+        attempt: UInt32,
+        after: Int64 = 0,
+        limit: Int = 200
+    ) async throws -> ActivityPageWire {
+        let clampedLimit = min(1000, max(1, limit))
+        return try await call(
+            ActivityOpPayload(task: task, attempt: attempt, after: max(0, after), limit: clampedLimit)
+        )
+    }
+
+    public func usage() async throws -> RunUsageWire {
+        try await call(SimpleOpPayload(op: "usage"))
+    }
+
+    public func checkLog(
+        task: Int64,
+        attempt: UInt32,
+        offset: UInt64 = 0,
+        limit: Int = 16 * 1024
+    ) async throws -> CheckLogPageWire {
+        let clampedLimit = min(65_536, max(1, limit))
+        return try await call(
+            CheckLogOpPayload(task: task, attempt: attempt, offset: offset, limit: clampedLimit)
+        )
     }
 
     private static func encodeChoice(_ choice: ModelSelectionChoice) -> (String?, Bool) {

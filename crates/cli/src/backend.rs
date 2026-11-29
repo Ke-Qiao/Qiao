@@ -1,5 +1,6 @@
 use crate::{RunOptions, background, git, process_tree, project_for, runner};
 use anyhow::{Context, Result, ensure};
+use qiao_core::contracts::{RequiredOutput, TaskRole};
 use qiao_core::retry::{ModelChoice, NativeLineage, ProcessCheck};
 use qiao_core::{Inbox, Task, pipeline::Pipeline};
 use std::{collections::BTreeMap, path::Path};
@@ -57,10 +58,24 @@ pub fn retry(
 ) -> Result<Task> {
     let mut inbox = existing(db)?;
     let choice = model_choice(&inbox, task, model, default_model)?;
-    let _guard = if abandon_claim && is_local(&inbox.get(task)?.agent) {
-        Some(background::try_task_guard(db, task)?.context(
-            "the local worker still owns this task; resume the run to collect its result",
-        )?)
+    let _guard = if abandon_claim {
+        let record = inbox.get(task)?;
+        let owns_worktree = if is_local(&record.agent) {
+            true
+        } else if record.agent == "agy" {
+            let contract = inbox.task_contract(task)?;
+            contract.required_role == TaskRole::Code
+                && contract.required_output == RequiredOutput::GitCandidate
+        } else {
+            false
+        };
+        if owns_worktree {
+            Some(background::try_task_guard(db, task)?.context(
+                "a local worker still owns this task; wait for it to release the attempt",
+            )?)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -137,7 +152,7 @@ pub fn submit(
 ) -> Result<BTreeMap<String, i64>> {
     ensure!(
         project.is_some() || !flow.requires_project(),
-        "provide a project to pin a Git baseline for native pipeline workers"
+        "provide a project to pin a Git baseline for coding and integration tasks"
     );
     let pinned = project.map(git::project).transpose()?;
     Inbox::open(db)?.submit_pipeline(flow, request, pinned.as_ref())
@@ -186,12 +201,14 @@ pub struct Review {
     task_id: i64,
     attempt: u32,
     commit: String,
+    review_revision: Option<i64>,
     #[serde(flatten)]
     artifacts: git::ReviewArtifacts,
 }
 
 pub fn review(db: &Path, id: i64) -> Result<Review> {
-    let (project, record, attempt) = Inbox::open_read_only(db)?.review_candidate(id)?;
+    let (project, record, attempt, review_revision) =
+        Inbox::open_read_only(db)?.review_candidate_with_revision(id)?;
     let change: git::Change =
         serde_json::from_str(record.result.as_deref().context("no candidate result")?)
             .context("task has no Git candidate")?;
@@ -200,6 +217,7 @@ pub fn review(db: &Path, id: i64) -> Result<Review> {
         task_id: id,
         attempt,
         commit: change.commit,
+        review_revision,
         artifacts,
     })
 }
@@ -223,12 +241,18 @@ pub fn revise(
     })
 }
 
-pub fn approve(db: &Path, path: &Path, id: i64, expect: &str) -> Result<()> {
+pub fn approve(db: &Path, path: &Path, id: i64, expect: &str, review_revision: i64) -> Result<()> {
     let mut inbox = existing(db)?;
     let project = project_for(&inbox, path)?;
-    inbox.approve_review(id, expect, |record| {
-        let change =
-            serde_json::from_str(record.result.as_deref().context("no integration result")?)?;
+    // The core owns approve.lock from begin_approval_in_db through finalization.
+    // No SQLite writer is held while this callback inspects or changes Git.
+    inbox.approve_review_revision(id, expect, review_revision, |record, was_applying| {
+        let head = git::approval_head(&project)?;
+        ensure!(
+            head == expect || head == project.base,
+            "approval paused in applying: target HEAD {head} is neither baseline {} nor candidate {expect}; no merge performed",
+            project.base
+        );
         let workers = Inbox::open_read_only(db)?
             .coding_ancestors(id)?
             .into_iter()
@@ -241,9 +265,19 @@ pub fn approve(db: &Path, path: &Path, id: i64, expect: &str) -> Result<()> {
             })
             .collect::<Result<Vec<_>>>()?;
         git::ensure_included(&project, expect, &workers)?;
+        if was_applying && head == expect {
+            // The fast-forward is durable. Repairs to SQLite must not depend on a
+            // disposable candidate worktree, or disturb later uncommitted edits.
+            ensure!(git::approval_head(&project)? == expect, "target changed during recovery; leaving approval applying");
+            return Ok(());
+        }
+        let change = serde_json::from_str(record.result.as_deref().context("no integration result")?)?;
         git::approve(&project, &change, expect)
     })
 }
+
+#[cfg(test)]
+mod approval_tests;
 
 #[cfg(test)]
 mod tests {

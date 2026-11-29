@@ -22,18 +22,22 @@ import sys
 
 SERVER = "qiao-probe"
 CLAIM = f"mcp_{SERVER}_claim_task"
+PREVIEW = f"mcp_{SERVER}_preview_plan"
 COMPLETE = f"mcp_{SERVER}_complete_task"
 
 
 def permission(params, granted):
     tool = params["toolCall"]
-    expected = COMPLETE if CLAIM in granted else CLAIM
-    allowed = tool["title"].lower() == f"run {expected}" and tool.get("name", expected) == expected
-    kind = "allow_once" if allowed else "reject_once"
+    available = {CLAIM} if CLAIM not in granted else {COMPLETE}
+    if CLAIM in granted and COMPLETE not in granted:
+        available.add(PREVIEW)
+    requested = next((name for name in available if tool["title"].lower() == f"run {name}"
+                      and tool.get("name", name) == name), None)
+    kind = "allow_once" if requested else "reject_once"
     for option in params["options"]:
         if option["kind"] == kind:
-            if allowed:
-                granted.add(expected)
+            if requested:
+                granted.add(requested)
             return {"outcome": "selected", "optionId": option["optionId"]}
     return {"outcome": "cancelled"}
 
@@ -118,12 +122,13 @@ async def turn(proc, args):
     await request(proc, 4, "session/prompt", {
         "sessionId": session["sessionId"], "prompt": [{"type": "text", "text":
             f"Handle one assigned Qiao task (expected id {args.task}). Use only the {SERVER} "
-            "MCP tools. Call claim_task once, follow its instruction, and submit the result "
-            "string using complete_task with the returned id and receipt. Stop after this task."
+            "MCP tools. Call claim_task once and follow its instruction. For a dispatch planner, "
+            "you can use preview_plan if available to check a proposed result before publishing. "
+            "Submit the result string using complete_task with the returned id and receipt. Stop after this task."
         }],
     }, granted)
-    if granted != {CLAIM, COMPLETE}:
-        raise RuntimeError("AGY did not request both named Qiao tools")
+    if not {CLAIM, COMPLETE}.issubset(granted):
+        raise RuntimeError("AGY did not request both claim_task and complete_task")
 
 
 async def run(args):
@@ -161,12 +166,8 @@ def state(args):
 
 
 def next_ready_task(args):
-    snapshot = json.loads(subprocess.check_output([args.qiao, "--db", args.db, "snapshot"], timeout=10))
-    tasks = snapshot["tasks"]
-    done = {task["id"] for task in tasks if task["status"] == "completed"}
-    waiting = {edge["to"] for edge in snapshot["edges"] if edge["from"] not in done}
-    return min((task["id"] for task in tasks if task["agent"] == "agy" and
-                task["status"] == "queued" and task["id"] not in waiting), default=None)
+    view = json.loads(subprocess.check_output([args.qiao, "--db", args.db, "readiness"], timeout=10))
+    return next((task["id"] for task in view["tasks"] if task["agent"] == "agy" and task["next_for_role"]), None)
 
 
 def main():

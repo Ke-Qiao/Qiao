@@ -39,6 +39,7 @@ private extension Decoder {
 public struct DispatchWire: Codable, Sendable, Equatable, Hashable {
     public var agents: [String]
     public var maxTasks: Int
+    public var workerAllowTakeover: Bool?
 
     public init(agents: [String], maxTasks: Int) {
         self.agents = agents
@@ -48,12 +49,14 @@ public struct DispatchWire: Codable, Sendable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey {
         case agents
         case maxTasks = "max_tasks"
+        case workerAllowTakeover = "worker_allow_takeover"
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.pipelineFields(CodingKeys.self)
         agents = try c.decode([String].self, forKey: .agents)
         maxTasks = try c.decode(Int.self, forKey: .maxTasks)
+        workerAllowTakeover = c.contains(.workerAllowTakeover) ? try c.decode(Bool.self, forKey: .workerAllowTakeover) : nil
     }
 }
 
@@ -63,19 +66,33 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
     public var instruction: String
     public var needs: [String]
     public var dispatch: DispatchWire?
+    public var role: String?
+    public var model: String?
+    public var allowTakeover: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, agent, instruction, needs, dispatch, role, model
+        case allowTakeover = "allow_takeover"
+    }
 
     public init(
         id: String,
         agent: String,
         instruction: String,
         needs: [String] = [],
-        dispatch: DispatchWire? = nil
+        dispatch: DispatchWire? = nil,
+        role: String? = nil,
+        model: String? = nil,
+        allowTakeover: Bool? = nil
     ) {
         self.id = id
         self.agent = agent
         self.instruction = instruction
         self.needs = needs
         self.dispatch = dispatch
+        self.role = role
+        self.model = model
+        self.allowTakeover = allowTakeover
     }
 
     public init(from decoder: any Decoder) throws {
@@ -85,11 +102,54 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         instruction = try c.decode(String.self, forKey: .instruction)
         needs = c.contains(.needs) ? try c.decode([String].self, forKey: .needs) : []
         dispatch = try c.decodeIfPresent(DispatchWire.self, forKey: .dispatch)
+        role = try c.decodeIfPresent(String.self, forKey: .role)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        allowTakeover = c.contains(.allowTakeover) ? try c.decode(Bool.self, forKey: .allowTakeover) : nil
+    }
+
+    var isCodingRole: Bool {
+        role.map { $0 == "code" } ?? ["codex", "claude"].contains(agent)
+    }
+}
+
+// The canvas edits nodes. Keep the backend-owned service and attachment settings
+// intact, including nested scope and budget fields, for its validate and submit calls.
+private enum PipelineSetting: Codable, Hashable, Sendable {
+    case null, bool(Bool), number(Decimal), text(String), list([Self]), object([String: Self])
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if value.decodeNil() { self = .null }
+        else if let bool = try? value.decode(Bool.self) { self = .bool(bool) }
+        else if let text = try? value.decode(String.self) { self = .text(text) }
+        else if let number = try? value.decode(Decimal.self) { self = .number(number) }
+        else if let items = try? value.decode([Self].self) { self = .list(items) }
+        else { self = .object(try value.decode([String: Self].self)) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        switch self {
+        case .null: try value.encodeNil()
+        case .bool(let b): try value.encode(b)
+        case .number(let n): try value.encode(n)
+        case .text(let s): try value.encode(s)
+        case .list(let items): try value.encode(items)
+        case .object(let fields): try value.encode(fields)
+        }
     }
 }
 
 public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
     public var nodes: [PipelineNodeWire]
+    private var services: [String: [String: PipelineSetting]]?
+    private var attachments: [[String: PipelineSetting]]?
+    private var exportPolicyTOML: String?
+
+    enum CodingKeys: String, CodingKey {
+        case nodes, services, attachments
+        case exportPolicyTOML = "export_policy_toml"
+    }
 
     public init(nodes: [PipelineNodeWire]) {
         self.nodes = nodes
@@ -98,12 +158,15 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.pipelineFields(CodingKeys.self)
         nodes = try c.decode([PipelineNodeWire].self, forKey: .nodes)
+        services = c.contains(.services) ? try c.decode([String: [String: PipelineSetting]].self, forKey: .services) : nil
+        attachments = c.contains(.attachments) ? try c.decode([[String: PipelineSetting]].self, forKey: .attachments) : nil
+        exportPolicyTOML = try c.decodeIfPresent(String.self, forKey: .exportPolicyTOML)
     }
 
     /// Mirrors `Pipeline::requires_project` in `crates/core/src/pipeline.rs`.
     public var requiresProject: Bool {
         nodes.contains { node in
-            if ["codex", "claude", "integrator"].contains(node.agent) {
+            if node.isCodingRole || node.agent == "integrator" || node.role == "integrate" {
                 return true
             }
             if let dispatch = node.dispatch {
@@ -115,6 +178,26 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
 
     public var hasIntegrator: Bool {
         nodes.contains { $0.agent == "integrator" }
+    }
+
+    /// Scope lists refer to node IDs just like graph edges. Keep a listed node's
+    /// identity when it is renamed or deleted in the editor.
+    public mutating func updateAttachmentTargets(renamed: [String: String], removed: Set<String>) {
+        guard var attachments, !renamed.isEmpty || !removed.isEmpty else { return }
+        for index in attachments.indices {
+            for key in ["visible_scope", "takeover_targets"] {
+                guard case .object(var scope) = attachments[index][key],
+                      scope["scope"] == .text("node_slugs"),
+                      case .list(let targets) = scope["targets"] else { continue }
+                scope["targets"] = .list(targets.compactMap { target in
+                    guard case .text(let id) = target else { return target }
+                    if removed.contains(id) { return nil }
+                    return renamed[id].map(PipelineSetting.text) ?? target
+                })
+                attachments[index][key] = .object(scope)
+            }
+        }
+        self.attachments = attachments
     }
 }
 
@@ -149,9 +232,35 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let status: String
     public let token: String?
     public let result: String?
+    public let role: String?
+    public let nodeKey: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, agent, instruction, status, token, result, role
+        case nodeKey = "node_key"
+    }
+
+    init(id: Int64, agent: String, instruction: String, status: String, token: String?, result: String?, role: String? = nil, nodeKey: String? = nil) {
+        self.id = id
+        self.agent = agent
+        self.instruction = instruction
+        self.status = status
+        self.token = token
+        self.result = result
+        self.role = role
+        self.nodeKey = nodeKey
+    }
 
     public var isCodingRole: Bool {
+        role.map { $0 == "code" } ?? isNativeCodingRole
+    }
+
+    public var isNativeCodingRole: Bool {
         agent == "codex" || agent == "claude"
+    }
+
+    public var isAGYCodingRole: Bool {
+        agent == "agy" && role == "code"
     }
 
     public var isIntegrator: Bool {
@@ -163,6 +272,10 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 
     public var adapterKind: String {
+        Self.adapterKind(for: agent)
+    }
+
+    public static func adapterKind(for agent: String) -> String {
         switch agent {
         case "codex", "claude": return "native"
         case "integrator": return "builtin"
@@ -203,11 +316,23 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
     public let status: String
     public let cursor: Int64
     public let approval: ApprovalWire?
+    public var activeReviewRevision: Int64? = nil
+    public var activeReviewTaskID: Int64? = nil
     public var canEnqueue: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case project, tasks, edges, status, cursor, approval
+        case activeReviewRevision = "active_review_revision"
+        case activeReviewTaskID = "active_review_task_id"
         case canEnqueue = "can_enqueue"
+    }
+
+    public func approvalTask(events: [RunEventWire]) -> TaskWire? {
+        guard approval == nil, status == "completed", let revision = activeReviewRevision else { return nil }
+        let taskID = activeReviewTaskID ?? events.last { $0.kind == "review_ready" && $0.status == "r\(revision)" }?.taskID
+        let integrators = tasks.filter { $0.isIntegrator && $0.status == "completed" }
+        if let taskID { return integrators.first { $0.id == taskID } }
+        return integrators.count == 1 ? integrators.first : nil
     }
 }
 
@@ -241,6 +366,25 @@ public struct EventsPageWire: Codable, Sendable, Equatable {
     }
 }
 
+public struct ReadinessWire: Decodable, Sendable {
+    public let tasks: [TaskReadinessWire]
+}
+
+public struct TaskReadinessWire: Decodable, Sendable {
+    public let id: Int64
+    public let status: String
+    public let waitingOn: [Int64]
+    public let awaitingModel: Bool
+    public let nextForRole: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, status
+        case waitingOn = "waiting_on"
+        case awaitingModel = "awaiting_model"
+        case nextForRole = "next_for_role"
+    }
+}
+
 public struct NativeProcessWire: Codable, Sendable, Equatable {
     public let cwd: String
     public let workerPID: UInt32
@@ -260,8 +404,27 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
     public let requestedModel: String?
     public let modelSelected: Bool?
     public let nativeProcess: NativeProcessWire?
+    public let usage: TokenUsageWire?
 
     public var id: UInt32 { number }
+
+    public init(
+        number: UInt32,
+        status: String,
+        result: String? = nil,
+        requestedModel: String? = nil,
+        modelSelected: Bool? = nil,
+        nativeProcess: NativeProcessWire? = nil,
+        usage: TokenUsageWire? = nil
+    ) {
+        self.number = number
+        self.status = status
+        self.result = result
+        self.requestedModel = requestedModel
+        self.modelSelected = modelSelected
+        self.nativeProcess = nativeProcess
+        self.usage = usage
+    }
 
     enum CodingKeys: String, CodingKey {
         case number
@@ -270,6 +433,7 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         case requestedModel = "requested_model"
         case modelSelected = "model_selected"
         case nativeProcess = "native_process"
+        case usage
     }
 }
 
@@ -325,6 +489,7 @@ public struct ReviewWire: Codable, Sendable, Equatable {
     public let taskID: Int64
     public let attempt: UInt32
     public let commit: String
+    public let reviewRevision: Int64?
     public let diff: String
     public let diffTruncated: Bool
     public let checkLog: String?
@@ -334,6 +499,7 @@ public struct ReviewWire: Codable, Sendable, Equatable {
         case taskID = "task_id"
         case attempt
         case commit
+        case reviewRevision = "review_revision"
         case diff
         case diffTruncated = "diff_truncated"
         case checkLog = "check_log"
@@ -439,4 +605,319 @@ public struct CancelResponseWire: Codable, Sendable, Equatable {
 
 public struct ApproveResponseWire: Codable, Sendable, Equatable {
     public let approved: String
+}
+
+// MARK: - v2 Activity, Token Usage, Check Log & Project Runs Wire Models
+
+public enum BackendCapability: String, CaseIterable, Sendable, Hashable {
+    case readiness
+    case dispatchPlan
+    case activity
+    case usage
+    case checkLog
+    case projectRuns
+}
+
+public struct TokenUsageWire: Codable, Sendable, Equatable, Hashable {
+    public let inputTokens: UInt64?
+    public let outputTokens: UInt64?
+    public let cacheReadTokens: UInt64?
+    public let cacheWriteTokens: UInt64?
+
+    public init(
+        inputTokens: UInt64? = nil,
+        outputTokens: UInt64? = nil,
+        cacheReadTokens: UInt64? = nil,
+        cacheWriteTokens: UInt64? = nil
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case cacheWriteTokens = "cache_write_tokens"
+    }
+
+    public var hasAnyReportedField: Bool {
+        inputTokens != nil || outputTokens != nil || cacheReadTokens != nil || cacheWriteTokens != nil
+    }
+}
+
+public struct AgentActivityEventWire: Codable, Sendable, Equatable, Identifiable {
+    public let seq: Int64
+    public let kind: String
+    public let timestamp: String
+
+    public var id: Int64 { seq }
+
+    public init(seq: Int64, kind: String, timestamp: String) {
+        self.seq = seq
+        self.kind = kind
+        self.timestamp = timestamp
+    }
+}
+
+public struct ActivityPageWire: Codable, Sendable, Equatable {
+    public let events: [AgentActivityEventWire]
+    public let nextCursor: Int64
+    public let truncated: Bool
+    public let usage: TokenUsageWire?
+
+    public init(events: [AgentActivityEventWire], nextCursor: Int64, truncated: Bool, usage: TokenUsageWire? = nil) {
+        self.events = events
+        self.nextCursor = nextCursor
+        self.truncated = truncated
+        self.usage = usage
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case events
+        case nextCursor = "next_cursor"
+        case truncated
+        case usage
+    }
+}
+
+public struct FieldAttemptsWire: Codable, Sendable, Equatable, Hashable {
+    public let inputTokens: UInt64
+    public let outputTokens: UInt64
+    public let cacheReadTokens: UInt64
+    public let cacheWriteTokens: UInt64
+
+    public init(
+        inputTokens: UInt64 = 0,
+        outputTokens: UInt64 = 0,
+        cacheReadTokens: UInt64 = 0,
+        cacheWriteTokens: UInt64 = 0
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case cacheWriteTokens = "cache_write_tokens"
+    }
+}
+
+public struct AgentUsageWire: Codable, Sendable, Equatable, Identifiable, Hashable {
+    public let agent: String
+    public let attempts: UInt64
+    public let reportedAttempts: UInt64
+    public let tokens: TokenUsageWire
+    public let fieldAttempts: FieldAttemptsWire?
+
+    public var id: String { agent }
+
+    public init(
+        agent: String,
+        attempts: UInt64,
+        reportedAttempts: UInt64,
+        tokens: TokenUsageWire,
+        fieldAttempts: FieldAttemptsWire? = nil
+    ) {
+        self.agent = agent
+        self.attempts = attempts
+        self.reportedAttempts = reportedAttempts
+        self.tokens = tokens
+        self.fieldAttempts = fieldAttempts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case agent
+        case attempts
+        case reportedAttempts = "reported_attempts"
+        case tokens
+        case fieldAttempts = "field_attempts"
+    }
+}
+
+public struct RunUsageWire: Codable, Sendable, Equatable, Hashable {
+    public let agents: [AgentUsageWire]
+
+    public init(agents: [AgentUsageWire]) {
+        self.agents = agents
+    }
+}
+
+public struct CheckLogPageWire: Codable, Sendable, Equatable {
+    public let task: Int64
+    public let attempt: UInt32
+    public let status: String
+    public let available: Bool
+    public let offset: UInt64
+    public let nextOffset: UInt64
+    public let size: UInt64
+    public let hasMore: Bool
+    public let data: [UInt8]
+
+    public init(
+        task: Int64,
+        attempt: UInt32,
+        status: String,
+        available: Bool,
+        offset: UInt64,
+        nextOffset: UInt64,
+        size: UInt64,
+        hasMore: Bool,
+        data: [UInt8]
+    ) {
+        self.task = task
+        self.attempt = attempt
+        self.status = status
+        self.available = available
+        self.offset = offset
+        self.nextOffset = nextOffset
+        self.size = size
+        self.hasMore = hasMore
+        self.data = data
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case task
+        case attempt
+        case status
+        case available
+        case offset
+        case nextOffset = "next_offset"
+        case size
+        case hasMore = "has_more"
+        case data
+    }
+}
+
+public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
+    public let database: String
+    public let base: String
+    public let branch: String?
+    public let status: String
+    public let taskCounts: [String: UInt64]
+    public let driverState: String?
+    public let liveSessions: Int?
+    public let usage: RunUsageWire?
+
+    public init(
+        database: String,
+        base: String,
+        branch: String?,
+        status: String,
+        taskCounts: [String: UInt64],
+        driverState: String? = nil,
+        liveSessions: Int? = nil,
+        usage: RunUsageWire? = nil
+    ) {
+        self.database = database
+        self.base = base
+        self.branch = branch
+        self.status = status
+        self.taskCounts = taskCounts
+        self.driverState = driverState
+        self.liveSessions = liveSessions
+        self.usage = usage
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case database
+        case base
+        case branch
+        case status
+        case taskCounts = "task_counts"
+        case driverState = "driver_state"
+        case liveSessions = "live_sessions"
+        case usage
+    }
+
+    public var displayBranch: String {
+        guard let branch else { return "detached" }
+        if branch.hasPrefix("refs/heads/") {
+            return String(branch.dropFirst("refs/heads/".count))
+        }
+        return branch
+    }
+}
+
+public struct ProjectRunsOverviewWire: Codable, Sendable, Equatable {
+    public let project: String
+    public let library: String
+    public let runs: [ProjectRunWire]
+    public let skipped: Int
+    public let otherProjects: Int
+    public let unbound: Int
+    public let truncated: Bool
+
+    public init(
+        project: String,
+        library: String,
+        runs: [ProjectRunWire],
+        skipped: Int = 0,
+        otherProjects: Int = 0,
+        unbound: Int = 0,
+        truncated: Bool = false
+    ) {
+        self.project = project
+        self.library = library
+        self.runs = runs
+        self.skipped = skipped
+        self.otherProjects = otherProjects
+        self.unbound = unbound
+        self.truncated = truncated
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case project
+        case library
+        case runs
+        case skipped
+        case otherProjects = "other_projects"
+        case unbound
+        case truncated
+    }
+}
+
+// MARK: - Token Usage Formatting Contract (N1.3)
+
+public enum UsageFormatter {
+    private static let enUSPOSIX = Locale(identifier: "en_US_POSIX")
+
+    /// Formats a nullable token count: `nil` -> `"—"`, explicit `0` -> `"0"`, large counts -> compact notation.
+    public static func formatCount(_ count: UInt64?) -> String {
+        guard let count else { return "—" }
+        if count == 0 { return "0" }
+        return count.formatted(.number.notation(.compactName).locale(enUSPOSIX))
+    }
+
+    /// Formats one attempt's inline summary (`输入 X · 输出 Y`), never adding cache fields onto `inputTokens`.
+    public static func attemptSummary(_ usage: TokenUsageWire) -> String {
+        "输入 \(formatCount(usage.inputTokens)) · 输出 \(formatCount(usage.outputTokens))"
+    }
+
+    /// Formats the cache breakdown tooltip (`缓存读 X · 缓存写 Y`).
+    public static func cacheBreakdownTooltip(_ usage: TokenUsageWire) -> String {
+        "缓存读 \(formatCount(usage.cacheReadTokens)) · 缓存写 \(formatCount(usage.cacheWriteTokens))"
+    }
+
+    /// Formats an aggregated field value for `AgentUsageWire`, annotating partial coverage when `covered < totalAttempts`.
+    public static func formatFieldWithCoverage(
+        value: UInt64?,
+        coveredAttempts: UInt64?,
+        totalAttempts: UInt64
+    ) -> String {
+        let base = formatCount(value)
+        guard value != nil,
+              let covered = coveredAttempts,
+              totalAttempts > 0,
+              covered < totalAttempts else {
+            return base
+        }
+        return "\(base)（仅 \(covered) 次上报）"
+    }
 }

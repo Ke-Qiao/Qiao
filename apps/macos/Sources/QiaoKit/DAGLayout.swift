@@ -22,12 +22,86 @@ public struct DAGLayoutEdge: Sendable, Equatable, Identifiable {
     public let isPlaceholder: Bool
 }
 
+public enum DAGNavigationDirection: Sendable, Equatable {
+    case up
+    case down
+    case left
+    case right
+}
+
 public struct DAGLayoutResult: Sendable, Equatable {
     public let columns: [[DAGLayoutNode]]
     public let edges: [DAGLayoutEdge]
 
     public var isEmpty: Bool {
         columns.isEmpty
+    }
+
+    /// Pure topological keyboard navigation across selectable task nodes in a horizontal (Left -> Right) pipeline:
+    /// `left`/`right` move between upstream/downstream stage columns; `up`/`down` move between parallel branches in the same column.
+    public func neighborTaskID(from currentTaskID: Int64?, direction: DAGNavigationDirection) -> Int64? {
+        let taskStages: [(stageIndex: Int, taskIDs: [Int64])] = columns.enumerated().compactMap { idx, nodes in
+            let ids = nodes.compactMap(\.taskID)
+            return ids.isEmpty ? nil : (idx, ids)
+        }
+        guard let firstStage = taskStages.first else { return nil }
+        guard let currentTaskID,
+              let stagePos = taskStages.firstIndex(where: { $0.taskIDs.contains(currentTaskID) }),
+              let itemPos = taskStages[stagePos].taskIDs.firstIndex(of: currentTaskID) else {
+            return firstStage.taskIDs.first
+        }
+
+        let currentStageIDs = taskStages[stagePos].taskIDs
+
+        switch direction {
+        case .up:
+            return itemPos > 0 ? currentStageIDs[itemPos - 1] : currentTaskID
+        case .down:
+            return itemPos + 1 < currentStageIDs.count ? currentStageIDs[itemPos + 1] : currentTaskID
+        case .left, .right:
+            let nextStagePos = (direction == .right) ? (stagePos + 1) : (stagePos - 1)
+            guard taskStages.indices.contains(nextStagePos) else { return currentTaskID }
+            let targetIDs = taskStages[nextStagePos].taskIDs
+
+            let connected = targetIDs.filter { cand in
+                if direction == .right {
+                    return hasDirectOrPlaceholderLink(from: currentTaskID, to: cand)
+                } else {
+                    return hasDirectOrPlaceholderLink(from: cand, to: currentTaskID)
+                }
+            }
+            let candidates = connected.isEmpty ? targetIDs : connected
+            let sourceY = Self.normalizedBranchPosition(index: itemPos, count: currentStageIDs.count)
+
+            return candidates.min { a, b in
+                let idxA = targetIDs.firstIndex(of: a) ?? 0
+                let idxB = targetIDs.firstIndex(of: b) ?? 0
+                let distA = abs(Self.normalizedBranchPosition(index: idxA, count: targetIDs.count) - sourceY)
+                let distB = abs(Self.normalizedBranchPosition(index: idxB, count: targetIDs.count) - sourceY)
+                if abs(distA - distB) < 1e-6 {
+                    return idxA < idxB
+                }
+                return distA < distB
+            }
+        }
+    }
+
+    private func hasDirectOrPlaceholderLink(from parentID: Int64, to childID: Int64) -> Bool {
+        let fromNode = "task-\(parentID)"
+        let toNode = "task-\(childID)"
+        if edges.contains(where: { !$0.isTransitive && $0.fromNodeID == fromNode && $0.toNodeID == toNode }) {
+            return true
+        }
+        return edges.contains { inEdge in
+            inEdge.isPlaceholder && inEdge.fromNodeID == fromNode && edges.contains { outEdge in
+                outEdge.isPlaceholder && outEdge.fromNodeID == inEdge.toNodeID && outEdge.toNodeID == toNode
+            }
+        }
+    }
+
+    private static func normalizedBranchPosition(index: Int, count: Int) -> Double {
+        guard count > 1 else { return 0.5 }
+        return Double(index) / Double(count - 1)
     }
 }
 

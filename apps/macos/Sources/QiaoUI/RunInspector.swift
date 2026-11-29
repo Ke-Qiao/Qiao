@@ -1,0 +1,359 @@
+import QiaoKit
+import SwiftUI
+
+struct RunInspector: View {
+    @Bindable var store: WorkbenchStore
+    @Bindable var ui: UIState
+    let run: RunRecord
+
+    @State private var copied: String?
+    @State private var isDriverLogExpanded = false
+    @State private var didAutoExpandLog = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("运行概览")
+                            .font(.title3.weight(.semibold))
+                        Text("点击流程图中的任一节点可查看它的实时工作与提示词。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                            ui.dismissInspector(in: store)
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .background(Palette.well, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭面板 (Esc)")
+                }
+
+                if let driver = store.driverStatus,
+                   let errorText = driver.error?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !errorText.isEmpty {
+                    Callout(tint: .red, symbol: "exclamationmark.octagon.fill") {
+                        HStack {
+                            Text("后台执行器异常停止")
+                                .font(.callout.weight(.semibold))
+                            Spacer()
+                            Button(copied == "drv-err" ? "已复制" : "复制") {
+                                Platform.copy(errorText)
+                                flash("drv-err")
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                        Text(errorText)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 9) {
+                    if let project = store.snapshot?.project {
+                        row("仓库", project.repoName, help: project.root)
+                        row("分支", project.displayBranch)
+                        row("基线", project.shortBase, mono: true, help: project.base)
+                    }
+                    if let snapshot = store.snapshot {
+                        row("状态", RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label)
+                    }
+                    if let driver = store.driverStatus {
+                        row("执行器", driverLabel(driver))
+                    }
+                    if !run.checkCommand.isEmpty {
+                        row("测试命令", PipelinePresets.displayCommand(run.checkCommand), mono: true)
+                    }
+                    row("工作目录", run.workDirPath.abbreviatingHome, mono: true, help: run.workDirPath)
+                }
+                .font(.callout)
+
+                HStack(spacing: 8) {
+                    Button("显示数据库") { Platform.reveal(run.databasePath) }
+                    Button("显示工作目录") { Platform.reveal(run.workDirPath) }
+                }
+                .controlSize(.small)
+
+                if let driver = store.driverStatus, !driver.log.isEmpty {
+                    driverLogSection(driver: driver)
+                }
+
+                if store.backendCapabilities.contains(.usage),
+                   let usage = store.effectiveRunUsage,
+                   !usage.agents.isEmpty {
+                    runUsageSection(usage: usage)
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionLabel("外部代理")
+                    if store.sessions.isEmpty {
+                        Text("没有代理连接。把 AGY 或其他 MCP 宿主指向这次运行，然后运行 qiao-work 技能。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ForEach(store.sessions) { session in
+                            HStack(spacing: 10) {
+                                RoleGlyph(agent: session.agent, size: 22)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(session.clientName)
+                                        .font(.callout.weight(.medium))
+                                    let referenceNow = store.isPreview
+                                        ? Date(timeIntervalSince1970: Double(session.lastSeenMs) / 1000)
+                                        : Date()
+                                    Text("\(session.agent) · 已连接 \(TimeFormat.relative(Date(timeIntervalSince1970: Double(session.connectedAtMs) / 1000), now: referenceNow))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Circle().fill(.green).frame(width: 6, height: 6)
+                            }
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button(copied == "cmd" ? "已复制" : "复制命令") {
+                            if let command = store.mcpCommandString(forRole: "agy") {
+                                Platform.copy(command)
+                                flash("cmd")
+                            }
+                        }
+                        Button(copied == "json" ? "已复制" : "复制 JSON 配置") {
+                            if let json = store.mcpServerJSONSnippet(forRole: "agy") {
+                                Platform.copy(json)
+                                flash("json")
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                if let policy = store.modelPolicy, store.snapshot?.status != "cancelled" {
+                    VStack(alignment: .leading, spacing: 8) {
+                        SectionLabel("模型")
+                        Toggle(isOn: Binding(
+                            get: { policy.requireChoice },
+                            set: { value in Task { await store.setRunModelPolicy(requireChoice: value) } }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("编码前由我选择模型")
+                                Text("关闭时使用各 CLI 的默认模型。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+                }
+
+                if let snapshot = store.snapshot, !snapshot.tasks.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        SectionLabel("管线复用")
+                        HStack {
+                            Text("将本次运行的任务图拓扑与通用指令提取为可编辑模板。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button {
+                                ui.openTemplateExtractor(for: run, in: store)
+                            } label: {
+                                Label("存为管线模板…", systemImage: "point.3.connected.trianglepath.dotted")
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onAppear {
+            autoExpandDriverLogIfNeeded()
+            store.isShowingRunOverviewLog = isDriverLogExpanded
+        }
+        .onDisappear {
+            store.isShowingRunOverviewLog = false
+        }
+        .onChange(of: store.driverStatus?.state) { _, _ in
+            autoExpandDriverLogIfNeeded()
+        }
+        .task(id: store.driverStatus?.log) {
+            if isDriverLogExpanded {
+                await store.refreshDriverLogTail(force: true)
+            }
+        }
+    }
+
+    private func autoExpandDriverLogIfNeeded() {
+        guard !didAutoExpandLog,
+              let state = store.driverStatus?.state,
+              ["failed", "interrupted"].contains(state) else { return }
+        didAutoExpandLog = true
+        isDriverLogExpanded = true
+        store.isShowingRunOverviewLog = true
+    }
+
+    @ViewBuilder
+    private func runUsageSection(usage: RunUsageWire) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionLabel("用量")
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(usage.agents.enumerated()), id: \.element.agent) { index, agent in
+                    if index > 0 {
+                        Divider().padding(.leading, 34)
+                    }
+                    let inputFormatted = UsageFormatter.formatFieldWithCoverage(
+                        value: agent.tokens.inputTokens,
+                        coveredAttempts: agent.fieldAttempts?.inputTokens,
+                        totalAttempts: agent.attempts
+                    )
+                    let outputFormatted = UsageFormatter.formatFieldWithCoverage(
+                        value: agent.tokens.outputTokens,
+                        coveredAttempts: agent.fieldAttempts?.outputTokens,
+                        totalAttempts: agent.attempts
+                    )
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 10) {
+                            RoleGlyph(agent: agent.agent, size: 22)
+                            Text(RoleStyle.name(agent.agent))
+                                .font(.callout.weight(.medium))
+                            Spacer()
+                            Text("\(agent.reportedAttempts)/\(agent.attempts) 次上报")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 12) {
+                            Text("输入 \(inputFormatted)")
+                            Text("输出 \(outputFormatted)")
+                        }
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 32)
+
+                        if agent.tokens.cacheReadTokens != nil || agent.tokens.cacheWriteTokens != nil {
+                            Text("缓存读 \(UsageFormatter.formatCount(agent.tokens.cacheReadTokens)) · 写 \(UsageFormatter.formatCount(agent.tokens.cacheWriteTokens))（已含于输入）")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .padding(.leading, 32)
+                        }
+                    }
+                    .padding(.vertical, 9)
+                    .help(UsageFormatter.cacheBreakdownTooltip(agent.tokens))
+                }
+            }
+            .padding(.horizontal, 12)
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private func driverLogSection(driver: DriverStatusWire) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: $isDriverLogExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        if let tail = store.driverLogTail {
+                            if tail.isTruncated {
+                                Text("仅显示末尾 128 KiB")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if let updated = tail.updatedAt {
+                                Text("更新于 \(TimeFormat.clock(updated))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button {
+                            Task { await store.refreshDriverLogTail(force: true) }
+                        } label: {
+                            Label("刷新", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .help("刷新执行器日志")
+
+                        Button("在访达中定位日志") {
+                            Platform.reveal(driver.log)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                    .padding(.top, 6)
+
+                    LogBox(
+                        text: store.driverLogTail?.content ?? "",
+                        height: 220,
+                        followsTail: driver.state == "running"
+                    )
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("执行器日志")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    if ["failed", "interrupted"].contains(driver.state) {
+                        Circle()
+                            .fill(driver.state == "failed" ? Color.red : Color.orange)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+            }
+        }
+        .onChange(of: isDriverLogExpanded) { _, expanded in
+            store.isShowingRunOverviewLog = expanded
+            if expanded {
+                Task { await store.refreshDriverLogTail(force: true) }
+            }
+        }
+    }
+
+    private func row(_ label: String, _ value: String, mono: Bool = false, help: String? = nil) -> some View {
+        GridRow {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .gridColumnAlignment(.trailing)
+            Text(value)
+                .font(mono ? .system(size: 11.5, design: .monospaced) : .callout)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(help ?? value)
+        }
+    }
+
+    private func driverLabel(_ driver: DriverStatusWire) -> String {
+        switch driver.state {
+        case "running": return driver.pid.map { "运行中 · PID \($0)" } ?? "运行中"
+        case "starting": return "正在启动"
+        case "idle": return "未启动"
+        case "completed": return "已结束"
+        case "failed": return "已停止（出错）"
+        case "interrupted": return "意外中断"
+        case "cancelled": return "已取消"
+        case "released": return "前台已释放"
+        default: return driver.state
+        }
+    }
+
+    private func flash(_ key: String) {
+        copied = key
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            if copied == key { copied = nil }
+        }
+    }
+}
