@@ -71,6 +71,8 @@ pub struct CodingAttemptStatus {
     pub attempt: u32,
     pub status: String,
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_log_tail: Option<String>,
 }
 
 impl CodingAttemptStatus {
@@ -96,6 +98,7 @@ impl CodingAttemptStatus {
             attempt,
             status,
             commit,
+            check_log_tail: None,
         })
     }
 }
@@ -104,6 +107,91 @@ pub struct TaskState {
     pub id: i64,
     pub agent: String,
     pub status: String,
+}
+
+#[derive(Serialize)]
+pub struct ProjectRunMetadata {
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub latest_activity: Option<String>,
+    #[serde(default)]
+    pub request_summary: Option<String>,
+    #[serde(default)]
+    pub approved: bool,
+}
+
+pub(crate) fn request_summary(request: &str) -> String {
+    let clean = qiao_protocol::redaction::scrub_diagnostic(request);
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let mut summary: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        summary.pop();
+        summary.push('…');
+    }
+    summary
+}
+
+fn stored_request_summary(conn: &rusqlite::Connection) -> Result<Option<String>> {
+    use crate::inbox::has_table;
+    if has_table(conn, "qiao_request_summary")? {
+        return Ok(conn
+            .query_row("SELECT summary FROM qiao_request_summary", [], |r| r.get(0))
+            .optional()?);
+    }
+    if has_table(conn, "qiao_dispatch")?
+        && let Some(request) = conn
+            .query_row(
+                "SELECT request FROM qiao_dispatch ORDER BY task_id LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        return Ok(Some(request_summary(&request)));
+    }
+    let instruction: Option<String> = conn
+        .query_row(
+            "SELECT instruction FROM inbox_tasks ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(instruction) = instruction else {
+        return Ok(None);
+    };
+    // Prefer the template's exact prefix: a node's own instruction may contain "User request".
+    let prefix: Option<String> = if has_table(conn, "qiao_pipeline_template")? {
+        conn.query_row(
+            "SELECT json_extract(body,'$.nodes[0].id'),json_extract(body,'$.nodes[0].instruction')
+            FROM qiao_pipeline_template LIMIT 1",
+            [],
+            |r| {
+                Ok(format!(
+                    "Task [{}]\n{}\n\nUser request\n",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                ))
+            },
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let request = match prefix {
+        Some(prefix) => instruction.strip_prefix(&prefix),
+        None => instruction
+            .split_once("\n\nUser request\n")
+            .map(|(_, text)| text),
+    };
+    Ok(request.map(|text| {
+        request_summary(
+            text.split("\n\nOperator feedback after attempt ")
+                .next()
+                .unwrap_or(text),
+        )
+    }))
 }
 
 fn run_status<'a>(
@@ -126,6 +214,57 @@ fn run_status<'a>(
 }
 
 impl Inbox {
+    pub fn project_run_metadata(&self) -> Result<ProjectRunMetadata> {
+        use crate::inbox::has_table;
+        let tx = self.conn.unchecked_transaction()?;
+        let created_at: Option<String> = if has_table(&tx, "qiao_run_meta")? {
+            tx.query_row(
+                "SELECT created_at FROM qiao_run_meta WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let (first, last): (Option<String>, Option<String>) = if has_table(&tx, "qiao_events")? {
+            tx.query_row(
+                "SELECT MIN(timestamp),MAX(timestamp) FROM qiao_events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            (None, None)
+        };
+        let tool_activity: Option<String> = if has_table(&tx, "qiao_activity")? {
+            tx.query_row("SELECT MAX(timestamp) FROM qiao_activity", [], |r| r.get(0))?
+        } else {
+            None
+        };
+        let heartbeat: Option<String> =
+            if has_table(&tx, "qiao_claim_leases")? {
+                tx.query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', MAX(heartbeat_at_ms)/1000.0, 'unixepoch')
+                 FROM qiao_claim_leases", [], |r| r.get(0))?
+            } else {
+                None
+            };
+        let created_at = created_at.or(first);
+        let latest_activity = last
+            .max(tool_activity)
+            .max(heartbeat)
+            .max(created_at.clone());
+        let summary = stored_request_summary(&tx)?;
+        let approved = self.approval()?.is_some();
+        tx.commit()?;
+        Ok(ProjectRunMetadata {
+            created_at,
+            latest_activity,
+            request_summary: summary,
+            approved,
+        })
+    }
+
     /// Aggregate status and counts in one read transaction without fetching task contents.
     pub fn task_counts(&self) -> Result<(&'static str, BTreeMap<String, u64>)> {
         let tx = self.conn.unchecked_transaction()?;
@@ -356,6 +495,20 @@ impl Inbox {
             .into_iter()
             .map(|row| {
                 let mut check = CodingAttemptStatus::from_row(row, &project, cancelled)?;
+                if check.status == "failed"
+                    && let Some(log) = self.check_log_attempt(check.id, check.attempt)?.log
+                    && let Ok(contents) = crate::snapshot_read::read_bound_check_log(&project, &log)
+                {
+                    // The bound file's first line is the private identity nonce.
+                    let body = contents.split_once('\n').map_or("", |(_, body)| body);
+                    let body = if body.starts_with("Command ") {
+                        body.split_once('\n').map_or("", |(_, output)| output)
+                    } else {
+                        body
+                    };
+                    let tail = qiao_protocol::redaction::diagnostic_tail(body, 4096);
+                    check.check_log_tail = (!tail.is_empty()).then_some(tail);
+                }
                 if let Some(commit) = &check.commit {
                     // A graph dependency alone does not prove this exact revision was tested.
                     let included = match &task.commit {
@@ -371,5 +524,31 @@ impl Inbox {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(CodingStatus { task, integrations })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_project_summary_reads_only_the_original_request() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("run.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let flow = serde_json::from_value(serde_json::json!({"nodes":[
+            {"id":"plan","agent":"agy","instruction":"Plan\n\nUser request\nprivate node directions"}
+        ]}))?;
+        db.submit_pipeline(&flow, "用户目标\nBearer private-token", None)?;
+        let meta = db.project_run_metadata()?;
+        db.conn.execute_batch("DROP TABLE qiao_request_summary")?;
+        let legacy = Inbox::open_read_only(&path)?.project_run_metadata()?;
+        assert_eq!(meta.request_summary, legacy.request_summary);
+        assert_eq!(
+            legacy.request_summary.as_deref(),
+            Some("用户目标 Bearer [REDACTED:bearer_token]")
+        );
+        assert!(legacy.created_at.is_some() && legacy.latest_activity >= legacy.created_at);
+        Ok(())
     }
 }

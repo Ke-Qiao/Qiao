@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     thread,
@@ -213,6 +213,52 @@ pub(crate) fn blob(root: &Path, entry: &TreeEntry, max_bytes: usize) -> Result<V
     let data = run(root, &["cat-file", "blob", &entry.oid], &[], entry.size)?;
     ensure!(data.len() == entry.size, "snapshot blob size mismatch");
     Ok(data)
+}
+
+/// Read each requested regular blob from one Git process. Keep at most one body in memory.
+fn visit_blobs(
+    root: &Path,
+    sizes: &BTreeMap<&str, usize>,
+    mut visit: impl FnMut(&str, &[u8]),
+) -> Result<()> {
+    if sizes.is_empty() {
+        return Ok(());
+    }
+    let mut child = command(root, &["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start snapshot blob batch")?;
+    let result = (|| -> Result<()> {
+        let mut input = child.stdin.take().context("missing batch input")?;
+        let mut output = BufReader::new(child.stdout.take().context("missing batch output")?);
+        let mut body = Vec::new();
+        let mut header = String::new();
+        for (&oid, &size) in sizes {
+            writeln!(input, "{oid}")?;
+            header.clear();
+            (&mut output).take(128).read_line(&mut header)?;
+            ensure!(
+                header == format!("{oid} blob {size}\n"),
+                "unexpected batch blob header"
+            );
+            body.resize(size, 0);
+            output.read_exact(&mut body)?;
+            let mut newline = [0];
+            output.read_exact(&mut newline)?;
+            ensure!(newline == [b'\n'], "incomplete batch blob");
+            visit(oid, &body);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    ensure!(status.success(), "snapshot blob batch failed ({status})");
+    Ok(())
 }
 
 pub(crate) fn ancestor(root: &Path, a: &str, b: &str) -> Result<bool> {

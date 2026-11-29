@@ -1,6 +1,7 @@
 //! Service-facing snapshot queries. Only an owned, fully scrubbed view crosses the boundary.
 //! The caller never supplies a Git object id, a worktree, or a filesystem log path.
 mod artifact;
+pub(crate) use artifact::read_bound_check_log;
 pub use artifact::{ArtifactKind, ArtifactPage, open_bound_check_log};
 
 use crate::{

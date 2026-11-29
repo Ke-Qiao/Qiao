@@ -189,6 +189,106 @@ fn coding_status_is_scoped_to_the_current_receipt_and_exact_code_lineage() -> Re
 }
 
 #[test]
+fn failed_coding_check_returns_only_scrubbed_tail_of_its_bound_log() -> Result<()> {
+    use crate::retry::{CheckLogIdentity, NativeLineage, ProcessInstance};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let f = Fixture::new()?;
+    let mut db = Inbox::open(&f.db)?;
+    let flow = serde_json::from_value(json!({"nodes":[
+        {"id":"work","agent":"agy","role":"code","instruction":"edit"},
+        {"id":"test","agent":"integrator","needs":["work"],"instruction":"check"}
+    ]}))?;
+    let ids = db.submit_pipeline(&flow, "change", Some(&f.project))?;
+    let id = ids["work"];
+    let token = db.claim_external_code(id, 1)?.unwrap().token.unwrap();
+    let commit = f.code("candidate", "changed")?;
+    let tree = f.temp.path().join("candidate");
+    assert!(
+        db.record_external_worktree(id, 1, &"0".repeat(64), &tree)
+            .is_err()
+    );
+    db.record_external_worktree(id, 1, &token, &tree)?;
+    db.record_external_worktree(id, 1, &token, &tree)?;
+    assert!(
+        db.record_external_worktree(id, 1, &token, &tree.join("other"))
+            .is_err()
+    );
+    db.finish_external_code(
+        id,
+        1,
+        &token,
+        &json!({"project":f.project,"commit":commit}).to_string(),
+    )?;
+    let reader = Inbox::open_read_only(&f.db)?;
+    let record = &reader.attempts(id)?[0];
+    assert_eq!(record.worktree.as_ref(), Some(&tree));
+    assert!(record.ended_at_ms.unwrap() >= record.started_at_ms.unwrap());
+    let check = db.claim("integrator")?.unwrap();
+    let receipt = check.token.unwrap();
+    let admin = PathBuf::from(git(&tree, &["rev-parse", "--absolute-git-dir"])?);
+    let log = admin.join("qiao-check.log");
+    let header = format!("Qiao check {:032x}\n", 42);
+    fs::write(
+        &log,
+        format!(
+            "{header}initial output\n{}\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\nAPI_KEY=check-secret\nlast failure\n",
+            "长".repeat(1800),
+            "private-body\n".repeat(400)
+        ),
+    )?;
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600))?;
+    let meta = fs::metadata(&log)?;
+    db.record_tracked_launch_with_log(
+        check.id,
+        &receipt,
+        &tree,
+        NativeLineage {
+            host: "fixture".into(),
+            boot: "fixture".into(),
+            observer: "fixture".into(),
+            root: ProcessInstance {
+                pid: 123,
+                generation: 1,
+            },
+            descendants: vec![],
+        },
+        Some(&CheckLogIdentity {
+            path: log.clone(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            nonce: 42,
+        }),
+    )?;
+    assert!(
+        reader.coding_status(id, 1, &token)?.integrations[0]
+            .check_log_tail
+            .is_none()
+    );
+    db.fail(check.id, &receipt, "failed")?;
+    let tail = reader
+        .coding_status(id, 1, &token)?
+        .integrations
+        .remove(0)
+        .check_log_tail
+        .unwrap();
+    assert!(tail.len() <= 4096 && tail.ends_with("last failure") && tail.contains("[REDACTED:"));
+    for private in [
+        "initial output",
+        "private-body",
+        "check-secret",
+        "Qiao check",
+    ] {
+        assert!(!tail.contains(private));
+    }
+    fs::rename(&log, admin.join("original"))?;
+    fs::write(log, format!("{header}replacement\n"))?;
+    let status = reader.coding_status(id, 1, &token)?;
+    assert_eq!(status.integrations[0].status, "failed");
+    assert!(status.integrations[0].check_log_tail.is_none());
+    Ok(())
+}
+
+#[test]
 fn agy_code_claim_is_exact_and_revision_keeps_the_frozen_prior_change() -> Result<()> {
     let f = Fixture::new()?;
     let p = &f.project;
@@ -545,6 +645,90 @@ fn snapshot_uses_authenticated_service_candidate_oid_not_arbitrary_summary_text(
     let (base, tree, _, _) = f.stored(review.task_id)?;
     assert!(ancestor(&f.project.root, &changed, &base)?);
     assert_eq!(tree, tree_of(&f.project.root, &changed)?);
+    Ok(())
+}
+
+#[test]
+fn worktrees_keep_the_handoff_while_snapshot_clients_reuse_policy_bound_classification()
+-> Result<()> {
+    let mut f = Fixture::new()?;
+    for path in ["one.txt", "duplicate.txt"] {
+        fs::write(f.project.root.join(path), "Bearer snapshot-test-secret")?;
+    }
+    fs::write(f.project.root.join("binary.dat"), [0, 10, 255])?;
+    git(&f.project.root, &["add", "."])?;
+    git(&f.project.root, &["commit", "-qm", "classified files"])?;
+    f.project.base = git(&f.project.root, &["rev-parse", "HEAD"])?;
+    let mut db = Inbox::open(&f.db)?;
+    let flow = serde_json::from_value(json!({"nodes":[
+        {"id":"code","agent":"agy","role":"code","instruction":"edit"},
+        {"id":"local","agent":"codex","instruction":"continue","needs":["code"]},
+        {"id":"remote","agent":"chatgpt-web","instruction":"inspect"},
+        {"id":"second","agent":"claude","instruction":"edit again"}
+    ]}))?;
+    let ids = db.submit_pipeline(&flow, "goal", Some(&f.project))?;
+    let code = db.claim_external_code(ids["code"], 1)?.unwrap();
+    assert!(!code.instruction.contains("Snapshot file:"));
+    let flags: String = db
+        .conn
+        .query_row("SELECT flags FROM qiao_manifest_cache", [], |r| r.get(0))?;
+    let flags: Value = serde_json::from_str(&flags)?;
+    assert_eq!(flags["redacted"].as_array().unwrap().len(), 1);
+    assert_eq!(flags["binary"].as_array().unwrap().len(), 1);
+    let (_, _, _, omissions) = f.stored(code.id)?;
+    assert!(
+        omissions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["path"] == "binary.dat" && o["reason"] == "binary_blob")
+    );
+    let changed = f.code("candidate", "new code")?;
+    db.finish_external_code(
+        code.id,
+        1,
+        &code.token.unwrap(),
+        &json!({"project":f.project,"commit":changed,"summary":"upstream finding"}).to_string(),
+    )?;
+    drop(db);
+    let mut db = Inbox::open(&f.db)?;
+    // A second process can render a different prompt without rebuilding or publishing the same flags.
+    db.conn.execute_batch(
+        "CREATE TRIGGER guard_cache_hit BEFORE INSERT ON qiao_manifest_cache BEGIN
+        SELECT RAISE(ABORT,'unexpected cache miss'); END;",
+    )?;
+    let (_, token) = db.issue_service_credential("chatgpt-web", 100)?;
+    let remote = db
+        .claim_service_task_at(&token, "remote", None, || 101, || Ok(()))?
+        .unwrap();
+    assert!(remote.instruction.contains("Snapshot file:"));
+    assert!(
+        remote.instruction.contains("duplicate.txt")
+            && !remote.instruction.contains("snapshot-test-secret")
+    );
+    assert!(!remote.instruction.contains("binary.dat"));
+    db.conn.execute_batch("DROP TRIGGER guard_cache_hit")?;
+    let local = db.claim("codex")?.unwrap();
+    assert!(
+        local.instruction.contains("upstream finding")
+            && local.instruction.contains("Snapshot diffstat:")
+    );
+    assert!(!local.instruction.contains("Snapshot file:"));
+    let policy = crate::state_machine::DEFAULT_EXPORT_POLICY_TOML.replace("\"bearer_token\", ", "");
+    db.conn.execute("INSERT INTO qiao_export_policies(scrubber_version,policy_toml,policy_digest) VALUES(1,?1,?2)",
+        params![policy, crate::crypto::sha256_hex(policy.as_bytes())])?;
+    let second = db.claim("claude")?.unwrap();
+    assert!(!second.instruction.contains("Snapshot file:"));
+    let redacted: String = db.conn.query_row(
+        "SELECT redacted_paths_json FROM qiao_input_snapshots WHERE task_id=?1",
+        [second.id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(redacted, "[]");
+    let count: i64 = db
+        .conn
+        .query_row("SELECT count(*) FROM qiao_manifest_cache", [], |r| r.get(0))?;
+    assert_eq!(count, 3);
     Ok(())
 }
 

@@ -31,6 +31,10 @@ pub(super) enum Operation {
     FollowUps { after_id: i64, limit: usize },
     Doctor,
     Inventory,
+    ProjectRuns {
+        project: PathBuf,
+        library: PathBuf,
+    },
     Models {
         agent: String,
     },
@@ -150,6 +154,9 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::FollowUps{after_id,limit}=>to_value(Inbox::open_read_only(db)?.list_follow_ups(after_id,limit)?)?,
         Operation::Doctor => to_value(qiao_agents::discover())?,
         Operation::Inventory => to_value(inventory::inspect(db)?)?,
+        Operation::ProjectRuns { project, library } => {
+            to_value(crate::project_runs::list(&project, &library)?)?
+        }
         Operation::Models { agent } => to_value(qiao_agents::models::catalog(&agent)?)?,
         Operation::ModelPolicy => to_value(Inbox::open_read_only(db)?.model_policy()?)?,
         Operation::SetModelPolicy { require_choice } => {

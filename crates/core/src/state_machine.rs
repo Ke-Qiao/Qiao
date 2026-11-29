@@ -1902,7 +1902,7 @@ impl Inbox {
                 (basis, policy)
             };
             let task_id = basis.task_id;
-            let prepared = Prepared::build(&basis, &policy)?;
+            let prepared = Prepared::build(&self.conn, &basis, &policy, false)?;
             on_before_cas_bind()?;
             let _ref_guard = prepared.reserve(&self.conn, &basis)?;
 
@@ -2236,7 +2236,7 @@ impl Inbox {
             read.commit()?;
             (basis, policy)
         };
-        let prepared = Prepared::build(&basis, &policy)?;
+        let prepared = Prepared::build(&self.conn, &basis, &policy, false)?;
         ensure!(
             prepared.tree.is_none() || base_mode != TakeoverBaseMode::FromFailedWorktree,
             "snapshot takeover requires a pinned Git commit, not a mutable failed worktree"

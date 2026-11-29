@@ -5,6 +5,7 @@ pub mod activity;
 pub mod crypto;
 pub mod lineage;
 pub mod placement;
+pub mod redaction;
 
 /// Reasoning effort levels supported by Codex (`-c model_reasoning_effort="..."`).
 pub const VALID_REASONING_EFFORTS: &[&str] =

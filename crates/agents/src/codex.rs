@@ -1,5 +1,5 @@
 use crate::process;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{path::Path, time::Duration};
@@ -136,16 +136,22 @@ pub(super) async fn command(
     }
 
     cmd.args(features);
+    // Codex splits override paths at every dot, even inside quotes. Put the names in
+    // the TOML value, where its parser preserves quoted keys and merges the table.
+    let mut disabled = Vec::new();
     for server in servers {
         ensure!(
-            !server.name.is_empty()
-                && server
-                    .name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+            !server.name.is_empty() && !server.name.chars().any(char::is_control),
             "cannot safely disable an invalid Codex MCP server name"
         );
-        cmd.args(["-c", &format!("mcp_servers.{}.enabled=false", server.name)]);
+        disabled.push(format!(
+            "{}={{enabled=false}}",
+            serde_json::to_string(&server.name)?
+        ));
+    }
+    if !disabled.is_empty() {
+        cmd.arg("-c")
+            .arg(format!("mcp_servers={{{}}}", disabled.join(",")));
     }
     if let Some(model) = model {
         cmd.args(["--model", model]);
@@ -180,7 +186,17 @@ pub(super) fn result(bytes: &[u8]) -> Result<String> {
                         .to_owned(),
                 );
             }
-            "turn.failed" => bail!("Codex reported a failed turn"),
+            "turn.failed" => {
+                let message = event["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["error"].as_str())
+                    .or_else(|| event["message"].as_str())
+                    .unwrap_or("");
+                return Err(qiao_sys::supervisor::reported_error(
+                    "Codex reported a failed turn",
+                    message,
+                ));
+            }
             "turn.completed" => complete = true,
             _ => {}
         }

@@ -371,6 +371,7 @@ impl Inbox {
             "AGY coding requires a pinned Git project"
         );
         validate_text(request, "request")?;
+        let summary = crate::view::request_summary(request);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -380,7 +381,12 @@ impl Inbox {
         // The table also marks a frozen pipeline when no Git project was bound.
         tx.execute_batch(
             "CREATE TABLE qiao_project(root TEXT NOT NULL, base TEXT NOT NULL, branch TEXT);
-             CREATE TABLE qiao_pipeline_template(body TEXT NOT NULL)",
+             CREATE TABLE qiao_pipeline_template(body TEXT NOT NULL);
+             CREATE TABLE qiao_request_summary(summary TEXT NOT NULL)",
+        )?;
+        tx.execute(
+            "INSERT INTO qiao_request_summary(summary) VALUES (?1)",
+            [summary],
         )?;
         tx.execute(
             "INSERT INTO qiao_pipeline_template(body) VALUES (?1)",

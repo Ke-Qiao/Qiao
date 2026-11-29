@@ -452,6 +452,17 @@ fn named_backend_task_delivers_a_tested_change_through_the_coding_mcp() -> Resul
     let id = task["id"].as_i64().context("missing task ID")?;
     let tree = Path::new(claimed["worktree"].as_str().context("missing worktree")?);
     assert!(tree.starts_with(run_dir.canonicalize()?.join("worktrees")));
+    let attempts = request(&db, json!({"op":"attempts","task":id}))?;
+    assert_eq!(attempts[0]["worktree"], claimed["worktree"]);
+    assert!(attempts[0]["started_at_ms"].is_i64());
+    assert!(attempts[0]["ended_at_ms"].is_null());
+    assert!(
+        !task["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Snapshot file:")
+    );
+
     let status = json!({"run":run,"id":id,"attempt":1,"token":task["token"]});
     let mut finish = status.clone();
     finish["summary"] = json!("Fixed readiness; two tests passed.");
@@ -614,6 +625,61 @@ fn named_backend_task_delivers_a_tested_change_through_the_coding_mcp() -> Resul
 }
 
 #[test]
+fn coding_worktree_and_timestamps_follow_the_attempt_across_host_restarts() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let repo = project(fixture.path())?;
+    let db = fixture.path().join("run.sqlite");
+    let worktrees = fixture.path().join("worktrees");
+    let id = request(
+        &db,
+        json!({"op":"submit","project":repo,"request":"test attempt tracking",
+        "pipeline":{"nodes":[{"id":"edit","agent":"agy","role":"code","instruction":"edit"}]}}),
+    )?["edit"]
+        .clone();
+    let start = || {
+        let mut host = Host::spawn(
+            Command::new(env!("CARGO_BIN_EXE_qiao"))
+                .arg("--db")
+                .arg(&db)
+                .args(["mcp", "--agent", "agy", "--coding-work-dir"])
+                .arg(&worktrees),
+        );
+        host.initialize("attempt-observer");
+        host
+    };
+    let mut host = start();
+    let claimed = host.call("claim_code", json!({"id":id,"attempt":1}))?;
+    let first = &request(&db, json!({"op":"attempts","task":id}))?[0];
+    assert_eq!(first["worktree"], claimed["worktree"]);
+    assert!(first["started_at_ms"].is_number() && first["ended_at_ms"].is_null());
+    assert!(
+        !claimed["task"]["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Snapshot file:")
+    );
+    host.close();
+    let mut host = start();
+    host.call("finish_code", json!({"id":id,"attempt":1,"token":claimed["task"]["token"],"failed":true,"summary":"fixture failure"}))?;
+    request(&db, json!({"op":"retry","task":id,"expected_attempt":1}))?;
+    let second = host.call("claim_code", json!({"id":id,"attempt":2}))?;
+    let attempts = request(&db, json!({"op":"attempts","task":id}))?;
+    assert_eq!(attempts[0]["worktree"], claimed["worktree"]);
+    assert_eq!(attempts[1]["worktree"], second["worktree"]);
+    assert_ne!(attempts[1]["worktree"], attempts[0]["worktree"]);
+    assert!(
+        attempts[0]["ended_at_ms"].as_i64().unwrap() >= first["started_at_ms"].as_i64().unwrap()
+    );
+    assert!(
+        !attempts
+            .to_string()
+            .contains(claimed["task"]["token"].as_str().unwrap())
+    );
+    host.close();
+    Ok(())
+}
+
+#[test]
 fn coding_status_keeps_failed_verification_separate_and_omits_unrelated_nodes() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let repo = project(fixture.path())?;
@@ -653,12 +719,25 @@ fn coding_status_keeps_failed_verification_separate_and_omits_unrelated_nodes() 
         .arg(&repo)
         .arg("--work-dir")
         .arg(&worktrees)
-        .args(["--", "/bin/sh", "-c", "test -f status && exit 7"])
+        .args(["--", "/bin/sh", "-c", r#"test -f status && printf '%06000d\nBearer secret-check-token\nfinal check failed\n' 0 && exit 7"#])
         .output()?;
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("check failed (exit status: 7)"));
+    let mut report = host.call("code_status", status)?;
+    let tail = report["integrations"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("check_log_tail")
+        .unwrap();
+    let tail = tail.as_str().unwrap();
+    assert!(
+        tail.len() <= 4096
+            && tail.contains("final check failed")
+            && tail.contains("exit status: 7")
+    );
+    assert!(!tail.contains("secret-check-token"));
     assert_eq!(
-        host.call("code_status", status)?,
+        report,
         json!({
             "id":ids["backend"],"attempt":1,"status":"completed","commit":worker_commit,"integrations":[
                 {"id":ids["verify"],"attempt":1,"status":"failed","commit":null}

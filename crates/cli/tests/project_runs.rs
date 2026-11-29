@@ -40,12 +40,12 @@ fn project_runs_filters_the_library_and_samples_real_mcp_connections() -> Result
     let other_project = control::project(other.path())?;
     let root = temp.path().canonicalize()?.join("Runs");
     let first = root.join("a/desktop.sqlite");
-    let second = root.join("b.sqlite3");
+    let second = root.join("0-old.sqlite3");
     let submit = |db: &Path, repo: &Path| {
         control::request(
             db,
             json!({
-                "op":"submit","project":repo,"request":"private request",
+                "op":"submit","project":repo,"request":format!("Inspect API_KEY=hidden-value\n{}", "项目".repeat(100)),
                 "pipeline":{"nodes":[{"id":"plan","agent":"agy","instruction":"private plan"},
                                      {"id":"code","agent":"codex","instruction":"private code"}]}
             }),
@@ -67,6 +67,8 @@ fn project_runs_filters_the_library_and_samples_real_mcp_connections() -> Result
         &receipt,
         &Observation {
             kind: ActivityKind::TurnCompleted,
+            tool_name: None,
+            detail: None,
             usage: Some(TokenUsage {
                 output_tokens: Some(6),
                 ..Default::default()
@@ -98,8 +100,22 @@ fn project_runs_filters_the_library_and_samples_real_mcp_connections() -> Result
     assert_eq!(view["other_projects"], 1);
     assert_eq!(view["unbound"], 1);
     assert_eq!(view["truncated"], false);
+    let ipc = control::request(
+        &root.join("unused.db"),
+        json!({"op":"project_runs","project":project,"library":root}),
+    )?;
+    assert_eq!(ipc, view);
+    assert!(!root.join("unused.db").exists());
     let runs = view["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2);
+    for run in runs {
+        assert!(run["created_at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(run["approved"], false);
+        let summary = run["request_summary"].as_str().unwrap();
+        assert!(summary.starts_with("Inspect ") && summary.ends_with('…'));
+        assert_eq!(summary.chars().count(), 160);
+    }
+    assert!(runs[0]["latest_activity"].as_str() > runs[1]["latest_activity"].as_str());
     assert_eq!(runs[0]["database"], json!(first));
     assert_eq!(runs[1]["database"], json!(second));
     assert_eq!(
@@ -116,7 +132,7 @@ fn project_runs_filters_the_library_and_samples_real_mcp_connections() -> Result
     assert_eq!(runs[1]["usage"]["agents"][0]["reported_attempts"], 0);
     let rendered = view.to_string();
     for secret in [
-        "private request",
+        "hidden-value",
         "private plan",
         "private code",
         "private output",

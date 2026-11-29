@@ -503,6 +503,7 @@ mod tests {
                 .is_err()
         );
         assert!(db.approval()?.is_none());
+        assert!(!db.project_run_metadata()?.approved);
         db.approve_review_revision(3, &hash, 1, |task, was_applying| {
             assert_eq!(task.id, 3);
             assert!(was_applying);
@@ -522,7 +523,11 @@ mod tests {
         let mut db = Inbox::open(&tmp.path().join("db"))?;
         db.approve_review_revision(3, &hash, 1, |_, _| panic!("already applied"))?;
         assert_eq!(db.approval()?.unwrap().commit, hash);
-        assert!(db.approve_review_revision(1, &hash, 1, |_, _| panic!()).is_err());
+        assert!(db.project_run_metadata()?.approved);
+        assert!(
+            db.approve_review_revision(1, &hash, 1, |_, _| panic!())
+                .is_err()
+        );
         assert!(db.revise(1, 1, "late").is_err());
         assert!(db.cancel_run().is_err());
         assert_eq!(

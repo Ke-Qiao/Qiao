@@ -90,6 +90,14 @@ fn find_ready(
         .optional()?)
 }
 
+pub(crate) fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) fn has_task_contracts(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
@@ -195,12 +203,15 @@ impl Inbox {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
         // Reopening a current database does not acquire a migration write lock.
-        if schema_version(&db)? == (APP_ID, SCHEMA_VERSION) {
+        if schema_version(&db)? == (APP_ID, SCHEMA_VERSION)
+            && has_table(&db, "qiao_attempt_details")?
+        {
             return Ok(Self { conn: db });
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (app_id, version) = schema_version(&tx)?;
         if (app_id, version) == (APP_ID, SCHEMA_VERSION) {
+            crate::retry::install_attempt_tracking(&tx)?;
             tx.commit()?;
             return Ok(Self { conn: db });
         }
@@ -215,6 +226,7 @@ impl Inbox {
                 crate::models::migrate(&tx)?;
             }
             crate::state_machine::migrate_v5(&tx, Some(&path))?;
+            crate::retry::install_attempt_tracking(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(Self { conn: db });
@@ -263,6 +275,7 @@ impl Inbox {
         crate::dispatch::migrate(&tx)?;
         crate::models::migrate(&tx)?;
         crate::state_machine::migrate_v5(&tx, Some(&path))?;
+        crate::retry::install_attempt_tracking(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn: db })
@@ -374,7 +387,12 @@ impl Inbox {
                 read.commit()?;
                 (basis, policy)
             };
-            let prepared = crate::frozen_git::Prepared::build(&basis, &policy);
+            let prepared = crate::frozen_git::Prepared::build(
+                &self.conn,
+                &basis,
+                &policy,
+                matches!(selection, DirectClaim::AgyCode(..)),
+            );
             let _ref_guard = match &prepared {
                 Ok(data) => data.reserve(&self.conn, &basis)?,
                 Err(_) => None,
@@ -439,6 +457,33 @@ impl Inbox {
     /// Reads the exact frozen Git baseline bound to this live AGY worktree receipt.
     pub fn claimed_external_code_base(&self, id: i64, attempt: u32, token: &str) -> Result<String> {
         external_code_base(&self.conn, id, attempt, token, false)
+    }
+
+    /// Record the managed tree only while the external coding receipt still owns this attempt.
+    pub fn record_external_worktree(
+        &mut self,
+        id: i64,
+        attempt: u32,
+        token: &str,
+        path: &Path,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        external_code_base(&tx, id, attempt, token, false)?;
+        ensure!(path.is_absolute(), "expected an absolute managed worktree");
+        let path = path.to_str().context("non-UTF8 worktree path")?;
+        let changed = tx.execute(
+            "UPDATE qiao_attempt_details SET worktree=?3 WHERE task_id=?1 AND attempt=?2
+             AND (worktree IS NULL OR worktree=?3)",
+            params![id, attempt, path],
+        )?;
+        ensure!(
+            changed == 1,
+            "coding attempt already bound to another worktree"
+        );
+        tx.commit()?;
+        Ok(())
     }
 
     /// Only the worktree-owning host may publish its verified Git change record here.

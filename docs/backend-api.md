@@ -65,21 +65,25 @@
 
 ## 查看同一项目的多个运行
 
-桌面客户端可单独执行 `qiao project-runs --project <Git 项目> --library <运行库目录>` 并读取标准输出的 JSON。该命令只读，查找库目录及一级运行子目录中的 `.sqlite`、`.sqlite3` 和 `.db`，按项目根目录筛选。各窗口对具体运行的操作仍使用各自的 `--db … api` 连接。
+桌面客户端可发送 IPC 请求 `{"op":"project_runs","project":"<Git 项目>","library":"<运行库目录>"}`，也可执行 `qiao project-runs --project <Git 项目> --library <运行库目录>` 并读取标准输出的 JSON。该命令只读，查找库目录及一级运行子目录中的 `.sqlite`、`.sqlite3` 和 `.db`，按项目根目录筛选。各窗口对具体运行的操作仍使用各自的 `--db … api` 连接。
 
-`runs` 按数据库路径排序。每条含 `database`、Git 基线 `base`、分支 `branch`、运行 `status`、各状态任务数 `task_counts`、后台状态 `driver_state`、在线 MCP 会话数 `live_sessions` 以及与 `usage` 接口同格式的用量。后三项各自采样，暂时无法读取的项返回 `null`。合法但属于其他项目、尚未绑定项目的库分别计入 `other_projects`、`unbound`，无法读取的条目计入 `skipped`。一次最多枚举 4096 个目录项、检查 128 个候选库；`truncated` 为 true 时可选更小的目录查询。
+`runs` 按最新活动时间 `latest_activity` 倒序排列，同一时间按数据库路径排序。`created_at` 与 `latest_activity` 使用 UTC，旧库中未知时间为 `null`。`request_summary` 是脱敏后最多 160 个字符的请求摘要，`approved` 表示是否已有最终批准回执。每条含 `database`、Git 基线 `base`、分支 `branch`、运行 `status`、各状态任务数 `task_counts`、后台状态 `driver_state`、在线 MCP 会话数 `live_sessions` 以及与 `usage` 接口同格式的用量。后三项各自采样，暂时无法读取的项返回 `null`。合法但属于其他项目、尚未绑定项目的库分别计入 `other_projects`、`unbound`，无法读取的条目计入 `skipped`。一次最多枚举 4096 个目录项、检查 128 个候选库；`truncated` 为 true 时可选更小的目录查询。
+
+## Claude 工作树测试权限
+
+Claude 编码工作树默认使用 `edit_only`。设置 `QIAO_CLAUDE_TOOLS_PROFILE=edit_and_test` 后，Qiao 给受限的 Claude CLI 传入精确的 Bash 许可，包括 `cargo check`、`cargo test`、这两条命令的 `--locked --workspace` 形式，以及 `npm test`。Rust 调用方可用 `ExecutionOptions.claude_tools_profile` 覆盖环境设置。该模式要求 Claude 的 Bash 沙箱可用。
 
 ## 排查一次运行
 
-用 `attempts` 找到要查看的尝试编号。以下请求均针对调用方选择的运行数据库。
+用 `attempts` 找到要查看的尝试编号。`started_at_ms` 和 `ended_at_ms` 是领取和结束时的 Unix 毫秒数，旧库中缺失的记录会省略。`claim_code` 绑定成功后，`worktree` 给出该次外部编码的工作树路径。集成失败后，`code_status` 返回的 `integrations[].check_log_tail` 可包含经身份校验和脱敏的日志尾部，最多 4 KiB。原生 CLI 失败信息保留最多 2 KiB 的脱敏诊断。以下请求均针对调用方选择的运行数据库。
 
 ```json
 {"op":"activity","task":3,"attempt":1,"after":0,"limit":50}
 ```
 
-每条活动含 `seq`、UTC 时间 `timestamp` 和 `kind`。`turn_started` 表示回合开始，`tool_started` / `tool_completed` 表示工具执行，`message` 表示产生消息，`turn_completed` / `turn_failed` 表示原生 CLI 报告的回合结果。任务交付状态仍由 `snapshot` 或 `attempts` 给出，例如模型回合结束后，Git 提交仍可能失败。活动正文、工具参数和推理内容不会写入活动表。
+每条活动含 `seq`、UTC 时间 `timestamp` 和 `kind`。`turn_started` 表示回合开始，`tool_started` / `tool_completed` 表示工具执行，`message` 表示产生消息，`turn_completed` / `turn_failed` 表示原生 CLI 报告的回合结果。任务交付状态仍由 `snapshot` 或 `attempts` 给出，例如模型回合结束后，Git 提交仍可能失败。工具事件可含 `tool_name` 与 `detail`。详情只取工作树内的相对路径或已识别的命令名。
 
-下一次查询把 `next_cursor` 传给 `after`。该游标属于一个任务的一次尝试，与 `events` 的运行游标独立。每次尝试最多保留前 512 条活动，超过后 `truncated` 为 true，仍会保存收到的最终用量。旧运行及外部 MCP 角色可以返回空活动页。
+下一次查询把 `next_cursor` 传给 `after`。该游标属于一个任务的一次尝试，与 `events` 的运行游标独立。超过 512 条时保留最初 64 条和最新 448 条，`truncated` 为 true。页内序号可以跳过已淘汰的行。继续使用 `next_cursor` 即可读到随后到达的事件和最终用量。旧运行及外部 MCP 角色可以返回空活动页。
 
 ```json
 {"op":"usage"}

@@ -200,7 +200,7 @@ impl LocalCodingHost for Host {
             .token
             .as_deref()
             .context("claimed coding attempt is missing its receipt")?;
-        let setup = || -> Result<git::ManagedTree> {
+        let mut setup = || -> Result<git::ManagedTree> {
             let base = inbox.claimed_external_code_base(id, args.attempt, token)?;
             create_working_area(&work_dir)?;
             let path = work_dir.join(format!("agy-{id}-{}-{}", args.attempt, random_hex(8)?));
@@ -212,6 +212,7 @@ impl LocalCodingHost for Host {
             };
             bind(&binding_path(&db, id, args.attempt)?, &binding)
                 .with_context(|| format!("bind coding worktree at {}", path.display()))?;
+            inbox.record_external_worktree(id, args.attempt, token, &binding.tree.path)?;
             Ok(binding.tree)
         };
         let tree = match setup() {
