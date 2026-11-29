@@ -3,15 +3,21 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use qiao_core::{crypto::sha256_hex, pipeline::Project, retry::CheckLogIdentity};
+use qiao_core::{
+    contracts::{DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS, DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS},
+    crypto::sha256_hex,
+    pipeline::Project,
+    retry::CheckLogIdentity,
+};
+use qiao_sys::supervisor::ExecutionTimeouts;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
-    fs::{self, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io::{ErrorKind, Read, Seek, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -19,6 +25,26 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub const DEFAULT_CHECK_TIMEOUTS: ExecutionTimeouts = ExecutionTimeouts {
+    idle: Some(Duration::from_secs(DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS)),
+    wall: Duration::from_secs(DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS as u64),
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct IntegrateOptions<'a> {
+    pub timeouts: ExecutionTimeouts,
+    pub build_cache_dir: Option<&'a Path>,
+}
+
+impl Default for IntegrateOptions<'_> {
+    fn default() -> Self {
+        Self {
+            timeouts: DEFAULT_CHECK_TIMEOUTS,
+            build_cache_dir: None,
+        }
+    }
+}
 
 /// A pinned local candidate. Integration evidence lives in Git's worktree
 /// administration directory so it cannot become part of the tested commit.
@@ -461,7 +487,61 @@ impl ManagedTree {
     }
 }
 
-fn check_candidate(source: &Project, candidate: &Change) -> Result<PathBuf> {
+struct WorktreeStatus {
+    tracked_or_staged: Vec<String>,
+    untracked: Vec<String>,
+}
+
+fn inspect_worktree_status(path: &Path) -> Result<WorktreeStatus> {
+    let output = run_git(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    ensure!(
+        output.status.success(),
+        "git status at {} failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    );
+    let mut tracked_or_staged = Vec::new();
+    let mut untracked = Vec::new();
+    let mut entries = output.stdout.split(|&b| b == 0);
+    while let Some(entry) = entries.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(entry);
+        if let Some(rel) = text.strip_prefix("?? ") {
+            untracked.push(rel.to_owned());
+        } else {
+            if entry.len() >= 2
+                && (entry[0] == b'R'
+                    || entry[0] == b'C'
+                    || entry[1] == b'R'
+                    || entry[1] == b'C')
+            {
+                let _ = entries.next();
+            }
+            tracked_or_staged.push(text.into_owned());
+        }
+    }
+    Ok(WorktreeStatus {
+        tracked_or_staged,
+        untracked,
+    })
+}
+
+fn check_candidate(
+    source: &Project,
+    candidate: &Change,
+    allow_untracked: bool,
+) -> Result<(PathBuf, Vec<String>)> {
     ensure!(
         &candidate.project == source,
         "candidate project or base differs from this run"
@@ -472,8 +552,228 @@ fn check_candidate(source: &Project, candidate: &Change) -> Result<PathBuf> {
         git(&path, &["rev-parse", "--verify", "HEAD^{commit}"])? == candidate.commit,
         "candidate HEAD changed"
     );
-    clean(&path)?;
-    Ok(path)
+    let status = inspect_worktree_status(&path)?;
+    ensure!(
+        status.tracked_or_staged.is_empty(),
+        "worktree has tracked or staged changes: {}",
+        path.display()
+    );
+    if !allow_untracked {
+        ensure!(
+            status.untracked.is_empty(),
+            "worktree has pending changes: {}",
+            path.display()
+        );
+    }
+    Ok((path, status.untracked))
+}
+
+fn env_flag_enabled(raw: Option<&OsStr>) -> bool {
+    raw.and_then(|s| s.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes"))
+}
+
+fn ensure_dir_exists_private(dir: &Path, require_owner_only: bool) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("create private build cache dir {}", dir.display()))?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "build cache path must be a non-symlink directory: {}",
+        dir.display()
+    );
+    if require_owner_only {
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "build cache directory must be owner-private (0700): {}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Plan the project-isolated private build cache directory path outside the source repo
+/// and outside individual worktrees (`<work_dir>/.qiao-cache/<project-hash>/` by default,
+/// or `<QIAO_CACHE_DIR>/<project-hash>/`, or `None` when `QIAO_DISABLE_BUILD_CACHE=1`).
+///
+/// Directories are created lazily by `prepare_cargo_target_dir` only when a build
+/// ecosystem (such as `Cargo.toml`) actually activates the cache.
+pub fn resolve_project_cache_dir(project: &Project, work_dir: &Path) -> Result<Option<PathBuf>> {
+    resolve_project_cache_dir_with_env(
+        project,
+        work_dir,
+        std::env::var_os("QIAO_CACHE_DIR").as_deref(),
+        std::env::var_os("QIAO_DISABLE_BUILD_CACHE").as_deref(),
+    )
+}
+
+pub(crate) fn resolve_project_cache_dir_with_env(
+    project: &Project,
+    work_dir: &Path,
+    env_cache_dir: Option<&OsStr>,
+    env_disable: Option<&OsStr>,
+) -> Result<Option<PathBuf>> {
+    if env_flag_enabled(env_disable) {
+        return Ok(None);
+    }
+    let project_root = project.root.canonicalize()?;
+    let project_hash = &sha256_hex(project_root.as_os_str().as_encoded_bytes())[..32];
+    let custom_base = env_cache_dir.filter(|v| !v.is_empty());
+    let base = match custom_base {
+        Some(custom) => PathBuf::from(custom),
+        None => work_dir.join(".qiao-cache"),
+    };
+    let base = if base.is_absolute() {
+        base
+    } else {
+        std::path::absolute(&base)?
+    };
+    let checked_base = if base.try_exists()? {
+        base.canonicalize()?
+    } else {
+        base
+    };
+    ensure!(
+        !checked_base.starts_with(&project_root),
+        "build cache directory must be outside the source project: {}",
+        checked_base.display()
+    );
+    Ok(Some(checked_base.join(project_hash)))
+}
+
+pub fn prepare_cargo_target_dir(
+    cache_dir: &Path,
+    project_root: &Path,
+    worktree: &Path,
+) -> Result<PathBuf> {
+    let root = project_root.canonicalize()?;
+    let tree = worktree.canonicalize()?;
+    if let Some(parent) = cache_dir.parent() {
+        let require_parent_private = parent.file_name() == Some(OsStr::new(".qiao-cache"));
+        ensure_dir_exists_private(parent, require_parent_private)?;
+    }
+    ensure_dir_exists_private(cache_dir, true)?;
+    let canonical_cache = cache_dir.canonicalize()?;
+    ensure!(
+        !canonical_cache.starts_with(&root) && !canonical_cache.starts_with(&tree),
+        "build cache directory must be outside both the source project and worktree: {}",
+        canonical_cache.display()
+    );
+    let target = canonical_cache.join("cargo-target");
+    ensure_dir_exists_private(&target, true)?;
+    let target = target.canonicalize()?;
+    ensure!(
+        !target.starts_with(&root) && !target.starts_with(&tree),
+        "Cargo target cache directory must be outside both the source project and worktree: {}",
+        target.display()
+    );
+    Ok(target)
+}
+
+fn contains_shell_var_assignment(script: &str, var: &str) -> bool {
+    let bytes = script.as_bytes();
+    let needle = format!("{var}=");
+    let mut offset = 0;
+    while let Some(pos) = script[offset..].find(&needle) {
+        let idx = offset + pos;
+        let boundary_ok = idx == 0 || {
+            let prev = bytes[idx - 1];
+            !(prev.is_ascii_alphanumeric() || prev == b'_')
+        };
+        if boundary_ok {
+            return true;
+        }
+        offset = idx + needle.len();
+    }
+    false
+}
+
+fn check_overrides_env_var(check: &[String], var: &str) -> bool {
+    let Some(first) = check.first() else {
+        return false;
+    };
+    let program = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first.as_str());
+    let assign_prefix = format!("{var}=");
+    let unset_eq = format!("--unset={var}");
+
+    if program == "env" {
+        let mut i = 1;
+        while i < check.len() {
+            let arg = check[i].as_str();
+            if arg == "--" {
+                break;
+            }
+            if arg == "-u" || arg == "--unset" {
+                if check.get(i + 1).is_some_and(|v| v == var) {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if arg == unset_eq || arg.starts_with(&assign_prefix) {
+                return true;
+            }
+            if arg.starts_with('-') || arg.contains('=') {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    if check.iter().any(|arg| arg.starts_with(&assign_prefix)) {
+        return true;
+    }
+
+    if matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+        for pair in check.windows(2) {
+            let flag = pair[0].as_str();
+            if flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag.contains('c')
+                && contains_shell_var_assignment(&pair[1], var)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extensible per-ecosystem build-cache environment planning for worktree checks.
+/// Currently activates Rust/Cargo (`Cargo.toml` -> `CARGO_TARGET_DIR`); additional
+/// ecosystems (e.g. SwiftPM `.build` or Node caches) can plug in here.
+fn build_cache_env_for_check(
+    project_root: &Path,
+    worktree: &Path,
+    check: &[String],
+    cache_dir: Option<&Path>,
+    process_cargo_target_dir: Option<&OsStr>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut envs = Vec::new();
+    let Some(cache_dir) = cache_dir else {
+        return Ok(envs);
+    };
+    let has_explicit_cargo_target = process_cargo_target_dir.is_some_and(|v| !v.is_empty())
+        || check_overrides_env_var(check, "CARGO_TARGET_DIR");
+    if worktree.join("Cargo.toml").is_file() && !has_explicit_cargo_target {
+        let target = prepare_cargo_target_dir(cache_dir, project_root, worktree)?;
+        envs.push(("CARGO_TARGET_DIR".to_owned(), target));
+    }
+    Ok(envs)
 }
 
 fn admin(path: &Path) -> Result<PathBuf> {
@@ -514,7 +814,8 @@ fn check_command(
     path: &Path,
     log: &Path,
     check: &[String],
-    timeout: Duration,
+    timeouts: ExecutionTimeouts,
+    extra_env: &[(String, PathBuf)],
     cancel: &dyn Fn() -> Result<bool>,
     record: &RecordCheck<'_>,
 ) -> Result<()> {
@@ -557,6 +858,9 @@ exec "$@" </dev/null
         .stdin(Stdio::piped())
         .stdout(file.try_clone()?)
         .stderr(file.try_clone()?);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     #[cfg(target_os = "linux")]
     // SAFETY: setsid is async-signal-safe and does not allocate.
     unsafe {
@@ -572,7 +876,7 @@ exec "$@" </dev/null
         .spawn()
         .with_context(|| format!("start check; log {}", log.display()))?;
     let pgid = Pid::from_raw(child.id() as i32);
-    let start = Instant::now();
+    let mut last_log_len = file.metadata()?.len();
     let outcome = (|| {
         record(path, child.id(), &identity).context("record integration check process")?;
         check_cancel(cancel)?;
@@ -582,15 +886,37 @@ exec "$@" </dev/null
             .context("missing integration check gate")?
             .write_all(b"start\n")
             .context("release integration check")?;
+        let start = Instant::now();
+        let mut last_activity = start;
         loop {
             check_cancel(cancel)?;
             let exited = check_exited(pgid)?;
+            let log_len = file.metadata()?.len();
             ensure!(
-                file.metadata()?.len() <= MAX_CHECK_LOG && (exited || start.elapsed() < timeout),
-                "check exceeded its time or log size limit"
+                log_len <= MAX_CHECK_LOG,
+                "check exceeded log size limit ({MAX_CHECK_LOG} bytes)"
             );
+            if log_len > last_log_len {
+                last_log_len = log_len;
+                last_activity = Instant::now();
+            }
             if exited {
                 return Ok(());
+            }
+            let now = Instant::now();
+            if now.duration_since(start) >= timeouts.wall {
+                bail!(
+                    "check timed out after {:.1}s (wall-time timeout limit)",
+                    timeouts.wall.as_secs_f32()
+                );
+            }
+            if let Some(idle) = timeouts.idle
+                && now.duration_since(last_activity) >= idle
+            {
+                bail!(
+                    "check timed out after {:.1}s without output (idle timeout limit)",
+                    idle.as_secs_f32()
+                );
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -641,11 +967,32 @@ pub fn integrate(
     })
 }
 
+#[cfg(test)]
 pub fn integrate_cancellable(
     source: &Project,
     path: &Path,
     changes: &[Change],
     check: &[String],
+    cancel: &dyn Fn() -> Result<bool>,
+    record: &RecordCheck<'_>,
+) -> Result<Change> {
+    integrate_cancellable_with_options(
+        source,
+        path,
+        changes,
+        check,
+        IntegrateOptions::default(),
+        cancel,
+        record,
+    )
+}
+
+pub fn integrate_cancellable_with_options(
+    source: &Project,
+    path: &Path,
+    changes: &[Change],
+    check: &[String],
+    options: IntegrateOptions<'_>,
     cancel: &dyn Fn() -> Result<bool>,
     record: &RecordCheck<'_>,
 ) -> Result<Change> {
@@ -657,7 +1004,7 @@ pub fn integrate_cancellable(
     );
     for candidate in changes {
         check_cancel(cancel)?;
-        check_candidate(source, candidate)?;
+        check_candidate(source, candidate, false)?;
     }
     check_cancel(cancel)?;
     let path = worktree(source, path)?;
@@ -674,9 +1021,52 @@ pub fn integrate_cancellable(
         "Combined worker changes passed the operator check",
         Some(log.clone()),
     )?;
-    check_command(&path, &log, check, Duration::from_secs(120), cancel, record)?;
-    // Reject checks that change the candidate or leave material out of the reviewed tree.
-    check_candidate(source, &candidate)?;
+    let extra_env = build_cache_env_for_check(
+        &source.root,
+        &path,
+        check,
+        options.build_cache_dir,
+        std::env::var_os("CARGO_TARGET_DIR").as_deref(),
+    )?;
+    check_command(
+        &path,
+        &log,
+        check,
+        options.timeouts,
+        &extra_env,
+        cancel,
+        record,
+    )?;
+    // Reject checks that change HEAD, modify tracked files, or alter the index.
+    // Untracked temporary test artifacts are never included in the pinned candidate
+    // commit and are noted at the end of qiao-check.log.
+    let (_, untracked) = check_candidate(source, &candidate, true)?;
+    if !untracked.is_empty() {
+        let mut file = OpenOptions::new().append(true).open(&log)?;
+        const MAX_LISTED: usize = 20;
+        let listed: Vec<&str> = untracked
+            .iter()
+            .take(MAX_LISTED)
+            .map(String::as_str)
+            .collect();
+        let extra = untracked.len().saturating_sub(listed.len());
+        if extra > 0 {
+            writeln!(
+                file,
+                "Note: ignored {} untracked test artifact(s) not included in candidate commit: {} (+{} more)",
+                untracked.len(),
+                listed.join(", "),
+                extra
+            )?;
+        } else {
+            writeln!(
+                file,
+                "Note: ignored {} untracked test artifact(s) not included in candidate commit: {}",
+                untracked.len(),
+                listed.join(", ")
+            )?;
+        }
+    }
     check_cancel(cancel)?;
     let mut evidence = OpenOptions::new()
         .write(true)
@@ -809,7 +1199,7 @@ pub(super) fn legacy_check_log(source: &Project, change: &Change) -> Result<Opti
 }
 
 pub fn review_artifacts(source: &Project, candidate: &Change) -> Result<ReviewArtifacts> {
-    let path = check_candidate(source, candidate)?;
+    let (path, _) = check_candidate(source, candidate, candidate.check_log.is_some())?;
     let (check_log, log_truncated) = match &candidate.check_log {
         Some(stored) => {
             ensure!(
@@ -873,7 +1263,7 @@ pub fn approve(source: &Project, candidate: &Change, expect: &str) -> Result<()>
         expect == candidate.commit,
         "approval hash differs from the candidate"
     );
-    let path = check_candidate(source, candidate)?;
+    let (path, _) = check_candidate(source, candidate, candidate.check_log.is_some())?;
     verified_log(source, &path, expect)?;
     clean(&source.root)?;
     let head = approval_head(source)?;
@@ -1084,7 +1474,8 @@ mod tests {
                 "$(touch injected); *".into(),
                 "-x".into(),
             ],
-            Duration::from_secs(3),
+            ExecutionTimeouts::wall_only(Duration::from_secs(3)),
+            &[],
             &|| Ok(false),
             &|_, _, _| Ok(()),
         )?;
@@ -1094,7 +1485,8 @@ mod tests {
                 tmp.path(),
                 &tmp.path().join("missing"),
                 &["-c".into()],
-                Duration::from_secs(3),
+                ExecutionTimeouts::wall_only(Duration::from_secs(3)),
+                &[],
                 &|| Ok(false),
                 &|_, _, _| Ok(())
             )
@@ -1333,7 +1725,8 @@ mod tests {
                 temp.path(),
                 &log,
                 &["/bin/sleep".into(), "5".into()],
-                Duration::from_millis(60),
+                ExecutionTimeouts::wall_only(Duration::from_millis(60)),
+                &[],
                 &|| Ok(false),
                 &|_, _, _| Ok(())
             )
@@ -1341,6 +1734,323 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(fs::read_to_string(log)?.contains("limit"));
+        Ok(())
+    }
+
+    #[test]
+    fn check_command_distinguishes_active_log_growth_idle_timeout_and_wall_timeout() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+
+        // Continuous log output beyond idle (200ms) but within wall (3s) passes.
+        let active_log = temp.path().join("active.log");
+        check_command(
+            temp.path(),
+            &active_log,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "for i in 1 2 3 4 5 6; do echo tick-$i; sleep 0.08; done".into(),
+            ],
+            ExecutionTimeouts {
+                idle: Some(Duration::from_millis(220)),
+                wall: Duration::from_secs(3),
+            },
+            &[],
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )?;
+        assert!(fs::read_to_string(&active_log)?.contains("tick-6"));
+
+        // Silent process exceeding idle (180ms) fails specifically with idle timeout.
+        let idle_log = temp.path().join("idle.log");
+        let err = check_command(
+            temp.path(),
+            &idle_log,
+            &["/bin/sh".into(), "-c".into(), "echo start; sleep 5".into()],
+            ExecutionTimeouts {
+                idle: Some(Duration::from_millis(180)),
+                wall: Duration::from_secs(5),
+            },
+            &[],
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        let idle_msg = format!("{err:#}");
+        assert!(idle_msg.contains("idle timeout"), "got: {idle_msg}");
+        assert!(fs::read_to_string(&idle_log)?.contains("idle timeout"));
+
+        // Noisy process exceeding wall (380ms) fails specifically with wall-time timeout.
+        let wall_log = temp.path().join("wall.log");
+        let err = check_command(
+            temp.path(),
+            &wall_log,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "while true; do echo busy; sleep 0.05; done".into(),
+            ],
+            ExecutionTimeouts {
+                idle: Some(Duration::from_millis(250)),
+                wall: Duration::from_millis(380),
+            },
+            &[],
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        let wall_msg = format!("{err:#}");
+        assert!(wall_msg.contains("wall-time timeout"), "got: {wall_msg}");
+        assert!(fs::read_to_string(&wall_log)?.contains("wall-time timeout"));
+        Ok(())
+    }
+
+    #[test]
+    fn integration_allows_untracked_test_artifacts_and_rejects_tracked_or_head_mutations()
+    -> Result<()> {
+        let (tmp, source) = fixture()?;
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        fs::write(worker.join("feature.txt"), "hello\n")?;
+        let change = capture(&source, &worker, "add feature")?;
+
+        // 1. Untracked temporary files left by test command still pass, stay excluded from
+        //    the candidate commit, are noted in qiao-check.log, and remain reviewable/approvable.
+        let untracked_tree = tmp.path().join("integration-untracked");
+        let candidate = integrate_cancellable(
+            &source,
+            &untracked_tree,
+            std::slice::from_ref(&change),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "mkdir -p tmp-out && echo scratch > tmp-out/test.tmp && echo passed".into(),
+            ],
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )?;
+        let log_body = fs::read_to_string(candidate.check_log.as_ref().unwrap())?;
+        assert!(log_body.contains("ignored 1 untracked test artifact"));
+        assert!(log_body.contains("tmp-out/test.tmp"));
+        let committed_files = git(
+            &untracked_tree,
+            &["ls-tree", "-r", "--name-only", &candidate.commit],
+        )?;
+        assert!(committed_files.lines().any(|l| l == "feature.txt"));
+        assert!(!committed_files.contains("test.tmp"));
+        let review = review_artifacts(&source, &candidate)?;
+        assert!(review.diff.contains("feature.txt"));
+        assert!(!review.diff.contains("test.tmp"));
+
+        // 2. Modifying a tracked file must still fail strictly.
+        let tracked_tree = tmp.path().join("integration-tracked");
+        let err = integrate_cancellable(
+            &source,
+            &tracked_tree,
+            std::slice::from_ref(&change),
+            &["/bin/sh".into(), "-c".into(), "echo dirty >> base".into()],
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("tracked or staged"),
+            "got: {err:#}"
+        );
+        assert!(!admin(&tracked_tree)?.join("qiao-integration.json").exists());
+
+        // 3. Staging a new file into the index must still fail strictly.
+        let staged_tree = tmp.path().join("integration-staged");
+        let err = integrate_cancellable(
+            &source,
+            &staged_tree,
+            std::slice::from_ref(&change),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo extra > staged.txt && git add staged.txt".into(),
+            ],
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("tracked or staged"),
+            "got: {err:#}"
+        );
+
+        // 4. Moving HEAD during tests must still fail strictly.
+        let head_tree = tmp.path().join("integration-head");
+        let err = integrate_cancellable(
+            &source,
+            &head_tree,
+            std::slice::from_ref(&change),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "git -c user.name=T -c user.email=t@t commit --allow-empty -m drift".into(),
+            ],
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("HEAD changed"), "got: {err:#}");
+
+        // 5. Approving the untracked-artifact candidate merges only the clean commit into source.
+        approve(&source, &candidate, &candidate.commit)?;
+        assert!(source.root.join("feature.txt").is_file());
+        assert!(!source.root.join("tmp-out").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn integration_injects_private_cargo_cache_and_respects_overrides_and_disable_flag()
+    -> Result<()> {
+        let (tmp, source) = fixture()?;
+        // Add a Cargo.toml in the worker commit so the integration worktree is a Rust project.
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        fs::write(
+            worker.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )?;
+        let change = capture(&source, &worker, "rust crate")?;
+
+        let work_dir = tmp.path().join("work");
+        fs::create_dir(&work_dir)?;
+
+        // Disabled via QIAO_DISABLE_BUILD_CACHE=1 returns None.
+        assert!(
+            resolve_project_cache_dir_with_env(&source, &work_dir, None, Some(OsStr::new("1")))?
+                .is_none()
+        );
+
+        // Default cache dir is planned as <work_dir>/.qiao-cache/<hash> and created lazily.
+        let cache_dir = resolve_project_cache_dir_with_env(&source, &work_dir, None, None)?
+            .expect("cache enabled");
+        assert!(cache_dir.starts_with(work_dir.join(".qiao-cache")));
+        assert!(!cache_dir.starts_with(source.root.canonicalize()?));
+        assert!(!cache_dir.exists(), "cache dir should be created lazily");
+
+        // Custom QIAO_CACHE_DIR overrides base while keeping per-project hash isolation and 0700.
+        let custom_base = tmp.path().join("custom-cache");
+        let custom_cache = resolve_project_cache_dir_with_env(
+            &source,
+            &work_dir,
+            Some(custom_base.as_os_str()),
+            None,
+        )?
+        .expect("custom cache enabled");
+        assert!(custom_cache.starts_with(&custom_base));
+        let custom_target = prepare_cargo_target_dir(&custom_cache, &source.root, &worker)?;
+        assert_eq!(
+            fs::metadata(&custom_cache)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&custom_target)?.permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Integration check lazily creates 0700 cache and injects CARGO_TARGET_DIR outside both repo and worktree.
+        let tree_auto = work_dir.join("int-auto");
+        let record_out = tmp.path().join("observed-auto.txt");
+        integrate_cancellable_with_options(
+            &source,
+            &tree_auto,
+            std::slice::from_ref(&change),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s' \"${{CARGO_TARGET_DIR:-UNSET}}\" > '{}'",
+                    record_out.display()
+                ),
+            ],
+            IntegrateOptions {
+                timeouts: DEFAULT_CHECK_TIMEOUTS,
+                build_cache_dir: Some(&cache_dir),
+            },
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )?;
+        let observed = PathBuf::from(fs::read_to_string(&record_out)?);
+        let expected_target = cache_dir.join("cargo-target").canonicalize()?;
+        assert_eq!(observed, expected_target);
+        assert!(!observed.starts_with(source.root.canonicalize()?));
+        assert!(!observed.starts_with(tree_auto.canonicalize()?));
+        assert_eq!(
+            fs::metadata(&cache_dir)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&observed)?.permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Explicit `env CARGO_TARGET_DIR=...` in check command is respected and not overwritten.
+        let explicit_target = tmp.path().join("explicit-target");
+        let tree_override = work_dir.join("int-override");
+        let override_out = tmp.path().join("observed-override.txt");
+        integrate_cancellable_with_options(
+            &source,
+            &tree_override,
+            std::slice::from_ref(&change),
+            &[
+                "/usr/bin/env".into(),
+                format!("CARGO_TARGET_DIR={}", explicit_target.display()),
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s' \"${{CARGO_TARGET_DIR:-UNSET}}\" > '{}'",
+                    override_out.display()
+                ),
+            ],
+            IntegrateOptions {
+                timeouts: DEFAULT_CHECK_TIMEOUTS,
+                build_cache_dir: Some(&cache_dir),
+            },
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )?;
+        assert_eq!(
+            fs::read_to_string(&override_out)?,
+            explicit_target.to_string_lossy()
+        );
+
+        // Explicit process env CARGO_TARGET_DIR prevents auto-injection.
+        let planned_with_env = build_cache_env_for_check(
+            &source.root,
+            &tree_auto,
+            &["cargo".into(), "test".into()],
+            Some(&cache_dir),
+            Some(OsStr::new("/tmp/user-target")),
+        )?;
+        assert!(planned_with_env.is_empty());
+
+        // Cache disabled (`None`) injects nothing.
+        let tree_disabled = work_dir.join("int-disabled");
+        let disabled_out = tmp.path().join("observed-disabled.txt");
+        integrate_cancellable_with_options(
+            &source,
+            &tree_disabled,
+            std::slice::from_ref(&change),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s' \"${{CARGO_TARGET_DIR:-UNSET}}\" > '{}'",
+                    disabled_out.display()
+                ),
+            ],
+            IntegrateOptions {
+                timeouts: DEFAULT_CHECK_TIMEOUTS,
+                build_cache_dir: None,
+            },
+            &|| Ok(false),
+            &|_, _, _| Ok(()),
+        )?;
+        // Unless outer test runner explicitly set CARGO_TARGET_DIR, it stays UNSET.
+        let expected_disabled = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "UNSET".into());
+        assert_eq!(fs::read_to_string(&disabled_out)?, expected_disabled);
         Ok(())
     }
 }

@@ -169,6 +169,12 @@ enum Action {
         project: PathBuf,
         #[arg(long)]
         worktree: PathBuf,
+        /// Idle timeout in seconds for the integration check (1..=86400).
+        #[arg(long)]
+        check_idle_timeout_secs: Option<u64>,
+        /// Wall-time timeout cap in seconds for the integration check (1..=86400).
+        #[arg(long)]
+        check_wall_timeout_secs: Option<u64>,
         #[arg(last = true, required = true, num_args = 1..)]
         check: Vec<String>,
     },
@@ -182,6 +188,12 @@ enum Action {
         /// Seconds to wait for an external worker when no native task is ready.
         #[arg(long, default_value_t = 0)]
         wait: u64,
+        /// Idle timeout in seconds for integration checks (1..=86400).
+        #[arg(long)]
+        check_idle_timeout_secs: Option<u64>,
+        /// Wall-time timeout cap in seconds for integration checks (1..=86400).
+        #[arg(long)]
+        check_wall_timeout_secs: Option<u64>,
         /// Operator-selected test command for integrator nodes.
         #[arg(last = true, num_args = 1..)]
         check: Vec<String>,
@@ -268,9 +280,26 @@ struct RunOptions {
     project: PathBuf,
     #[arg(long)]
     work_dir: PathBuf,
+    /// Idle timeout in seconds for integration checks (1..=86400).
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_idle_timeout_secs: Option<u64>,
+    /// Wall-time timeout cap in seconds for integration checks (1..=86400).
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_wall_timeout_secs: Option<u64>,
     #[arg(last=true, num_args=1..)]
     #[serde(default)]
     check: Vec<String>,
+}
+
+impl RunOptions {
+    fn check_timeouts(&self) -> runner::TimeoutOverrides {
+        runner::TimeoutOverrides {
+            idle_secs: self.check_idle_timeout_secs,
+            wall_secs: self.check_wall_timeout_secs,
+        }
+    }
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
@@ -463,22 +492,30 @@ fn main() -> Result<ExitCode> {
         Action::Integrate {
             project,
             worktree,
+            check_idle_timeout_secs,
+            check_wall_timeout_secs,
             check,
         } => {
             let mut inbox = Inbox::open(&db)?;
             let project = project_for(&inbox, &project)?;
-            print_json(&runner::integrate(
+            print_json(&runner::integrate_with_timeouts(
                 &db,
                 &mut inbox,
                 &project,
                 |_, _| worktree,
                 &check,
+                runner::TimeoutOverrides {
+                    idle_secs: check_idle_timeout_secs,
+                    wall_secs: check_wall_timeout_secs,
+                },
             )?)
         }
         Action::Drive {
             project,
             work_dir,
             wait,
+            check_idle_timeout_secs,
+            check_wall_timeout_secs,
             check,
         } => {
             let project = project_for(&Inbox::open(&db)?, &project)?;
@@ -489,6 +526,10 @@ fn main() -> Result<ExitCode> {
                 &work_dir,
                 Some(Duration::from_secs(wait)),
                 &check,
+                runner::TimeoutOverrides {
+                    idle_secs: check_idle_timeout_secs,
+                    wall_secs: check_wall_timeout_secs,
+                },
             )?;
             print_json(&Inbox::open_read_only(&db)?.list()?)?;
             if !complete {
@@ -515,7 +556,15 @@ fn main() -> Result<ExitCode> {
         Action::RunConfig => print_json(&background::saved_config(&db)?),
         Action::Service { resume, options } => background::serve(&db, &options, resume, || {
             let project = project_for(&backend::existing(&db)?, &options.project)?;
-            runner::drive(&db, &project, &options.work_dir, None, &options.check).map(|_| ())
+            runner::drive(
+                &db,
+                &project,
+                &options.work_dir,
+                None,
+                &options.check,
+                options.check_timeouts(),
+            )
+            .map(|_| ())
         }),
         Action::RunAttempt {
             agent,

@@ -1809,6 +1809,29 @@ impl Inbox {
         load_task_contract(&self.conn, task_id)
     }
 
+    pub fn service_adapter(
+        &self,
+        service_id: &str,
+    ) -> Result<Option<crate::contracts::AdapterBinding>> {
+        let has_table: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_run_services')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_table {
+            return Ok(None);
+        }
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT adapter_json FROM qiao_run_services WHERE service_id=?1",
+                [service_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
+    }
+
     pub fn active_review_candidate(&self) -> Result<Option<ReviewCandidateRecord>> {
         let has_table: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_review_candidates')",

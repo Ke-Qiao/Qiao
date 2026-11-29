@@ -31,8 +31,8 @@
 | `submit` | `pipeline`、`request`（需求文字）、`project`（有原生节点或允许派出原生节点时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
 | `submit_auto` | `request`（需求文字）、可选的 `project` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，AGY 领取规划任务后按目标发布分工和依赖。启动本地执行器需要集成测试命令。没有仓库时创建一项由 AGY 领取并交付文本的任务。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
-| `start` | `project`、`work_dir`、`check` | 返回已经取得执行锁的后台进程状态。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
-| `run_config` | 无 | 返回上次后台启动保存的 `{project,work_dir,check}`。两个路径均为绝对路径，`check` 为原测试程序及逐个参数。现有运行库尚无配置时返回 `null` |
+| `start` | `project`、`work_dir`、`check`，可选 `check_idle_timeout_secs`、`check_wall_timeout_secs`（1–86400 秒） | 返回已经取得执行锁的后台进程状态。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
+| `run_config` | 无 | 返回上次后台启动保存的 `{project,work_dir,check}`（若配置了集成检查超时，则一并返回 `check_idle_timeout_secs` / `check_wall_timeout_secs`）。两个路径均为绝对路径，`check` 为原测试程序及逐个参数。现有运行库尚无配置时返回 `null` |
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
 | `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval` 和 `can_enqueue`。边为 `{"from":1,"to":2}`。存在有效审查候选时，`active_review_task_id` 和 `active_review_revision` 给出同一候选的集成任务编号和版本。合入前仍需读取该任务的 `review` |
@@ -134,6 +134,35 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 ```json
 {"op":"select_model","task":5,"expected_attempt":1,"model":"gpt-6.2-astra","reasoning_effort":"max"}
 ```
+
+### 双层超时（Idle Timeout + Wall-Time Cap）
+
+原生 CLI（`codex` / `claude`）与集成测试（`integrator`）均采用双层超时模型：
+
+- **静默超时（`idle`）**：子进程 `stdout`/`stderr`（或集成测试日志 `qiao-check.log`）持续产生新字节时自动刷新活跃时间；仅当连续静默超过 `idle` 无任何输出时才判定卡死，并执行整棵进程树强杀（macOS `killpg` / Linux delegated cgroup v2 `cgroup.kill` 或 `setsid` + `killpg` / Windows JobObject）。
+- **总墙钟上限（`wall`）**：防止死循环持续刷日志的硬兜底上限，达到后同样强杀整棵进程树并明确区分 `idle` 与 `wall-time` 超时原因。
+
+默认契约值：
+
+| 角色 | 默认 `idle_timeout_secs` | 默认 `max_wall_time_secs` |
+| --- | --- | --- |
+| `codex` / `claude` | `600`（10 分钟无输出） | `3600`（60 分钟总上限） |
+| `integrator` | `300`（5 分钟无日志输出） | `1800`（30 分钟总上限） |
+
+超时配置优先级（由高到低，所有数值范围校验 `1..=86400` 秒）：
+
+1. **环境变量覆写**：`QIAO_AGENT_IDLE_TIMEOUT_SECS`、`QIAO_AGENT_WALL_TIMEOUT_SECS`（原生 Agent）；`QIAO_CHECK_IDLE_TIMEOUT_SECS`、`QIAO_CHECK_WALL_TIMEOUT_SECS`（集成检查）。后台调度器会随 `WorkerSettings` 透传给每个 `__run-attempt` 子进程。
+2. **CLI / API 集成参数**（仅集成检查）：`start` / `drive` / `integrate` 的可选 `--check-idle-timeout-secs` / `--check-wall-timeout-secs`（API `start` 为 `check_idle_timeout_secs` / `check_wall_timeout_secs`）。
+3. **管线节点级配置**：`nodes[*]` 中可选 `idle_timeout_secs` 与 `max_wall_time_secs`（旧模板不传完全兼容）。
+4. **服务适配器配置**：`qiao_run_services.adapter_json`（可通过管线模板 `services.<id>.idle_timeout_secs` / `max_wall_time_secs` 调整；旧库缺失 `idle_timeout_secs` 时自动回退默认）。
+5. **内置默认值**：上表默认值。
+
+### Worktree 共享构建缓存与集成洁净树校验
+
+- **共享构建缓存**：Qiao 为同一目标项目在 worktree 与源仓库之外创建按规范化项目路径哈希隔离的私有缓存目录（`0700` 权限，默认 `<work_dir>/.qiao-cache/<project-hash>/`，可用 `QIAO_CACHE_DIR` 指定根路径，或 `QIAO_DISABLE_BUILD_CACHE=1` 关闭）。
+- **集成检查自动复用**：当集成 worktree 根目录存在 `Cargo.toml` 且未在进程环境或检查命令（如 `env CARGO_TARGET_DIR=...` / shell 赋值）中显式指定 `CARGO_TARGET_DIR` 时，自动向集成检查子进程注入 `CARGO_TARGET_DIR=<cache_dir>/cargo-target`，避免每次新建 worktree 从零冷编译。
+- **Codex 沙箱最小权限权衡**：默认仅对 `integrator` 开启共享缓存，Codex 沙箱保持 `sandbox_workspace_write.writable_roots=[]`；仅当操作者显式设置 `QIAO_CODEX_SHARE_BUILD_CACHE=1` 时，才将私有托管的 `<cache_dir>/cargo-target` 加入 `writable_roots` 并注入 `CARGO_TARGET_DIR`（绝不开放宿主机任意路径，只读模式永不开启）。
+- **集成测试后的洁净树校验**：集成测试成功退出后，若发生**已跟踪文件修改、暂存区变更或 HEAD 漂移**仍严格拒绝失败；若仅产生**未跟踪的临时测试产物**，不再推翻已通过的测试结果，这些未跟踪文件绝不会进入测试前已固定的候选提交，并在 `qiao-check.log` 末尾附带被忽略未跟踪文件的数量与路径提示。
 
 ## 按需求派出子任务
 

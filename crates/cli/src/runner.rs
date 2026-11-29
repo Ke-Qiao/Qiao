@@ -1,8 +1,14 @@
 use crate::{background, git, process_tree};
 use anyhow::{Context, Result, bail, ensure};
-use qiao_core::contracts::{RequiredOutput, TaskRole};
+use qiao_agents::{ExecutionOptions, ExecutionTimeouts};
+use qiao_core::contracts::{
+    DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS, DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS,
+    DEFAULT_NATIVE_IDLE_TIMEOUT_SECS, DEFAULT_NATIVE_WALL_TIMEOUT_SECS, MAX_TIMEOUT_SECS,
+    MIN_TIMEOUT_SECS, RequiredOutput, TaskRole,
+};
 use qiao_core::{Inbox, Task, pipeline::Project};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
@@ -10,6 +16,122 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TimeoutOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_secs: Option<u64>,
+}
+
+impl TimeoutOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.idle_secs.is_none() && self.wall_secs.is_none()
+    }
+
+    pub fn validate(&self, label: &str) -> Result<()> {
+        if let Some(idle) = self.idle_secs {
+            ensure!(
+                (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&idle),
+                "{label} idle timeout must be within {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS} seconds"
+            );
+        }
+        if let Some(wall) = self.wall_secs {
+            ensure!(
+                (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&wall),
+                "{label} wall timeout must be within {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS} seconds"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn with_fallback(self, fallback: Self) -> Self {
+        Self {
+            idle_secs: self.idle_secs.or(fallback.idle_secs),
+            wall_secs: self.wall_secs.or(fallback.wall_secs),
+        }
+    }
+}
+
+fn parse_env_timeout(name: &str, raw: Option<&OsStr>) -> Result<Option<u64>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .with_context(|| format!("{name} must be valid UTF-8"))?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let secs: u64 = text
+        .parse()
+        .with_context(|| format!("{name} must be an integer number of seconds"))?;
+    ensure!(
+        (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs),
+        "{name} must be within {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS} seconds"
+    );
+    Ok(Some(secs))
+}
+
+fn env_agent_timeouts() -> Result<TimeoutOverrides> {
+    Ok(TimeoutOverrides {
+        idle_secs: parse_env_timeout(
+            "QIAO_AGENT_IDLE_TIMEOUT_SECS",
+            std::env::var_os("QIAO_AGENT_IDLE_TIMEOUT_SECS").as_deref(),
+        )?,
+        wall_secs: parse_env_timeout(
+            "QIAO_AGENT_WALL_TIMEOUT_SECS",
+            std::env::var_os("QIAO_AGENT_WALL_TIMEOUT_SECS").as_deref(),
+        )?,
+    })
+}
+
+fn env_check_timeouts() -> Result<TimeoutOverrides> {
+    Ok(TimeoutOverrides {
+        idle_secs: parse_env_timeout(
+            "QIAO_CHECK_IDLE_TIMEOUT_SECS",
+            std::env::var_os("QIAO_CHECK_IDLE_TIMEOUT_SECS").as_deref(),
+        )?,
+        wall_secs: parse_env_timeout(
+            "QIAO_CHECK_WALL_TIMEOUT_SECS",
+            std::env::var_os("QIAO_CHECK_WALL_TIMEOUT_SECS").as_deref(),
+        )?,
+    })
+}
+
+fn env_codex_share_build_cache() -> bool {
+    std::env::var_os("QIAO_CODEX_SHARE_BUILD_CACHE")
+        .and_then(|s| s.into_string().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) fn resolve_timeouts(
+    env_override: TimeoutOverrides,
+    cli_override: TimeoutOverrides,
+    node: TimeoutOverrides,
+    adapter: Option<&qiao_core::contracts::AdapterBinding>,
+    default_idle_secs: u64,
+    default_wall_secs: u64,
+) -> ExecutionTimeouts {
+    let top = env_override.with_fallback(cli_override);
+    let idle_secs = top
+        .idle_secs
+        .or(node.idle_secs)
+        .or_else(|| adapter.and_then(|a| a.idle_timeout_secs))
+        .unwrap_or(default_idle_secs);
+    let wall_secs = top
+        .wall_secs
+        .or(node.wall_secs)
+        .or_else(|| adapter.and_then(|a| a.max_wall_time_secs.map(u64::from)))
+        .unwrap_or(default_wall_secs);
+    ExecutionTimeouts {
+        idle: Some(Duration::from_secs(idle_secs)),
+        wall: Duration::from_secs(wall_secs),
+    }
+}
 
 fn local_roles(check: &[String]) -> impl Iterator<Item = &'static str> {
     ["codex", "claude"]
@@ -127,8 +249,19 @@ pub(super) fn native(
         "use an MCP host for role {agent}"
     );
     let env_effort = env_codex_reasoning_effort()?;
+    let env_timeouts = env_agent_timeouts()?;
+    let codex_share_cache = env_codex_share_build_cache();
     execute_claim(db_path, inbox, agent, |db, task| {
-        native_output(db, task, project, target, env_effort.as_deref())
+        native_output(
+            db,
+            task,
+            project,
+            target,
+            env_effort.as_deref(),
+            env_timeouts,
+            None,
+            codex_share_cache,
+        )
     })
 }
 
@@ -157,12 +290,16 @@ fn record_process(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn native_output(
     inbox: &Inbox,
     task: &Task,
     project: &Project,
     target: impl FnOnce(i64, u32) -> Option<PathBuf>,
     fallback_effort: Option<&str>,
+    agent_timeouts: TimeoutOverrides,
+    build_cache_dir: Option<&Path>,
+    codex_share_build_cache: bool,
 ) -> Result<String> {
     let agent = task.agent.as_str();
     let cancel = || inbox.is_cancelled();
@@ -170,18 +307,35 @@ fn native_output(
     let model = inbox.claimed_model(task.id, token)?;
     let claimed_effort = inbox.claimed_reasoning_effort(task.id, token)?;
     let reasoning_effort = resolve_reasoning_effort(agent, claimed_effort, fallback_effort)?;
+    let (node_idle, node_wall) = inbox.task_node_timeouts(task.id)?;
+    let adapter = inbox.service_adapter(agent)?;
+    let timeouts = resolve_timeouts(
+        agent_timeouts,
+        TimeoutOverrides::default(),
+        TimeoutOverrides {
+            idle_secs: node_idle,
+            wall_secs: node_wall,
+        },
+        adapter.as_ref(),
+        DEFAULT_NATIVE_IDLE_TIMEOUT_SECS,
+        u64::from(DEFAULT_NATIVE_WALL_TIMEOUT_SECS),
+    );
     if let Some(id) = &model {
         qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)?;
     }
-    let run_native = |cwd: &Path, edit: bool| {
+    let run_native = |cwd: &Path, edit: bool, codex_cargo_target_dir: Option<&Path>| {
         let accept_events = std::cell::Cell::new(true);
-        qiao_agents::run_observed_with_effort(
+        qiao_agents::run_observed_with_options(
             agent,
             cwd,
             &task.instruction,
             edit,
-            model.as_deref(),
-            reasoning_effort.as_deref(),
+            ExecutionOptions {
+                model: model.as_deref(),
+                reasoning_effort: reasoning_effort.as_deref(),
+                timeouts,
+                codex_cargo_target_dir,
+            },
             &cancel,
             qiao_agents::WorkerHooks {
                 on_start: &|pid| record_process(inbox, task.id, token, cwd, pid, None),
@@ -221,16 +375,38 @@ fn native_output(
             })
             .collect::<Result<Vec<_>>>()?;
         let dir = git::worktree_with_inputs(project, &path, previous.as_ref(), &ancestors)?;
-        let summary = run_native(&dir, true)
+        let owned_cache_dir = if build_cache_dir.is_none() && codex_share_build_cache {
+            dir.parent()
+                .map(|parent| git::resolve_project_cache_dir(project, parent))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let effective_cache = build_cache_dir.or(owned_cache_dir.as_deref());
+        let has_explicit_cargo_target =
+            std::env::var_os("CARGO_TARGET_DIR").is_some_and(|v| !v.is_empty());
+        let codex_cargo_target = if agent == "codex"
+            && codex_share_build_cache
+            && !has_explicit_cargo_target
+            && dir.join("Cargo.toml").is_file()
+            && let Some(cache) = effective_cache
+        {
+            Some(git::prepare_cargo_target_dir(cache, &project.root, &dir)?)
+        } else {
+            None
+        };
+        let summary = run_native(&dir, true, codex_cargo_target.as_deref())
             .with_context(|| format!("inspect retained worktree {}", dir.display()))?;
         ensure!(!cancel()?, "run cancelled");
         return Ok(serde_json::to_string(&git::capture(
             project, &dir, &summary,
         )?)?);
     }
-    run_native(&project.root, false)
+    run_native(&project.root, false, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn integrate(
     db_path: &Path,
     inbox: &mut Inbox,
@@ -238,21 +414,54 @@ pub(super) fn integrate(
     target: impl FnOnce(i64, u32) -> PathBuf,
     check: &[String],
 ) -> Result<Option<Task>> {
+    integrate_with_timeouts(
+        db_path,
+        inbox,
+        project,
+        target,
+        check,
+        TimeoutOverrides::default(),
+    )
+}
+
+pub(super) fn integrate_with_timeouts(
+    db_path: &Path,
+    inbox: &mut Inbox,
+    project: &Project,
+    target: impl FnOnce(i64, u32) -> PathBuf,
+    check: &[String],
+    cli_check_timeouts: TimeoutOverrides,
+) -> Result<Option<Task>> {
     ensure!(
         !check.is_empty(),
         "provide an integration test command after --"
     );
+    cli_check_timeouts.validate("check")?;
+    let env_timeouts = env_check_timeouts()?;
     execute_claim(db_path, inbox, "integrator", |db, task| {
-        integration_output(db, task, project, target, check)
+        integration_output(
+            db,
+            task,
+            project,
+            target,
+            check,
+            env_timeouts,
+            cli_check_timeouts,
+            None,
+        )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn integration_output(
     inbox: &Inbox,
     task: &Task,
     project: &Project,
     target: impl FnOnce(i64, u32) -> PathBuf,
     check: &[String],
+    env_check_timeouts: TimeoutOverrides,
+    cli_check_timeouts: TimeoutOverrides,
+    build_cache_dir: Option<&Path>,
 ) -> Result<String> {
     let mut changes = Vec::new();
     for parent in inbox.parents(task.id)? {
@@ -273,11 +482,40 @@ fn integration_output(
         "integrator requires at least one parent change"
     );
     let token = task.token.as_deref().context("missing claim receipt")?;
-    let change = git::integrate_cancellable(
+    let (node_idle, node_wall) = inbox.task_node_timeouts(task.id)?;
+    let adapter = inbox.service_adapter("integrator")?;
+    let timeouts = resolve_timeouts(
+        env_check_timeouts,
+        cli_check_timeouts,
+        TimeoutOverrides {
+            idle_secs: node_idle,
+            wall_secs: node_wall,
+        },
+        adapter.as_ref(),
+        DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS,
+        u64::from(DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS),
+    );
+    let target_path = target(task.id, inbox.claimed_attempt_number(task.id, token)?);
+    let owned_cache_dir = if build_cache_dir.is_none() {
+        target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|parent| git::resolve_project_cache_dir(project, parent))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let effective_cache = build_cache_dir.or(owned_cache_dir.as_deref());
+    let change = git::integrate_cancellable_with_options(
         project,
-        &target(task.id, inbox.claimed_attempt_number(task.id, token)?),
+        &target_path,
         &changes,
         check,
+        git::IntegrateOptions {
+            timeouts,
+            build_cache_dir: effective_cache,
+        },
         &|| inbox.is_cancelled(),
         &|cwd, pid, log| record_process(inbox, task.id, token, cwd, pid, Some(log)),
     )?;
@@ -335,6 +573,14 @@ struct WorkerSettings {
     check: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "TimeoutOverrides::is_empty")]
+    agent_timeouts: TimeoutOverrides,
+    #[serde(default, skip_serializing_if = "TimeoutOverrides::is_empty")]
+    check_timeouts: TimeoutOverrides,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_cache_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_share_build_cache: bool,
 }
 
 fn database_identity(db: &Path) -> Result<(u64, u64)> {
@@ -364,6 +610,10 @@ fn execute_attempt(
     if let Some(effort) = options.reasoning_effort.as_deref() {
         qiao_agents::models::validate_reasoning_effort(effort)?;
     }
+    options.agent_timeouts.validate("agent")?;
+    options.check_timeouts.validate("check")?;
+    let effective_agent_timeouts = env_agent_timeouts()?.with_fallback(options.agent_timeouts);
+    let effective_check_timeouts = env_check_timeouts()?.with_fallback(options.check_timeouts);
     ensure!(
         database_identity(db)? == options.database,
         "worker database was replaced"
@@ -393,6 +643,9 @@ fn execute_attempt(
             &options.project,
             |id, n| dir.join(format!("{id}-integration-{n}")),
             &options.check,
+            effective_check_timeouts,
+            TimeoutOverrides::default(),
+            options.build_cache_dir.as_deref(),
         )
     } else {
         native_output(
@@ -401,6 +654,9 @@ fn execute_attempt(
             &options.project,
             |id, n| Some(dir.join(format!("{id}-{role}-{n}"))),
             options.reasoning_effort.as_deref(),
+            effective_agent_timeouts,
+            options.build_cache_dir.as_deref(),
+            options.codex_share_build_cache,
         )
     };
     let task = resolve_claim(&mut inbox, &task, outcome)?;
@@ -451,19 +707,27 @@ pub(super) fn drive(
     dir: &Path,
     wait: Option<Duration>,
     check: &[String],
+    cli_check_timeouts: TimeoutOverrides,
 ) -> Result<bool> {
+    cli_check_timeouts.validate("check")?;
     let database = database_identity(db)?;
     let reader = Inbox::open(db)?;
     ensure!(
         database_identity(db)? == database,
         "run database was replaced during startup"
     );
+    let work_dir = prepare(&reader, project, dir, check)?;
+    let build_cache_dir = git::resolve_project_cache_dir(project, &work_dir)?;
     let settings = WorkerSettings {
         database,
         project: project.clone(),
-        work_dir: prepare(&reader, project, dir, check)?,
+        work_dir,
         check: check.to_owned(),
         reasoning_effort: env_codex_reasoning_effort()?,
+        agent_timeouts: env_agent_timeouts()?,
+        check_timeouts: env_check_timeouts()?.with_fallback(cli_check_timeouts),
+        build_cache_dir,
+        codex_share_build_cache: env_codex_share_build_cache(),
     };
     thread::scope(|scope| {
         let mut active = BTreeMap::<&str, ScopedJoinHandle<'_, Result<()>>>::new();
@@ -577,6 +841,10 @@ mod tests {
             work_dir: tmp.path().join("trees"),
             check: vec!["false".into()],
             reasoning_effort: None,
+            agent_timeouts: TimeoutOverrides::default(),
+            check_timeouts: TimeoutOverrides::default(),
+            build_cache_dir: None,
+            codex_share_build_cache: false,
         };
         fs::rename(&db, tmp.path().join("previous.sqlite"))?;
         let inbox = Inbox::open(&db)?;
@@ -626,6 +894,187 @@ mod tests {
         };
         let decoded: WorkerSettings = serde_json::from_slice(&serde_json::to_vec(&with_effort)?)?;
         assert_eq!(decoded.reasoning_effort.as_deref(), Some("max"));
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_override_precedence_and_worker_settings_roundtrip() -> Result<()> {
+        use qiao_core::contracts::{AdapterBinding, builtin_services};
+
+        let mut adapter = builtin_services()["codex"].adapter.clone();
+        adapter.idle_timeout_secs = Some(420);
+        adapter.max_wall_time_secs = Some(2400);
+
+        // 1. Builtin defaults when no env/cli/node/adapter overrides exist.
+        assert_eq!(
+            resolve_timeouts(
+                TimeoutOverrides::default(),
+                TimeoutOverrides::default(),
+                TimeoutOverrides::default(),
+                None,
+                600,
+                3600,
+            ),
+            ExecutionTimeouts {
+                idle: Some(Duration::from_secs(600)),
+                wall: Duration::from_secs(3600),
+            }
+        );
+
+        // 2. AdapterBinding overrides builtin defaults.
+        assert_eq!(
+            resolve_timeouts(
+                TimeoutOverrides::default(),
+                TimeoutOverrides::default(),
+                TimeoutOverrides::default(),
+                Some(&adapter),
+                600,
+                3600,
+            ),
+            ExecutionTimeouts {
+                idle: Some(Duration::from_secs(420)),
+                wall: Duration::from_secs(2400),
+            }
+        );
+
+        // 2b. Legacy AdapterBinding JSON without idle_timeout_secs falls back to builtin idle
+        //     while honoring persisted max_wall_time_secs.
+        let legacy_adapter: AdapterBinding = serde_json::from_str(
+            r#"{
+                "locus": "local_process",
+                "transport": "native_cli",
+                "wakeup_mode": "local_spawn",
+                "heartbeat_owner": "none",
+                "model_control": {"mode": "native_catalog"},
+                "lease_ttl_secs": null,
+                "max_wall_time_secs": 900,
+                "max_initial_input_bytes": 1048576
+            }"#,
+        )?;
+        assert_eq!(
+            resolve_timeouts(
+                TimeoutOverrides::default(),
+                TimeoutOverrides::default(),
+                TimeoutOverrides::default(),
+                Some(&legacy_adapter),
+                600,
+                3600,
+            ),
+            ExecutionTimeouts {
+                idle: Some(Duration::from_secs(600)),
+                wall: Duration::from_secs(900),
+            }
+        );
+
+        // 3. Node-level timeouts override AdapterBinding.
+        assert_eq!(
+            resolve_timeouts(
+                TimeoutOverrides::default(),
+                TimeoutOverrides::default(),
+                TimeoutOverrides {
+                    idle_secs: Some(180),
+                    wall_secs: Some(1200),
+                },
+                Some(&adapter),
+                600,
+                3600,
+            ),
+            ExecutionTimeouts {
+                idle: Some(Duration::from_secs(180)),
+                wall: Duration::from_secs(1200),
+            }
+        );
+
+        // 4. CLI/API override beats Node and AdapterBinding.
+        assert_eq!(
+            resolve_timeouts(
+                TimeoutOverrides::default(),
+                TimeoutOverrides {
+                    idle_secs: Some(90),
+                    wall_secs: None,
+                },
+                TimeoutOverrides {
+                    idle_secs: Some(180),
+                    wall_secs: Some(1200),
+                },
+                Some(&adapter),
+                300,
+                1800,
+            ),
+            ExecutionTimeouts {
+                idle: Some(Duration::from_secs(90)),
+                wall: Duration::from_secs(1200),
+            }
+        );
+
+        // 5. Environment variable beats CLI, Node, AdapterBinding, and builtin.
+        assert_eq!(
+            resolve_timeouts(
+                TimeoutOverrides {
+                    idle_secs: Some(45),
+                    wall_secs: Some(600),
+                },
+                TimeoutOverrides {
+                    idle_secs: Some(90),
+                    wall_secs: Some(1000),
+                },
+                TimeoutOverrides {
+                    idle_secs: Some(180),
+                    wall_secs: Some(1200),
+                },
+                Some(&adapter),
+                300,
+                1800,
+            ),
+            ExecutionTimeouts {
+                idle: Some(Duration::from_secs(45)),
+                wall: Duration::from_secs(600),
+            }
+        );
+
+        // Env parser bounds check.
+        assert_eq!(parse_env_timeout("TEST", None)?, None);
+        assert_eq!(parse_env_timeout("TEST", Some(OsStr::new("")))?, None);
+        assert_eq!(
+            parse_env_timeout("TEST", Some(OsStr::new("120")))?,
+            Some(120)
+        );
+        assert!(parse_env_timeout("TEST", Some(OsStr::new("0"))).is_err());
+        assert!(parse_env_timeout("TEST", Some(OsStr::new("86401"))).is_err());
+        assert!(parse_env_timeout("TEST", Some(OsStr::new("abc"))).is_err());
+
+        // WorkerSettings serialization round-trip preserves timeouts and cache config.
+        let legacy: WorkerSettings = serde_json::from_str(
+            r#"{"database":[1,2],"project":{"root":"/tmp","base":"0000000000000000000000000000000000000000","branch":null},"work_dir":"/tmp/w","check":[]}"#,
+        )?;
+        assert!(legacy.agent_timeouts.is_empty());
+        assert!(legacy.check_timeouts.is_empty());
+        assert!(legacy.build_cache_dir.is_none());
+        assert!(!legacy.codex_share_build_cache);
+
+        let full = WorkerSettings {
+            agent_timeouts: TimeoutOverrides {
+                idle_secs: Some(500),
+                wall_secs: Some(3000),
+            },
+            check_timeouts: TimeoutOverrides {
+                idle_secs: Some(200),
+                wall_secs: Some(1500),
+            },
+            build_cache_dir: Some(PathBuf::from("/tmp/cache/abc")),
+            codex_share_build_cache: true,
+            ..legacy
+        };
+        let decoded: WorkerSettings = serde_json::from_slice(&serde_json::to_vec(&full)?)?;
+        assert_eq!(decoded.agent_timeouts.idle_secs, Some(500));
+        assert_eq!(decoded.agent_timeouts.wall_secs, Some(3000));
+        assert_eq!(decoded.check_timeouts.idle_secs, Some(200));
+        assert_eq!(decoded.check_timeouts.wall_secs, Some(1500));
+        assert_eq!(
+            decoded.build_cache_dir.as_deref(),
+            Some(Path::new("/tmp/cache/abc"))
+        );
+        assert!(decoded.codex_share_build_cache);
         Ok(())
     }
 }

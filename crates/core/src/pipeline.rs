@@ -1,9 +1,9 @@
 //! A pipeline is submitted as one transaction. The inbox uses its edges to
 //! release a node only after all its direct parents have returned results.
 use crate::contracts::{
-    PipelineAttachment, PipelineServiceOverride, RegisteredService, RequiredOutput,
-    RunAuthorization, TaskRole, TransportKind, VisibleScope, builtin_services,
-    infer_role_and_output, resolve_service_or_external_default,
+    MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, PipelineAttachment, PipelineServiceOverride,
+    RegisteredService, RequiredOutput, RunAuthorization, TaskRole, TransportKind, VisibleScope,
+    builtin_services, infer_role_and_output, resolve_service_or_external_default,
 };
 pub use crate::dispatch::{Dispatch, DispatchPlan, DispatchTask};
 use crate::inbox::{Inbox, Task, validate_agent, validate_text};
@@ -38,6 +38,10 @@ pub struct Node {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_time_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_takeover: bool,
     pub instruction: String,
@@ -121,6 +125,9 @@ impl Pipeline {
                 }
                 if let Some(ttl) = ov.lease_ttl_secs {
                     svc.adapter.lease_ttl_secs = Some(ttl);
+                }
+                if let Some(idle) = ov.idle_timeout_secs {
+                    svc.adapter.idle_timeout_secs = Some(idle);
                 }
                 if let Some(wall) = ov.max_wall_time_secs {
                     svc.adapter.max_wall_time_secs = Some(wall);
@@ -234,6 +241,20 @@ impl Pipeline {
                     svc.id
                 );
                 crate::models::validate_reasoning_effort(effort)?;
+            }
+            if let Some(idle) = node.idle_timeout_secs {
+                ensure!(
+                    (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&idle),
+                    "node {} idle_timeout_secs must be within {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS}",
+                    node.id
+                );
+            }
+            if let Some(wall) = node.max_wall_time_secs {
+                ensure!(
+                    (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&wall),
+                    "node {} max_wall_time_secs must be within {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS}",
+                    node.id
+                );
             }
             node_contracts.insert(node.id.clone(), (role, output));
 
@@ -459,6 +480,40 @@ impl Inbox {
             "SELECT body FROM qiao_pipeline_template", [], |row| row.get(0),
         )?;
         Ok(Some(serde_json::from_str(&body)?))
+    }
+
+    /// Return node-level `(idle_timeout_secs, max_wall_time_secs)` from the submitted
+    /// pipeline template for a static node task. Dynamically dispatched tasks return `(None, None)`.
+    pub fn task_node_timeouts(&self, task_id: i64) -> Result<(Option<u64>, Option<u64>)> {
+        let has_dispatch_workers: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_dispatch_workers')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_dispatch_workers {
+            let is_dispatched: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM qiao_dispatch_workers WHERE worker=?1)",
+                [task_id],
+                |r| r.get(0),
+            )?;
+            if is_dispatched {
+                return Ok((None, None));
+            }
+        }
+        let Some(template) = self.pipeline_template()? else {
+            return Ok((None, None));
+        };
+        let contract = self.task_contract(task_id)?;
+        let Some(slug) = contract.node_slug.as_deref() else {
+            return Ok((None, None));
+        };
+        Ok(template
+            .nodes
+            .iter()
+            .find(|n| n.id == slug)
+            .map_or((None, None), |n| {
+                (n.idle_timeout_secs, n.max_wall_time_secs)
+            }))
     }
 
     pub(crate) fn has_pipeline(&self) -> Result<bool> {
@@ -713,6 +768,47 @@ mod tests {
             db.claimed_reasoning_effort(claimed.id, claimed.token.as_deref().unwrap())?,
             crate::models::ClaimedReasoningEffort::Set("max".into())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn node_timeouts_validate_bounds_persist_and_stay_backwards_compatible() -> Result<()> {
+        let legacy: Pipeline = serde_json::from_value(json!({"nodes": [
+            {"id":"code","agent":"codex","instruction":"implement"}
+        ]}))?;
+        assert_eq!(legacy.nodes[0].idle_timeout_secs, None);
+        assert_eq!(legacy.nodes[0].max_wall_time_secs, None);
+        let serialized = serde_json::to_string(&legacy)?;
+        assert!(!serialized.contains("idle_timeout_secs"));
+        assert!(!serialized.contains("max_wall_time_secs"));
+
+        for invalid in [
+            json!([{"id":"code","agent":"codex","idle_timeout_secs":0,"instruction":"x"}]),
+            json!([{"id":"code","agent":"codex","idle_timeout_secs":86401,"instruction":"x"}]),
+            json!([{"id":"code","agent":"codex","max_wall_time_secs":0,"instruction":"x"}]),
+            json!([{"id":"code","agent":"codex","max_wall_time_secs":86401,"instruction":"x"}]),
+        ] {
+            let graph: Pipeline = serde_json::from_value(json!({"nodes": invalid}))?;
+            assert!(graph.validate().is_err());
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let mut db = Inbox::open(&tmp.path().join("db"))?;
+        let graph: Pipeline = serde_json::from_value(json!({
+            "services": {
+                "codex": {"idle_timeout_secs": 450, "max_wall_time_secs": 2400}
+            },
+            "nodes": [
+                {"id":"code","agent":"codex","idle_timeout_secs":120,"max_wall_time_secs":900,"instruction":"implement"},
+                {"id":"test","agent":"integrator","needs":["code"],"idle_timeout_secs":1,"max_wall_time_secs":86400,"instruction":"verify"}
+            ]
+        }))?;
+        let ids = db.submit_pipeline(&graph, "feature", None)?;
+        assert_eq!(db.task_node_timeouts(ids["code"])?, (Some(120), Some(900)));
+        assert_eq!(db.task_node_timeouts(ids["test"])?, (Some(1), Some(86400)));
+        let adapter = db.service_adapter("codex")?.unwrap();
+        assert_eq!(adapter.idle_timeout_secs, Some(450));
+        assert_eq!(adapter.max_wall_time_secs, Some(2400));
         Ok(())
     }
 }

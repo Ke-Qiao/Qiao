@@ -223,8 +223,17 @@ fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background:
             "run is not ready to start; inspect its status"
         );
     }
+    options.check_timeouts().validate("check")?;
     let dir = runner::prepare(&inbox, &project, &options.work_dir, &options.check)?;
-    background::start(db, &project.root, &dir, &options.check, resuming)
+    background::start(
+        db,
+        &project.root,
+        &dir,
+        &options.check,
+        options.check_idle_timeout_secs,
+        options.check_wall_timeout_secs,
+        resuming,
+    )
 }
 
 #[derive(serde::Serialize)]

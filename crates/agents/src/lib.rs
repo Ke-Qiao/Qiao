@@ -8,9 +8,34 @@ mod process;
 use anyhow::{Context, Result, bail, ensure};
 pub use discovery::{Agent, desktop_app, discover, executable};
 use qiao_protocol::activity::Observation;
+pub use qiao_sys::supervisor::ExecutionTimeouts;
 use std::{path::Path, time::Duration};
 
-const LIMIT: Duration = Duration::from_secs(300);
+pub const DEFAULT_AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+pub const DEFAULT_AGENT_WALL_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const DEFAULT_AGENT_TIMEOUTS: ExecutionTimeouts = ExecutionTimeouts {
+    idle: Some(DEFAULT_AGENT_IDLE_TIMEOUT),
+    wall: DEFAULT_AGENT_WALL_TIMEOUT,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExecutionOptions<'a> {
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+    pub timeouts: ExecutionTimeouts,
+    pub codex_cargo_target_dir: Option<&'a Path>,
+}
+
+impl Default for ExecutionOptions<'_> {
+    fn default() -> Self {
+        Self {
+            model: None,
+            reasoning_effort: None,
+            timeouts: DEFAULT_AGENT_TIMEOUTS,
+            codex_cargo_target_dir: None,
+        }
+    }
+}
 
 /// Run a native CLI's read-only worker. Call on a blocking worker thread.
 pub fn run(agent: &str, project: &Path, instruction: &str) -> Result<String> {
@@ -108,6 +133,31 @@ pub fn run_observed_with_effort(
     cancel: &dyn Fn() -> Result<bool>,
     hooks: WorkerHooks<'_>,
 ) -> Result<String> {
+    run_observed_with_options(
+        agent,
+        project,
+        instruction,
+        edit,
+        ExecutionOptions {
+            model,
+            reasoning_effort,
+            ..Default::default()
+        },
+        cancel,
+        hooks,
+    )
+}
+
+/// Observe normalized activity with explicit model, reasoning effort, timeout and sandbox options.
+pub fn run_observed_with_options(
+    agent: &str,
+    project: &Path,
+    instruction: &str,
+    edit: bool,
+    options: ExecutionOptions<'_>,
+    cancel: &dyn Fn() -> Result<bool>,
+    hooks: WorkerHooks<'_>,
+) -> Result<String> {
     process::check_cancel(cancel)?;
     if edit {
         ensure!(
@@ -138,33 +188,41 @@ pub fn run_observed_with_effort(
         project,
         instruction,
         edit,
-        model,
-        reasoning_effort,
+        options,
         cancel,
         hooks,
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute(
     (agent, binary): (&str, &Path),
     project: &Path,
     instruction: &str,
     edit: bool,
-    model: Option<&str>,
-    reasoning_effort: Option<&str>,
+    options: ExecutionOptions<'_>,
     cancel: &dyn Fn() -> Result<bool>,
     hooks: WorkerHooks<'_>,
 ) -> Result<String> {
-    if let Some(id) = model {
+    if let Some(id) = options.model {
         models::validate_model_id(id)?;
     }
-    if let Some(effort) = reasoning_effort {
+    if let Some(effort) = options.reasoning_effort {
         models::validate_reasoning_effort(effort)?;
     }
     let mut cmd = match agent {
-        "codex" => codex::command(binary, project, edit, model, reasoning_effort, cancel).await?,
-        "claude" => claude::command(binary, edit, model),
+        "codex" => {
+            codex::command(
+                binary,
+                project,
+                edit,
+                options.model,
+                options.reasoning_effort,
+                options.codex_cargo_target_dir,
+                cancel,
+            )
+            .await?
+        }
+        "claude" => claude::command(binary, edit, options.model),
         _ => bail!("unknown native agent: {agent}"),
     };
     let mut observations = observer::Stream::new(agent, hooks.on_activity);
@@ -172,7 +230,7 @@ async fn execute(
         &mut cmd,
         project,
         instruction.as_bytes(),
-        LIMIT,
+        options.timeouts,
         cancel,
         Some(hooks.on_start),
         Some(&mut |line| observations.line(line)),
@@ -223,8 +281,7 @@ fi
                 tmp.path(),
                 "inspect",
                 false,
-                None,
-                None,
+                ExecutionOptions::default(),
                 &|| Ok(tmp.path().join("inventory-started").is_file()),
                 WorkerHooks {
                     on_start: &|_| panic!("catalog process must not trigger task start"),
@@ -279,8 +336,10 @@ printf "%s\n" "$result"
                             home.path(),
                             prompt,
                             edit,
-                            selected,
-                            None,
+                            ExecutionOptions {
+                                model: selected,
+                                ..Default::default()
+                            },
                             &|| Ok(false),
                             WorkerHooks {
                                 on_start: &|pid| {
@@ -374,8 +433,7 @@ esac
                 dir.path(),
                 "private",
                 false,
-                None,
-                None,
+                ExecutionOptions::default(),
                 &|| Ok(false),
                 WorkerHooks {
                     on_start: &|_| Ok(()),
@@ -452,8 +510,11 @@ esac
             home.path(),
             "solve carefully",
             false,
-            Some("gpt-6.2-astra"),
-            Some("max"),
+            ExecutionOptions {
+                model: Some("gpt-6.2-astra"),
+                reasoning_effort: Some("max"),
+                ..Default::default()
+            },
             &|| Ok(false),
             WorkerHooks {
                 on_start: &|_| Ok(()),
@@ -482,8 +543,11 @@ esac
                 home.path(),
                 "solve carefully",
                 false,
-                Some("gpt-6.2-astra"),
-                Some("max\"; evil=true"),
+                ExecutionOptions {
+                    model: Some("gpt-6.2-astra"),
+                    reasoning_effort: Some("max\"; evil=true"),
+                    ..Default::default()
+                },
                 &|| Ok(false),
                 WorkerHooks {
                     on_start: &|_| panic!("invalid effort must not launch codex"),
@@ -492,6 +556,127 @@ esac
             ))
             .unwrap_err();
         assert!(err.to_string().contains("invalid reasoning effort"));
+        Ok(())
+    }
+
+    #[test]
+    fn codex_opt_in_build_cache_and_timeouts_passthrough() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let binary = home.path().join("codex-cache-fixture");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  mcp) printf '[]\n'; exit 0 ;;
+  exec)
+    printf "%s\n" "$@" > observed-args
+    printf "%s" "${CARGO_TARGET_DIR:-UNSET}" > observed-target
+    cat >/dev/null
+    if [ -f sleep-long ]; then
+      sleep 5
+    fi
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}' '{"type":"turn.completed"}'
+    ;;
+  *) exit 91 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        // Default edit mode keeps writable_roots=[] and does not inject CARGO_TARGET_DIR.
+        let reply = runtime.block_on(execute(
+            ("codex", &binary),
+            home.path(),
+            "work",
+            true,
+            ExecutionOptions::default(),
+            &|| Ok(false),
+            WorkerHooks {
+                on_start: &|_| Ok(()),
+                on_activity: &|_| Ok(()),
+            },
+        ))?;
+        assert_eq!(reply, "ok");
+        let args = fs::read_to_string(home.path().join("observed-args"))?;
+        assert!(args.contains("sandbox_workspace_write.writable_roots=[]"));
+
+        // Opt-in edit mode opens ONLY the private managed cache dir and injects CARGO_TARGET_DIR.
+        let cache_dir = home.path().join("managed-cache").join("cargo-target");
+        let reply = runtime.block_on(execute(
+            ("codex", &binary),
+            home.path(),
+            "work",
+            true,
+            ExecutionOptions {
+                codex_cargo_target_dir: Some(&cache_dir),
+                ..Default::default()
+            },
+            &|| Ok(false),
+            WorkerHooks {
+                on_start: &|_| Ok(()),
+                on_activity: &|_| Ok(()),
+            },
+        ))?;
+        assert_eq!(reply, "ok");
+        assert_eq!(fs::metadata(&cache_dir)?.permissions().mode() & 0o777, 0o700);
+        let args = fs::read_to_string(home.path().join("observed-args"))?;
+        let expected_root = format!(
+            "sandbox_workspace_write.writable_roots=[{}]",
+            serde_json::to_string(cache_dir.to_str().unwrap())?
+        );
+        assert!(args.contains(&expected_root), "args: {args}");
+        assert_eq!(
+            fs::read_to_string(home.path().join("observed-target"))?,
+            cache_dir.to_str().unwrap()
+        );
+
+        // Read-only mode never opens writable_roots even if codex_cargo_target_dir is supplied.
+        let reply = runtime.block_on(execute(
+            ("codex", &binary),
+            home.path(),
+            "review",
+            false,
+            ExecutionOptions {
+                codex_cargo_target_dir: Some(&cache_dir),
+                ..Default::default()
+            },
+            &|| Ok(false),
+            WorkerHooks {
+                on_start: &|_| Ok(()),
+                on_activity: &|_| Ok(()),
+            },
+        ))?;
+        assert_eq!(reply, "ok");
+        let args = fs::read_to_string(home.path().join("observed-args"))?;
+        assert!(args.contains("sandbox_workspace_write.writable_roots=[]"));
+
+        // Custom idle timeout passes through to qiao_sys::supervisor.
+        fs::write(home.path().join("sleep-long"), b"")?;
+        let err = runtime
+            .block_on(execute(
+                ("codex", &binary),
+                home.path(),
+                "work",
+                false,
+                ExecutionOptions {
+                    timeouts: ExecutionTimeouts {
+                        idle: Some(Duration::from_millis(180)),
+                        wall: Duration::from_secs(5),
+                    },
+                    ..Default::default()
+                },
+                &|| Ok(false),
+                WorkerHooks {
+                    on_start: &|_| Ok(()),
+                    on_activity: &|_| Ok(()),
+                },
+            ))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("idle limit"), "got: {err:#}");
         Ok(())
     }
 }

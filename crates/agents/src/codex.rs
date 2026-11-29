@@ -5,7 +5,6 @@ use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tokio::process::Command;
 
-#[cfg_attr(unix, allow(dead_code))]
 fn format_writable_roots_config(roots: &[&Path]) -> Result<String> {
     let items: Vec<String> = roots
         .iter()
@@ -33,6 +32,7 @@ pub(super) async fn command(
     edit: bool,
     model: Option<&str>,
     reasoning_effort: Option<&str>,
+    cargo_target_dir: Option<&Path>,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<Command> {
     // External MCP tools run outside the model's shell sandbox. Disable each configured name.
@@ -50,7 +50,7 @@ pub(super) async fn command(
         &mut list,
         project,
         b"",
-        Duration::from_secs(10),
+        process::ExecutionTimeouts::wall_only(Duration::from_secs(10)),
         cancel,
         None,
         None,
@@ -76,11 +76,31 @@ pub(super) async fn command(
         "sandbox_workspace_write.network_access=false",
     ]);
 
+    let shared_target = if edit {
+        if let Some(dir) = cargo_target_dir {
+            ensure!(
+                dir.is_absolute(),
+                "Codex shared Cargo target dir must be an absolute path"
+            );
+            qiao_sys::fs_private::create_private_dir_all(dir)?;
+            Some(dir)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     #[cfg(unix)]
     {
+        if let Some(target_dir) = shared_target {
+            let roots_cfg = format_writable_roots_config(&[target_dir])?;
+            cmd.env("CARGO_TARGET_DIR", target_dir)
+                .args(["-c", &roots_cfg]);
+        } else {
+            cmd.args(["-c", "sandbox_workspace_write.writable_roots=[]"]);
+        }
         cmd.args([
-            "-c",
-            "sandbox_workspace_write.writable_roots=[]",
             "-c",
             "sandbox_workspace_write.exclude_slash_tmp=true",
             "-c",
@@ -101,7 +121,12 @@ pub(super) async fn command(
                 .unwrap_or("work");
             let scratch_tmp = parent.join(format!(".qiao-codex-tmp-{stem}"));
             qiao_sys::fs_private::create_private_dir_all(&scratch_tmp)?;
-            let roots_cfg = format_writable_roots_config(&[scratch_tmp.as_path()])?;
+            let mut roots: Vec<&Path> = vec![scratch_tmp.as_path()];
+            if let Some(target_dir) = shared_target {
+                roots.push(target_dir);
+                cmd.env("CARGO_TARGET_DIR", target_dir);
+            }
+            let roots_cfg = format_writable_roots_config(&roots)?;
             cmd.env("TEMP", &scratch_tmp)
                 .env("TMP", &scratch_tmp)
                 .args(["-c", &roots_cfg]);

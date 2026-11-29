@@ -215,6 +215,13 @@ impl ModelSelectionStatus {
     }
 }
 
+pub const DEFAULT_NATIVE_IDLE_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_NATIVE_WALL_TIMEOUT_SECS: u32 = 3600;
+pub const DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS: u32 = 1800;
+pub const MIN_TIMEOUT_SECS: u64 = 1;
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+
 /// 2. Adapter Binding: how and where the service runs, and who owns lease renewal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -225,6 +232,8 @@ pub struct AdapterBinding {
     pub heartbeat_owner: HeartbeatOwner,
     pub model_control: ModelControl,
     pub lease_ttl_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
     pub max_wall_time_secs: Option<u32>,
     pub max_initial_input_bytes: usize,
 }
@@ -243,6 +252,12 @@ impl AdapterBinding {
         }
         if let Some(ttl) = self.lease_ttl_secs {
             ensure!(ttl > 0, "service {service_id} lease_ttl_secs must be positive");
+        }
+        if let Some(idle) = self.idle_timeout_secs {
+            ensure!(
+                (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&idle),
+                "service {service_id} idle_timeout_secs must be within {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS}"
+            );
         }
         if let Some(max_wall) = self.max_wall_time_secs {
             ensure!(
@@ -491,6 +506,8 @@ impl RegisteredService {
 pub struct PipelineServiceOverride {
     pub default_mode: Option<String>,
     pub lease_ttl_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
     pub max_wall_time_secs: Option<u32>,
     pub heartbeat_owner: Option<HeartbeatOwner>,
 }
@@ -650,7 +667,8 @@ fn spec_codex() -> RegisteredService {
             heartbeat_owner: HeartbeatOwner::None,
             model_control: ModelControl::NativeCatalog,
             lease_ttl_secs: None,
-            max_wall_time_secs: Some(300),
+            idle_timeout_secs: Some(DEFAULT_NATIVE_IDLE_TIMEOUT_SECS),
+            max_wall_time_secs: Some(DEFAULT_NATIVE_WALL_TIMEOUT_SECS),
             max_initial_input_bytes: 1024 * 1024,
         },
         ceiling: OperatorCeiling {
@@ -696,7 +714,8 @@ fn spec_integrator() -> RegisteredService {
             heartbeat_owner: HeartbeatOwner::None,
             model_control: ModelControl::None,
             lease_ttl_secs: None,
-            max_wall_time_secs: Some(300),
+            idle_timeout_secs: Some(DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS),
+            max_wall_time_secs: Some(DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS),
             max_initial_input_bytes: 1024 * 1024,
         },
         ceiling: OperatorCeiling {
@@ -741,6 +760,7 @@ fn spec_agy() -> RegisteredService {
             heartbeat_owner: HeartbeatOwner::None,
             model_control: ModelControl::HostManaged,
             lease_ttl_secs: None,
+            idle_timeout_secs: None,
             max_wall_time_secs: None,
             max_initial_input_bytes: 1024 * 1024,
         },
@@ -783,6 +803,7 @@ fn spec_chatgpt_web() -> RegisteredService {
                 default_mode: Some("pro".into()),
             },
             lease_ttl_secs: Some(180),
+            idle_timeout_secs: None,
             max_wall_time_secs: Some(2400),
             max_initial_input_bytes: 256 * 1024,
         },
@@ -838,6 +859,7 @@ fn spec_dot() -> RegisteredService {
             heartbeat_owner: HeartbeatOwner::None,
             model_control: ModelControl::HostManaged,
             lease_ttl_secs: None,
+            idle_timeout_secs: None,
             max_wall_time_secs: Some(1800),
             max_initial_input_bytes: 256 * 1024,
         },
@@ -898,6 +920,7 @@ fn spec_grok_bot() -> RegisteredService {
             // Verified host behavior: Grok Bot has no user model picker.
             model_control: ModelControl::HostManaged,
             lease_ttl_secs: None,
+            idle_timeout_secs: None,
             max_wall_time_secs: Some(1800),
             max_initial_input_bytes: 256 * 1024,
         },
@@ -942,6 +965,7 @@ pub fn default_custom_mcp_service(id: &str) -> RegisteredService {
             heartbeat_owner: HeartbeatOwner::None,
             model_control: ModelControl::HostManaged,
             lease_ttl_secs: None,
+            idle_timeout_secs: None,
             max_wall_time_secs: None,
             max_initial_input_bytes: 1024 * 1024,
         },
@@ -1032,5 +1056,42 @@ mod tests {
         escalated.allowed_async_modes.insert(AsyncMode::Takeover);
         escalated.takeover_targets = TakeoverTargets::AllAllowing;
         assert!(escalated.enforce_ceiling(&web.id, &web.ceiling).is_err());
+    }
+
+    #[test]
+    fn default_timeouts_and_legacy_adapter_json_deserialization() -> Result<()> {
+        let map = builtin_services();
+        for id in ["codex", "claude"] {
+            assert_eq!(map[id].adapter.idle_timeout_secs, Some(600));
+            assert_eq!(map[id].adapter.max_wall_time_secs, Some(3600));
+        }
+        assert_eq!(map["integrator"].adapter.idle_timeout_secs, Some(300));
+        assert_eq!(map["integrator"].adapter.max_wall_time_secs, Some(1800));
+
+        // Legacy persisted adapter_json without idle_timeout_secs must deserialize cleanly.
+        let legacy_json = r#"{
+            "locus": "local_process",
+            "transport": "native_cli",
+            "wakeup_mode": "local_spawn",
+            "heartbeat_owner": "none",
+            "model_control": {"mode": "native_catalog"},
+            "lease_ttl_secs": null,
+            "max_wall_time_secs": 300,
+            "max_initial_input_bytes": 1048576
+        }"#;
+        let adapter: AdapterBinding = serde_json::from_str(legacy_json)?;
+        assert_eq!(adapter.idle_timeout_secs, None);
+        assert_eq!(adapter.max_wall_time_secs, Some(300));
+        adapter.validate("codex")?;
+
+        // Bounds check on idle_timeout_secs.
+        let mut bad = adapter.clone();
+        bad.idle_timeout_secs = Some(0);
+        assert!(bad.validate("codex").is_err());
+        bad.idle_timeout_secs = Some(86_401);
+        assert!(bad.validate("codex").is_err());
+        bad.idle_timeout_secs = Some(86_400);
+        bad.validate("codex")?;
+        Ok(())
     }
 }

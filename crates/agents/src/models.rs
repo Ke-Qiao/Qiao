@@ -45,7 +45,7 @@ fn cli_output(
             cmd,
             Path::new("."),
             input,
-            Duration::from_secs(10),
+            process::ExecutionTimeouts::wall_only(Duration::from_secs(10)),
             cancel,
             None,
             None,

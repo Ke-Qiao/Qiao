@@ -399,6 +399,8 @@ pub fn start(
     project: &Path,
     dir: &Path,
     check: &[String],
+    check_idle_timeout_secs: Option<u64>,
+    check_wall_timeout_secs: Option<u64>,
     resuming: bool,
 ) -> Result<DriverStatus> {
     let mut child = Command::new(std::env::current_exe()?);
@@ -410,6 +412,12 @@ pub fn start(
         .arg(project.canonicalize()?)
         .arg("--work-dir")
         .arg(std::path::absolute(dir)?);
+    if let Some(secs) = check_idle_timeout_secs {
+        child.arg("--check-idle-timeout-secs").arg(secs.to_string());
+    }
+    if let Some(secs) = check_wall_timeout_secs {
+        child.arg("--check-wall-timeout-secs").arg(secs.to_string());
+    }
     if resuming {
         child.arg("--resume");
     }
@@ -506,6 +514,8 @@ mod tests {
         RunOptions {
             project: db.with_file_name("source project"),
             work_dir: db.with_file_name("worker trees"),
+            check_idle_timeout_secs: None,
+            check_wall_timeout_secs: None,
             check: vec![
                 "test-command".into(),
                 "two words".into(),

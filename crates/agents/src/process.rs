@@ -2,28 +2,32 @@
 //! to `qiao_sys::supervisor` (Windows Job Object / Linux cgroup or session / macOS PGID).
 
 use anyhow::Result;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 use tokio::process::Command;
 
 pub(super) use qiao_sys::supervisor::ObserveLine;
-pub(crate) use qiao_sys::supervisor::check_cancel;
+pub(crate) use qiao_sys::supervisor::{ExecutionTimeouts, check_cancel};
 
 pub(crate) async fn invoke(
     cmd: &mut Command,
     cwd: &Path,
     input: &[u8],
-    deadline: Duration,
+    timeouts: ExecutionTimeouts,
     cancel: &dyn Fn() -> Result<bool>,
     on_start: Option<&dyn Fn(u32) -> Result<()>>,
     on_line: Option<&mut ObserveLine<'_>>,
 ) -> Result<Vec<u8>> {
-    qiao_sys::supervisor::invoke(cmd, cwd, input, deadline, cancel, on_start, on_line).await
+    qiao_sys::supervisor::invoke_with_timeouts(
+        cmd, cwd, input, timeouts, cancel, on_start, on_line,
+    )
+    .await
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use anyhow::ensure;
+    use std::time::Duration;
 
     #[test]
     fn cancellation_read_failure_stops_worker_and_pre_cancelled_never_spawns() -> Result<()> {
@@ -38,7 +42,7 @@ mod tests {
                 cmd,
                 tmp.path(),
                 b"",
-                Duration::from_secs(3),
+                ExecutionTimeouts::wall_only(Duration::from_secs(3)),
                 cancel,
                 None,
                 None,
@@ -71,7 +75,7 @@ mod tests {
                 &mut command,
                 Path::new("/"),
                 b"",
-                Duration::from_millis(150),
+                ExecutionTimeouts::wall_only(Duration::from_millis(150)),
                 &|| Ok(false),
                 None,
                 None,

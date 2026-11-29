@@ -9,19 +9,123 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use qiao_protocol::lineage::{CleanupStatus, ContainmentLevel};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf},
     process::Command,
-    time::timeout,
+    time::Instant,
 };
 
 pub type ObserveLine<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionTimeouts {
+    pub idle: Option<Duration>,
+    pub wall: Duration,
+}
+
+impl ExecutionTimeouts {
+    pub const fn wall_only(wall: Duration) -> Self {
+        Self { idle: None, wall }
+    }
+
+    pub const fn new(idle: Option<Duration>, wall: Duration) -> Self {
+        Self { idle, wall }
+    }
+}
 
 pub struct InvocationOutcome {
     pub stdout: Vec<u8>,
     pub containment: ContainmentLevel,
     pub cleanup: CleanupStatus,
+}
+
+struct ActivityTracker {
+    start: Instant,
+    last_activity_ms: AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn mark(&self) {
+        let elapsed = self.start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_activity_ms.store(elapsed, Ordering::Release);
+    }
+
+    fn last_activity(&self) -> Instant {
+        let ms = self.last_activity_ms.load(Ordering::Acquire);
+        self.start + Duration::from_millis(ms)
+    }
+}
+
+struct ActivityReader<'a, R> {
+    inner: R,
+    tracker: &'a ActivityTracker,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ActivityReader<'_, R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.tracker.mark();
+        }
+        poll
+    }
+}
+
+async fn wait_for_timeout(
+    timeouts: ExecutionTimeouts,
+    tracker: &ActivityTracker,
+) -> anyhow::Error {
+    let wall_deadline = tracker.start + timeouts.wall;
+    let Some(idle) = timeouts.idle else {
+        tokio::time::sleep_until(wall_deadline).await;
+        return anyhow::anyhow!(
+            "agent CLI timed out after {:.1}s (wall-time limit)",
+            timeouts.wall.as_secs_f32()
+        );
+    };
+    loop {
+        let idle_deadline = tracker.last_activity() + idle;
+        if idle_deadline >= wall_deadline {
+            tokio::time::sleep_until(wall_deadline).await;
+            return anyhow::anyhow!(
+                "agent CLI timed out after {:.1}s (wall-time limit)",
+                timeouts.wall.as_secs_f32()
+            );
+        }
+        tokio::time::sleep_until(idle_deadline).await;
+        let now = Instant::now();
+        if now >= wall_deadline {
+            return anyhow::anyhow!(
+                "agent CLI timed out after {:.1}s (wall-time limit)",
+                timeouts.wall.as_secs_f32()
+            );
+        }
+        if now >= tracker.last_activity() + idle {
+            return anyhow::anyhow!(
+                "agent CLI timed out after {:.1}s without output (idle limit)",
+                idle.as_secs_f32()
+            );
+        }
+    }
 }
 
 async fn read_limited(reader: impl AsyncRead + Unpin, max: usize) -> Result<Vec<u8>> {
@@ -97,17 +201,61 @@ pub async fn invoke(
     on_start: Option<&dyn Fn(u32) -> Result<()>>,
     on_line: Option<&mut ObserveLine<'_>>,
 ) -> Result<Vec<u8>> {
-    Ok(invoke_detailed(cmd, cwd, input, deadline, cancel, on_start, on_line)
-        .await?
-        .stdout)
+    invoke_with_timeouts(
+        cmd,
+        cwd,
+        input,
+        ExecutionTimeouts::wall_only(deadline),
+        cancel,
+        on_start,
+        on_line,
+    )
+    .await
 }
 
-#[cfg(unix)]
+pub async fn invoke_with_timeouts(
+    cmd: &mut Command,
+    cwd: &Path,
+    input: &[u8],
+    timeouts: ExecutionTimeouts,
+    cancel: &dyn Fn() -> Result<bool>,
+    on_start: Option<&dyn Fn(u32) -> Result<()>>,
+    on_line: Option<&mut ObserveLine<'_>>,
+) -> Result<Vec<u8>> {
+    Ok(
+        invoke_detailed_with_timeouts(cmd, cwd, input, timeouts, cancel, on_start, on_line)
+            .await?
+            .stdout,
+    )
+}
+
 pub async fn invoke_detailed(
     cmd: &mut Command,
     cwd: &Path,
     input: &[u8],
     deadline: Duration,
+    cancel: &dyn Fn() -> Result<bool>,
+    on_start: Option<&dyn Fn(u32) -> Result<()>>,
+    on_line: Option<&mut ObserveLine<'_>>,
+) -> Result<InvocationOutcome> {
+    invoke_detailed_with_timeouts(
+        cmd,
+        cwd,
+        input,
+        ExecutionTimeouts::wall_only(deadline),
+        cancel,
+        on_start,
+        on_line,
+    )
+    .await
+}
+
+#[cfg(unix)]
+pub async fn invoke_detailed_with_timeouts(
+    cmd: &mut Command,
+    cwd: &Path,
+    input: &[u8],
+    timeouts: ExecutionTimeouts,
     cancel: &dyn Fn() -> Result<bool>,
     on_start: Option<&dyn Fn(u32) -> Result<()>>,
     on_line: Option<&mut ObserveLine<'_>>,
@@ -159,6 +307,7 @@ pub async fn invoke_detailed(
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let tracker = ActivityTracker::new();
 
     let operation = async {
         if let Some(on_start) = on_start {
@@ -169,10 +318,18 @@ pub async fn invoke_detailed(
             drop(stdin);
             Ok::<(), anyhow::Error>(())
         };
+        let tracked_stdout = ActivityReader {
+            inner: stdout,
+            tracker: &tracker,
+        };
+        let tracked_stderr = ActivityReader {
+            inner: stderr,
+            tracker: &tracker,
+        };
         let (_, out, err) = tokio::try_join!(
             write,
-            read_stdout(stdout, on_line),
-            read_limited(stderr, 1 << 20)
+            read_stdout(tracked_stdout, on_line),
+            read_limited(tracked_stderr, 1 << 20)
         )?;
         let status = child.wait().await?;
         if !status.success() {
@@ -192,10 +349,8 @@ pub async fn invoke_detailed(
     let result = tokio::select! {
         biased;
         error = cancelled => Err(error),
-        result = timeout(deadline, operation) => match result {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("agent CLI timed out after {:.1}s", deadline.as_secs_f32())),
-        }
+        result = operation => result,
+        error = wait_for_timeout(timeouts, &tracker) => Err(error),
     };
 
     #[cfg(target_os = "linux")]
@@ -286,11 +441,11 @@ mod linux_cgroup {
 }
 
 #[cfg(windows)]
-pub async fn invoke_detailed(
+pub async fn invoke_detailed_with_timeouts(
     cmd: &mut Command,
     cwd: &Path,
     input: &[u8],
-    deadline: Duration,
+    timeouts: ExecutionTimeouts,
     cancel: &dyn Fn() -> Result<bool>,
     on_start: Option<&dyn Fn(u32) -> Result<()>>,
     on_line: Option<&mut ObserveLine<'_>>,
@@ -633,16 +788,25 @@ pub async fn invoke_detailed(
         Ok(code)
     });
 
+    let tracker = ActivityTracker::new();
     let operation = async {
         let write = async move {
             stdin.write_all(input).await?;
             drop(stdin);
             Ok::<(), anyhow::Error>(())
         };
+        let tracked_stdout = ActivityReader {
+            inner: stdout,
+            tracker: &tracker,
+        };
+        let tracked_stderr = ActivityReader {
+            inner: stderr,
+            tracker: &tracker,
+        };
         let (_, out, err) = tokio::try_join!(
             write,
-            read_stdout(stdout, on_line),
-            read_limited(stderr, 1 << 20)
+            read_stdout(tracked_stdout, on_line),
+            read_limited(tracked_stderr, 1 << 20)
         )?;
         let exit_code = (&mut wait_task).await.context("join Windows process waiter")??;
         if exit_code != 0 {
@@ -662,15 +826,13 @@ pub async fn invoke_detailed(
     let result = tokio::select! {
         biased;
         error = cancelled => Err(error),
-        result = timeout(deadline, operation) => match result {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("agent CLI timed out after {:.1}s", deadline.as_secs_f32())),
-        }
+        result = operation => result,
+        error = wait_for_timeout(timeouts, &tracker) => Err(error),
     };
 
     let cleanup = job.terminate_and_drain(Duration::from_secs(2));
     if !wait_task.is_finished() {
-        let _ = timeout(Duration::from_secs(2), wait_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), wait_task).await;
     }
     let output = result?;
     check_cancel(cancel)?;
@@ -743,6 +905,133 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("cannot save PID"));
         assert!(!tmp.path().join("delivered").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn continuous_output_exceeding_idle_completes_within_wall_cap() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        // Emits 6 lines spaced 80ms apart (~480ms total), exceeding idle=220ms while under wall=3s.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "for i in 1 2 3 4 5 6; do printf 'tick-%s\\n' \"$i\"; sleep 0.08; done",
+        ]);
+        let mut observed = Vec::new();
+        let output = runtime.block_on(invoke_with_timeouts(
+            &mut cmd,
+            tmp.path(),
+            b"",
+            ExecutionTimeouts {
+                idle: Some(Duration::from_millis(220)),
+                wall: Duration::from_secs(3),
+            },
+            &|| Ok(false),
+            None,
+            Some(&mut |line| {
+                observed.push(String::from_utf8_lossy(line).trim().to_owned());
+                Ok(())
+            }),
+        ))?;
+        assert_eq!(observed.len(), 6);
+        assert!(String::from_utf8_lossy(&output).contains("tick-6"));
+
+        // Stderr-only output also refreshes last_activity.
+        let mut stderr_cmd = Command::new("/bin/sh");
+        stderr_cmd.args([
+            "-c",
+            "for i in 1 2 3 4 5; do printf 'err-%s\\n' \"$i\" >&2; sleep 0.08; done; printf 'ok\\n'",
+        ]);
+        let stderr_out = runtime.block_on(invoke_with_timeouts(
+            &mut stderr_cmd,
+            tmp.path(),
+            b"",
+            ExecutionTimeouts {
+                idle: Some(Duration::from_millis(220)),
+                wall: Duration::from_secs(3),
+            },
+            &|| Ok(false),
+            None,
+            None,
+        ))?;
+        assert_eq!(String::from_utf8_lossy(&stderr_out).trim(), "ok");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_process_hits_idle_timeout_and_kills_process_tree() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "(sleep 0.7; touch survived-idle) & printf 'started\\n'; sleep 5",
+        ]);
+        let start = std::time::Instant::now();
+        let err = runtime
+            .block_on(invoke_with_timeouts(
+                &mut cmd,
+                tmp.path(),
+                b"",
+                ExecutionTimeouts {
+                    idle: Some(Duration::from_millis(200)),
+                    wall: Duration::from_secs(5),
+                },
+                &|| Ok(false),
+                None,
+                None,
+            ))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("without output (idle limit)"), "got: {msg}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(!tmp.path().join("survived-idle").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noisy_process_hits_wall_timeout_and_kills_process_tree() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "(sleep 0.9; touch survived-wall) & while true; do printf 'busy\\n'; sleep 0.05; done",
+        ]);
+        let start = std::time::Instant::now();
+        let err = runtime
+            .block_on(invoke_with_timeouts(
+                &mut cmd,
+                tmp.path(),
+                b"",
+                ExecutionTimeouts {
+                    idle: Some(Duration::from_millis(250)),
+                    wall: Duration::from_millis(400),
+                },
+                &|| Ok(false),
+                None,
+                None,
+            ))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("(wall-time limit)"), "got: {msg}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(!tmp.path().join("survived-wall").exists());
         Ok(())
     }
 }
