@@ -37,6 +37,10 @@ pub struct Attempt {
     pub requested_model: Option<String>,
     pub model_selected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reasoning_effort_selected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub native_process: Option<NativeProcess>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::activity::TokenUsage>,
@@ -50,11 +54,38 @@ pub enum ModelChoice<'a> {
 }
 
 impl ModelChoice<'_> {
-    pub(crate) fn apply(self, tx: &rusqlite::Transaction<'_>, id: i64, attempt: u32) -> Result<()> {
+    pub(crate) fn apply(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        id: i64,
+        attempt: u32,
+    ) -> Result<bool> {
         match self {
-            Self::Inherit => Ok(()),
+            Self::Inherit => Ok(false),
             Self::Default => crate::models::write_choice(tx, id, attempt, None),
             Self::Set(model) => crate::models::write_choice(tx, id, attempt, Some(model)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningEffortChoice<'a> {
+    Inherit,
+    Default,
+    Set(&'a str),
+}
+
+impl ReasoningEffortChoice<'_> {
+    pub(crate) fn apply(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        id: i64,
+        attempt: u32,
+    ) -> Result<bool> {
+        match self {
+            Self::Inherit => Ok(false),
+            Self::Default => crate::models::write_reasoning_effort(tx, id, attempt, None),
+            Self::Set(effort) => crate::models::write_reasoning_effort(tx, id, attempt, Some(effort)),
         }
     }
 }
@@ -256,9 +287,18 @@ impl Inbox {
         )?;
         let query = if has_processes {
             format!("SELECT h.*,p.cwd,p.worker_pid,p.native_pid FROM ({query}) h
-                     LEFT JOIN qiao_native_processes p ON p.task_id=?1 AND p.attempt=h.number ORDER BY h.number")
+                     LEFT JOIN qiao_native_processes p ON p.task_id=?1 AND p.attempt=h.number")
         } else {
-            format!("SELECT h.*,NULL,NULL,NULL FROM ({query}) h ORDER BY h.number")
+            format!("SELECT h.*,NULL,NULL,NULL FROM ({query}) h")
+        };
+        let has_efforts = crate::models::has_reasoning_efforts(&tx)?;
+        let query = if has_efforts {
+            format!(
+                "SELECT h.*,e.reasoning_effort,e.task_id IS NOT NULL FROM ({query}) h
+                 LEFT JOIN qiao_reasoning_efforts e ON e.task_id=?1 AND e.attempt=h.number ORDER BY h.number"
+            )
+        } else {
+            format!("SELECT h.*,NULL,0 FROM ({query}) h ORDER BY h.number")
         };
         let mut usage = crate::activity::task_usage(&tx, id)?;
         let attempts = tx
@@ -271,6 +311,8 @@ impl Inbox {
                     result: r.get(2)?,
                     requested_model: r.get(3)?,
                     model_selected: r.get(4)?,
+                    requested_reasoning_effort: r.get(8)?,
+                    reasoning_effort_selected: r.get(9)?,
                     native_process: match r.get(5)? {
                         Some(cwd) => Some(NativeProcess {
                             cwd,
@@ -301,9 +343,31 @@ impl Inbox {
         expected_attempt: Option<u32>,
         choice: ModelChoice<'_>,
     ) -> Result<Task> {
-        self.retry_with_process_check(id, abandon_claim, expected_attempt, choice, |_| {
-            anyhow::bail!("native process check required; use the local Qiao backend")
-        })
+        self.retry_with_choices(
+            id,
+            abandon_claim,
+            expected_attempt,
+            choice,
+            ReasoningEffortChoice::Inherit,
+        )
+    }
+
+    pub fn retry_with_choices(
+        &mut self,
+        id: i64,
+        abandon_claim: bool,
+        expected_attempt: Option<u32>,
+        choice: ModelChoice<'_>,
+        effort: ReasoningEffortChoice<'_>,
+    ) -> Result<Task> {
+        self.retry_with_choices_and_process_check(
+            id,
+            abandon_claim,
+            expected_attempt,
+            choice,
+            effort,
+            |_| anyhow::bail!("native process check required; use the local Qiao backend"),
+        )
     }
 
     pub fn retry_with_process_check(
@@ -314,6 +378,28 @@ impl Inbox {
         choice: ModelChoice<'_>,
         check: impl FnOnce(&NativeLineage) -> Result<ProcessCheck>,
     ) -> Result<Task> {
+        self.retry_with_choices_and_process_check(
+            id,
+            abandon_claim,
+            expected_attempt,
+            choice,
+            ReasoningEffortChoice::Inherit,
+            check,
+        )
+    }
+
+    pub fn retry_with_choices_and_process_check(
+        &mut self,
+        id: i64,
+        abandon_claim: bool,
+        expected_attempt: Option<u32>,
+        choice: ModelChoice<'_>,
+        effort: ReasoningEffortChoice<'_>,
+        check: impl FnOnce(&NativeLineage) -> Result<ProcessCheck>,
+    ) -> Result<Task> {
+        if let ReasoningEffortChoice::Set(value) = effort {
+            crate::models::validate_reasoning_effort(value)?;
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -327,10 +413,12 @@ impl Inbox {
             expected_attempt.is_none_or(|n| n == attempt),
             "retry refers to a stale attempt"
         );
-        if !matches!(choice, ModelChoice::Inherit) {
+        if !matches!(choice, ModelChoice::Inherit)
+            || !matches!(effort, ReasoningEffortChoice::Inherit)
+        {
             ensure!(
                 expected_attempt.is_some(),
-                "selecting a retry model requires the expected attempt"
+                "selecting a retry model or reasoning effort requires the expected attempt"
             );
             let supports_choice: bool = tx.query_row(
                 "SELECT COALESCE(
@@ -342,7 +430,7 @@ impl Inbox {
             )?;
             ensure!(
                 supports_choice,
-                "model selection requires a task whose service supports model choice"
+                "model or reasoning effort selection requires a task whose service supports model choice"
             );
         }
         ensure!(
@@ -424,6 +512,7 @@ impl Inbox {
             [id],
         )?;
         choice.apply(&tx, id, attempt + 1)?;
+        effort.apply(&tx, id, attempt + 1)?;
         refresh_blocked(&tx, id)?;
         let task = tx.query_row(
             "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",

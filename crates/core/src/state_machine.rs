@@ -14,7 +14,7 @@ use crate::crypto::{
 use crate::inbox::{Inbox, Task, task_from_row, validate_agent, validate_text};
 use crate::frozen_git::{Basis, Prepared};
 use crate::export::ExportPolicy;
-use crate::retry::{ModelChoice, NativeLineage, ProcessCheck};
+use crate::retry::{ModelChoice, NativeLineage, ProcessCheck, ReasoningEffortChoice};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -3244,6 +3244,36 @@ impl Inbox {
         expected_task_rev: Option<i64>,
         model: Option<&str>,
     ) -> Result<Task> {
+        let model_choice = match model {
+            Some(m) => ModelChoice::Set(m),
+            None => ModelChoice::Default,
+        };
+        self.select_model_and_effort_cas(
+            id,
+            expected_attempt,
+            expected_task_rev,
+            model_choice,
+            ReasoningEffortChoice::Inherit,
+        )
+    }
+
+    /// Select model and/or reasoning effort with optional `expected_task_rev` CAS guard.
+    pub fn select_model_and_effort_cas(
+        &mut self,
+        id: i64,
+        expected_attempt: u32,
+        expected_task_rev: Option<i64>,
+        model: ModelChoice<'_>,
+        effort: ReasoningEffortChoice<'_>,
+    ) -> Result<Task> {
+        ensure!(
+            !(matches!(model, ModelChoice::Inherit)
+                && matches!(effort, ReasoningEffortChoice::Inherit)),
+            "select a model, a reasoning effort, or a default"
+        );
+        if let ReasoningEffortChoice::Set(value) = effort {
+            crate::models::validate_reasoning_effort(value)?;
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3271,7 +3301,7 @@ impl Inbox {
             )?;
         ensure!(
             supports_choice,
-            "model selection requires a task whose service supports model choice"
+            "model or reasoning effort selection requires a task whose service supports model choice"
         );
         ensure!(
             task.status == "queued",
@@ -3286,7 +3316,14 @@ impl Inbox {
             number == expected_attempt,
             "model selection refers to a stale attempt"
         );
-        crate::models::write_choice(&tx, id, number, model)?;
+        let model_changed = model.apply(&tx, id, number)?;
+        let effort_changed = effort.apply(&tx, id, number)?;
+        if effort_changed && !model_changed {
+            tx.execute(
+                "INSERT INTO qiao_events(task_id,kind,status) VALUES (?1,'model_selected','queued')",
+                [id],
+            )?;
+        }
         tx.execute(
             "UPDATE qiao_task_contracts SET task_rev=task_rev+1 WHERE task_id=?1",
             [id],
@@ -3577,6 +3614,7 @@ impl Inbox {
             expected_attempt,
             feedback,
             ModelChoice::Inherit,
+            ReasoningEffortChoice::Inherit,
             |_| Ok(()),
         )?;
         let updated_contract = load_task_contract(&tx, task_id)?;

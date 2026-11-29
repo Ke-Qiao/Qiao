@@ -6,7 +6,7 @@ use crate::{
     contracts::RequiredOutput,
     inbox::{task_from_row, validate_text},
     pipeline::Project,
-    retry::ModelChoice,
+    retry::{ModelChoice, ReasoningEffortChoice},
     state_machine::ApprovalBeginOutcome,
 };
 use anyhow::{Context, Result, ensure};
@@ -123,8 +123,12 @@ pub(crate) fn revise_in_tx(
     expected_attempt: u32,
     feedback: &str,
     choice: ModelChoice<'_>,
+    effort: ReasoningEffortChoice<'_>,
     preflight: impl FnOnce(&Project) -> Result<()>,
 ) -> Result<Task> {
+    if let ReasoningEffortChoice::Set(value) = effort {
+        crate::models::validate_reasoning_effort(value)?;
+    }
     ensure!(
         !crate::state_machine::has_approval_or_applying(tx)?,
         "run is entering or has completed approval"
@@ -141,6 +145,22 @@ pub(crate) fn revise_in_tx(
         contract.required_role == crate::contracts::TaskRole::Code && item.status == "completed",
         "choose a completed coding task"
     );
+    if !matches!(choice, ModelChoice::Inherit)
+        || !matches!(effort, ReasoningEffortChoice::Inherit)
+    {
+        let supports_choice: bool = tx.query_row(
+            "SELECT COALESCE(
+                (SELECT supports_model_choice FROM qiao_run_services WHERE service_id=?1),
+                ?2
+             )",
+            params![item.agent, matches!(item.agent.as_str(), "claude" | "codex")],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            supports_choice,
+            "model or reasoning effort selection requires a task whose service supports model choice"
+        );
+    }
     checked_commit(&item, project)?;
     let attempt: u32 = tx.query_row(
         "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
@@ -229,6 +249,7 @@ pub(crate) fn revise_in_tx(
         crate::state_machine::invalidate_review_candidates_in_tx(tx, id)?;
     }
     choice.apply(tx, id, attempt + 1)?;
+    effort.apply(tx, id, attempt + 1)?;
     crate::retry::refresh_blocked(tx, id)?;
     task(tx, id)
 }
@@ -313,6 +334,25 @@ impl Inbox {
         choice: ModelChoice<'_>,
         preflight: impl FnOnce(&Project) -> Result<()>,
     ) -> Result<Task> {
+        self.revise_with_choices(
+            id,
+            expected_attempt,
+            feedback,
+            choice,
+            ReasoningEffortChoice::Inherit,
+            preflight,
+        )
+    }
+
+    pub fn revise_with_choices(
+        &mut self,
+        id: i64,
+        expected_attempt: u32,
+        feedback: &str,
+        choice: ModelChoice<'_>,
+        effort: ReasoningEffortChoice<'_>,
+        preflight: impl FnOnce(&Project) -> Result<()>,
+    ) -> Result<Task> {
         validate_text(feedback, "review feedback")?;
         let project = self
             .project()?
@@ -320,7 +360,16 @@ impl Inbox {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reopened = revise_in_tx(&tx, &project, id, expected_attempt, feedback, choice, preflight)?;
+        let reopened = revise_in_tx(
+            &tx,
+            &project,
+            id,
+            expected_attempt,
+            feedback,
+            choice,
+            effort,
+            preflight,
+        )?;
         tx.commit()?;
         Ok(reopened)
     }

@@ -341,3 +341,223 @@ esac
     assert_eq!(fs::read_to_string(repo.join("body"))?, "frontend\n");
     Ok(())
 }
+
+#[test]
+fn reasoning_effort_flows_through_node_cli_api_retry_revise_and_env_fallback() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = control::project(root.path())?;
+    let db = root.path().join("effort.sqlite");
+    let catalog = root.path().join("models.json");
+    fs::write(&catalog, r#"{"codex":["gpt-6.2-astra"]}"#)?;
+    let worker = root.path().join("codex-mock");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+if test "$1" = mcp; then echo '[]'; exit 0; fi
+model=default
+effort=default
+while test $# -gt 0; do
+    case "$1" in
+        --model) model="$2"; shift 2 ;;
+        -c)
+            case "$2" in
+                model_reasoning_effort=*)
+                    effort="${2#model_reasoning_effort=}"
+                    effort="${effort#\"}"
+                    effort="${effort%\"}"
+                    ;;
+            esac
+            shift 2 ;;
+        *) shift ;;
+    esac
+done
+cat >/dev/null
+printf '%s/%s\n' "$model" "$effort" >> "$EFFORT_LOG"
+if test "$effort" = max; then
+    echo "simulated failure on max" >&2
+    exit 1
+fi
+printf '%s/%s\n' "$model" "$effort" > output.txt
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":0,"output_tokens":3}}'
+"#,
+    )?;
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+    let log = root.path().join("effort.log");
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_qiao"));
+        cmd.arg("--db")
+            .arg(&db)
+            .env("EFFORT_LOG", &log)
+            .env("QIAO_CODEX_BIN", &worker)
+            .env("QIAO_MODEL_CATALOG", &catalog)
+            .env("QIAO_CODEX_REASONING_EFFORT", "ultra")
+            .env_remove("QIAO_MAGPIE_BIN");
+        cmd
+    };
+
+    // Submit pipeline where codex node declares node-level reasoning_effort = "high".
+    let pipeline = json!({"nodes": [
+        {"id":"code","agent":"codex","reasoning_effort":"high","instruction":"Implement feature"},
+        {"id":"test","agent":"integrator","instruction":"Verify","needs":["code"]}
+    ]});
+    let ids = control::request(
+        &db,
+        json!({"op":"submit","pipeline":pipeline,"project":repo,"request":"Add feature"}),
+    )?;
+    let code_id = ids["code"].as_i64().unwrap();
+
+    // Node-level effort is persisted on attempt 1.
+    let a1 = control::request(&db, json!({"op":"attempts","task":code_id}))?;
+    assert_eq!(a1[0]["requested_reasoning_effort"], "high");
+
+    // Invalid effort via API is rejected without changing state.
+    let bad = api(
+        cli(),
+        json!({"op":"select_model","task":code_id,"expected_attempt":1,"reasoning_effort":"bogus"}),
+    )?;
+    assert!(bad.get("error").is_some());
+
+    // CLI select-model overrides both model and effort: gpt-6.2-astra + max.
+    let selected = cli()
+        .args([
+            "select-model",
+            &code_id.to_string(),
+            "--expected-attempt",
+            "1",
+            "--model",
+            "gpt-6.2-astra",
+            "--effort",
+            "max",
+        ])
+        .output()?;
+    ensure!(
+        selected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+
+    let drive = || {
+        let mut cmd = cli();
+        cmd.arg("drive")
+            .args(["--wait", "0"])
+            .arg("--project")
+            .arg(&repo)
+            .arg("--work-dir")
+            .arg(root.path().join("trees"))
+            .args(["--", "/bin/sh", "-c", "test -f output.txt"]);
+        cmd
+    };
+
+    // Attempt 1 runs with gpt-6.2-astra + max (mock fails on max to test retry).
+    assert_eq!(drive().output()?.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&log)?, "gpt-6.2-astra/max\n");
+
+    // Attempt 2 via CLI retry --effort medium.
+    let retried = cli()
+        .args([
+            "retry",
+            &code_id.to_string(),
+            "--expected-attempt",
+            "1",
+            "--effort",
+            "medium",
+        ])
+        .output()?;
+    ensure!(
+        retried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    assert!(drive().output()?.status.success());
+    assert_eq!(
+        fs::read_to_string(&log)?,
+        "gpt-6.2-astra/max\ngpt-6.2-astra/medium\n"
+    );
+
+    // Attempt 3 via API revise with reasoning_effort = "xhigh".
+    let revised = api(
+        cli(),
+        json!({
+            "op":"revise",
+            "task":code_id,
+            "expected_attempt":2,
+            "feedback":"tighten logic",
+            "reasoning_effort":"xhigh"
+        }),
+    )?;
+    assert!(revised.get("result").is_some(), "{revised}");
+    assert!(drive().output()?.status.success());
+    assert_eq!(
+        fs::read_to_string(&log)?,
+        "gpt-6.2-astra/max\ngpt-6.2-astra/medium\ngpt-6.2-astra/xhigh\n"
+    );
+
+    // Attempt 4 via CLI revise --default-effort clears override even though QIAO_CODEX_REASONING_EFFORT=ultra is set.
+    let cleared = cli()
+        .args([
+            "revise",
+            &code_id.to_string(),
+            "--expected-attempt",
+            "3",
+            "--default-effort",
+            "use native default",
+        ])
+        .output()?;
+    ensure!(
+        cleared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleared.stderr)
+    );
+    assert!(drive().output()?.status.success());
+    assert_eq!(
+        fs::read_to_string(&log)?,
+        "gpt-6.2-astra/max\ngpt-6.2-astra/medium\ngpt-6.2-astra/xhigh\ngpt-6.2-astra/default\n"
+    );
+
+    // Second run with NO node/attempt effort verifies QIAO_CODEX_REASONING_EFFORT=ultra passes through
+    // detached background `start` -> `__drive-service` -> `__run-attempt` (`WorkerSettings`).
+    let db2 = root.path().join("env-fallback.sqlite");
+    let log2 = root.path().join("env-fallback.log");
+    let mut cli2 = Command::new(env!("CARGO_BIN_EXE_qiao"));
+    cli2.arg("--db")
+        .arg(&db2)
+        .env("EFFORT_LOG", &log2)
+        .env("QIAO_CODEX_BIN", &worker)
+        .env("QIAO_MODEL_CATALOG", &catalog)
+        .env("QIAO_CODEX_REASONING_EFFORT", "ultra")
+        .env_remove("QIAO_MAGPIE_BIN");
+    let plain_pipeline = json!({"nodes": [
+        {"id":"code","agent":"codex","instruction":"Run with env fallback"}
+    ]});
+    control::request(
+        &db2,
+        json!({"op":"submit","pipeline":plain_pipeline,"project":repo,"request":"Env fallback"}),
+    )?;
+    let started = cli2
+        .args(["start", "--project"])
+        .arg(&repo)
+        .arg("--work-dir")
+        .arg(root.path().join("trees2"))
+        .output()?;
+    ensure!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let snap = control::request(&db2, json!({"op":"snapshot"}))?;
+        if snap["status"] == "completed" {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline && snap["status"] != "failed",
+            "env fallback run did not complete cleanly: {snap}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fs::read_to_string(&log2)?, "default/ultra\n");
+    Ok(())
+}

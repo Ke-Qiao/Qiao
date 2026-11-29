@@ -76,6 +76,45 @@ fn resolve_claim(inbox: &mut Inbox, task: &Task, outcome: Result<String>) -> Res
     }
 }
 
+fn env_codex_reasoning_effort() -> Result<Option<String>> {
+    let Some(raw) = std::env::var_os("QIAO_CODEX_REASONING_EFFORT") else {
+        return Ok(None);
+    };
+    let value = raw
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("QIAO_CODEX_REASONING_EFFORT must be valid UTF-8"))?;
+    if value.is_empty() {
+        return Ok(None);
+    }
+    qiao_agents::models::validate_reasoning_effort(&value)
+        .context("invalid QIAO_CODEX_REASONING_EFFORT")?;
+    Ok(Some(value))
+}
+
+fn resolve_reasoning_effort(
+    agent: &str,
+    claimed: qiao_core::models::ClaimedReasoningEffort,
+    env_codex_effort: Option<&str>,
+) -> Result<Option<String>> {
+    use qiao_core::models::ClaimedReasoningEffort;
+    match claimed {
+        ClaimedReasoningEffort::Set(effort) => {
+            qiao_agents::models::validate_reasoning_effort(&effort)?;
+            Ok(Some(effort))
+        }
+        ClaimedReasoningEffort::Default => Ok(None),
+        ClaimedReasoningEffort::Unset => {
+            if agent == "codex"
+                && let Some(effort) = env_codex_effort
+            {
+                qiao_agents::models::validate_reasoning_effort(effort)?;
+                return Ok(Some(effort.to_owned()));
+            }
+            Ok(None)
+        }
+    }
+}
+
 pub(super) fn native(
     db_path: &Path,
     inbox: &mut Inbox,
@@ -87,8 +126,9 @@ pub(super) fn native(
         matches!(agent, "claude" | "codex"),
         "use an MCP host for role {agent}"
     );
+    let env_effort = env_codex_reasoning_effort()?;
     execute_claim(db_path, inbox, agent, |db, task| {
-        native_output(db, task, project, target)
+        native_output(db, task, project, target, env_effort.as_deref())
     })
 }
 
@@ -122,22 +162,26 @@ fn native_output(
     task: &Task,
     project: &Project,
     target: impl FnOnce(i64, u32) -> Option<PathBuf>,
+    fallback_effort: Option<&str>,
 ) -> Result<String> {
     let agent = task.agent.as_str();
     let cancel = || inbox.is_cancelled();
     let token = task.token.as_deref().context("missing claim receipt")?;
     let model = inbox.claimed_model(task.id, token)?;
+    let claimed_effort = inbox.claimed_reasoning_effort(task.id, token)?;
+    let reasoning_effort = resolve_reasoning_effort(agent, claimed_effort, fallback_effort)?;
     if let Some(id) = &model {
         qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)?;
     }
     let run_native = |cwd: &Path, edit: bool| {
         let accept_events = std::cell::Cell::new(true);
-        qiao_agents::run_observed(
+        qiao_agents::run_observed_with_effort(
             agent,
             cwd,
             &task.instruction,
             edit,
             model.as_deref(),
+            reasoning_effort.as_deref(),
             &cancel,
             qiao_agents::WorkerHooks {
                 on_start: &|pid| record_process(inbox, task.id, token, cwd, pid, None),
@@ -289,6 +333,8 @@ struct WorkerSettings {
     project: Project,
     work_dir: PathBuf,
     check: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 fn database_identity(db: &Path) -> Result<(u64, u64)> {
@@ -315,6 +361,9 @@ fn execute_attempt(
         local_roles(&options.check).any(|r| r == role),
         "invalid local worker role"
     );
+    if let Some(effort) = options.reasoning_effort.as_deref() {
+        qiao_agents::models::validate_reasoning_effort(effort)?;
+    }
     ensure!(
         database_identity(db)? == options.database,
         "worker database was replaced"
@@ -346,9 +395,13 @@ fn execute_attempt(
             &options.check,
         )
     } else {
-        native_output(&inbox, &task, &options.project, |id, n| {
-            Some(dir.join(format!("{id}-{role}-{n}")))
-        })
+        native_output(
+            &inbox,
+            &task,
+            &options.project,
+            |id, n| Some(dir.join(format!("{id}-{role}-{n}"))),
+            options.reasoning_effort.as_deref(),
+        )
     };
     let task = resolve_claim(&mut inbox, &task, outcome)?;
     eprintln!("{}: {} {}", task.id, task.agent, task.status);
@@ -410,6 +463,7 @@ pub(super) fn drive(
         project: project.clone(),
         work_dir: prepare(&reader, project, dir, check)?,
         check: check.to_owned(),
+        reasoning_effort: env_codex_reasoning_effort()?,
     };
     thread::scope(|scope| {
         let mut active = BTreeMap::<&str, ScopedJoinHandle<'_, Result<()>>>::new();
@@ -522,6 +576,7 @@ mod tests {
             },
             work_dir: tmp.path().join("trees"),
             check: vec!["false".into()],
+            reasoning_effort: None,
         };
         fs::rename(&db, tmp.path().join("previous.sqlite"))?;
         let inbox = Inbox::open(&db)?;
@@ -529,6 +584,48 @@ mod tests {
         let err = execute_attempt(&db, "integrator", id, 1, &settings).unwrap_err();
         assert!(err.to_string().contains("database was replaced"));
         assert_eq!(inbox.get(id)?.status, "queued");
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_effort_precedence_and_worker_settings_compat() -> Result<()> {
+        use qiao_core::models::ClaimedReasoningEffort;
+
+        // Explicit attempt/node effort beats env fallback.
+        assert_eq!(
+            resolve_reasoning_effort("codex", ClaimedReasoningEffort::Set("max".into()), Some("low"))?,
+            Some("max".into())
+        );
+        // Explicit --default-effort clears override and beats env fallback.
+        assert_eq!(
+            resolve_reasoning_effort("codex", ClaimedReasoningEffort::Default, Some("high"))?,
+            None
+        );
+        // Unset falls back to env for codex only.
+        assert_eq!(
+            resolve_reasoning_effort("codex", ClaimedReasoningEffort::Unset, Some("xhigh"))?,
+            Some("xhigh".into())
+        );
+        assert_eq!(
+            resolve_reasoning_effort("claude", ClaimedReasoningEffort::Unset, Some("xhigh"))?,
+            None
+        );
+        assert_eq!(
+            resolve_reasoning_effort("codex", ClaimedReasoningEffort::Unset, None)?,
+            None
+        );
+        // Legacy WorkerSettings JSON without reasoning_effort still deserializes.
+        let legacy: WorkerSettings = serde_json::from_str(
+            r#"{"database":[1,2],"project":{"root":"/tmp","base":"0000000000000000000000000000000000000000","branch":null},"work_dir":"/tmp/w","check":[]}"#,
+        )?;
+        assert_eq!(legacy.reasoning_effort, None);
+        // Round-trip with reasoning_effort preserved.
+        let with_effort = WorkerSettings {
+            reasoning_effort: Some("max".into()),
+            ..legacy
+        };
+        let decoded: WorkerSettings = serde_json::from_slice(&serde_json::to_vec(&with_effort)?)?;
+        assert_eq!(decoded.reasoning_effort.as_deref(), Some("max"));
         Ok(())
     }
 }

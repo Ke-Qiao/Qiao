@@ -36,6 +36,8 @@ pub struct Node {
     pub role: Option<TaskRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_takeover: bool,
     pub instruction: String,
@@ -224,6 +226,14 @@ impl Pipeline {
                         svc.id
                     );
                 }
+            }
+            if let Some(effort) = &node.reasoning_effort {
+                ensure!(
+                    svc.adapter.supports_model_choice(),
+                    "service {} does not accept reasoning effort overrides",
+                    svc.id
+                );
+                crate::models::validate_reasoning_effort(effort)?;
             }
             node_contracts.insert(node.id.clone(), (role, output));
 
@@ -415,6 +425,9 @@ impl Inbox {
                 .or_else(|| svc.adapter.default_requested_model());
             if let Some(model_id) = initial_model {
                 crate::models::write_choice(&tx, id, 1, Some(model_id))?;
+            }
+            if let Some(effort) = node.reasoning_effort.as_deref() {
+                crate::models::write_reasoning_effort(&tx, id, 1, Some(effort))?;
             }
             if let Some(dispatch) = &node.dispatch {
                 dispatch.store(&tx, id, request)?;
@@ -654,6 +667,52 @@ mod tests {
             [ids["first"], ids["after"]]
         );
         assert!(inputs.iter().all(|t| t.token.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn node_reasoning_effort_validates_persists_and_stays_backwards_compatible() -> Result<()> {
+        let legacy: Pipeline = serde_json::from_value(json!({"nodes": [
+            {"id":"code","agent":"codex","instruction":"implement"}
+        ]}))?;
+        assert!(legacy.nodes[0].reasoning_effort.is_none());
+        assert!(!serde_json::to_string(&legacy)?.contains("reasoning_effort"));
+
+        let bad_value: Pipeline = serde_json::from_value(json!({"nodes": [
+            {"id":"code","agent":"codex","reasoning_effort":"turbo","instruction":"implement"}
+        ]}))?;
+        assert!(bad_value.validate().is_err());
+
+        let bad_role: Pipeline = serde_json::from_value(json!({"nodes": [
+            {"id":"plan","agent":"agy","reasoning_effort":"max","instruction":"plan"}
+        ]}))?;
+        assert!(bad_role.validate().is_err());
+
+        let tmp = tempfile::tempdir()?;
+        let mut db = Inbox::open(&tmp.path().join("db"))?;
+        let graph: Pipeline = serde_json::from_value(json!({"nodes": [
+            {"id":"code","agent":"codex","model":"gpt-6.2-astra","reasoning_effort":"max","instruction":"implement"}
+        ]}))?;
+        let ids = db.submit_pipeline(&graph, "feature", None)?;
+        let saved = db.pipeline_template()?.unwrap();
+        assert_eq!(saved.nodes[0].reasoning_effort.as_deref(), Some("max"));
+        let attempts = db.attempts(ids["code"])?;
+        assert_eq!(
+            attempts[0].requested_reasoning_effort.as_deref(),
+            Some("max")
+        );
+        assert!(attempts[0].reasoning_effort_selected);
+        let readiness = db.readiness()?;
+        assert_eq!(
+            readiness.tasks[0].requested_reasoning_effort.as_deref(),
+            Some("max")
+        );
+        assert!(readiness.tasks[0].reasoning_effort_selected);
+        let claimed = db.claim("codex")?.unwrap();
+        assert_eq!(
+            db.claimed_reasoning_effort(claimed.id, claimed.token.as_deref().unwrap())?,
+            crate::models::ClaimedReasoningEffort::Set("max".into())
+        );
         Ok(())
     }
 }

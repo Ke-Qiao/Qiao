@@ -1,7 +1,7 @@
 use crate::{RunOptions, background, git, process_tree, project_for, runner};
 use anyhow::{Context, Result, ensure};
 use qiao_core::contracts::{RequiredOutput, TaskRole};
-use qiao_core::retry::{ModelChoice, NativeLineage, ProcessCheck};
+use qiao_core::retry::{ModelChoice, NativeLineage, ProcessCheck, ReasoningEffortChoice};
 use qiao_core::{Inbox, Task, pipeline::Pipeline};
 use std::{collections::BTreeMap, path::Path};
 
@@ -16,16 +16,25 @@ pub fn select_model(
     expected_attempt: u32,
     model: Option<&str>,
     default_model: bool,
+    effort: Option<&str>,
+    default_effort: bool,
 ) -> Result<Task> {
     ensure!(
-        model.is_some() != default_model,
+        model.is_none() || !default_model,
         "select one model or the native default"
     );
+    ensure!(
+        effort.is_none() || !default_effort,
+        "select one reasoning effort or the native default"
+    );
+    ensure!(
+        model.is_some() || default_model || effort.is_some() || default_effort,
+        "select a model, a reasoning effort, or a default"
+    );
     let mut inbox = existing(db)?;
-    if let Some(model) = model {
-        qiao_agents::models::ensure_available(&inbox.get(task)?.agent, model)?;
-    }
-    inbox.select_model(task, expected_attempt, model)
+    let model_choice = model_choice(&inbox, task, model, default_model)?;
+    let effort_choice = effort_choice(effort, default_effort)?;
+    inbox.select_model_and_effort(task, expected_attempt, model_choice, effort_choice)
 }
 
 fn model_choice<'a>(
@@ -48,6 +57,24 @@ fn model_choice<'a>(
     })
 }
 
+fn effort_choice<'a>(
+    effort: Option<&'a str>,
+    default_effort: bool,
+) -> Result<ReasoningEffortChoice<'a>> {
+    ensure!(
+        effort.is_none() || !default_effort,
+        "select one reasoning effort or the native default"
+    );
+    Ok(match effort {
+        Some(effort) => {
+            qiao_agents::models::validate_reasoning_effort(effort)?;
+            ReasoningEffortChoice::Set(effort)
+        }
+        None if default_effort => ReasoningEffortChoice::Default,
+        None => ReasoningEffortChoice::Inherit,
+    })
+}
+
 pub fn retry(
     db: &Path,
     task: i64,
@@ -55,9 +82,12 @@ pub fn retry(
     expected_attempt: Option<u32>,
     model: Option<&str>,
     default_model: bool,
+    effort: Option<&str>,
+    default_effort: bool,
 ) -> Result<Task> {
     let mut inbox = existing(db)?;
     let choice = model_choice(&inbox, task, model, default_model)?;
+    let effort = effort_choice(effort, default_effort)?;
     let _guard = if abandon_claim {
         let record = inbox.get(task)?;
         let owns_worktree = if is_local(&record.agent) {
@@ -79,11 +109,12 @@ pub fn retry(
     } else {
         None
     };
-    inbox.retry_with_process_check(
+    inbox.retry_with_choices_and_process_check(
         task,
         abandon_claim,
         expected_attempt,
         choice,
+        effort,
         check_native_processes,
     )
 }
@@ -229,10 +260,13 @@ pub fn revise(
     feedback: &str,
     model: Option<&str>,
     default_model: bool,
+    effort: Option<&str>,
+    default_effort: bool,
 ) -> Result<Task> {
     let mut inbox = existing(db)?;
     let choice = model_choice(&inbox, id, model, default_model)?;
-    inbox.revise_with_model(id, attempt, feedback, choice, |pinned| {
+    let effort = effort_choice(effort, default_effort)?;
+    inbox.revise_with_choices(id, attempt, feedback, choice, effort, |pinned| {
         ensure!(
             git::project(&pinned.root)? == *pinned,
             "target branch or baseline changed; submit a new pipeline"

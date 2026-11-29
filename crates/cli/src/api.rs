@@ -41,9 +41,14 @@ pub(super) enum Operation {
     SelectModel {
         task: i64,
         expected_attempt: u32,
+        #[serde(default)]
         model: Option<String>,
         #[serde(default)]
         default_model: bool,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+        #[serde(default)]
+        default_effort: bool,
     },
     Validate {
         pipeline: Pipeline,
@@ -100,9 +105,14 @@ pub(super) enum Operation {
         #[serde(default)]
         abandon_claim: bool,
         expected_attempt: Option<u32>,
+        #[serde(default)]
         model: Option<String>,
         #[serde(default)]
         default_model: bool,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+        #[serde(default)]
+        default_effort: bool,
     },
     Review {
         task: i64,
@@ -111,9 +121,14 @@ pub(super) enum Operation {
         task: i64,
         expected_attempt: u32,
         feedback: String,
+        #[serde(default)]
         model: Option<String>,
         #[serde(default)]
         default_model: bool,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+        #[serde(default)]
+        default_effort: bool,
     },
     Approve {
         project: PathBuf,
@@ -147,12 +162,16 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             expected_attempt,
             model,
             default_model,
+            reasoning_effort,
+            default_effort,
         } => to_value(backend::select_model(
             db,
             task,
             expected_attempt,
             model.as_deref(),
             default_model,
+            reasoning_effort.as_deref(),
+            default_effort,
         )?)?,
         Operation::Validate { pipeline } => {
             pipeline.validate()?;
@@ -228,6 +247,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             expected_attempt,
             model,
             default_model,
+            reasoning_effort,
+            default_effort,
         } => to_value(backend::retry(
             db,
             task,
@@ -235,6 +256,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             expected_attempt,
             model.as_deref(),
             default_model,
+            reasoning_effort.as_deref(),
+            default_effort,
         )?)?,
         Operation::Review { task } => to_value(backend::review(db, task)?)?,
         Operation::Revise {
@@ -243,6 +266,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             feedback,
             model,
             default_model,
+            reasoning_effort,
+            default_effort,
         } => to_value(backend::revise(
             db,
             task,
@@ -250,6 +275,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             &feedback,
             model.as_deref(),
             default_model,
+            reasoning_effort.as_deref(),
+            default_effort,
         )?)?,
         Operation::Approve {
             project,

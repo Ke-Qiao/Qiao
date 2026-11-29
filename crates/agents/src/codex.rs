@@ -22,11 +22,17 @@ fn format_writable_roots_config(roots: &[&Path]) -> Result<String> {
     ))
 }
 
+fn format_reasoning_effort_config(effort: &str) -> Result<String> {
+    crate::models::validate_reasoning_effort(effort)?;
+    Ok(format!("model_reasoning_effort=\"{effort}\""))
+}
+
 pub(super) async fn command(
     binary: &Path,
     project: &Path,
     edit: bool,
     model: Option<&str>,
+    reasoning_effort: Option<&str>,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<Command> {
     // External MCP tools run outside the model's shell sandbox. Disable each configured name.
@@ -119,6 +125,10 @@ pub(super) async fn command(
     if let Some(model) = model {
         cmd.args(["--model", model]);
     }
+    if let Some(effort) = reasoning_effort {
+        let cfg = format_reasoning_effort_config(effort)?;
+        cmd.args(["-c", &cfg]);
+    }
     cmd.arg("-");
     Ok(cmd)
 }
@@ -188,6 +198,28 @@ mod tests {
             cfg,
             r#"sandbox_workspace_write.writable_roots=["C:\\Temp\\qiao-1"]"#
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_effort_config_allows_only_known_levels() -> Result<()> {
+        for effort in crate::models::VALID_REASONING_EFFORTS {
+            assert_eq!(
+                format_reasoning_effort_config(effort)?,
+                format!("model_reasoning_effort=\"{effort}\"")
+            );
+        }
+        for invalid in [
+            "",
+            "MAX",
+            "extreme",
+            "max\"; approval_policy=\"on-request",
+            "high\nfoo=bar",
+            "high ",
+            "--model",
+        ] {
+            assert!(format_reasoning_effort_config(invalid).is_err());
+        }
         Ok(())
     }
 }

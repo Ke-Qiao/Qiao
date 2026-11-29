@@ -54,7 +54,7 @@ enum Action {
     Models { agent: String },
     /// Inspect the run policy or choose whether native workers wait for an operator decision.
     ModelPolicy { mode: Option<ChoiceMode> },
-    /// Choose a model (or the native default) before a coding attempt is claimed.
+    /// Choose a model and/or reasoning effort (or native defaults) before a coding attempt is claimed.
     SelectModel {
         task: i64,
         #[arg(long)]
@@ -62,11 +62,17 @@ enum Action {
         #[arg(
             long,
             conflicts_with = "default_model",
-            required_unless_present = "default_model"
+            required_unless_present_any = ["default_model", "effort", "default_effort"]
         )]
         model: Option<String>,
         #[arg(long)]
         default_model: bool,
+        /// Reasoning effort override (none, low, medium, high, xhigh, ultra, max).
+        #[arg(long, conflicts_with = "default_effort")]
+        effort: Option<String>,
+        /// Clear any reasoning effort override and use the native CLI default.
+        #[arg(long)]
+        default_effort: bool,
     },
     /// Enqueue one task for a native worker or an MCP role.
     Submit {
@@ -130,6 +136,12 @@ enum Action {
         model: Option<String>,
         #[arg(long, requires = "expected_attempt")]
         default_model: bool,
+        /// Reasoning effort override (none, low, medium, high, xhigh, ultra, max).
+        #[arg(long, conflicts_with = "default_effort", requires = "expected_attempt")]
+        effort: Option<String>,
+        /// Clear any reasoning effort override and use the native CLI default.
+        #[arg(long, requires = "expected_attempt")]
+        default_effort: bool,
     },
     /// Start the stdio MCP server bound to one role.
     Mcp {
@@ -209,6 +221,12 @@ enum Action {
         model: Option<String>,
         #[arg(long)]
         default_model: bool,
+        /// Reasoning effort override (none, low, medium, high, xhigh, ultra, max).
+        #[arg(long, conflicts_with = "default_effort")]
+        effort: Option<String>,
+        /// Clear any reasoning effort override and use the native CLI default.
+        #[arg(long)]
+        default_effort: bool,
     },
     #[command(name = "__drive-service", hide = true)]
     Service {
@@ -300,12 +318,16 @@ fn main() -> Result<ExitCode> {
             expected_attempt,
             model,
             default_model,
+            effort,
+            default_effort,
         } => print_json(&backend::select_model(
             &db,
             task,
             expected_attempt,
             model.as_deref(),
             default_model,
+            effort.as_deref(),
+            default_effort,
         )?),
         Action::Mcp {
             agent,
@@ -380,6 +402,8 @@ fn main() -> Result<ExitCode> {
             expected_attempt,
             model,
             default_model,
+            effort,
+            default_effort,
         } => print_json(&backend::retry(
             &db,
             id,
@@ -387,6 +411,8 @@ fn main() -> Result<ExitCode> {
             expected_attempt,
             model.as_deref(),
             default_model,
+            effort.as_deref(),
+            default_effort,
         )?),
         Action::Attempts { id } => print_json(&Inbox::open_read_only(&db)?.attempts(id)?),
         Action::DispatchPlan { task } => {
@@ -506,6 +532,8 @@ fn main() -> Result<ExitCode> {
             feedback,
             model,
             default_model,
+            effort,
+            default_effort,
         } => print_json(&backend::revise(
             &db,
             task,
@@ -513,6 +541,8 @@ fn main() -> Result<ExitCode> {
             &feedback,
             model.as_deref(),
             default_model,
+            effort.as_deref(),
+            default_effort,
         )?),
         Action::Approve {
             project,

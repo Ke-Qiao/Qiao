@@ -25,7 +25,7 @@
 | `models` | `agent` | 该 Agent 当前可选的模型或路由名，返回 `{agent,source,models}`。可在创建运行前调用 |
 | `model_policy` | 无 | 返回 `require_choice` 和 `awaiting`。后者列出等待选择的任务，每项含 `task_id`、`agent`、`attempt` |
 | `set_model_policy` | 布尔 `require_choice` | 更新本次运行的选模方式并返回当前策略。设为 true 后，未选择的原生任务等待用户决定 |
-| `select_model` | `task`、`expected_attempt`，以及 `model` 或 `default_model:true` 二选一 | 为尚未被领取的编码尝试指定模型或明确使用原生默认值；成功返回该任务 |
+| `select_model` | `task`、`expected_attempt`，以及 `model` / `default_model:true` 和/或 `reasoning_effort` / `default_effort:true`（至少指定一项，同一维度二选一） | 为尚未被领取的编码尝试指定模型和/或推理深度（`none`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max`），或显式恢复原生默认值；成功返回该任务 |
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
 | `submit` | `pipeline`、`request`（需求文字）、`project`（有原生节点或允许派出原生节点时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
@@ -36,18 +36,18 @@
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
 | `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval` 和 `can_enqueue`。边为 `{"from":1,"to":2}`。存在有效审查候选时，`active_review_task_id` 和 `active_review_revision` 给出同一候选的集成任务编号和版本。合入前仍需读取该任务的 `review` |
-| `readiness` | 无 | 返回运行的 `status` 和各任务的 `id`、`agent`、`status`、`waiting_on`（未完成的直接依赖编号）、`awaiting_model`、`requested_model`、`model_selected`、`next_for_role`。最后一项表示按当前队列和模型选择，该任务是否轮到对应角色领取 |
+| `readiness` | 无 | 返回运行的 `status` 和各任务的 `id`、`agent`、`status`、`waiting_on`（未完成的直接依赖编号）、`awaiting_model`、`requested_model`、`model_selected`、可选 `requested_reasoning_effort` / `reasoning_effort_selected`、`next_for_role`。最后一项表示按当前队列和模型选择，该任务是否轮到对应角色领取 |
 | `dispatch_plan` | `task`（规划任务编号） | 规划发布后返回 `summary` 和 `tasks`。每项含 `agent`、`instruction`、可选名称 `id`、依赖名称 `needs`、从 1 开始的 `stage` 和实际任务编号 `task_id`。旧运行缺少绑定时编号为 `null`。任务尚未发布拆分方案时整个结果为 `null` |
 | `pipeline_template` | 无 | 返回提交时的管线定义，可重新编辑并保存为模板。运行时派发的子任务不写入模板。旧运行和独立收件箱返回 `null` |
 | `events` | `after`（非负游标）、`limit`（1–1000） | 返回按序递增的事件页及 `next_cursor`。没有新事件时游标保持原值 |
 | `cancel` | 无 | 首次取消返回 `{"changed":true}`，重复取消返回 false。取消整次运行，已完成产物可继续查看 |
-| `attempts` | `task` | 当前和历史尝试的编号、状态、结果及模型选择。编号从 1 开始。已登记的 Claude、Codex 和集成测试尝试还含 `native_process`。`cwd` 是实际工作目录，`worker_pid` 是 Qiao 工作进程号，`native_pid` 是原生 CLI 或集成测试命令的启动进程号 |
+| `attempts` | `task` | 当前和历史尝试的编号、状态、结果及模型/推理深度选择（已设置时包含 `requested_reasoning_effort` 与 `reasoning_effort_selected`）。编号从 1 开始。已登记的 Claude、Codex 和集成测试尝试还含 `native_process`。`cwd` 是实际工作目录，`worker_pid` 是 Qiao 工作进程号，`native_pid` 是原生 CLI 或集成测试命令的启动进程号 |
 | `activity` | `task`、`attempt`，可选 `after`（默认 0）、`limit`（默认 100，1–1000） | 这次尝试的原生编码活动，返回 `events`、`next_cursor`、`truncated`、`usage` |
 | `usage` | 无 | 按原生 Agent 返回尝试总数、上报过用量的尝试数和各 token 字段的已知小计 |
 | `check_log` | `task`、`attempt`，可选字节位置 `offset`（默认 0）、`limit`（默认 4096，1–65536） | 分页读取指定集成尝试的测试日志，可在测试进行中轮询 |
-| `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`abandon_claim` | 重排一个失败任务。换模型或显式改回默认值时须提供失败尝试的编号。省略选模字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
+| `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`reasoning_effort`、`default_effort`、`abandon_claim` | 重排一个失败任务。换模型/推理深度或显式改回默认值时须提供失败尝试的编号。省略对应字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。同时返回 `review_revision`：可批准的集成候选为正整数，普通开发任务或尚未发布的集成结果为 `null`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
-| `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` 或 `default_model:true` | 退回一个已完成的开发节点，重新排队受影响的后续节点。从已有提交继续修改，保留其他分支和旧尝试。选模与反馈在同一事务生效，省略选模字段会继承上一次选择 |
+| `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` / `default_model:true`、`reasoning_effort` / `default_effort:true` | 退回一个已完成的开发节点，重新排队受影响的后续节点。从已有提交继续修改，保留其他分支和旧尝试。选模、推理深度与反馈在同一事务生效，省略对应字段会继承上一次选择 |
 | `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`（必填） | 提交同一份 `review` 回复里的提交号和版本，成功返回 `{"approved":"<完整提交号>","review_revision":N}`。相同提交号的新审查版本也必须重新确认 |
 
 审批先持有本次运行的 `approve.lock`，在短事务中固定任务、提交和版本并记为 `applying`，再在事务外操作 Git。若中途退出，以原请求重试：目标分支已到候选时只补记批准；仍在基线时校验证据和干净工作区后快进；在其他提交或分支时保留 `applying` 并报错，不重置仓库。最终批准及其事件只写一次。[Phase 1 故障验收与复验命令](service-phase1-acceptance.md)
@@ -113,6 +113,27 @@
 某一边失败时，显示它的 `attempts`，让用户保留、改选模型或改回默认值。换模型重试可以直接发送 `{"op":"retry","task":5,"expected_attempt":1,"model":"<新选 ID>"}`。失败历史、重排和新选择在一个事务中保存。随后发送 `{"op":"resume"}`，其余成功任务保留原提交。客户端可根据 `model_selected` 区分显式默认值和没有记录的旧尝试。记录的 `requested_model` 是用户请求的 ID，实际响应模型需从宿主或提供方另行确认。
 
 如果一个 Agent 在另一个选好模型前就失败，仍可给后者选模型。只要该任务自己的依赖都已完成，就能在同一运行启动它。集成节点继续等待两个分支都成功。
+
+### 推理深度（Reasoning Effort）
+
+Codex 支持通过 `reasoning_effort` 指定推理深度，允许值为严格白名单：`none`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max`（拒绝其他值与注入字符）。执行 `codex exec` 时会自动追加 `-c model_reasoning_effort="<effort>"`。
+
+配置来源与优先级（由高到低）：
+
+1. **尝试级显式覆盖**：通过 CLI `select-model` / `retry` / `revise` 的 `--effort <EFFORT>`（或 JSON API 的 `reasoning_effort`）指定；传入 `--default-effort`（或 `default_effort:true`）可显式清除覆盖并回退为原生 CLI 默认值。`retry` 与 `revise` 省略该参数时自动继承上一次尝试的推理深度设置。
+2. **管线节点级默认值**：在管线模板的 `nodes[*]` 中声明可选字段 `"reasoning_effort": "max"`（旧模板不传完全兼容），提交时写入第 1 次尝试，并在后续尝试中继承，直至被尝试级覆盖或清除。
+3. **环境变量兜底**：未设置尝试级或节点级覆盖时，Codex 工作进程读取 `QIAO_CODEX_REASONING_EFFORT`（例如 `QIAO_CODEX_REASONING_EFFORT=max`）；后台调度器会将其随 `WorkerSettings` 透传给每个 `__run-attempt` 子进程。
+4. **原生 CLI 默认**：以上均未指定（或显式使用 `--default-effort` / `default_effort:true`）时，不传 `-c model_reasoning_effort=...`，沿用 Codex 原生默认配置。
+
+示例（为任务 5 指定 `gpt-6.2-astra` + `max` 推理深度）：
+
+```bash
+qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gpt-6.2-astra --effort max
+```
+
+```json
+{"op":"select_model","task":5,"expected_attempt":1,"model":"gpt-6.2-astra","reasoning_effort":"max"}
+```
 
 ## 按需求派出子任务
 

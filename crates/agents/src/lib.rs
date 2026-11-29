@@ -93,6 +93,21 @@ pub fn run_observed(
     cancel: &dyn Fn() -> Result<bool>,
     hooks: WorkerHooks<'_>,
 ) -> Result<String> {
+    run_observed_with_effort(agent, project, instruction, edit, model, None, cancel, hooks)
+}
+
+/// Observe normalized activity with optional model and reasoning effort overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn run_observed_with_effort(
+    agent: &str,
+    project: &Path,
+    instruction: &str,
+    edit: bool,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    cancel: &dyn Fn() -> Result<bool>,
+    hooks: WorkerHooks<'_>,
+) -> Result<String> {
     process::check_cancel(cancel)?;
     if edit {
         ensure!(
@@ -124,25 +139,31 @@ pub fn run_observed(
         instruction,
         edit,
         model,
+        reasoning_effort,
         cancel,
         hooks,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     (agent, binary): (&str, &Path),
     project: &Path,
     instruction: &str,
     edit: bool,
     model: Option<&str>,
+    reasoning_effort: Option<&str>,
     cancel: &dyn Fn() -> Result<bool>,
     hooks: WorkerHooks<'_>,
 ) -> Result<String> {
     if let Some(id) = model {
         models::validate_model_id(id)?;
     }
+    if let Some(effort) = reasoning_effort {
+        models::validate_reasoning_effort(effort)?;
+    }
     let mut cmd = match agent {
-        "codex" => codex::command(binary, project, edit, model, cancel).await?,
+        "codex" => codex::command(binary, project, edit, model, reasoning_effort, cancel).await?,
         "claude" => claude::command(binary, edit, model),
         _ => bail!("unknown native agent: {agent}"),
     };
@@ -203,6 +224,7 @@ fi
                 "inspect",
                 false,
                 None,
+                None,
                 &|| Ok(tmp.path().join("inventory-started").is_file()),
                 WorkerHooks {
                     on_start: &|_| panic!("catalog process must not trigger task start"),
@@ -258,6 +280,7 @@ printf "%s\n" "$result"
                             prompt,
                             edit,
                             selected,
+                            None,
                             &|| Ok(false),
                             WorkerHooks {
                                 on_start: &|pid| {
@@ -352,6 +375,7 @@ esac
                 "private",
                 false,
                 None,
+                None,
                 &|| Ok(false),
                 WorkerHooks {
                     on_start: &|_| Ok(()),
@@ -389,6 +413,85 @@ esac
             );
             assert!(!serde_json::to_string(&events)?.contains("private"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_passes_reasoning_effort_and_rejects_invalid_values() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let binary = home.path().join("codex-fixture");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  mcp)
+    for arg in "$@"; do
+      test "$arg" != "--model"
+      case "$arg" in model_reasoning_effort=*) exit 92 ;; esac
+    done
+    printf '[{"name":"calendar-demo"}]\n'
+    exit 0
+    ;;
+  exec)
+    printf "%s\n" "$@" > observed
+    cat >/dev/null
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}' '{"type":"turn.completed"}'
+    ;;
+  *) exit 91 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let reply = runtime.block_on(execute(
+            ("codex", &binary),
+            home.path(),
+            "solve carefully",
+            false,
+            Some("gpt-6.2-astra"),
+            Some("max"),
+            &|| Ok(false),
+            WorkerHooks {
+                on_start: &|_| Ok(()),
+                on_activity: &|_| Ok(()),
+            },
+        ))?;
+        assert_eq!(reply, "ok");
+        let observed = fs::read_to_string(home.path().join("observed"))?;
+        let args: Vec<_> = observed.lines().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--model", "gpt-6.2-astra"]),
+            "missing --model in {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "model_reasoning_effort=\"max\""]),
+            "missing -c model_reasoning_effort=\"max\" in {args:?}"
+        );
+        assert!(args.contains(&"mcp_servers.calendar-demo.enabled=false"));
+        assert_eq!(args.last(), Some(&"-"));
+
+        let err = runtime
+            .block_on(execute(
+                ("codex", &binary),
+                home.path(),
+                "solve carefully",
+                false,
+                Some("gpt-6.2-astra"),
+                Some("max\"; evil=true"),
+                &|| Ok(false),
+                WorkerHooks {
+                    on_start: &|_| panic!("invalid effort must not launch codex"),
+                    on_activity: &|_| Ok(()),
+                },
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid reasoning effort"));
         Ok(())
     }
 }

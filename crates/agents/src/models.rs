@@ -1,6 +1,7 @@
 //! Read-only model choices for one agent. Looking up a catalog never changes its provider.
 use crate::{discovery, process};
 use anyhow::{Context, Result, ensure};
+pub use qiao_protocol::{VALID_REASONING_EFFORTS, validate_reasoning_effort};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},

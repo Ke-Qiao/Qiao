@@ -41,6 +41,10 @@ pub struct TaskReadiness {
     pub awaiting_model: bool,
     pub requested_model: Option<String>,
     pub model_selected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reasoning_effort_selected: bool,
     pub next_for_role: bool,
 }
 
@@ -162,6 +166,7 @@ impl Inbox {
         let status = run_status(cancelled, rows.iter().map(|(_, _, s)| s.as_str()));
 
         let has_choices = crate::models::has_choices(&tx)?;
+        let has_efforts = crate::models::has_reasoning_efforts(&tx)?;
         let awaiting_set: HashSet<i64> = if has_choices {
             tx.prepare("SELECT task_id FROM qiao_awaiting_model")?
                 .query_map([], |r| r.get(0))?
@@ -200,6 +205,20 @@ impl Inbox {
                 (None, false)
             };
 
+            let (requested_reasoning_effort, reasoning_effort_selected): (Option<String>, bool) =
+                if has_efforts {
+                    tx.query_row(
+                        "SELECT reasoning_effort, 1 FROM qiao_reasoning_efforts
+                         WHERE task_id=?1 AND attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+                    )
+                    .optional()?
+                    .unwrap_or((None, false))
+                } else {
+                    (None, false)
+                };
+
             let single_worker_role = matches!(agent.as_str(), "codex" | "claude" | "integrator");
             let blocked_by_active = single_worker_role && claimed_roles.contains(&agent);
             let next_for_role = !cancelled
@@ -217,6 +236,8 @@ impl Inbox {
                 awaiting_model,
                 requested_model,
                 model_selected,
+                requested_reasoning_effort,
+                reasoning_effort_selected,
                 next_for_role,
             });
         }

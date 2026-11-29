@@ -1,7 +1,21 @@
-use crate::{Inbox, Task};
+use crate::{
+    Inbox, Task,
+    retry::{ModelChoice, ReasoningEffortChoice},
+};
 use anyhow::{Context, Result, ensure};
+pub use qiao_protocol::{VALID_REASONING_EFFORTS, validate_reasoning_effort};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimedReasoningEffort {
+    /// No node-level or attempt-level effort override was persisted; env fallback may apply.
+    Unset,
+    /// Operator explicitly cleared overrides (`--default-effort`); use native CLI default.
+    Default,
+    /// Explicit reasoning effort persisted for this attempt (or inherited from node/prior attempt).
+    Set(String),
+}
 
 #[derive(Serialize)]
 pub struct ModelPolicy {
@@ -58,12 +72,39 @@ pub(crate) fn has_choices(conn: &Connection) -> Result<bool> {
     )?)
 }
 
+pub(crate) fn has_reasoning_efforts(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_reasoning_efforts')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn ensure_reasoning_efforts(tx: &Transaction<'_>) -> Result<()> {
+    // Optional metadata compatible with SQLite v5: existing v5 databases do not require
+    // schema migration and read-only viewers treat a missing table as unset.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qiao_reasoning_efforts (
+            task_id INTEGER NOT NULL REFERENCES inbox_tasks(id),
+            attempt INTEGER NOT NULL CHECK(attempt>0),
+            reasoning_effort TEXT,
+            PRIMARY KEY(task_id,attempt)
+         );
+         CREATE TRIGGER IF NOT EXISTS qiao_inherit_reasoning_effort AFTER INSERT ON qiao_attempts BEGIN
+             INSERT OR IGNORE INTO qiao_reasoning_efforts(task_id,attempt,reasoning_effort)
+             SELECT task_id,attempt+1,reasoning_effort FROM qiao_reasoning_efforts
+             WHERE task_id=NEW.task_id AND attempt=NEW.number;
+         END;",
+    )?;
+    Ok(())
+}
+
 pub(crate) fn write_choice(
     tx: &Transaction<'_>,
     id: i64,
     attempt: u32,
     model: Option<&str>,
-) -> Result<()> {
+) -> Result<bool> {
     if let Some(model) = model {
         ensure!(
             !model.is_empty()
@@ -85,7 +126,26 @@ pub(crate) fn write_choice(
             [id],
         )?;
     }
-    Ok(())
+    Ok(changed != 0)
+}
+
+pub(crate) fn write_reasoning_effort(
+    tx: &Transaction<'_>,
+    id: i64,
+    attempt: u32,
+    effort: Option<&str>,
+) -> Result<bool> {
+    if let Some(effort) = effort {
+        validate_reasoning_effort(effort)?;
+    }
+    ensure_reasoning_efforts(tx)?;
+    let changed = tx.execute(
+        "INSERT INTO qiao_reasoning_efforts(task_id,attempt,reasoning_effort) VALUES (?1,?2,?3)
+         ON CONFLICT(task_id,attempt) DO UPDATE SET reasoning_effort=excluded.reasoning_effort
+         WHERE reasoning_effort IS NOT excluded.reasoning_effort",
+        params![id, attempt, effort],
+    )?;
+    Ok(changed != 0)
 }
 
 impl Inbox {
@@ -163,6 +223,17 @@ impl Inbox {
         self.select_model_cas(id, expected_attempt, None, model)
     }
 
+    /// Select a model and/or reasoning effort for the queued attempt in one transaction.
+    pub fn select_model_and_effort(
+        &mut self,
+        id: i64,
+        expected_attempt: u32,
+        model: ModelChoice<'_>,
+        effort: ReasoningEffortChoice<'_>,
+    ) -> Result<Task> {
+        self.select_model_and_effort_cas(id, expected_attempt, None, model, effort)
+    }
+
     pub fn claimed_model(&self, id: i64, token: &str) -> Result<Option<String>> {
         self.conn
             .query_row(
@@ -173,6 +244,46 @@ impl Inbox {
             )
             .optional()?
             .context("task or claim receipt does not match")
+    }
+
+    /// Read the persisted reasoning effort choice for a live claimed attempt.
+    /// Returns `Unset` on legacy databases or when no node/attempt override exists.
+    pub fn claimed_reasoning_effort(
+        &self,
+        id: i64,
+        token: &str,
+    ) -> Result<ClaimedReasoningEffort> {
+        let tx = self.conn.unchecked_transaction()?;
+        let attempt: u32 = tx
+            .query_row(
+                "SELECT (SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id)
+                 FROM inbox_tasks t
+                 WHERE t.id=?1 AND t.status='claimed' AND t.token=?2",
+                params![id, token],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("task or claim receipt does not match")?;
+        if !has_reasoning_efforts(&tx)? {
+            tx.commit()?;
+            return Ok(ClaimedReasoningEffort::Unset);
+        }
+        let row: Option<Option<String>> = tx
+            .query_row(
+                "SELECT reasoning_effort FROM qiao_reasoning_efforts WHERE task_id=?1 AND attempt=?2",
+                params![id, attempt],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.commit()?;
+        match row {
+            None => Ok(ClaimedReasoningEffort::Unset),
+            Some(None) => Ok(ClaimedReasoningEffort::Default),
+            Some(Some(effort)) => {
+                validate_reasoning_effort(&effort)?;
+                Ok(ClaimedReasoningEffort::Set(effort))
+            }
+        }
     }
 }
 
@@ -311,6 +422,91 @@ mod tests {
             current.claimed_model(queued.id, &fresh)?.as_deref(),
             Some("new-model")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_effort_persists_inherits_clears_and_stays_v5_compatible() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("v5-legacy.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let task = db.enqueue("codex", "implement")?;
+        // Existing v5 database has no qiao_reasoning_efforts table yet.
+        assert!(!has_reasoning_efforts(&db.conn)?);
+        let ro = Inbox::open_read_only(&path)?;
+        assert_eq!(ro.attempts(task.id)?[0].requested_reasoning_effort, None);
+        assert!(!ro.attempts(task.id)?[0].reasoning_effort_selected);
+        assert_eq!(ro.readiness()?.tasks[0].requested_reasoning_effort, None);
+
+        // Selecting effort alone under manual model policy must not bypass awaiting_model.
+        db.set_model_policy(true)?;
+        db.select_model_and_effort(
+            task.id,
+            1,
+            ModelChoice::Inherit,
+            ReasoningEffortChoice::Set("max"),
+        )?;
+        assert_eq!(db.model_policy()?.awaiting.len(), 1);
+        assert_eq!(
+            db.attempts(task.id)?[0].requested_reasoning_effort.as_deref(),
+            Some("max")
+        );
+        assert!(db.attempts(task.id)?[0].reasoning_effort_selected);
+
+        // Invalid effort fails atomically without modifying existing choice or event cursor.
+        let cursor = db.latest_event_seq()?;
+        assert!(
+            db.select_model_and_effort(
+                task.id,
+                1,
+                ModelChoice::Set("gpt-6.2-astra"),
+                ReasoningEffortChoice::Set("invalid"),
+            )
+            .is_err()
+        );
+        assert_eq!(db.latest_event_seq()?, cursor);
+
+        // Select model while inheriting the previously chosen effort.
+        db.select_model(task.id, 1, Some("gpt-6.2-astra"))?;
+        assert!(db.model_policy()?.awaiting.is_empty());
+        let tok1 = db.claim("codex")?.unwrap().token.unwrap();
+        assert_eq!(
+            db.claimed_model(task.id, &tok1)?.as_deref(),
+            Some("gpt-6.2-astra")
+        );
+        assert_eq!(
+            db.claimed_reasoning_effort(task.id, &tok1)?,
+            ClaimedReasoningEffort::Set("max".into())
+        );
+
+        // Fail and retry without effort flags -> inherits "max".
+        db.fail(task.id, &tok1, "boom")?;
+        db.retry(task.id, false)?;
+        let tok2 = db.claim("codex")?.unwrap().token.unwrap();
+        assert_eq!(
+            db.claimed_reasoning_effort(task.id, &tok2)?,
+            ClaimedReasoningEffort::Set("max".into())
+        );
+
+        // Fail and retry with explicit --default-effort -> clears to Default.
+        db.fail(task.id, &tok2, "boom2")?;
+        db.retry_with_choices(
+            task.id,
+            false,
+            Some(2),
+            ModelChoice::Inherit,
+            ReasoningEffortChoice::Default,
+        )?;
+        let tok3 = db.claim("codex")?.unwrap().token.unwrap();
+        assert_eq!(
+            db.claimed_reasoning_effort(task.id, &tok3)?,
+            ClaimedReasoningEffort::Default
+        );
+        let history = db.attempts(task.id)?;
+        assert_eq!(history[0].requested_reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(history[1].requested_reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(history[2].requested_reasoning_effort, None);
+        assert!(history[2].reasoning_effort_selected);
         Ok(())
     }
 }

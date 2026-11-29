@@ -5,3 +5,18 @@ pub mod activity;
 pub mod crypto;
 pub mod lineage;
 pub mod placement;
+
+/// Reasoning effort levels supported by Codex (`-c model_reasoning_effort="..."`).
+pub const VALID_REASONING_EFFORTS: &[&str] =
+    &["none", "low", "medium", "high", "xhigh", "ultra", "max"];
+
+/// Validate a reasoning effort value against the strict allowlist to prevent
+/// configuration or shell injection.
+pub fn validate_reasoning_effort(effort: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        VALID_REASONING_EFFORTS.contains(&effort),
+        "invalid reasoning effort {effort:?}; expected one of: {}",
+        VALID_REASONING_EFFORTS.join(", ")
+    );
+    Ok(())
+}
