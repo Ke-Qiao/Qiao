@@ -331,7 +331,7 @@ public enum PipelineDraftAnalyzer {
                     status: "queued",
                     token: nil,
                     result: nil,
-                    role: node.role
+                    role: node.role ?? (node.dispatch == nil ? nil : "plan")
                 )
             )
         }
@@ -409,8 +409,8 @@ public enum PipelineDraftAnalyzer {
                 if !node.needs.isEmpty {
                     return .failure(QiaoAPIError(code: "dispatch_with_needs", message: "动态派发节点「\(id)」必须是起始根节点（不能有上游依赖）。"))
                 }
-                if node.isCodingRole || node.agent == "integrator" || (node.role != nil && node.role != "plan") {
-                    return .failure(QiaoAPIError(code: "dispatch_role", message: "动态派发节点「\(id)」必须由外部规划代理（如 AGY）担任。"))
+                if node.agent == "integrator" || (node.role != nil && node.role != "plan") {
+                    return .failure(QiaoAPIError(code: "dispatch_role", message: "动态派发节点「\(id)」必须由支持规划的代理担任。"))
                 }
                 if dispatch.agents.isEmpty {
                     return .failure(QiaoAPIError(code: "empty_dispatch_agents", message: "动态派发节点「\(id)」至少需要允许一个编码角色。"))
@@ -447,7 +447,7 @@ public enum PipelineDraftAnalyzer {
             let codingParents = node.needs.allSatisfy { id in
                 guard let parent = nodeByID[id] else { return false }
                 if let dispatch = parent.dispatch {
-                    return dispatch.agents.allSatisfy { ["codex", "claude"].contains($0) }
+                    return dispatch.agents.allSatisfy { TaskWire.nativeAgents.contains($0) }
                 }
                 return parent.isCodingRole && parent.agent != "integrator"
             }

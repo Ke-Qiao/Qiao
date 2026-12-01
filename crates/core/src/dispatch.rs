@@ -411,11 +411,9 @@ mod tests {
             flow["nodes"][0]["dispatch"][field] = value;
             assert!(valid(flow).is_err());
         }
-        for role in ["codex", "claude", "integrator"] {
-            let mut flow = template();
-            flow["nodes"][0]["agent"] = json!(role);
-            assert!(valid(flow).is_err());
-        }
+        let mut builtin_check = template();
+        builtin_check["nodes"][0]["agent"] = json!("integrator");
+        assert!(valid(builtin_check).is_err());
         let mut leaf = template();
         leaf["nodes"].as_array_mut().unwrap().truncate(1);
         assert!(valid(leaf).is_err());
@@ -437,6 +435,75 @@ mod tests {
         assert!(valid(flow.clone()).is_err());
         flow["nodes"][0]["dispatch"]["agents"] = json!(["codex", "claude"]);
         valid(flow)
+    }
+
+    #[test]
+    fn every_native_agent_can_plan_code_and_report() -> Result<()> {
+        use crate::activity::{ActivityKind, Observation, TokenUsage};
+        use crate::contracts::{NATIVE_AGENT_IDS, RequiredOutput};
+
+        for agent in NATIVE_AGENT_IDS {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("run.sqlite");
+            let mut db = Inbox::open(&path)?;
+            let graph = serde_json::from_value(json!({"nodes":[
+                {"id":"plan","agent":agent,"instruction":"Plan","dispatch":{"agents":[agent],"max_tasks":1}},
+                {"id":"report","agent":agent,"role":"report","instruction":"Summarize","needs":["plan"]}
+            ]}))?;
+            let ids = db.submit_pipeline(&graph, "feature", None)?;
+            db.set_model_policy(true)?;
+            assert!(db.ready_attempt(agent)?.is_none());
+            db.select_model(ids["plan"], 1, Some("chosen-model"))?;
+            let plan = db.claim_attempt(agent, ids["plan"], 1)?.unwrap();
+            assert_eq!(
+                db.task_contract(plan.id)?.required_output,
+                RequiredOutput::DispatchPlan
+            );
+            let receipt = plan.token.unwrap();
+            assert_eq!(
+                db.claimed_model(plan.id, &receipt)?.as_deref(),
+                Some("chosen-model")
+            );
+            assert!(db.claim("agy")?.is_none());
+            db.record_activity(
+                plan.id,
+                &receipt,
+                &Observation {
+                    kind: ActivityKind::TurnCompleted,
+                    usage: Some(TokenUsage {
+                        output_tokens: Some(4),
+                        ..Default::default()
+                    }),
+                },
+            )?;
+            assert!(db.finish(plan.id, &receipt, "plain text").is_err());
+            let result = json!({"summary":"shared plan","tasks":[{"agent":agent,"instruction":"Implement it"}]});
+            db.finish(plan.id, &receipt, &result.to_string())?;
+            let worker = db.dispatch_plan(plan.id)?.unwrap().tasks[0]
+                .task_id
+                .unwrap();
+            assert_eq!(
+                db.task_contract(worker)?.required_output,
+                RequiredOutput::GitCandidate
+            );
+            db.select_model(worker, 1, None)?;
+            let task = db.claim_attempt(agent, worker, 1)?.unwrap();
+            assert!(task.instruction.contains("shared plan"));
+            db.finish(worker, task.token.as_deref().unwrap(), "candidate")?;
+            db.select_model(ids["report"], 1, None)?;
+            let report = db.claim_attempt(agent, ids["report"], 1)?.unwrap();
+            assert_eq!(
+                db.task_contract(report.id)?.required_output,
+                RequiredOutput::Text
+            );
+            db.finish(report.id, report.token.as_deref().unwrap(), "done")?;
+            let usage = Inbox::open_read_only(&path)?.usage()?;
+            assert_eq!(usage.agents.len(), 1);
+            assert_eq!(usage.agents[0].agent, agent);
+            assert_eq!(usage.agents[0].attempts, 3);
+            assert_eq!(usage.agents[0].tokens.output_tokens, Some(4));
+        }
+        Ok(())
     }
 
     #[test]

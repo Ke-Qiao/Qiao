@@ -15,5 +15,4 @@ qiao-sys = { path = "../sys" }
 serde.workspace = true
 serde_json.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true

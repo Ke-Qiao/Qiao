@@ -108,11 +108,16 @@ struct PipelineEditorModel: Equatable, Sendable {
     mutating func setAgent(at index: Int, to agent: String) {
         guard nodes[index].agent != agent else { return }
         nodes[index].agent = agent
-        nodes[index].role = nil
-        nodes[index].model = nil
-        if ["codex", "claude", "integrator"].contains(agent) {
+        let previousRole = nodes[index].role
+        if agent == "integrator" {
             nodes[index].dispatch = nil
+            nodes[index].role = nil
+        } else if TaskWire.nativeAgents.contains(agent) {
+            nodes[index].role = nodes[index].dispatch != nil ? "plan" : (previousRole == "code" ? nil : previousRole)
+        } else {
+            nodes[index].role = nil
         }
+        nodes[index].model = nil
     }
 
     mutating func setAGYCoding(at index: Int, enabled: Bool) {
@@ -152,7 +157,7 @@ struct PipelineEditorModel: Equatable, Sendable {
         nodes.append(
             EditorPipelineNode(
                 id: newID,
-                agent: "agy",
+                agent: "agy-cli",
                 instruction: "请说明当前阶段的具体执行要求与交付标准。",
                 dependencyUIDs: parentUID.map { [$0] } ?? []
             )
@@ -242,6 +247,8 @@ struct HorizontalPipelineEditorWorkspace: View {
     @Binding var model: PipelineEditorModel
     @Binding var selectedIndex: Int
     @Binding var validationState: PipelineValidationState
+    @State private var catalogs: [String: ModelCatalogWire] = [:]
+    @State private var catalogError: String?
     @FocusState private var canvasFocused: Bool
     var canvasHeight: CGFloat = 176
     var isCompactInline: Bool = false
@@ -555,14 +562,14 @@ struct HorizontalPipelineEditorWorkspace: View {
                             .foregroundStyle(.secondary)
 
                         HStack(spacing: 6) {
-                            ForEach(["agy", "claude", "codex", "integrator"], id: \.self) { presetRole in
+                            ForEach(["agy-cli", "claude", "codex", "integrator", "agy"], id: \.self) { presetRole in
                                 let active = node.agent == presetRole
                                 Button {
                                     model.setAgent(at: idx, to: presetRole)
                                 } label: {
                                     HStack(spacing: 5) {
                                         RoleGlyph(agent: presetRole, size: 17)
-                                        Text(RoleStyle.name(presetRole))
+                                        Text(presetRole == "agy" ? "AGY 原聊天" : RoleStyle.name(presetRole))
                                             .font(.system(size: 11.5, weight: active ? .semibold : .regular))
                                     }
                                     .padding(.horizontal, 8)
@@ -594,7 +601,46 @@ struct HorizontalPipelineEditorWorkspace: View {
                     }
                 }
 
-                if node.agent == "agy" {
+                if TaskWire.nativeAgents.contains(node.agent) {
+                    Picker("任务职责", selection: Binding(
+                        get: { model.nodes[idx].role ?? (model.nodes[idx].dispatch == nil ? "code" : "plan") },
+                        set: { role in
+                            model.nodes[idx].role = role
+                            if role != "plan" { model.nodes[idx].dispatch = nil }
+                        }
+                    )) {
+                        Text("规划").tag("plan")
+                        Text("编码").tag("code")
+                        Text("审查").tag("review")
+                        Text("汇报").tag("report")
+                    }
+                    .pickerStyle(.segmented)
+                    ModelMenu(
+                        title: "执行模型", models: catalogs[node.agent]?.models ?? [],
+                        selection: Binding(
+                            get: { model.nodes[idx].model.map(ModelSelectionChoice.specific) ?? .nativeDefault },
+                            set: { choice in
+                                if case .specific(let id) = choice { model.nodes[idx].model = id }
+                                else { model.nodes[idx].model = nil }
+                            }
+                        ),
+                        allowInherit: false
+                    )
+                    .task(id: node.agent) {
+                        catalogError = nil
+                        guard catalogs[node.agent] == nil else { return }
+                        let choices = await store.probeModelCatalogs(agents: [node.agent])
+                        guard !Task.isCancelled else { return }
+                        switch choices[node.agent] {
+                        case .success(let catalog): catalogs[node.agent] = catalog
+                        case .failure(let error): catalogError = error.localizedDescription
+                        case nil: break
+                        }
+                    }
+                    if let catalogError {
+                        Text(catalogError).font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if node.agent == "agy" {
                     Picker("AGY 职责", selection: Binding(
                         get: { model.nodes[idx].role == "code" },
                         set: { model.setAGYCoding(at: idx, enabled: $0) }
@@ -639,9 +685,10 @@ struct HorizontalPipelineEditorWorkspace: View {
                 // Upstream Dependencies
                 upstreamNeedsEditor(at: idx, node: node)
 
-                // Dynamic Dispatch (root external nodes only)
+                // Only a root planning node may dispatch.
                 if node.dependencyUIDs.isEmpty && (node.role == nil || node.role == "plan")
-                    && !["codex", "claude", "integrator"].contains(node.agent) {
+                    && node.agent != "integrator"
+                    && (!TaskWire.nativeAgents.contains(node.agent) || node.role == "plan" || node.dispatch != nil) {
                     dispatchEditor(at: idx, node: node)
                 }
             }
@@ -724,20 +771,12 @@ struct HorizontalPipelineEditorWorkspace: View {
 
             if isEnabled, let dispatch = node.dispatch {
                 HStack(spacing: 16) {
-                    Toggle(
-                        "Codex",
-                        isOn: Binding(
-                            get: { dispatch.agents.contains("codex") },
-                            set: { toggleDispatchAgent(at: idx, role: "codex", include: $0) }
-                        )
-                    )
-                    Toggle(
-                        "Claude",
-                        isOn: Binding(
-                            get: { dispatch.agents.contains("claude") },
-                            set: { toggleDispatchAgent(at: idx, role: "claude", include: $0) }
-                        )
-                    )
+                    ForEach(TaskWire.nativeAgents, id: \.self) { agent in
+                        Toggle(RoleStyle.name(agent), isOn: Binding(
+                            get: { dispatch.agents.contains(agent) },
+                            set: { toggleDispatchAgent(at: idx, role: agent, include: $0) }
+                        ))
+                    }
                     Divider().frame(height: 16)
                     Stepper(
                         "最多 \(dispatch.maxTasks) 项",

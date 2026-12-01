@@ -149,8 +149,9 @@ public enum PipelinePresets {
     public static let teamPipeline = PipelineWire(nodes: [
         PipelineNodeWire(
             id: "plan",
-            agent: "agy",
-            instruction: "请针对用户需求制定简明实现方案，包含共享接口约定、前端任务、后端任务与验收条件。"
+            agent: "agy-cli",
+            instruction: "请针对用户需求制定简明实现方案，包含共享接口约定、前端任务、后端任务与验收条件。",
+            role: "plan"
         ),
         PipelineNodeWire(
             id: "frontend",
@@ -172,9 +173,10 @@ public enum PipelinePresets {
         ),
         PipelineNodeWire(
             id: "report",
-            agent: "agy",
+            agent: "agy-cli",
             instruction: "总结本次集成的代码改动、执行的测试命令、测试结果，以及批准合入前需要人工核对的要点。",
-            needs: ["test"]
+            needs: ["test"],
+            role: "report"
         )
     ])
 
@@ -185,9 +187,10 @@ public enum PipelinePresets {
         PipelineWire(nodes: [
             PipelineNodeWire(
                 id: "plan",
-                agent: "agy",
+                agent: "agy-cli",
                 instruction: "将需求拆解为彼此独立的修改任务。后端修改交由 codex，界面修改交由 claude，仅派发本次需求实际需要的角色，并在 summary 中写明共享契约与验收条件。",
-                dispatch: DispatchWire(agents: allowedAgents, maxTasks: maxTasks)
+                dispatch: DispatchWire(agents: allowedAgents, maxTasks: maxTasks),
+                role: "plan"
             ),
             PipelineNodeWire(
                 id: "test",
@@ -197,9 +200,10 @@ public enum PipelinePresets {
             ),
             PipelineNodeWire(
                 id: "report",
-                agent: "agy",
+                agent: "agy-cli",
                 instruction: "根据真实集成结果，简明汇报代码差异、测试结论与候选提交号。",
-                needs: ["test"]
+                needs: ["test"],
+                role: "report"
             )
         ])
     }

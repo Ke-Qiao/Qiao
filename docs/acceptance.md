@@ -1,5 +1,9 @@
 # 真实 Agent 验收记录
 
+## 统一执行器中的 AGY CLI
+
+2026-12-01，Qiao 在 macOS 临时 Git 仓库中启动官方 Antigravity CLI 1.5.21。AGY 先返回一项编码分工，再在独立工作树创建 `greeting.txt`。Qiao 在另一棵工作树运行 `grep -Fx hello-qiao greeting.txt`，退出码为 0。AGY 随后汇报了通过检查的候选提交 `c0d128945a47217778265827debf89c02aeae78a`。最终核对文件内容恰为 `hello-qiao` 加一个换行。四个节点均完成，源仓库仍在原始提交。[默认派工模板](../examples/dispatch.json) · [离线回归](../crates/cli/tests/service.rs)
+
 ## AGY 原聊天的后端编码与复测回查
 
 2026-11-26，运行 `agy-backend-20261126` 中，AGY 在原聊天领取一次 `backend` 第 1 次尝试，只修改了 `backend.py`。服务未就绪时，`GET /ready` 改为返回 503。交付曾因宿主中断而重试；Qiao 最终接收提交 `7d90e18c3879cc19b15c02d7d58405491fafbf89`，在独立工作目录复跑原有三个测试，全部通过。[运行模板](../examples/agy-code.json)
@@ -98,7 +102,7 @@ Linux 内核把旧 Codex 的 PID 分给了一个无关进程。旧子进程还�
 
 ## 按需派单的真实链路
 
-2026-11-21，使用仓库内的动态模板验证一次纯后端修复。临时 Rust 项目的 `ready()` 初始返回 `false`，已有测试 `reports_ready` 失败。提交时只有 AGY 规划、集成测试、AGY 汇报三个节点，后台执行器在等待规划时已经启动。[本次使用的模板](../examples/dispatch.json)
+2026-11-21，使用仓库内的动态模板验证一次纯后端修复。临时 Rust 项目的 `ready()` 初始返回 `false`，已有测试 `reports_ready` 失败。提交时只有 AGY 规划、集成测试、AGY 汇报三个节点，后台执行器在等待规划时已经启动。[本次使用的模板](../crates/cli/tests/fixtures/mcp-dispatch.json)
 
 | 步骤 | 观察结果 |
 | --- | --- |

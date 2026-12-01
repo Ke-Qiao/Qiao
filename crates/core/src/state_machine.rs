@@ -629,16 +629,18 @@ pub(crate) fn ensure_default_service_and_contract_in_tx(
     allow_takeover: bool,
     origin_base: Option<&str>,
 ) -> Result<()> {
-    let builtins = builtin_services();
-    let svc = resolve_service_or_external_default(agent, &builtins)?;
     let has_svc: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM qiao_run_services WHERE service_id=?1)",
         [agent],
         |r| r.get(0),
     )?;
-    if !has_svc {
+    let svc = if has_svc {
+        load_registered_service_and_latest_grant(tx, agent)?.0
+    } else {
+        let svc = resolve_service_or_external_default(agent, &builtin_services())?;
         register_service_in_tx(tx, &svc, &svc.default_grant, "submit")?;
-    }
+        svc
+    };
     let (role, output) = infer_role_and_output(&svc, explicit_role, has_dispatch)?;
     tx.execute(
         "INSERT OR IGNORE INTO qiao_task_contracts(
@@ -701,11 +703,7 @@ fn backfill_existing_tasks(tx: &Transaction<'_>) -> Result<()> {
 
     let now_ms = now_epoch_ms();
     for (id, agent, status, token, _result, has_dispatch) in &tasks {
-        let builtins = builtin_services();
-        let svc = builtins
-            .get(agent.as_str())
-            .cloned()
-            .unwrap_or_else(|| crate::contracts::default_custom_mcp_service(agent));
+        let svc = crate::contracts::legacy_service(agent);
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM qiao_run_services WHERE service_id=?1)",
             [agent],
@@ -841,6 +839,15 @@ pub(crate) fn require_direct_transport(tx: &Transaction<'_>, agent: &str) -> Res
         "service {agent} requires an authenticated service claim"
     );
     Ok(())
+}
+
+pub(crate) fn service_uses_local_worker(conn: &Connection, agent: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT COALESCE((SELECT json_extract(adapter_json,'$.transport') IN ('native_cli','builtin')
+         FROM qiao_run_services WHERE service_id=?1), ?2)",
+        params![agent, matches!(agent, "claude" | "codex" | "integrator")],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn record_direct_claim_lease_in_tx(
@@ -1201,11 +1208,7 @@ pub(crate) fn load_task_contract(conn: &Connection, task_id: i64) -> Result<Task
             })
             .optional()?
             .context("unknown task id")?;
-        let builtins = builtin_services();
-        let svc = builtins
-            .get(&agent)
-            .cloned()
-            .unwrap_or_else(|| crate::contracts::default_custom_mcp_service(&agent));
+        let svc = crate::contracts::legacy_service(&agent);
         let (role, output) = infer_role_and_output(&svc, None, false)?;
         return Ok(TaskContract {
             task_id,
@@ -2331,25 +2334,7 @@ impl Inbox {
                 cur_attempt + 1
             }
             "claimed" => {
-                let prev_svc_transport: Option<String> = tx
-                    .query_row(
-                        "SELECT adapter_json FROM qiao_run_services WHERE service_id=?1",
-                        [&prev_agent],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let is_native = prev_svc_transport
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<crate::contracts::AdapterBinding>(s).ok())
-                    .is_some_and(|a| {
-                        matches!(
-                            a.transport,
-                            TransportKind::NativeCli | TransportKind::Builtin
-                        )
-                    })
-                    || matches!(prev_agent.as_str(), "claude" | "codex" | "integrator");
-
-                let archive_status = if is_native {
+                let archive_status = if service_uses_local_worker(&tx, &prev_agent)? {
                     verify_and_clear_native_guard_in_tx(&tx, task_id, cur_attempt, native_check)?;
                     "abandoned"
                 } else {
@@ -3294,9 +3279,6 @@ impl Inbox {
                 && matches!(effort, ReasoningEffortChoice::Inherit)),
             "select a model, a reasoning effort, or a default"
         );
-        if let ReasoningEffortChoice::Set(value) = effort {
-            crate::models::validate_reasoning_effort(value)?;
-        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3309,6 +3291,9 @@ impl Inbox {
             .optional()?
             .context("unknown task id")?;
         let contract = load_task_contract(&tx, id)?;
+        if let ReasoningEffortChoice::Set(value) = effort {
+            qiao_protocol::validate_agent_reasoning_effort(&task.agent, value)?;
+        }
         if let Some(expected_rev) = expected_task_rev {
             ensure!(
                 contract.task_rev == expected_rev,

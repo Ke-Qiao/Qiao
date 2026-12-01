@@ -1,6 +1,6 @@
 # Qiao 本地多 Agent 工作台
 
-Qiao 用 Rust 把一个本地 Git 项目交给多个 Agent 协作。默认管线由 AGY 做规划，Claude Code 和 Codex 并行改代码，Qiao 负责组合提交、运行测试并保留日志，最后由 AGY 汇报。AGY 通过通用 MCP 插件接单。编译、派单和测试都可在没有 hcom 和 Magpie 服务的环境中进行。
+Qiao 用 Rust 把一个本地 Git 项目交给多个 Agent 协作。默认管线由 Antigravity CLI（AGY）规划和汇报，Claude Code 和 Codex 并行改代码，Qiao 组合提交并独立运行测试。三个 CLI 共用同一执行器，都可以规划、派工、编码、审查或汇报。编译、派单和测试都可在没有 hcom 和 Magpie 服务的环境中进行。
 
 ## 构建
 
@@ -12,17 +12,19 @@ cargo test --locked --workspace
 ./target/debug/qiao doctor
 ```
 
-`doctor` 输出能找到的原生可执行文件。支持用 `QIAO_CODEX_BIN`、`QIAO_CLAUDE_BIN` 指定绝对路径。CLI 的登录状态和模型可用性在实际派单时验证。macOS 原生客户端单独构建，见[macOS 客户端说明](apps/macos/README.md)。
+`doctor` 输出能找到的原生可执行文件。可用 `QIAO_AGY_BIN`、`QIAO_CODEX_BIN`、`QIAO_CLAUDE_BIN` 指定对应 CLI 的绝对路径。AGY 原生任务需要官方 Antigravity CLI 1.5.18 或更新版本，以使用其文件和工具权限控制。请先在官方 CLI 中登录。[官方安装说明](https://antigravity.google/docs/getting-started?tab=cli) · [第三方调用政策](https://antigravity.google/terms) · [macOS 客户端构建说明](apps/macos/README.md)
 
-**在 AGY 原聊天里做前端或后端。** 把本次实现节点的 Agent 设为 AGY、角色设为编码（`"role":"code"`），给节点起一个好认的名字，例如 `backend`。在官方 AGY 聊天里点名这次运行和节点后，AGY 通过 MCP 拿到独立 Git 工作目录，改代码、测试并交回实际变更。原聊天可用同一张领取凭据调用 `code_status`，确认交付是否入库，并查看 Qiao 独立复测的状态和提交号。[编码模板](examples/agy-code.json) · [连接与点名示例](docs/plugin.md#在原聊天中完成编码任务)
+**在 AGY 原聊天里做前端或后端。** 将实现节点的 Agent 设为 `agy`（原聊天），角色设为编码（`"role":"code"`），给节点起一个好认的名字，例如 `backend`。在官方 AGY 聊天里点名这次运行和节点后，AGY 通过 MCP 拿到独立 Git 工作目录，改代码、测试并交回实际变更。原聊天可用同一张领取凭据调用 `code_status`，确认交付是否入库，并查看 Qiao 独立复测的状态和提交号。[编码模板](examples/agy-code.json) · [连接与点名示例](docs/plugin.md#在原聊天中完成编码任务)
 
 ## 先接一项任务
 
-在 Qiao 仓库下运行以下命令，将数据库路径换成自己要使用的位置。将相同的数据库路径和角色名填入插件。让 AGY 使用一次 `qiao-work` 技能后，第二条命令会显示本次回答。[插件安装与其他 MCP 宿主的配置](docs/plugin.md)
+下面的例子直接启动官方 AGY 做一个文本任务。Qiao 在临时空目录里执行，无需 Git 项目。用 `agy-cli` 指定原生执行器，旧模板的 `agy` 继续投递到原聊天。[原聊天 MCP 接入说明](docs/plugin.md)
 
 ```sh
-./target/debug/qiao --db /absolute/path/demo.sqlite submit --agent agy "请给服务状态页写两条验收条件"
-./target/debug/qiao --db /absolute/path/demo.sqlite status
+QIAO="$PWD/target/debug/qiao"
+RUN_DIR="$(mktemp -d)"
+"$QIAO" --db "$RUN_DIR/run.sqlite" submit --agent agy-cli "请给服务状态页写两条验收条件"
+"$QIAO" --db "$RUN_DIR/run.sqlite" drive --work-dir "$RUN_DIR/work"
 ```
 
 ## 运行一个协作项目
@@ -39,7 +41,7 @@ DB="$RUN_DIR/run.sqlite"
 "$QIAO" --db "$DB" start --project "$PROJECT" --work-dir "$RUN_DIR/work" -- cargo test --offline
 ```
 
-将插件指向上面创建的 `DB`。在 AGY 会话里调用 `qiao-work` 领取规划任务。两个开发节点会从同一个 Git 提交开始，集成节点会在第三个工作目录运行指定测试。集成完成后，再调用一次技能，领取汇报任务。后台会等待外部角色交回结果，关闭发起命令的终端后仍会运行。`driver` 查询进程状态，`sessions` 列出已经连接到本次运行的 MCP 会话。
+启动后，后台会自动执行规划和汇报。两个编码节点从同一个 Git 提交开始，集成节点在第三个工作目录运行指定测试。关闭发起命令的终端后仍会运行。`driver` 查询后台状态。
 
 ```sh
 "$QIAO" --db "$DB" snapshot
@@ -73,7 +75,7 @@ DB="$RUN_DIR/run.sqlite"
 ## 失败时如何继续
 
 - `status <编号>` 显示失败原因。同一运行中只需重试失败的任务。另一边的提交会保留，集成节点等两边都成功后再运行。重排后执行 `qiao --db "$DB" resume`，后台会沿用上次的工作目录和测试命令。若后台仍在执行，这条命令返回当前进程。
-- 想换模型时，先用 `qiao models claude` 或 `qiao models codex` 查看对应 Agent 的选项。从 `attempts` 读取失败尝试编号，例如 `qiao --db "$DB" retry 5 --expected-attempt 1 --model "$CHOSEN_MODEL"`。用 `--default-model` 可以改回原生默认值。
+- 想换模型时，先用 `qiao models agy-cli`、`qiao models claude` 或 `qiao models codex` 查看对应执行器的选项。从 `attempts` 读取失败尝试编号，例如 `qiao --db "$DB" retry 5 --expected-attempt 1 --model "$CHOSEN_MODEL"`。用 `--default-model` 可以改回原生默认值。
 - 如果 `driver` 显示 `interrupted`，对原库执行 `qiao --db "$DB" resume`。若提示任务失去执行者，用 `attempts <编号>` 找到旧工作目录，核对 Git 现场。决定重做时执行 `retry <编号> --abandon-claim --expected-attempt <尝试编号>`。后端会核对原生 CLI 和子进程。旧进程仍在运行或身份无法核实时，原领取继续有效。重试获准后再 `resume`，成功一侧保留原提交。[仅后台退出](docs/driver-crash-recovery.md) · [核对半成品](docs/lost-worker-recovery.md) · [存活子进程阻止重派](docs/native-retry-guard.md)
 - Git 或测试失败时，保留工作目录与已有日志供检查。合入要求当前目标分支、基线、候选提交和测试记录一致，并且用户工作区干净。
 - 数据库和工作目录属于运行保留物，直到操作者自行清理。运行 `cancel` 可取消尚未完成的工作。`drive` 仍可在前台执行，与后台执行器相互排他。其他 Agent 会话由其 MCP 宿主主动领取任务。
@@ -91,7 +93,7 @@ DB="$RUN_DIR/run.sqlite"
 
 客户端通过本地 JSON 协议提交、启动、查询、退回和批准，接口示例见[后端接口 v1](docs/backend-api.md)。
 
-**运行时选模型。** 如果想等 AGY 拆完任务再决定用什么模型，提交管线后先运行 `qiao --db "$DB" model-policy manual`，再启动后台。用 `model-policy` 查看待选任务，然后执行 `select-model <任务编号> --expected-attempt <尝试编号> --model "$CHOSEN_MODEL"`。使用 Magpie 模型组时，可将控制客户端和执行器的 `QIAO_MAGPIE_BIN` 指向已有 Magpie CLI。每个 Agent 获取各自的可见选项。[接口与目录来源](docs/backend-api.md) · [真实单边重试验收](docs/failed-branch-retry.md)
+**运行时选模型。** 如果想逐个选择原生任务使用的模型，提交管线后先运行 `qiao --db "$DB" model-policy manual`，再启动后台。用 `model-policy` 查看待选任务，然后执行 `select-model <任务编号> --expected-attempt <尝试编号> --model "$CHOSEN_MODEL"`。为 Codex 或 Claude 使用 Magpie 模型组时，可将控制客户端和执行器的 `QIAO_MAGPIE_BIN` 指向已有 Magpie CLI。每个 Agent 获取各自的可见选项。[接口与目录来源](docs/backend-api.md) · [真实单边重试验收](docs/failed-branch-retry.md)
 
 希望由 AGY 根据需求决定派给谁时，将提交命令的模板换成 `examples/dispatch.json`。例如，纯后端修复可以只生成一个 Codex 任务。用 `snapshot` 查看新节点和依赖，用 `inventory` 查看当前运行的任务、已连接的 MCP 宿主和本机工具。[动态派单示例](examples/dispatch.json)
 

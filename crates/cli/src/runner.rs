@@ -4,7 +4,7 @@ use qiao_agents::{ExecutionOptions, ExecutionTimeouts};
 use qiao_core::contracts::{
     DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS, DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS,
     DEFAULT_NATIVE_IDLE_TIMEOUT_SECS, DEFAULT_NATIVE_WALL_TIMEOUT_SECS, MAX_TIMEOUT_SECS,
-    MIN_TIMEOUT_SECS, RequiredOutput, TaskRole,
+    MIN_TIMEOUT_SECS, NATIVE_AGENT_IDS, RequiredOutput, TaskRole,
 };
 use qiao_core::{Inbox, Task, pipeline::Project};
 use std::collections::BTreeMap;
@@ -133,14 +133,21 @@ pub(crate) fn resolve_timeouts(
     }
 }
 
-fn local_roles(check: &[String]) -> impl Iterator<Item = &'static str> {
-    ["codex", "claude"]
-        .into_iter()
-        .chain((!check.is_empty()).then_some("integrator"))
+fn local_roles(inbox: &Inbox, check: &[String]) -> Result<Vec<&'static str>> {
+    let mut roles = Vec::new();
+    for agent in NATIVE_AGENT_IDS {
+        if crate::backend::is_local(Some(inbox), agent)? {
+            roles.push(agent);
+        }
+    }
+    if !check.is_empty() {
+        roles.push("integrator");
+    }
+    Ok(roles)
 }
 
 pub(super) fn has_ready_work(inbox: &Inbox, check: &[String]) -> Result<bool> {
-    for role in local_roles(check) {
+    for role in local_roles(inbox, check)? {
         if inbox.has_ready_task(role)? {
             return Ok(true);
         }
@@ -242,12 +249,20 @@ pub(super) fn native(
     inbox: &mut Inbox,
     agent: &str,
     project: &Project,
-    target: impl FnOnce(i64, u32) -> Option<PathBuf>,
+    worktree: Option<PathBuf>,
 ) -> Result<Option<Task>> {
     ensure!(
-        matches!(agent, "claude" | "codex"),
+        NATIVE_AGENT_IDS.contains(&agent) && crate::backend::is_local(Some(inbox), agent)?,
         "use an MCP host for role {agent}"
     );
+    if worktree.is_none() && inbox.project()?.is_some()
+        && let Some((id, _)) = inbox.ready_attempt(agent)?
+    {
+        ensure!(
+            inbox.task_contract(id)?.required_output != RequiredOutput::GitCandidate,
+            "provide --worktree for a coding task or run drive"
+        );
+    }
     let env_effort = env_codex_reasoning_effort()?;
     let env_timeouts = env_agent_timeouts()?;
     let codex_share_cache = env_codex_share_build_cache();
@@ -255,8 +270,8 @@ pub(super) fn native(
         native_output(
             db,
             task,
-            project,
-            target,
+            Some(project),
+            |_, _| worktree,
             env_effort.as_deref(),
             env_timeouts,
             None,
@@ -294,7 +309,7 @@ fn record_process(
 fn native_output(
     inbox: &Inbox,
     task: &Task,
-    project: &Project,
+    project: Option<&Project>,
     target: impl FnOnce(i64, u32) -> Option<PathBuf>,
     fallback_effort: Option<&str>,
     agent_timeouts: TimeoutOverrides,
@@ -348,6 +363,23 @@ fn native_output(
             },
         )
     };
+    let output = inbox.task_contract(task.id)?.required_output;
+    if output != RequiredOutput::GitCandidate {
+        let empty;
+        let cwd = match project {
+            Some(project) => &project.root,
+            None => {
+                empty = tempfile::tempdir()?;
+                empty.path()
+            }
+        };
+        let result = run_native(cwd, false, None)?;
+        if output == RequiredOutput::DispatchPlan {
+            inbox.preview_dispatch(task.id, agent, token, &result)?;
+        }
+        return Ok(result);
+    }
+    let project = project.context("a Git project is required for a coding task")?;
     if let Some(path) = target(task.id, inbox.claimed_attempt_number(task.id, token)?) {
         let previous = inbox
             .attempts(task.id)?
@@ -403,6 +435,7 @@ fn native_output(
             project, &dir, &summary,
         )?)?);
     }
+    ensure!(inbox.project()?.is_none(), "provide --worktree for a coding task or run drive");
     run_native(&project.root, false, None)
 }
 
@@ -522,7 +555,7 @@ fn integration_output(
     Ok(serde_json::to_string(&change)?)
 }
 
-fn work_directory(dir: &Path, project: &Path) -> Result<PathBuf> {
+fn work_directory(dir: &Path, project: Option<&Project>) -> Result<PathBuf> {
     let dir = if dir.try_exists()? {
         dir.canonicalize()?
     } else {
@@ -536,7 +569,7 @@ fn work_directory(dir: &Path, project: &Path) -> Result<PathBuf> {
             .join(dir.file_name().context("expected a work directory name")?)
     };
     ensure!(
-        !dir.starts_with(project),
+        project.is_none_or(|project| !dir.starts_with(&project.root)),
         "work directory must be outside the source checkout"
     );
     fs::create_dir_all(&dir)?;
@@ -546,13 +579,21 @@ fn work_directory(dir: &Path, project: &Path) -> Result<PathBuf> {
 
 pub(super) fn prepare(
     reader: &Inbox,
-    project: &Project,
+    project: Option<&Project>,
     dir: &Path,
     check: &[String],
 ) -> Result<PathBuf> {
     let tasks = reader.list()?;
     ensure!(!tasks.is_empty(), "submit a pipeline or task first");
     ensure!(!reader.is_cancelled()?, "run cancelled");
+    if project.is_none() {
+        for task in &tasks {
+            ensure!(
+                reader.task_contract(task.id)?.required_output != RequiredOutput::GitCandidate,
+                "provide --project to run a coding or integration task"
+            );
+        }
+    }
     if tasks
         .iter()
         .any(|t| t.agent == "integrator" && t.status == "queued")
@@ -562,13 +603,13 @@ pub(super) fn prepare(
             "integrator requires a test command after --"
         );
     }
-    work_directory(dir, &project.root)
+    work_directory(dir, project)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WorkerSettings {
     database: (u64, u64),
-    project: Project,
+    project: Option<Project>,
     work_dir: PathBuf,
     check: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -603,10 +644,6 @@ fn execute_attempt(
     attempt: u32,
     options: &WorkerSettings,
 ) -> Result<()> {
-    ensure!(
-        local_roles(&options.check).any(|r| r == role),
-        "invalid local worker role"
-    );
     if let Some(effort) = options.reasoning_effort.as_deref() {
         qiao_agents::models::validate_reasoning_effort(effort)?;
     }
@@ -619,6 +656,10 @@ fn execute_attempt(
         "worker database was replaced"
     );
     let mut inbox = crate::backend::existing(db)?;
+    ensure!(
+        local_roles(&inbox, &options.check)?.contains(&role),
+        "invalid local worker role"
+    );
     let Some(_guard) = background::try_task_guard(db, id)? else {
         return Ok(());
     };
@@ -629,7 +670,7 @@ fn execute_attempt(
     ensure!(
         inbox
             .project()?
-            .is_none_or(|pinned| pinned == options.project),
+            .is_none_or(|pinned| options.project.as_ref() == Some(&pinned)),
         "worker settings do not match the run's project"
     );
     let Some(task) = inbox.claim_attempt(role, id, attempt)? else {
@@ -640,7 +681,7 @@ fn execute_attempt(
         integration_output(
             &inbox,
             &task,
-            &options.project,
+            options.project.as_ref().context("integration requires a Git project")?,
             |id, n| dir.join(format!("{id}-integration-{n}")),
             &options.check,
             effective_check_timeouts,
@@ -651,7 +692,7 @@ fn execute_attempt(
         native_output(
             &inbox,
             &task,
-            &options.project,
+            options.project.as_ref(),
             |id, n| Some(dir.join(format!("{id}-{role}-{n}"))),
             options.reasoning_effort.as_deref(),
             effective_agent_timeouts,
@@ -703,7 +744,7 @@ fn run_background_attempt(
 
 pub(super) fn drive(
     db: &Path,
-    project: &Project,
+    project: Option<&Project>,
     dir: &Path,
     wait: Option<Duration>,
     check: &[String],
@@ -717,10 +758,12 @@ pub(super) fn drive(
         "run database was replaced during startup"
     );
     let work_dir = prepare(&reader, project, dir, check)?;
-    let build_cache_dir = git::resolve_project_cache_dir(project, &work_dir)?;
+    let build_cache_dir = project
+        .map(|p| git::resolve_project_cache_dir(p, &work_dir))
+        .transpose()?.flatten();
     let settings = WorkerSettings {
         database,
-        project: project.clone(),
+        project: project.cloned(),
         work_dir,
         check: check.to_owned(),
         reasoning_effort: env_codex_reasoning_effort()?,
@@ -729,6 +772,7 @@ pub(super) fn drive(
         build_cache_dir,
         codex_share_build_cache: env_codex_share_build_cache(),
     };
+    let roles = local_roles(&reader, check)?;
     thread::scope(|scope| {
         let mut active = BTreeMap::<&str, ScopedJoinHandle<'_, Result<()>>>::new();
         let mut other_claims = Vec::new();
@@ -738,7 +782,7 @@ pub(super) fn drive(
             // Process database events even while another native process is working.
             let seq = reader.latest_event_seq()?;
             let mut changed = last_seq != Some(seq);
-            for role in local_roles(check) {
+            for &role in &roles {
                 if active.get(role).is_some_and(|worker| worker.is_finished()) {
                     active
                         .remove(role)
@@ -759,7 +803,7 @@ pub(super) fn drive(
                         .iter()
                         .filter(|t| {
                             t.status == "claimed"
-                                && matches!(t.agent.as_str(), "claude" | "codex" | "integrator")
+                                && (roles.contains(&t.agent.as_str()) || t.agent == "integrator")
                                 && !active.contains_key(t.agent.as_str())
                         })
                         .map(|t| t.id),
@@ -768,7 +812,7 @@ pub(super) fn drive(
                     return Ok(true);
                 }
                 // Each claim enforces its own dependencies. A failed branch may have a ready sibling.
-                for role in local_roles(check) {
+                for &role in &roles {
                     if active.contains_key(role) {
                         continue;
                     }
@@ -833,11 +877,11 @@ mod tests {
         drop(Inbox::open(&db)?);
         let settings = WorkerSettings {
             database: database_identity(&db)?,
-            project: Project {
+            project: Some(Project {
                 root: tmp.path().into(),
                 base: "0".repeat(40),
                 branch: None,
-            },
+            }),
             work_dir: tmp.path().join("trees"),
             check: vec!["false".into()],
             reasoning_effort: None,

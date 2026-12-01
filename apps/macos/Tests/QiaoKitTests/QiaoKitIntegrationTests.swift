@@ -287,7 +287,7 @@ struct QiaoKitIntegrationTests {
 
         let planID = try #require(nodeIDs["plan"])
         let ready = try await client.readiness()
-        #expect(ready.tasks.first { $0.id == planID }?.nextForRole == true)
+        #expect(ready.tasks.first { $0.id == planID }?.awaitingModel == true)
         #expect(ready.tasks.contains { $0.waitingOn.contains(planID) && !$0.nextForRole })
         #expect(try await client.dispatchPlan(task: planID) == nil)
         let attempts = try await client.attempts(task: planID)
@@ -303,6 +303,34 @@ struct QiaoKitIntegrationTests {
         #expect(cancelled == true)
         let afterCancel = try await client.snapshot()
         #expect(afterCancel.status == "cancelled")
+    }
+
+    @Test("A text-only native run starts without a repository and waits for a model choice")
+    func nativeTextRunWithoutProject() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = QiaoIPCClient(executableURL: try #require(BackendLocator.resolve()), databaseURL: root.appendingPathComponent("run.sqlite"))
+        defer { Task { await client.close() } }
+
+        for agent in TaskWire.nativeAgents {
+            let pipeline = PipelineWire(nodes: [
+                PipelineNodeWire(id: "plan", agent: agent, instruction: "Plan", role: "plan"),
+                PipelineNodeWire(id: "report", agent: agent, instruction: "Summarize", needs: ["plan"], role: "report")
+            ])
+            #expect(try await client.validate(pipeline: pipeline))
+        }
+
+        let ids = try await client.submitAuto(request: "Summarize", projectPath: nil)
+        let task = try #require(ids.values.first)
+        _ = try await client.setModelPolicy(requireChoice: true)
+        let ready = try await client.readiness()
+        try #require(ready.tasks.first { $0.id == task }?.awaitingModel == true)
+        let work = root.appendingPathComponent("worktrees").path
+        _ = try await client.start(projectPath: nil, workDirPath: work, check: [])
+        let config = try #require(try await client.runConfig())
+        #expect(config.project == nil && config.check.isEmpty)
+        #expect(try await client.cancel())
     }
 
     @Test("Automatic project runs save the chosen check and model policy before a deferred start")

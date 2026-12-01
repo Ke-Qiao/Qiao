@@ -126,9 +126,6 @@ pub(crate) fn revise_in_tx(
     effort: ReasoningEffortChoice<'_>,
     preflight: impl FnOnce(&Project) -> Result<()>,
 ) -> Result<Task> {
-    if let ReasoningEffortChoice::Set(value) = effort {
-        crate::models::validate_reasoning_effort(value)?;
-    }
     ensure!(
         !crate::state_machine::has_approval_or_applying(tx)?,
         "run is entering or has completed approval"
@@ -140,6 +137,9 @@ pub(crate) fn revise_in_tx(
     )?;
     ensure!(!cancelled, "run is cancelled");
     let item = task(tx, id)?;
+    if let ReasoningEffortChoice::Set(value) = effort {
+        qiao_protocol::validate_agent_reasoning_effort(&item.agent, value)?;
+    }
     let contract = crate::state_machine::load_task_contract(tx, id)?;
     ensure!(
         contract.required_role == crate::contracts::TaskRole::Code && item.status == "completed",

@@ -1,6 +1,6 @@
 # Qiao 本地后端接口 v1
 
-客户端启动 `qiao --db <运行数据库的绝对路径> api`，通过标准输入写一行 JSON，通过标准输出读一行 JSON。一个连接绑定一次运行；客户端退出后，已经启动的后台执行器会继续工作。AGY 等外部工作会话使用单独的 MCP 入口，领取与回传各自角色的任务。[MCP 接入说明](plugin.md)
+客户端启动 `qiao --db <运行数据库的绝对路径> api`，通过标准输入写一行 JSON，通过标准输出读一行 JSON。一个连接绑定一次运行；客户端退出后，已经启动的后台执行器会继续工作。原生角色 `agy-cli` 由后台直接执行。原聊天角色 `agy` 和其他外部工作会话使用 MCP 领取与回传任务。[MCP 接入说明](plugin.md)
 
 ## 消息格式
 
@@ -25,14 +25,14 @@
 | `models` | `agent` | 该 Agent 当前可选的模型或路由名，返回 `{agent,source,models}`。可在创建运行前调用 |
 | `model_policy` | 无 | 返回 `require_choice` 和 `awaiting`。后者列出等待选择的任务，每项含 `task_id`、`agent`、`attempt` |
 | `set_model_policy` | 布尔 `require_choice` | 更新本次运行的选模方式并返回当前策略。设为 true 后，未选择的原生任务等待用户决定 |
-| `select_model` | `task`、`expected_attempt`，以及 `model` / `default_model:true` 和/或 `reasoning_effort` / `default_effort:true`（至少指定一项，同一维度二选一） | 为尚未被领取的编码尝试指定模型和/或推理深度（`none`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max`），或显式恢复原生默认值；成功返回该任务 |
+| `select_model` | `task`、`expected_attempt`，以及 `model` / `default_model:true` 和/或 `reasoning_effort` / `default_effort:true`（至少指定一项，同一维度二选一） | 为尚未被领取的原生任务指定模型和/或推理深度（`none`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max`，AGY 支持的档位见下文），或显式恢复原生默认值，成功返回该任务 |
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
-| `submit` | `pipeline`、`request`（需求文字）、`project`（有原生节点或允许派出原生节点时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
-| `submit_auto` | `request`（需求文字）、可选的 `project` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，AGY 领取规划任务后按目标发布分工和依赖。启动本地执行器需要集成测试命令。没有仓库时创建一项由 AGY 领取并交付文本的任务。 |
+| `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
+| `submit_auto` | `request`（需求文字）、可选的 `project` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，原生 AGY 规划节点按目标发布分工和依赖。启动本地执行器需要集成测试命令。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
-| `start` | `project`、`work_dir`、`check`，可选 `check_idle_timeout_secs`、`check_wall_timeout_secs`（1–86400 秒） | 返回已经取得执行锁的后台进程状态。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
-| `run_config` | 无 | 返回上次后台启动保存的 `{project,work_dir,check}`（若配置了集成检查超时，则一并返回 `check_idle_timeout_secs` / `check_wall_timeout_secs`）。两个路径均为绝对路径，`check` 为原测试程序及逐个参数。现有运行库尚无配置时返回 `null` |
+| `start` | `work_dir`，可选 `project`、`check`、`check_idle_timeout_secs`、`check_wall_timeout_secs`（1–86400 秒） | 返回已经取得执行锁的后台进程状态。已绑定的仓库可省略 `project`。独立文本任务也可省略。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
+| `run_config` | 无 | 返回上次后台启动保存的 `{project,work_dir,check}`（若配置了集成检查超时，则一并返回 `check_idle_timeout_secs` / `check_wall_timeout_secs`）。路径均为绝对路径，独立文本运行的 `project` 为 `null`，`check` 为原测试程序及逐个参数。现有运行库尚无配置时返回 `null` |
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
 | `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval` 和 `can_enqueue`。边为 `{"from":1,"to":2}`。存在有效审查候选时，`active_review_task_id` 和 `active_review_revision` 给出同一候选的集成任务编号和版本。合入前仍需读取该任务的 `review` |
@@ -58,7 +58,7 @@
 
 | 字段 | 含义 |
 | --- | --- |
-| `id`、`adapter` | 角色名与内置接入方式。Codex、Claude 为 `native`，AGY 和自定义外部角色为 `mcp`，Aider 为 `discovery_only`，集成节点为 `builtin` |
+| `id`、`adapter` | 角色名与内置接入方式。`codex`、`claude` 和 `agy-cli` 为 `native`，原聊天 `agy` 和自定义外部角色为 `mcp`，Aider 为 `discovery_only`，集成节点为 `builtin` |
 | `executable`、`desktop_app` | 找到的本机 CLI 路径与 macOS 应用路径。各字段独立，缺失时为 `null`。非标准路径的 AGY CLI 可用 `QIAO_AGY_BIN` 指定 |
 | `tasks` | 选中运行分给此角色的任务编号和持久化状态，例如 `{"id":4,"status":"claimed"}`。领取状态在执行者意外断开后也会保留 |
 | `sessions` | 这一运行中完成握手且连接仍存活的 MCP 宿主。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |
@@ -85,7 +85,7 @@
 {"op":"usage"}
 ```
 
-`agents` 中每项的 `attempts` 包括排队中的当前尝试和已归档尝试，`reported_attempts` 只计算返回过至少一项 token 计数的尝试。`tokens` 包含 `input_tokens`（含缓存的总输入）、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`。缓存字段是明细，再加到总输入上会重复计算。Claude 的普通输入、缓存读取与写入三项齐全时才计算总输入。每个字段只汇总实际收到的值，全缺显示为 `null`，明确上报的零保留为 0。`field_attempts` 给出各小计实际覆盖的尝试数。例如两次尝试中只有一次报告输出 token，`field_attempts.output_tokens` 就是 1。失败尝试也可能有用量，可以在 `attempts` 或 `activity` 的 `usage` 中逐次核对。
+`agents` 中每项的 `attempts` 包括排队中的当前尝试和已归档尝试，`reported_attempts` 只计算返回过至少一项 token 计数的尝试。`tokens` 包含 `input_tokens`（含缓存的总输入）、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`。缓存字段是明细，再加到总输入上会重复计算。Claude 的普通输入、缓存读取与写入三项齐全时才计算总输入。AGY 将未缓存输入与缓存读取分开上报，Qiao 把两项相加得到总输入，缺少任一项时总输入为 `null`。每个字段只汇总实际收到的值，全缺显示为 `null`，明确上报的零保留为 0。`field_attempts` 给出各小计实际覆盖的尝试数。例如两次尝试中只有一次报告输出 token，`field_attempts.output_tokens` 就是 1。失败尝试也可能有用量，可以在 `attempts` 或 `activity` 的 `usage` 中逐次核对。
 
 ```json
 {"op":"check_log","task":4,"attempt":1,"offset":0,"limit":4096}
@@ -97,14 +97,15 @@
 
 ## 在任务执行时选择模型
 
-管线模板只定义角色及依赖。自动模式沿用原生 CLI 的默认模型。希望在 AGY 派单后再选模型时，在启动执行器前发送 `{"op":"set_model_policy","require_choice":true}`。后台会继续处理外部规划；新发布的原生任务会出现在 `model_policy.awaiting`。这里也可能列出尚在等待上游结果的任务，选择会保留到它实际可运行时。
+管线模板只定义角色及依赖。自动模式沿用原生 CLI 的默认模型。希望逐任务选择模型时，在启动执行器前发送 `{"op":"set_model_policy","require_choice":true}`。原生规划任务以及随后发布的原生任务都会出现在 `model_policy.awaiting`。这里也可能列出尚在等待上游结果的任务，选择会保留到它实际可运行时。
 
 前端对每个任务用其 `agent` 查询 `models`，从该回复构建选择器，并提供“使用 Agent 默认模型”。例如，用户为任务 5 选择目录中的一个 ID 后，发送 `{"op":"select_model","task":5,"expected_attempt":1,"model":"<所选 ID>"}`。使用默认项则把 `model` 换为 `"default_model":true`。执行器运行时会接收新选择；已经领取的工作保留本次决定。
 
 | 目录来源 | 使用方式 |
 | --- | --- |
+| `agy_cli` | Antigravity CLI 通过 `agy models` 列出当前账户可用的模型 |
 | `claude_cli`、`codex_cli` | 使用本机原生 CLI 公布的可见选项。Claude 使用初始化控制消息，Codex 使用原生模型目录 |
-| `magpie` | 给控制客户端与执行器设置 `QIAO_MAGPIE_BIN` 为本机 Magpie CLI 的绝对路径。按当前 Agent 读取其可见模型和路由组。推理仍使用该原生 CLI 已配置的提供方 |
+| `magpie` | 给控制客户端与执行器设置 `QIAO_MAGPIE_BIN` 为本机 Magpie CLI 的绝对路径。按 Codex 或 Claude 读取其可见模型和路由组。推理仍使用该原生 CLI 已配置的提供方 |
 | `operator` | 使用绝对路径 `QIAO_MODEL_CATALOG` 指向 JSON，如 `{"claude":["sonnet"],"codex":["my-coding-model"]}`。该来源与 `QIAO_MAGPIE_BIN` 二选一 |
 | `cli_default`、`host` | 对应原生 CLI 缺失或由外部 MCP 宿主管理。AGY 的 ACP 客户端支持在自己的会话列出和选择宿主公布的模型。[AGY 使用方法](plugin.md) |
 
@@ -115,6 +116,8 @@
 如果一个 Agent 在另一个选好模型前就失败，仍可给后者选模型。只要该任务自己的依赖都已完成，就能在同一运行启动它。集成节点继续等待两个分支都成功。
 
 ### 推理深度（Reasoning Effort）
+
+Antigravity CLI 接受 `low`、`medium`、`high`、`xhigh` 和 `max`，执行器通过 `--effort` 将选择传给 AGY。各模型可用的档位由 AGY 决定。
 
 Codex 支持通过 `reasoning_effort` 指定推理深度，允许值为严格白名单：`none`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max`（拒绝其他值与注入字符）。执行 `codex exec` 时会自动追加 `-c model_reasoning_effort="<effort>"`。
 
@@ -137,7 +140,7 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 
 ### 双层超时（Idle Timeout + Wall-Time Cap）
 
-原生 CLI（`codex` / `claude`）与集成测试（`integrator`）均采用双层超时模型：
+原生 CLI（`codex` / `claude` / `agy-cli`）与集成测试（`integrator`）均采用双层超时模型：
 
 - **静默超时（`idle`）**：子进程 `stdout`/`stderr`（或集成测试日志 `qiao-check.log`）持续产生新字节时自动刷新活跃时间；仅当连续静默超过 `idle` 无任何输出时才判定卡死，并执行整棵进程树强杀（macOS `killpg` / Linux delegated cgroup v2 `cgroup.kill` 或 `setsid` + `killpg` / Windows JobObject）。
 - **总墙钟上限（`wall`）**：防止死循环持续刷日志的硬兜底上限，达到后同样强杀整棵进程树并明确区分 `idle` 与 `wall-time` 超时原因。
@@ -146,7 +149,7 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 
 | 角色 | 默认 `idle_timeout_secs` | 默认 `max_wall_time_secs` |
 | --- | --- | --- |
-| `codex` / `claude` | `600`（10 分钟无输出） | `3600`（60 分钟总上限） |
+| `codex` / `claude` / `agy-cli` | `600`（10 分钟无输出） | `3600`（60 分钟总上限） |
 | `integrator` | `300`（5 分钟无日志输出） | `1800`（30 分钟总上限） |
 
 超时配置优先级（由高到低，所有数值范围校验 `1..=86400` 秒）：
@@ -166,12 +169,12 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 
 ## 按需求派出子任务
 
-在一个没有上游节点的外部规划角色上设置 `dispatch`。例如下面的模板让 AGY 最多派出两项工作，集成节点等待实际派出的每一项。固定节点模板的行为保持兼容。[可运行的管线文件](../examples/dispatch.json)
+在一个没有上游节点、支持规划和派工的角色上设置 `dispatch`。例如下面的模板让 AGY 最多派出两项工作，集成节点等待实际派出的每一项。固定节点模板的行为保持兼容。[可运行的管线文件](../examples/dispatch.json)
 
 ```json
 {
   "nodes": [
-    {"id":"plan","agent":"agy","instruction":"按需求拆单","dispatch":{"agents":["codex","claude"],"max_tasks":2}},
+    {"id":"plan","agent":"agy-cli","role":"plan","instruction":"按需求拆单","dispatch":{"agents":["codex","claude"],"max_tasks":2}},
     {"id":"test","agent":"integrator","instruction":"测试所有改动","needs":["plan"]}
   ]
 }
@@ -195,7 +198,7 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 
 运行状态为 `empty`、`pending`、`running`、`failed`、`cancelled` 或 `completed`。节点状态表示队列中的实际情况。运行取消后，尚未交付的节点标为 `blocked`，运行本身标为 `cancelled`。本机工作进程会终止托管的 Agent 与测试进程组。已在外部 MCP 宿主运行的模型由宿主管理，旧领取凭据失效。后台状态、任务状态和合入批准分别查询。
 
-后台意外退出时，`driver` 返回 `interrupted`。Claude、Codex 和集成测试各由独立工作进程执行，仍可把原尝试的结果写回 SQLite。若还有后续节点，客户端直接向原库发送 `{"op":"resume"}`。后台根据任务状态继续，已交付的提交直接参与集成。AGY 仍通过原运行的 MCP 入口领取汇报任务。[两种恢复时机的实测](driver-crash-recovery.md)
+后台意外退出时，`driver` 返回 `interrupted`。原生 CLI 和集成测试各由独立工作进程执行，仍可把原尝试的结果写回 SQLite。若还有后续节点，客户端直接向原库发送 `{"op":"resume"}`。后台根据任务状态继续，已交付的提交直接参与集成。旧模板中的 `agy` 仍通过原运行的 MCP 入口领取汇报任务。[两种恢复时机的实测](driver-crash-recovery.md)
 
 工作进程从领取到交付一直持有任务锁。若它意外退出，后台保留原领取并报告任务编号和尝试编号。从 `attempts` 的 `native_process.cwd` 可以检查旧目录的 HEAD、已有提交与未提交修改。
 

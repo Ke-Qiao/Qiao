@@ -219,21 +219,24 @@ struct FlowView: View {
     }
 
     private func columnLabel(_ nodes: [DAGLayoutNode], index: Int, total: Int) -> String {
-        var agents: [String] = []
+        var tasks: [TaskWire] = []
         var placeholder = false
         for node in nodes {
             switch node.kind {
-            case .task(let task): agents.append(task.agent)
+            case .task(let task): tasks.append(task)
             case .dispatchPlaceholder: placeholder = true
             }
         }
-        if placeholder && agents.isEmpty { return "派发" }
-        guard !agents.isEmpty else { return "阶段 \(index + 1)" }
-        if agents.allSatisfy({ $0 == "codex" || $0 == "claude" }) {
-            return agents.count > 1 ? "并行编码" : "编码"
+        if placeholder && tasks.isEmpty { return "派发" }
+        guard !tasks.isEmpty else { return "阶段 \(index + 1)" }
+        if tasks.allSatisfy(\.isCodingRole) {
+            return tasks.count > 1 ? "并行编码" : "编码"
         }
-        if agents.allSatisfy({ $0 == "integrator" }) { return "集成" }
-        if agents.allSatisfy({ !["codex", "claude", "integrator"].contains($0) }) {
+        if tasks.allSatisfy(\.isIntegrator) { return "集成" }
+        if tasks.allSatisfy({ !$0.isCodingRole && !$0.isIntegrator }) {
+            if tasks.allSatisfy({ $0.role == "report" }) { return "汇报" }
+            if tasks.allSatisfy({ $0.role == "review" }) { return "审查" }
+            if tasks.allSatisfy({ $0.role == "plan" }) { return "规划" }
             if snapshot.edges.isEmpty { return "收件箱" }
             if index == 0 { return "规划" }
             if index == total - 1 { return "汇报" }

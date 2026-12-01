@@ -193,7 +193,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             } else {
                 serde_json::from_value(json!({"nodes": [{
                     "id": "auto",
-                    "agent": "agy",
+                    "agent": "agy-cli",
+                    "role": "plan",
                     "instruction": "根据用户描述的目标自主规划步骤并完成文本交付。"
                 }]}))?
             };

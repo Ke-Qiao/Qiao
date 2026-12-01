@@ -123,7 +123,7 @@ esac
         cmd
     };
     let request = |op| control::request(&db, op);
-    let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dispatch.json");
+    let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-dispatch.json");
     let ids = request(
         json!({"op":"submit","pipeline":serde_json::from_slice::<Value>(&fs::read(template)?)?,
                              "project":repo,"request":"Deliver both parts"}),

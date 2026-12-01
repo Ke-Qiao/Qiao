@@ -69,7 +69,7 @@ private struct EventsOpPayload: Encodable, Sendable {
 
 private struct StartOpPayload: Encodable, Sendable {
     let op = "start"
-    let project: String
+    let project: String?
     let workDir: String
     let check: [String]
 
@@ -304,7 +304,7 @@ public actor QiaoIPCClient {
         try await call(SimpleOpPayload(op: "driver"))
     }
 
-    public func start(projectPath: String, workDirPath: String, check: [String]) async throws -> DriverStatusWire {
+    public func start(projectPath: String?, workDirPath: String, check: [String]) async throws -> DriverStatusWire {
         try await call(StartOpPayload(project: projectPath, workDir: workDirPath, check: check))
     }
 

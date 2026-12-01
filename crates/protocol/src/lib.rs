@@ -6,6 +6,8 @@ pub mod crypto;
 pub mod lineage;
 pub mod placement;
 
+pub const NATIVE_AGENT_IDS: [&str; 3] = ["codex", "claude", "agy-cli"];
+
 /// Reasoning effort levels supported by Codex (`-c model_reasoning_effort="..."`).
 pub const VALID_REASONING_EFFORTS: &[&str] =
     &["none", "low", "medium", "high", "xhigh", "ultra", "max"];
@@ -19,4 +21,15 @@ pub fn validate_reasoning_effort(effort: &str) -> anyhow::Result<()> {
         VALID_REASONING_EFFORTS.join(", ")
     );
     Ok(())
+}
+
+/// Antigravity's CLI accepts fewer effort levels than Codex.
+pub fn validate_agent_reasoning_effort(agent: &str, effort: &str) -> anyhow::Result<()> {
+    if agent == "agy-cli" {
+        anyhow::ensure!(
+            matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"),
+            "invalid Antigravity reasoning effort {effort:?}; expected low, medium, high, xhigh or max"
+        );
+    }
+    validate_reasoning_effort(effort)
 }

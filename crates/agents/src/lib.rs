@@ -1,3 +1,4 @@
+mod agy;
 mod claude;
 mod codex;
 mod discovery;
@@ -166,7 +167,7 @@ pub fn run_observed_with_options(
         );
     }
     ensure!(
-        matches!(agent, "codex" | "claude"),
+        qiao_protocol::NATIVE_AGENT_IDS.contains(&agent),
         "unknown native agent: {agent}"
     );
     ensure!(
@@ -175,10 +176,8 @@ pub fn run_observed_with_options(
     );
     ensure!(!instruction.trim().is_empty(), "agent instruction is empty");
     let binary = discovery::executable(agent).with_context(|| {
-        format!(
-            "{agent} CLI unavailable; set QIAO_{}_BIN to an executable absolute path",
-            agent.to_uppercase()
-        )
+        let cli = agent.strip_suffix("-cli").unwrap_or(agent).to_uppercase();
+        format!("{agent} CLI unavailable; set QIAO_{cli}_BIN to an executable absolute path")
     })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -207,7 +206,7 @@ async fn execute(
         models::validate_model_id(id)?;
     }
     if let Some(effort) = options.reasoning_effort {
-        models::validate_reasoning_effort(effort)?;
+        qiao_protocol::validate_agent_reasoning_effort(agent, effort)?;
     }
     let mut cmd = match agent {
         "codex" => {
@@ -223,13 +222,31 @@ async fn execute(
             .await?
         }
         "claude" => claude::command(binary, edit, options.model),
+        "agy-cli" => {
+            agy::command(
+                binary,
+                project,
+                edit,
+                options.model,
+                options.reasoning_effort,
+                cancel,
+            )
+            .await?
+        }
         _ => bail!("unknown native agent: {agent}"),
+    };
+    let agy_input;
+    let input = if agent == "agy-cli" {
+        agy_input = agy::prompt(instruction)?;
+        &agy_input[..]
+    } else {
+        instruction.as_bytes()
     };
     let mut observations = observer::Stream::new(agent, hooks.on_activity);
     let output = process::invoke(
         &mut cmd,
         project,
-        instruction.as_bytes(),
+        input,
         options.timeouts,
         cancel,
         Some(hooks.on_start),
@@ -237,7 +254,9 @@ async fn execute(
     )
     .await
     .with_context(|| format!("running {agent}"))?;
-    if agent == "codex" {
+    if agent == "agy-cli" {
+        agy::result(&output)
+    } else if agent == "codex" {
         codex::result(&output)
     } else {
         let result = claude::result(&output)?;

@@ -2,7 +2,8 @@
   "nodes": [
     {
       "id": "plan",
-      "agent": "agy",
+      "agent": "agy-cli",
+      "role": "plan",
       "instruction": "Produce a short implementation plan for the request, including a shared interface, a frontend assignment, a backend assignment and the acceptance criteria."
     },
     {
@@ -25,7 +26,8 @@
     },
     {
       "id": "report",
-      "agent": "agy",
+      "agent": "agy-cli",
+      "role": "report",
       "needs": ["test"],
       "instruction": "Summarize what was integrated, which check was run, its result, and what the user should review before approving the commit."
     }

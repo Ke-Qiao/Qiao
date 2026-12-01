@@ -96,7 +96,7 @@ echo '{"type":"turn.completed"}'
             .env("QIAO_CODEX_BIN", &codex);
         cmd
     };
-    let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/team.json");
+    let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-team.json");
     let ids: Value = serde_json::from_str(&output(
         cli()
             .args(["pipeline", "--file"])

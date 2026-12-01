@@ -2,7 +2,7 @@
 //! release a node only after all its direct parents have returned results.
 use crate::contracts::{
     MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, PipelineAttachment, PipelineServiceOverride,
-    RegisteredService, RequiredOutput, RunAuthorization, TaskRole, TransportKind, VisibleScope,
+    RegisteredService, RequiredOutput, RunAuthorization, TaskRole, VisibleScope,
     builtin_services, infer_role_and_output, resolve_service_or_external_default,
 };
 pub use crate::dispatch::{Dispatch, DispatchPlan, DispatchTask};
@@ -240,7 +240,7 @@ impl Pipeline {
                     "service {} does not accept reasoning effort overrides",
                     svc.id
                 );
-                crate::models::validate_reasoning_effort(effort)?;
+                qiao_protocol::validate_agent_reasoning_effort(&node.agent, effort)?;
             }
             if let Some(idle) = node.idle_timeout_secs {
                 ensure!(
@@ -266,13 +266,6 @@ impl Pipeline {
                 ensure!(
                     node.needs.is_empty(),
                     "dispatch planner must be a root node"
-                );
-                ensure!(
-                    !matches!(
-                        svc.adapter.transport,
-                        TransportKind::NativeCli | TransportKind::Builtin
-                    ) && role == TaskRole::Plan,
-                    "dispatch planner requires an external planning service"
                 );
                 dispatch.validate(64 - self.nodes.len())?;
                 for worker_role in &dispatch.agents {
@@ -742,6 +735,13 @@ mod tests {
             {"id":"plan","agent":"agy","reasoning_effort":"max","instruction":"plan"}
         ]}))?;
         assert!(bad_role.validate().is_err());
+
+        for (effort, valid) in [("high", true), ("ultra", false), ("none", false)] {
+            let graph: Pipeline = serde_json::from_value(json!({"nodes": [
+                {"id":"plan","agent":"agy-cli","role":"plan","reasoning_effort":effort,"instruction":"plan"}
+            ]}))?;
+            assert_eq!(graph.validate().is_ok(), valid);
+        }
 
         let tmp = tempfile::tempdir()?;
         let mut db = Inbox::open(&tmp.path().join("db"))?;

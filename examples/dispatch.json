@@ -2,9 +2,10 @@
   "nodes": [
     {
       "id": "plan",
-      "agent": "agy",
-      "instruction": "Assign only the work this request needs. Choose Codex for backend work and Claude for frontend work. Give a prerequisite a task id and reference it in needs when a later worker requires its changes. Leave independent tasks parallel. Put the shared interface and acceptance criteria in the summary.",
-      "dispatch": { "agents": ["codex", "claude"], "max_tasks": 3 }
+      "agent": "agy-cli",
+      "role": "plan",
+      "instruction": "Assign only the work this request needs. Choose among Codex, Claude and Antigravity CLI according to the request and the available roles. Give a prerequisite a task id and reference it in needs when a later worker requires its changes. Leave independent tasks parallel. Put the shared interface and acceptance criteria in the summary.",
+      "dispatch": { "agents": ["codex", "claude", "agy-cli"], "max_tasks": 3 }
     },
     {
       "id": "test",
@@ -14,7 +15,8 @@
     },
     {
       "id": "report",
-      "agent": "agy",
+      "agent": "agy-cli",
+      "role": "report",
       "needs": ["test"],
       "instruction": "Summarize the tested changes, the check result and the candidate commit for the user."
     }

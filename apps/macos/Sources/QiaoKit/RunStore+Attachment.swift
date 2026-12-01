@@ -225,7 +225,7 @@ extension WorkbenchStore {
             }
 
             if let id = selectedTaskID, let task = snap.tasks.first(where: { $0.id == id }) {
-                let awaitingLaunch = task.isNativeCodingRole && task.status == "claimed"
+                let awaitingLaunch = task.isNative && task.status == "claimed"
                     && taskAttempts[id]?.last?.nativeProcess == nil
                 if full || !fresh.isEmpty || awaitingLaunch {
                     await refreshTaskDetails(taskID: id, using: client, reloadCatalog: full)
@@ -289,12 +289,12 @@ extension WorkbenchStore {
             if let plan { dispatchPlans[taskID] = plan }
         }
 
-        if task.isNativeCodingRole && (reloadCatalog || (modelCatalogs[task.agent] == nil && modelCatalogErrors[task.agent] == nil)) {
+        if task.isNative && (reloadCatalog || (modelCatalogs[task.agent] == nil && modelCatalogErrors[task.agent] == nil)) {
             await refreshModelCatalog(for: task.agent)
             guard stillSelected() else { return }
         }
 
-        if task.isNativeCodingRole {
+        if task.isNative {
             await refreshTaskActivity(for: task, attempt: currentAttempt, using: client)
             guard stillSelected() else { return }
         }
@@ -321,7 +321,7 @@ extension WorkbenchStore {
 
     private func refreshClaimedTaskStreams(for task: TaskWire, using client: QiaoIPCClient) async {
         let attempt = taskAttempts[task.id]?.last?.number ?? 1
-        if task.isNativeCodingRole {
+        if task.isNative {
             await refreshTaskActivity(for: task, attempt: attempt, using: client)
         }
         if task.isIntegrator {
@@ -333,7 +333,7 @@ extension WorkbenchStore {
     // MARK: - Native Agent Activity Stream (N1.2)
 
     func refreshTaskActivity(for task: TaskWire, attempt: UInt32, using client: QiaoIPCClient) async {
-        guard task.isNativeCodingRole, backendCapabilities.contains(.activity) else { return }
+        guard task.isNative, backendCapabilities.contains(.activity) else { return }
 
         let previous = taskActivityStreams[task.id]
         var stream = previous.flatMap { $0.attempt == attempt ? $0 : nil }

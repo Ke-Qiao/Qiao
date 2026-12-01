@@ -76,7 +76,9 @@ impl Inbox {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let attempt: u32 = tx.query_row(
             "SELECT 1+(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id) FROM inbox_tasks t
-             WHERE t.id=?1 AND t.token=?2 AND t.status='claimed' AND t.agent IN ('claude','codex')",
+             JOIN qiao_run_services s ON s.service_id=t.agent
+             WHERE t.id=?1 AND t.token=?2 AND t.status='claimed'
+               AND json_extract(s.adapter_json,'$.transport')='native_cli'",
             params![task,receipt], |r| r.get(0),
         ).optional()?.context("task no longer owns this native attempt")?;
         // Optional v4 metadata. Read-only clients can inspect older runs without migrating them.
@@ -189,7 +191,7 @@ impl Inbox {
         Ok(page)
     }
 
-    /// Includes the current attempt of every coding task, even before its first claim.
+    /// Includes the current attempt of every native CLI task, even before its first claim.
     pub fn usage(&self) -> Result<RunUsage> {
         let tx = self.conn.unchecked_transaction()?;
         let history = if has_table(&tx, "qiao_attempts")? {
@@ -199,8 +201,14 @@ impl Inbox {
         };
         let mut agents = BTreeMap::new();
         {
+            let native = if has_table(&tx, "qiao_run_services")? {
+                "agent IN (SELECT service_id FROM qiao_run_services
+                 WHERE json_extract(adapter_json,'$.transport')='native_cli')"
+            } else {
+                "agent IN ('claude','codex')"
+            };
             let mut stmt = tx.prepare(&format!(
-                "SELECT agent,COUNT(*){history} FROM inbox_tasks t WHERE agent IN ('claude','codex') GROUP BY agent"
+                "SELECT agent,COUNT(*){history} FROM inbox_tasks t WHERE {native} GROUP BY agent"
             ))?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {

@@ -96,7 +96,7 @@ struct HomeDashboardView: View {
 
     private var horizontalPipelineEmblem: some View {
         HStack(spacing: 8) {
-            emblemPill("规划", agent: "agy")
+            emblemPill("规划", agent: "agy-cli")
             Image(systemName: "arrow.right")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.tertiary)

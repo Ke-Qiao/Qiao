@@ -230,7 +230,7 @@ fn interrupt_driver(held_role: &str, at_resume: WorkerAtResume) -> Result<()> {
         symlink(std::env::current_exe()?, root.join("child-fixture"))?;
     }
     let api = |op| control::request(&db, op);
-    let template: Value = serde_json::from_str(include_str!("../../../examples/team.json"))?;
+    let template: Value = serde_json::from_str(include_str!("fixtures/mcp-team.json"))?;
     let ids = api(
         json!({"op":"submit","pipeline":template,"request":"Complete the pair","project":project}),
     )?;

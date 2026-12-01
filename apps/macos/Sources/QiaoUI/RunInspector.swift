@@ -95,47 +95,49 @@ struct RunInspector: View {
                     runUsageSection(usage: usage)
                 }
 
-                VStack(alignment: .leading, spacing: 10) {
-                    SectionLabel("外部代理")
-                    if store.sessions.isEmpty {
-                        Text("没有代理连接。把 AGY 或其他 MCP 宿主指向这次运行，然后运行 qiao-work 技能。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        ForEach(store.sessions) { session in
-                            HStack(spacing: 10) {
-                                RoleGlyph(agent: session.agent, size: 22)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(session.clientName)
-                                        .font(.callout.weight(.medium))
-                                    let referenceNow = store.isPreview
-                                        ? Date(timeIntervalSince1970: Double(session.lastSeenMs) / 1000)
-                                        : Date()
-                                    Text("\(session.agent) · 已连接 \(TimeFormat.relative(Date(timeIntervalSince1970: Double(session.connectedAtMs) / 1000), now: referenceNow))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                if let role = store.snapshot?.tasks.first(where: { $0.adapterKind == "mcp" })?.agent ?? store.sessions.first?.agent {
+                    VStack(alignment: .leading, spacing: 10) {
+                        SectionLabel("外部代理")
+                        if store.sessions.isEmpty {
+                            Text("没有代理连接。把 MCP 宿主指向这次运行，然后运行 qiao-work 技能。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            ForEach(store.sessions) { session in
+                                HStack(spacing: 10) {
+                                    RoleGlyph(agent: session.agent, size: 22)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(session.clientName)
+                                            .font(.callout.weight(.medium))
+                                        let referenceNow = store.isPreview
+                                            ? Date(timeIntervalSince1970: Double(session.lastSeenMs) / 1000)
+                                            : Date()
+                                        Text("\(session.agent) · 已连接 \(TimeFormat.relative(Date(timeIntervalSince1970: Double(session.connectedAtMs) / 1000), now: referenceNow))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Circle().fill(.green).frame(width: 6, height: 6)
                                 }
-                                Spacer()
-                                Circle().fill(.green).frame(width: 6, height: 6)
                             }
                         }
+                        HStack(spacing: 8) {
+                            Button(copied == "cmd" ? "已复制" : "复制命令") {
+                                if let command = store.mcpCommandString(forRole: role) {
+                                    Platform.copy(command)
+                                    flash("cmd")
+                                }
+                            }
+                            Button(copied == "json" ? "已复制" : "复制 JSON 配置") {
+                                if let json = store.mcpServerJSONSnippet(forRole: role) {
+                                    Platform.copy(json)
+                                    flash("json")
+                                }
+                            }
+                        }
+                        .controlSize(.small)
                     }
-                    HStack(spacing: 8) {
-                        Button(copied == "cmd" ? "已复制" : "复制命令") {
-                            if let command = store.mcpCommandString(forRole: "agy") {
-                                Platform.copy(command)
-                                flash("cmd")
-                            }
-                        }
-                        Button(copied == "json" ? "已复制" : "复制 JSON 配置") {
-                            if let json = store.mcpServerJSONSnippet(forRole: "agy") {
-                                Platform.copy(json)
-                                flash("json")
-                            }
-                        }
-                    }
-                    .controlSize(.small)
                 }
 
                 if let policy = store.modelPolicy, store.snapshot?.status != "cancelled" {
@@ -146,7 +148,7 @@ struct RunInspector: View {
                             set: { value in Task { await store.setRunModelPolicy(requireChoice: value) } }
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("编码前由我选择模型")
+                                Text("执行前由我选择模型")
                                 Text("关闭时使用各 CLI 的默认模型。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)

@@ -105,6 +105,21 @@ fn codex_models(bytes: &[u8]) -> Result<Vec<String>> {
         .collect())
 }
 
+fn agy_models(bytes: &[u8]) -> Result<Vec<String>> {
+    std::str::from_utf8(bytes)?
+        .lines()
+        .filter(|line| !line.trim().is_empty() && *line != "Fetching available models...")
+        .map(|line| {
+            let (slug, label) = line
+                .split_once('\t')
+                .context("unrecognized Antigravity model catalog")?;
+            ensure!(!label.trim().is_empty(), "missing Antigravity model label");
+            validate_model_id(slug)?;
+            Ok(slug.to_owned())
+        })
+        .collect()
+}
+
 // A single SDK control request returns the native picker without starting a model turn.
 const CLAUDE_INIT: &[u8] = b"{\"type\":\"control_request\",\"request_id\":\"qiao-model-catalog\",\"request\":{\"subtype\":\"initialize\"}}\n";
 
@@ -159,11 +174,15 @@ pub fn catalog(agent: &str) -> Result<ModelCatalog> {
 
 fn catalog_with_cancel(agent: &str, cancel: &dyn Fn() -> Result<bool>) -> Result<ModelCatalog> {
     process::check_cancel(cancel)?;
-    let (source, mut models) = if !matches!(agent, "codex" | "claude") {
+    let (source, mut models) = if !qiao_protocol::NATIVE_AGENT_IDS.contains(&agent) {
         ("host", Vec::new())
     } else {
         let file = env::var_os("QIAO_MODEL_CATALOG");
-        let magpie = env::var_os("QIAO_MAGPIE_BIN");
+        let magpie = if agent == "agy-cli" {
+            None
+        } else {
+            env::var_os("QIAO_MAGPIE_BIN")
+        };
         ensure!(
             file.is_none() || magpie.is_none(),
             "choose one catalog source: QIAO_MODEL_CATALOG or QIAO_MAGPIE_BIN"
@@ -184,7 +203,11 @@ fn catalog_with_cancel(agent: &str, cancel: &dyn Fn() -> Result<bool>) -> Result
             ("magpie", magpie_models(agent, &bytes)?)
         } else if let Some(binary) = discovery::executable(agent) {
             let mut cmd = Command::new(binary);
-            if agent == "codex" {
+            if agent == "agy-cli" {
+                let bytes = cli_output(&mut cmd, &["models"], b"", cancel)
+                    .context("reading the native Antigravity model catalog")?;
+                ("agy_cli", agy_models(&bytes)?)
+            } else if agent == "codex" {
                 let bytes = cli_output(&mut cmd, &["debug", "models"], b"", cancel)
                     .context("reading the native Codex model catalog")?;
                 ("codex_cli", codex_models(&bytes)?)
@@ -248,6 +271,16 @@ pub fn ensure_available_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_reads_slugs_and_rejects_diagnostics() -> Result<()> {
+        assert_eq!(
+            agy_models(b"gemini-4-neon-high\tGemini 4 Neon (High)\n")?,
+            ["gemini-4-neon-high"]
+        );
+        assert!(agy_models(b"Authentication required\n").is_err());
+        Ok(())
+    }
 
     #[test]
     fn magpie_only_reads_scoped_model_rows_before_the_exclusions() {

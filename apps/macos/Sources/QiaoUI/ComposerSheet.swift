@@ -21,7 +21,7 @@ enum ComposerOrchestrationMode: String, CaseIterable, Identifiable {
         switch self {
         case .customPipeline: return "在下方横向画布直接查看、增删阶段或切换协作预设。"
         case .autoDesign: return "只需描述你想做的事，程序自动设计角色分工与阶段拓扑。"
-        case .singleTask: return "把任务交给 AGY 或自定义 MCP 角色，通过收件箱领取。"
+        case .singleTask: return "让本机代理执行一项文本任务，或交给 MCP 会话领取。"
         }
     }
 
@@ -69,7 +69,7 @@ struct ComposerSheet: View {
     @State private var showsAdvanced = false
     @State private var startImmediately = true
     @State private var requireModelChoice = false
-    @State private var singleAgent = "agy"
+    @State private var singleAgent = "agy-cli"
     @State private var error: String?
     @State private var isSubmitting = false
     @State private var isDropTargeted = false
@@ -135,6 +135,7 @@ struct ComposerSheet: View {
         .onAppear {
             guard !didInitialize else { return }
             didInitialize = true
+            if appendingTo != nil { singleAgent = "agy" }
             store.templateStore.reload()
 
             if !initialRequest.isEmpty {
@@ -486,7 +487,7 @@ struct ComposerSheet: View {
     private var autoDesignPreviewCard: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let stages: [(symbol: String, title: String, detail: String)] = projectPath.isEmpty ? [
-            ("text.magnifyingglass", "读取目标", "AGY 领取你的需求"),
+            ("text.magnifyingglass", "读取目标", "AGY CLI 读取需求"),
             ("wand.and.stars", "规划与执行", "AGY 自行安排步骤"),
             ("text.document", "交付结果", "在任务详情查看文本")
         ] : [
@@ -539,7 +540,7 @@ struct ComposerSheet: View {
                 }
             }
 
-            Text("创建后，在运行详情复制 MCP 配置，连接 AGY 并运行 qiao-work 领取任务。")
+            Text("由本机 AGY CLI 执行，可在运行详情查看进度。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -553,11 +554,11 @@ struct ComposerSheet: View {
 
     private var singleRoleStrip: some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        let roles = Set((store.inventory?.agents.map(\.id) ?? []) + ["agy"])
-            .filter { Self.canAssignInboxTask(to: $0, inventory: store.inventory) }.sorted()
+        let roles = Set((store.inventory?.agents.map(\.id) ?? []) + ["agy"] + TaskWire.nativeAgents)
+            .filter { canAssignSingleTask(to: $0) }.sorted()
 
         return HStack(spacing: 8) {
-            Text("MCP 角色")
+            Text("执行代理")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
 
@@ -568,7 +569,7 @@ struct ComposerSheet: View {
                 } label: {
                     HStack(spacing: 6) {
                         RoleGlyph(agent: role, size: 18)
-                        Text(RoleStyle.name(role))
+                        Text(role == "agy" ? "AGY 原聊天" : RoleStyle.name(role))
                             .font(.system(size: 12, weight: active ? .semibold : .regular))
                     }
                     .padding(.horizontal, 10)
@@ -625,10 +626,8 @@ struct ComposerSheet: View {
     private var advancedOptions: some View {
         VStack(alignment: .leading, spacing: 10) {
             Toggle("提交后立即启动后台执行器", isOn: $startImmediately)
-                .disabled(projectPath.isEmpty)
-            if mode == .customPipeline || !projectPath.isEmpty {
-                Toggle("编码前由我确认各角色所用模型", isOn: $requireModelChoice)
-            }
+                .disabled(mode == .customPipeline && !currentCustomPipeline.needsDriver)
+            Toggle("执行前由我确认各代理所用模型", isOn: $requireModelChoice)
         }
         .font(.callout)
     }
@@ -641,8 +640,8 @@ struct ComposerSheet: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
 
-            if (appendingTo != nil || mode == .singleTask) && !Self.canAssignInboxTask(to: singleAgent, inventory: store.inventory) {
-                Text("请选择 AGY，或输入有效的 MCP 角色 ID。")
+            if (appendingTo != nil || mode == .singleTask) && !canAssignSingleTask(to: singleAgent) {
+                Text("请选择可用代理，或输入有效的 MCP 角色 ID。")
                     .font(.caption)
                     .foregroundStyle(.red)
             } else if appendingTo == nil, mode == .customPipeline, case .invalid(let reason) = validationState {
@@ -670,7 +669,7 @@ struct ComposerSheet: View {
                     case (true, _):
                         Text("追加给 \(RoleStyle.name(singleAgent))")
                     case (false, .autoDesign):
-                        Label(projectPath.isEmpty || !startImmediately ? "创建运行" : "自主编排并运行", systemImage: "wand.and.stars")
+                        Label(!startImmediately ? "创建运行" : "自主编排并运行", systemImage: "wand.and.stars")
                     case (false, .customPipeline):
                         Text("开始运行")
                     case (false, .singleTask):
@@ -699,6 +698,11 @@ struct ComposerSheet: View {
         guard role.wholeMatch(of: /[A-Za-z0-9._-]{1,128}/) != nil else { return false }
         let adapter = inventory?.agents.first { $0.id == role }?.adapter ?? TaskWire.adapterKind(for: role)
         return adapter == "mcp"
+    }
+
+    private func canAssignSingleTask(to agent: String) -> Bool {
+        if appendingTo == nil && TaskWire.nativeAgents.contains(agent) { return true }
+        return Self.canAssignInboxTask(to: agent, inventory: store.inventory)
     }
 
     private var selectedSavedTemplate: SavedPipelineTemplate? {
@@ -730,7 +734,7 @@ struct ComposerSheet: View {
         guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if let appendingTo {
             guard store.selectedRunID == appendingTo.id, store.snapshot?.canEnqueue == true else { return false }
-            return Self.canAssignInboxTask(to: singleAgent, inventory: store.inventory)
+            return canAssignSingleTask(to: singleAgent)
         }
         if showsCheckField && startImmediately && (PipelinePresets.tokenizeCommand(checkCommand).first ?? "").isEmpty {
             return false
@@ -738,7 +742,7 @@ struct ComposerSheet: View {
 
         switch mode {
         case .singleTask:
-            return Self.canAssignInboxTask(to: singleAgent, inventory: store.inventory)
+            return canAssignSingleTask(to: singleAgent)
         case .autoDesign:
             return true
         case .customPipeline:
@@ -806,8 +810,8 @@ struct ComposerSheet: View {
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
                         checkCommand: projectPath.isEmpty ? [] : PipelinePresets.tokenizeCommand(checkCommand),
-                        requireModelChoice: !projectPath.isEmpty && requireModelChoice,
-                        autoStartDriver: startImmediately && !projectPath.isEmpty
+                        requireModelChoice: requireModelChoice,
+                        autoStartDriver: startImmediately
                     )
 
                 case .customPipeline:
@@ -820,7 +824,7 @@ struct ComposerSheet: View {
                         projectPath: projectPath.isEmpty ? nil : projectPath,
                         checkCommand: PipelinePresets.tokenizeCommand(checkCommand),
                         requireModelChoice: requireModelChoice,
-                        autoStartDriver: startImmediately && !projectPath.isEmpty
+                        autoStartDriver: startImmediately
                     )
                 }
             }
@@ -988,7 +992,7 @@ struct StartDriverSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("启动后台执行器")
                     .font(.title3.weight(.semibold))
-                Text("执行器会在独立的工作树中运行 Codex、Claude 与集成测试。关闭 Qiao 后它仍会继续工作。")
+                Text("后台执行器会启动本机代理。包含集成节点时，它会在合并后的工作树中测试。关闭 Qiao 后它仍会继续工作。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1012,15 +1016,17 @@ struct StartDriverSheet: View {
                 .background(Palette.well, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                SectionLabel("集成测试命令")
-                TextField("cargo test --offline", text: $checkCommand)
-                    .font(.system(size: 13, design: .monospaced))
-                    .textFieldStyle(.roundedBorder)
-                if requiresCheck && PipelinePresets.tokenizeCommand(checkCommand).isEmpty {
-                    Text("这次运行包含集成节点，需要一条测试命令。")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+            if requiresCheck || !checkCommand.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    SectionLabel("集成测试命令")
+                    TextField("cargo test --offline", text: $checkCommand)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textFieldStyle(.roundedBorder)
+                    if requiresCheck && PipelinePresets.tokenizeCommand(checkCommand).isEmpty {
+                        Text("这次运行包含集成节点，需要一条测试命令。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
 

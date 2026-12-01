@@ -1,4 +1,4 @@
-use crate::{RunOptions, background, git, process_tree, project_for, runner};
+use crate::{RunOptions, background, driver_project, git, process_tree, project_for, runner};
 use anyhow::{Context, Result, ensure};
 use qiao_core::contracts::{RequiredOutput, TaskRole};
 use qiao_core::retry::{ModelChoice, NativeLineage, ProcessCheck, ReasoningEffortChoice};
@@ -90,7 +90,7 @@ pub fn retry(
     let effort = effort_choice(effort, default_effort)?;
     let _guard = if abandon_claim {
         let record = inbox.get(task)?;
-        let owns_worktree = if is_local(&record.agent) {
+        let owns_worktree = if is_local(Some(&inbox), &record.agent)? {
             true
         } else if record.agent == "agy" {
             let contract = inbox.task_contract(task)?;
@@ -159,14 +159,19 @@ fn check_native_processes(lineage: &NativeLineage) -> Result<ProcessCheck> {
     })
 }
 
-fn is_local(agent: &str) -> bool {
-    matches!(agent, "claude" | "codex" | "integrator")
+pub(crate) fn is_local(inbox: Option<&Inbox>, agent: &str) -> Result<bool> {
+    use qiao_core::contracts::{NATIVE_AGENT_IDS, TransportKind};
+    if !NATIVE_AGENT_IDS.contains(&agent) {
+        return Ok(agent == "integrator");
+    }
+    let adapter = inbox.map(|db| db.service_adapter(agent)).transpose()?.flatten();
+    Ok(adapter.is_none_or(|a| a.transport == TransportKind::NativeCli))
 }
 
-fn has_claimed_worker(db: &Path, tasks: &[Task]) -> Result<bool> {
+fn has_claimed_worker(db: &Path, inbox: &Inbox, tasks: &[Task]) -> Result<bool> {
     for task in tasks {
         if task.status == "claimed"
-            && is_local(&task.agent)
+            && is_local(Some(inbox), &task.agent)?
             && background::try_task_guard(db, task.id)?.is_none()
         {
             return Ok(true);
@@ -206,11 +211,11 @@ pub fn resume(db: &Path) -> Result<background::DriverStatus> {
 
 fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background::DriverStatus> {
     let inbox = existing(db)?;
-    let project = project_for(&inbox, &options.project)?;
+    let project = driver_project(&inbox, options.project.as_deref())?;
     let snapshot = inbox.snapshot()?;
     if snapshot.status == "failed" {
         if !runner::has_ready_work(&inbox, &options.check)?
-            && !has_claimed_worker(db, &snapshot.tasks)?
+            && !has_claimed_worker(db, &inbox, &snapshot.tasks)?
         {
             if let Some(task) = snapshot.tasks.iter().find(|t| t.status == "failed") {
                 return Err(runner::failed_task(task));
@@ -224,10 +229,10 @@ fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background:
         );
     }
     options.check_timeouts().validate("check")?;
-    let dir = runner::prepare(&inbox, &project, &options.work_dir, &options.check)?;
+    let dir = runner::prepare(&inbox, project.as_ref(), &options.work_dir, &options.check)?;
     background::start(
         db,
-        &project.root,
+        project.as_ref().map(|p| p.root.as_path()),
         &dir,
         &options.check,
         options.check_idle_timeout_secs,

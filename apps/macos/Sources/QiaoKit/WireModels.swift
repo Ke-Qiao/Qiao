@@ -108,7 +108,7 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
     }
 
     var isCodingRole: Bool {
-        role.map { $0 == "code" } ?? ["codex", "claude"].contains(agent)
+        role.map { $0 == "code" } ?? (dispatch == nil && TaskWire.nativeAgents.contains(agent))
     }
 }
 
@@ -170,10 +170,14 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
                 return true
             }
             if let dispatch = node.dispatch {
-                return dispatch.agents.contains { ["codex", "claude"].contains($0) }
+                return dispatch.agents.contains { TaskWire.nativeAgents.contains($0) }
             }
             return false
         }
+    }
+
+    public var needsDriver: Bool {
+        hasIntegrator || nodes.contains { TaskWire.nativeAgents.contains($0.agent) || $0.dispatch?.agents.contains(where: TaskWire.nativeAgents.contains) == true }
     }
 
     public var hasIntegrator: Bool {
@@ -251,13 +255,15 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.nodeKey = nodeKey
     }
 
+    public static let nativeAgents = ["codex", "claude", "agy-cli"]
+
+    public var isNative: Bool { Self.nativeAgents.contains(agent) }
+
     public var isCodingRole: Bool {
-        role.map { $0 == "code" } ?? isNativeCodingRole
+        role.map { $0 == "code" } ?? isNative
     }
 
-    public var isNativeCodingRole: Bool {
-        agent == "codex" || agent == "claude"
-    }
+    public var isNativeCodingRole: Bool { isNative && isCodingRole }
 
     public var isAGYCodingRole: Bool {
         agent == "agy" && role == "code"
@@ -277,7 +283,7 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
 
     public static func adapterKind(for agent: String) -> String {
         switch agent {
-        case "codex", "claude": return "native"
+        case let agent where nativeAgents.contains(agent): return "native"
         case "integrator": return "builtin"
         case "aider": return "discovery_only"
         default: return "mcp"
@@ -474,7 +480,7 @@ public struct ModelPolicyWire: Codable, Sendable, Equatable {
 }
 
 public struct RunConfigWire: Codable, Sendable, Equatable {
-    public let project: String
+    public let project: String?
     public let workDir: String
     public let check: [String]
 

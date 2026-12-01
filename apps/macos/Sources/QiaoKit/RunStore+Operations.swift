@@ -42,11 +42,12 @@ extension WorkbenchStore {
     }
 
     public func probeModelCatalogs(
-        configuration: ModelCatalogConfiguration = .load()
+        configuration: ModelCatalogConfiguration = .load(),
+        agents: [String] = TaskWire.nativeAgents
     ) async -> [String: Result<ModelCatalogWire, Error>] {
         guard !isPreview, let bin = resolvedExecutableURL else {
             var previewOut: [String: Result<ModelCatalogWire, Error>] = [:]
-            for role in ["codex", "claude"] {
+            for role in agents {
                 if let cached = modelCatalogs[role] {
                     previewOut[role] = .success(cached)
                 }
@@ -57,7 +58,7 @@ extension WorkbenchStore {
         let client = QiaoIPCClient(executableURL: bin, databaseURL: probeDB, catalogConfiguration: configuration)
         defer { Task { await client.close() } }
         var out: [String: Result<ModelCatalogWire, Error>] = [:]
-        for role in ["codex", "claude"] {
+        for role in agents {
             do {
                 out[role] = .success(try await client.models(agent: role))
             } catch {
@@ -167,7 +168,7 @@ extension WorkbenchStore {
             if requireModelChoice {
                 _ = try await client.setModelPolicy(requireChoice: true)
             }
-            if autoStartDriver, let projectPath, !projectPath.isEmpty {
+            if autoStartDriver && pipeline.needsDriver {
                 _ = try await client.start(projectPath: projectPath, workDirPath: workDirPath, check: checkCommand)
             }
         } catch {
@@ -230,8 +231,14 @@ extension WorkbenchStore {
             if requireModelChoice {
                 _ = try await client.setModelPolicy(requireChoice: true)
             }
-            if autoStartDriver, let normalizedProject {
-                _ = try await client.start(projectPath: normalizedProject, workDirPath: workDirPath, check: checkCommand)
+            if autoStartDriver {
+                // Older helpers assign unbound text tasks to their external MCP inbox.
+                let needsDriver = if normalizedProject == nil {
+                    try await client.snapshot().tasks.contains(where: \.isNative)
+                } else { true }
+                if needsDriver {
+                    _ = try await client.start(projectPath: normalizedProject, workDirPath: workDirPath, check: checkCommand)
+                }
             }
         } catch {
             if selectedRunID == record.id {
@@ -244,6 +251,14 @@ extension WorkbenchStore {
         agent: String,
         instruction: String
     ) async throws {
+        if TaskWire.nativeAgents.contains(agent) {
+            let pipeline = PipelineWire(nodes: [
+                PipelineNodeWire(id: "task", agent: agent, instruction: "根据用户需求交付文本结果。", role: "plan")
+            ])
+            try await createPipelineRun(title: "", pipeline: pipeline, request: instruction,
+                                        projectPath: nil, checkCommand: [], autoStartDriver: true)
+            return
+        }
         let bin = try requireExecutable()
         actionsInFlight += 1
         defer { finishAction() }
@@ -340,10 +355,6 @@ extension WorkbenchStore {
     public func startDriver(overrideWorkDir: String? = nil, overrideCheck: [String]? = nil) async {
         guard let activeClient, let run = selectedRun else { return }
         let projectPath = snapshot?.project?.root ?? run.projectPath
-        guard let projectPath, !projectPath.isEmpty else {
-            bannerErrorMessage = "启动后台执行器需要绑定有效的 Git 仓库路径。"
-            return
-        }
 
         let workDir = overrideWorkDir ?? run.workDirPath
         let check = overrideCheck ?? run.checkCommand

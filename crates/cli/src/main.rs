@@ -181,7 +181,7 @@ enum Action {
     /// Run ready native workers in parallel. External roles claim tasks over MCP.
     Drive {
         #[arg(long)]
-        project: PathBuf,
+        project: Option<PathBuf>,
         /// New worktrees are created here and retained for review.
         #[arg(long)]
         work_dir: PathBuf,
@@ -277,7 +277,7 @@ enum ChoiceMode {
 #[serde(deny_unknown_fields)]
 struct RunOptions {
     #[arg(long)]
-    project: PathBuf,
+    project: Option<PathBuf>,
     #[arg(long)]
     work_dir: PathBuf,
     /// Idle timeout in seconds for integration checks (1..=86400).
@@ -318,6 +318,13 @@ fn project_for(inbox: &Inbox, path: &Path) -> Result<Project> {
         Ok(pinned)
     } else {
         Ok(current)
+    }
+}
+
+fn driver_project(inbox: &Inbox, path: Option<&Path>) -> Result<Option<Project>> {
+    match path {
+        Some(path) => Ok(Some(project_for(inbox, path)?)),
+        None => inbox.project(),
     }
 }
 
@@ -363,9 +370,10 @@ fn main() -> Result<ExitCode> {
             coding_work_dir,
             coding_library,
         } => {
+            let inbox = (agent == "agy-cli" && db.is_file()).then(|| Inbox::open(&db)).transpose()?;
             ensure!(
-                !matches!(agent.as_str(), "codex" | "claude" | "integrator"),
-                "codex, claude and integrator are reserved for local workers; choose a separate MCP role"
+                !backend::is_local(inbox.as_ref(), &agent)?,
+                "{agent} is reserved for local workers; choose a separate MCP role"
             );
             if let Some(work_dir) = coding_work_dir {
                 ensure!(
@@ -476,17 +484,13 @@ fn main() -> Result<ExitCode> {
             worktree,
         } => {
             let mut inbox = Inbox::open(&db)?;
-            ensure!(
-                worktree.is_some() || inbox.project()?.is_none(),
-                "provide --worktree for a coding pipeline or run drive"
-            );
             let project = project_for(&inbox, &project)?;
             print_json(&runner::native(
                 &db,
                 &mut inbox,
                 &agent,
                 &project,
-                |_, _| worktree,
+                worktree,
             )?)
         }
         Action::Integrate {
@@ -518,11 +522,11 @@ fn main() -> Result<ExitCode> {
             check_wall_timeout_secs,
             check,
         } => {
-            let project = project_for(&Inbox::open(&db)?, &project)?;
+            let project = driver_project(&Inbox::open(&db)?, project.as_deref())?;
             let _driver = background::foreground_guard(&db)?;
             let complete = runner::drive(
                 &db,
-                &project,
+                project.as_ref(),
                 &work_dir,
                 Some(Duration::from_secs(wait)),
                 &check,
@@ -555,10 +559,10 @@ fn main() -> Result<ExitCode> {
         Action::Resume => print_json(&backend::resume(&db)?),
         Action::RunConfig => print_json(&background::saved_config(&db)?),
         Action::Service { resume, options } => background::serve(&db, &options, resume, || {
-            let project = project_for(&backend::existing(&db)?, &options.project)?;
+            let project = driver_project(&backend::existing(&db)?, options.project.as_deref())?;
             runner::drive(
                 &db,
-                &project,
+                project.as_ref(),
                 &options.work_dir,
                 None,
                 &options.check,

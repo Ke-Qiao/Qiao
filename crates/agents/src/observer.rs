@@ -57,6 +57,24 @@ impl<'a> Stream<'a> {
                 }
                 _ => return Ok(()),
             }
+        } else if self.agent == "agy-cli" {
+            match event["event"].as_str() {
+                Some("init") => ActivityKind::TurnStarted,
+                Some("step_update") => {
+                    let step = &event["step_update"];
+                    match (step["step_type"].as_str(), step["state"].as_str()) {
+                        (Some("tool"), Some("ACTIVE")) => ActivityKind::ToolStarted,
+                        (Some("tool"), Some("DONE")) => ActivityKind::ToolCompleted,
+                        (Some("agent_response"), Some("DONE")) => ActivityKind::Message,
+                        _ => return Ok(()),
+                    }
+                }
+                Some("result") if event["result"]["status"] == "SUCCESS" => {
+                    ActivityKind::TurnCompleted
+                }
+                Some("result") => ActivityKind::TurnFailed,
+                _ => return Ok(()),
+            }
         } else {
             match kind {
                 Some("system") if event["subtype"] == "init" => ActivityKind::TurnStarted,
@@ -86,7 +104,12 @@ impl<'a> Stream<'a> {
             ActivityKind::TurnCompleted | ActivityKind::TurnFailed
         );
         let usage = if self.terminal {
-            reported_usage(self.agent, &event["usage"])
+            let terminal = if self.agent == "agy-cli" {
+                &event["result"]
+            } else {
+                &event
+            };
+            reported_usage(self.agent, &terminal["usage"])
         } else {
             None
         };
@@ -107,6 +130,11 @@ fn reported_usage(agent: &str, usage: &Value) -> Option<TokenUsage> {
         let write = count("cache_creation_input_tokens");
         input_tokens = input_tokens.and_then(|input| input.checked_add(read?)?.checked_add(write?));
         (read, write)
+    } else if agent == "agy-cli" {
+        // AGY reports uncached input and cache hits separately. Qiao's input includes both.
+        let read = count("cache_read_tokens");
+        input_tokens = input_tokens.and_then(|input| input.checked_add(read?));
+        (read, None)
     } else {
         (count("cached_input_tokens"), None)
     };
@@ -127,6 +155,16 @@ mod tests {
 
     #[test]
     fn missing_counters_stay_unknown_and_only_final_usage_is_counted() -> Result<()> {
+        assert_eq!(reported_usage("agy-cli", &json!({"input_tokens":3})), None);
+        let overflow = reported_usage(
+            "agy-cli",
+            &json!({"input_tokens":u64::MAX,"cache_read_tokens":1}),
+        )
+        .unwrap();
+        assert_eq!(
+            (overflow.input_tokens, overflow.cache_read_tokens),
+            (None, Some(1))
+        );
         assert_eq!(reported_usage("codex", &json!({"input_tokens":-4})), None);
         let partial = TokenUsage {
             cache_read_tokens: Some(0),

@@ -94,7 +94,7 @@ fn staged_dispatch_waits_for_the_contract_and_retries_only_the_failed_consumer()
     let worker = root.join("worker");
     fs::write(&worker, WORKER)?;
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
-    let flow: Value = serde_json::from_str(include_str!("../../../examples/dispatch.json"))?;
+    let flow: Value = serde_json::from_str(include_str!("fixtures/mcp-dispatch.json"))?;
     let ids = api(
         json!({"op":"submit","pipeline":flow,"request":"Build the schema consumers","project":repo}),
     )?;

@@ -1,6 +1,6 @@
 use crate::background;
 use anyhow::Result;
-use qiao_core::{Inbox, pipeline::Project};
+use qiao_core::{Inbox, contracts::NATIVE_AGENT_IDS, pipeline::Project};
 use qiao_mcp::sessions::{self, Session};
 use serde::Serialize;
 use std::{
@@ -45,7 +45,7 @@ impl Agent {
         Self {
             id: id.to_owned(),
             adapter: match id {
-                "codex" | "claude" => "native",
+                id if NATIVE_AGENT_IDS.contains(&id) => "native",
                 "integrator" => "builtin",
                 "aider" => "discovery_only",
                 _ => "mcp",
@@ -60,13 +60,20 @@ impl Agent {
 
 /// Agent IDs on MCP connections are routing roles, not authenticated executable identities.
 pub fn inspect(db: &Path) -> Result<Inventory> {
-    let mut agents: BTreeMap<String, Agent> = ["agy", "aider", "claude", "codex"]
+    let mut agents: BTreeMap<String, Agent> = NATIVE_AGENT_IDS
         .into_iter()
+        .chain(["agy", "aider"])
         .map(|id| (id.to_owned(), Agent::new(id)))
         .collect();
     let (project, driver) = match fs::symlink_metadata(db) {
         Ok(_) => {
-            let (project, tasks) = Inbox::open_read_only(db)?.inventory_tasks()?;
+            let inbox = Inbox::open_read_only(db)?;
+            let (project, tasks) = inbox.inventory_tasks()?;
+            for &id in &NATIVE_AGENT_IDS {
+                if !crate::backend::is_local(Some(&inbox), id)? {
+                    agents.get_mut(id).unwrap().adapter = "mcp";
+                }
+            }
             for task in tasks {
                 agents
                     .entry(task.agent)
@@ -126,6 +133,7 @@ mod tests {
             adapters,
             [
                 ("agy", "mcp"),
+                ("agy-cli", "native"),
                 ("aider", "discovery_only"),
                 ("claude", "native"),
                 ("codex", "native")

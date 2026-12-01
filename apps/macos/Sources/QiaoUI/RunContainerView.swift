@@ -249,14 +249,13 @@ struct RunContainerView: View {
 
     private var driverAction: DriverAction? {
         guard let snapshot = store.snapshot,
-              ["pending", "running", "failed"].contains(snapshot.status),
-              snapshot.project != nil else {
+              ["pending", "running", "failed"].contains(snapshot.status) else {
             return nil
         }
         let state = store.driverStatus?.state ?? "idle"
         guard !["running", "starting"].contains(state) else { return nil }
         let needsDriver = snapshot.tasks.contains {
-            ($0.isNativeCodingRole || $0.isIntegrator) && ["queued", "claimed"].contains($0.status)
+            ($0.isNative || $0.isIntegrator) && ["queued", "claimed"].contains($0.status)
         } || snapshot.tasks.contains { ParsedTaskInstruction.parse($0.instruction).isDispatchPlanner }
         guard needsDriver else { return nil }
         if store.savedRunConfig != nil {
@@ -405,7 +404,7 @@ struct WelcomeView: View {
     var body: some View {
         VStack(spacing: 28) {
             HStack(alignment: .top, spacing: 0) {
-                step("规划") { RoleGlyph(agent: "agy", size: 34) }
+                step("规划") { RoleGlyph(agent: "agy-cli", size: 34) }
                 connector
                 step("并行编码") {
                     VStack(spacing: 6) {

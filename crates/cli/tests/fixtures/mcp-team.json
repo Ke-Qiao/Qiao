@@ -1,0 +1,33 @@
+{
+  "nodes": [
+    {
+      "id": "plan",
+      "agent": "agy",
+      "instruction": "Produce a short implementation plan for the request, including a shared interface, a frontend assignment, a backend assignment and the acceptance criteria."
+    },
+    {
+      "id": "frontend",
+      "agent": "claude",
+      "needs": ["plan"],
+      "instruction": "Implement the frontend assignment in this working directory following the shared interface. Report the files changed."
+    },
+    {
+      "id": "backend",
+      "agent": "codex",
+      "needs": ["plan"],
+      "instruction": "Implement the backend assignment in this working directory following the shared interface. Report the files changed."
+    },
+    {
+      "id": "test",
+      "agent": "integrator",
+      "needs": ["frontend", "backend"],
+      "instruction": "Combine both candidate commits and run the operator-selected integration check."
+    },
+    {
+      "id": "report",
+      "agent": "agy",
+      "needs": ["test"],
+      "instruction": "Summarize what was integrated, which check was run, its result, and what the user should review before approving the commit."
+    }
+  ]
+}

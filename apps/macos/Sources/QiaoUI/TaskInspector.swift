@@ -161,7 +161,7 @@ struct TaskInspector: View {
 
     @ViewBuilder
     private var codingActivitySection: some View {
-        if task.isNativeCodingRole,
+        if task.isNative,
            store.backendCapabilities.contains(.activity),
            let stream = store.taskActivityStreams[task.id],
            (!stream.events.isEmpty || task.status == "claimed") {
@@ -182,9 +182,9 @@ struct TaskInspector: View {
                         .textSelection(.enabled)
                         .lineLimit(10)
                 }
-                if task.isNativeCodingRole { modelCatalogStatus }
+                if task.isNative { modelCatalogStatus }
                 HStack {
-                    if task.isNativeCodingRole {
+                    if task.isNative {
                         ModelMenu(title: "模型", models: models, selection: $retryChoice, allowInherit: true)
                     }
                     Spacer()
@@ -195,7 +195,7 @@ struct TaskInspector: View {
                             await store.retryTask(
                                 task.id,
                                 expectedAttempt: number,
-                                choice: task.isNativeCodingRole ? retryChoice : .inherit
+                                choice: task.isNative ? retryChoice : .inherit
                             )
                         }
                     }
@@ -203,7 +203,7 @@ struct TaskInspector: View {
                     .disabled(activeAttempt == nil || store.isPerformingAction)
                 }
             }
-        } else if task.status == "queued" && task.isNativeCodingRole && runIsLive {
+        } else if task.status == "queued" && task.isNative && runIsLive {
             VStack(alignment: .leading, spacing: 12) {
                 Callout(tint: .orange, symbol: "cpu") {
                     Text(isAwaitingModel ? "等待你选择模型" : "执行模型")
@@ -331,6 +331,10 @@ struct TaskInspector: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                } else if task.isNative {
+                    Text("后台正在运行 \(RoleStyle.name(task.agent))，完成后将在这里显示文本结果。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else if task.isAGYCodingRole {
                     Text("AGY 已领取这次编码任务，等待它通过 finish_code 交付隔离工作树里的改动。")
                         .font(.caption)
@@ -441,7 +445,7 @@ struct TaskInspector: View {
                     .font(.caption)
                 } else {
                     let driverActive = ["running", "starting"].contains(store.driverStatus?.state ?? "idle")
-                    Text(driverActive ? "上游已就绪，即将分配隔离工作树开始执行…" : "上游已就绪，启动后台执行器后将立即运行。")
+                    Text(driverActive ? "上游已就绪，后台执行器即将启动任务。" : "上游已就绪，启动后台执行器后将立即运行。")
                         .font(.callout.weight(.medium))
                     Text(plannedTaskSummary)
                         .font(.caption)
@@ -628,9 +632,9 @@ struct TaskInspector: View {
                     }
                 }
                 .font(.caption)
-                if task.isNativeCodingRole { modelCatalogStatus }
+                if task.isNative { modelCatalogStatus }
                 HStack {
-                    if task.isNativeCodingRole {
+                    if task.isNative {
                         ModelMenu(title: "模型", models: models, selection: $reviseChoice, allowInherit: true)
                     }
                     Spacer()
@@ -643,7 +647,7 @@ struct TaskInspector: View {
                                     taskID: task.id,
                                     expectedAttempt: expected,
                                     feedback: feedback,
-                                    choice: task.isNativeCodingRole ? reviseChoice : .inherit
+                                    choice: task.isNative ? reviseChoice : .inherit
                                 )
                                 feedback = ""
                                 ui.revisePreviewTaskID = nil
@@ -767,10 +771,10 @@ struct ClaimRecoveryView: View {
                             .font(.caption.monospaced()).textSelection(.enabled)
                     }
                 }
-                if task.isNativeCodingRole && attempt.nativeProcess == nil {
+                if task.isNative && attempt.nativeProcess == nil {
                     Text("本次尝试尚无原生启动记录。后端会保留领取，等待原执行者交付。")
                 } else {
-                    Text(task.isNativeCodingRole
+                    Text(task.isNative
                          ? "提交后，后端会核对原执行者、原生 CLI 与子进程。有进程存活或身份无法确认时，会保留本次领取。"
                          : "请先核对旧执行者已经停止。回收成功后，旧领取凭据失效，任务重新排队。")
                     Toggle("我已核对任务 #\(task.id) 的第 \(attempt.number) 次尝试", isOn: $confirmed)

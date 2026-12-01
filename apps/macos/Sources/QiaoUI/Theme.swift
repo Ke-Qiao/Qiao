@@ -38,7 +38,7 @@ enum Palette {
 enum RoleStyle {
     static func tint(_ agent: String) -> Color {
         switch agent {
-        case "agy": return .indigo
+        case "agy", "agy-cli": return .indigo
         case "claude": return .orange
         case "codex": return .teal
         case "integrator": return .green
@@ -48,7 +48,7 @@ enum RoleStyle {
 
     static func symbol(_ agent: String) -> String {
         switch agent {
-        case "agy": return "sparkle"
+        case "agy", "agy-cli": return "sparkle"
         case "claude": return "chevron.left.forwardslash.chevron.right"
         case "codex": return "terminal"
         case "integrator": return "arrow.triangle.merge"
@@ -59,6 +59,7 @@ enum RoleStyle {
 
     static func name(_ agent: String) -> String {
         switch agent {
+        case "agy-cli": return "AGY CLI"
         case "agy": return "AGY"
         case "claude": return "Claude"
         case "codex": return "Codex"

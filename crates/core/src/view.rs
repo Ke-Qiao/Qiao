@@ -167,6 +167,7 @@ impl Inbox {
 
         let has_choices = crate::models::has_choices(&tx)?;
         let has_efforts = crate::models::has_reasoning_efforts(&tx)?;
+        let has_contracts = crate::inbox::has_task_contracts(&tx)?;
         let awaiting_set: HashSet<i64> = if has_choices {
             tx.prepare("SELECT task_id FROM qiao_awaiting_model")?
                 .query_map([], |r| r.get(0))?
@@ -219,8 +220,11 @@ impl Inbox {
                     (None, false)
                 };
 
-            let single_worker_role = matches!(agent.as_str(), "codex" | "claude" | "integrator");
-            let blocked_by_active = single_worker_role && claimed_roles.contains(&agent);
+            let blocked_by_active = claimed_roles.contains(&agent) && if has_contracts {
+                crate::state_machine::service_uses_local_worker(&tx, &agent)?
+            } else {
+                matches!(agent.as_str(), "codex" | "claude" | "integrator")
+            };
             let next_for_role = !cancelled
                 && task_status == "queued"
                 && waiting_on.is_empty()

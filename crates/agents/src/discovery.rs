@@ -10,7 +10,7 @@ pub struct Agent {
 }
 
 pub fn discover() -> Vec<Agent> {
-    ["codex", "claude"]
+    qiao_protocol::NATIVE_AGENT_IDS
         .into_iter()
         .map(|id| Agent {
             id,
@@ -98,6 +98,7 @@ fn find_windows_in_dir(dir: &Path, id: &str, exts: &[String], check: impl Fn(&Pa
 }
 
 pub fn executable(id: &str) -> Option<PathBuf> {
+    let id = if id == "agy-cli" { "agy" } else { id };
     let override_key = match id {
         "codex" => "QIAO_CODEX_BIN",
         "claude" => "QIAO_CLAUDE_BIN",
@@ -116,6 +117,12 @@ pub fn executable(id: &str) -> Option<PathBuf> {
         for dir in env::split_paths(&path) {
             if let Some(found) = find_windows_in_dir(&dir, id, &exts, executable_file) {
                 return Some(found);
+            }
+        }
+        if id == "agy" && let Some(root) = env::var_os("LOCALAPPDATA") {
+            let path = PathBuf::from(root).join("agy/bin/agy.exe");
+            if executable_file(&path) {
+                return Some(path);
             }
         }
         if let Some(appdata) = env::var_os("APPDATA") {

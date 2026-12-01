@@ -234,11 +234,11 @@ struct RunHeader: View {
         }
 
         let driverIdle = ["idle", "released", "completed", "failed"].contains(store.driverStatus?.state ?? "idle")
-        let hasNativeWork = snapshot.tasks.contains { ($0.isNativeCodingRole || $0.isIntegrator) && $0.status == "queued" }
-        if driverIdle && hasNativeWork && snapshot.project != nil && snapshot.status != "completed" {
+        let hasNativeWork = snapshot.tasks.contains { ($0.isNative || $0.isIntegrator) && $0.status == "queued" }
+        if driverIdle && hasNativeWork && snapshot.status != "completed" {
             return Attention(
                 symbol: "pause.circle", tint: .secondary,
-                text: "后台执行器没有运行，编码与集成任务不会开始。",
+                text: "启动后台执行器后，待处理的本地任务将开始运行。",
                 actionTitle: store.savedRunConfig != nil ? "恢复" : "启动"
             ) {
                 if store.savedRunConfig != nil {

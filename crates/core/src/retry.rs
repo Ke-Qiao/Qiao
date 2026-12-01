@@ -155,7 +155,9 @@ impl Inbox {
         let recorded = tx.execute(
             "INSERT INTO qiao_native_processes(task_id,attempt,cwd,worker_pid,native_pid)
              SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?3,?4,?5
-             FROM inbox_tasks WHERE id=?1 AND token=?2 AND status='claimed' AND agent IN ('claude','codex','integrator')
+             FROM inbox_tasks WHERE id=?1 AND token=?2 AND status='claimed'
+             AND agent IN (SELECT service_id FROM qiao_run_services
+                 WHERE json_extract(adapter_json,'$.transport') IN ('native_cli','builtin'))
              AND (NOT ?6 OR agent='integrator')",
             params![id, token, cwd.to_str().context("expected a UTF-8 working directory")?, std::process::id(), native_pid, log.is_some()],
         )?;
@@ -397,9 +399,6 @@ impl Inbox {
         effort: ReasoningEffortChoice<'_>,
         check: impl FnOnce(&NativeLineage) -> Result<ProcessCheck>,
     ) -> Result<Task> {
-        if let ReasoningEffortChoice::Set(value) = effort {
-            crate::models::validate_reasoning_effort(value)?;
-        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -409,6 +408,9 @@ impl Inbox {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        if let ReasoningEffortChoice::Set(value) = effort {
+            qiao_protocol::validate_agent_reasoning_effort(&agent, value)?;
+        }
         ensure!(
             expected_attempt.is_none_or(|n| n == attempt),
             "retry refers to a stale attempt"
@@ -441,7 +443,7 @@ impl Inbox {
             !crate::state_machine::has_approval_or_applying(&tx)?,
             "run is entering or has completed approval"
         );
-        if status == "claimed" && matches!(agent.as_str(), "claude" | "codex" | "integrator") {
+        if status == "claimed" && crate::state_machine::service_uses_local_worker(&tx, &agent)? {
             let has_guards: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_native_guards')", [], |r| r.get(0))?;
             let json: Option<String> = if has_guards {
                 tx.query_row(
@@ -570,6 +572,7 @@ mod tests {
     #[test]
     fn native_launch_evidence_stays_with_the_claim_that_started_it() -> Result<()> {
         check_launch_evidence("codex")?;
+        check_launch_evidence("agy-cli")?;
         check_launch_evidence("integrator")
     }
 

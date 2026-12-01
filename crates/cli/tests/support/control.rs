@@ -14,6 +14,7 @@ pub fn request(db: &Path, op: Value) -> Result<Value> {
         .arg("api")
         .env("QIAO_CODEX_BIN", db.with_file_name("worker"))
         .env("QIAO_CLAUDE_BIN", db.with_file_name("worker"))
+        .env("QIAO_AGY_BIN", db.with_file_name("agy"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;

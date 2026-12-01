@@ -396,7 +396,7 @@ pub fn wake_active(db: &Path) -> Result<Option<DriverStatus>> {
 
 pub fn start(
     db: &Path,
-    project: &Path,
+    project: Option<&Path>,
     dir: &Path,
     check: &[String],
     check_idle_timeout_secs: Option<u64>,
@@ -408,10 +408,11 @@ pub fn start(
         .arg("--db")
         .arg(db.canonicalize()?)
         .arg("__drive-service")
-        .arg("--project")
-        .arg(project.canonicalize()?)
         .arg("--work-dir")
         .arg(std::path::absolute(dir)?);
+    if let Some(project) = project {
+        child.arg("--project").arg(project.canonicalize()?);
+    }
     if let Some(secs) = check_idle_timeout_secs {
         child.arg("--check-idle-timeout-secs").arg(secs.to_string());
     }
@@ -512,7 +513,7 @@ mod tests {
 
     fn options(db: &Path) -> RunOptions {
         RunOptions {
-            project: db.with_file_name("source project"),
+            project: Some(db.with_file_name("source project")),
             work_dir: db.with_file_name("worker trees"),
             check_idle_timeout_secs: None,
             check_wall_timeout_secs: None,

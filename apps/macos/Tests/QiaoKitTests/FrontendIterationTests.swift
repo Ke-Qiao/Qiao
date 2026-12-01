@@ -101,6 +101,28 @@ struct PipelineTemplateStoreTests {
         #expect(PipelineTemplateStore(customDirectory: temp).templates.first?.pipeline.nodes.first?.role == "code")
     }
 
+    @Test("Native harnesses run text roles without Git and code roles through integration")
+    func nativeTaskRoles() throws {
+        for agent in TaskWire.nativeAgents {
+            for role in ["plan", "review", "report"] {
+                let pipeline = PipelineWire(nodes: [PipelineNodeWire(id: "text", agent: agent, instruction: "Read", role: role)])
+                #expect(pipeline.needsDriver && !pipeline.requiresProject)
+                let task = TaskWire(id: 1, agent: agent, instruction: "Read", status: "completed", token: nil, result: "ready", role: role)
+                #expect(task.isNative && !task.isCodingRole && !task.isReviewableGitTask)
+            }
+            let pipeline = PipelineWire(nodes: [
+                PipelineNodeWire(id: "code", agent: agent, instruction: "Implement"),
+                PipelineNodeWire(id: "check", agent: "integrator", instruction: "Verify", needs: ["code"])
+            ])
+            #expect(pipeline.needsDriver && pipeline.requiresProject)
+            #expect(try PipelineDraftAnalyzer.validateStructure(pipeline).get() == 2)
+            var dynamic = PipelinePresets.dynamicDispatchPipeline(allowedAgents: [agent])
+            dynamic.nodes[0].agent = agent
+            _ = try PipelineDraftAnalyzer.validateStructure(dynamic).get()
+        }
+        #expect(PipelinePresets.teamPipeline.nodes.last?.role == "report")
+    }
+
     @Test("AGY handoff targets a run, task and attempt without changing legacy run bindings")
     @MainActor
     func agyCodingHandoffUsesManagedRunOrExplicitBinding() throws {

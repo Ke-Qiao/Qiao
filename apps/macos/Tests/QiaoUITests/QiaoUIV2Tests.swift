@@ -12,7 +12,7 @@ struct ComposerInboxRoleTests {
         for role in ["agy", "Reviewer_2", "-review.1"] {
             #expect(ComposerSheet.canAssignInboxTask(to: role, inventory: inventory))
         }
-        for role in ["codex", "claude", "integrator", "aider", "preview", "", "bad role", "评审", String(repeating: "a", count: 129)] {
+        for role in ["codex", "claude", "agy-cli", "integrator", "aider", "preview", "", "bad role", "评审", String(repeating: "a", count: 129)] {
             #expect(!ComposerSheet.canAssignInboxTask(to: role, inventory: inventory))
         }
     }
@@ -195,6 +195,12 @@ struct PipelineEditorModelTests {
         #expect(reopened.toPipelineWire().nodes[frontend].role == nil)
 
         var dispatch = PipelineEditorModel(pipeline: PipelinePresets.dynamicDispatchPipeline())
+        #expect(dispatch.nodes[0].agent == "agy-cli" && dispatch.nodes[0].role == "plan")
+        for native in ["codex", "claude"] {
+            dispatch.setAgent(at: 0, to: native)
+            #expect(dispatch.nodes[0].role == "plan" && dispatch.nodes[0].dispatch != nil)
+        }
+        dispatch.setAgent(at: 0, to: "agy")
         #expect(dispatch.nodes[0].dispatch != nil)
         dispatch.setAGYCoding(at: 0, enabled: true)
         #expect(dispatch.toPipelineWire().nodes[0].dispatch == nil)

@@ -215,6 +215,7 @@ impl ModelSelectionStatus {
     }
 }
 
+pub use qiao_protocol::NATIVE_AGENT_IDS;
 pub const DEFAULT_NATIVE_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_NATIVE_WALL_TIMEOUT_SECS: u32 = 3600;
 pub const DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -474,8 +475,8 @@ impl RegisteredService {
         }
         if self.adapter.transport == TransportKind::NativeCli {
             ensure!(
-                matches!(self.id.as_str(), "codex" | "claude"),
-                "native_cli transport requires a supported local adapter (codex or claude)"
+                NATIVE_AGENT_IDS.contains(&self.id.as_str()),
+                "native_cli transport requires a supported local adapter"
             );
             ensure!(
                 self.adapter.heartbeat_owner == HeartbeatOwner::None
@@ -621,8 +622,9 @@ impl<'a> EffectivePermission<'a> {
 pub fn builtin_services() -> BTreeMap<String, RegisteredService> {
     let mut map = BTreeMap::new();
     for svc in [
-        spec_codex(),
-        spec_claude(),
+        spec_native("codex", "Codex CLI", true),
+        spec_native("claude", "Claude Code", true),
+        spec_native("agy-cli", "Antigravity CLI", true),
         spec_integrator(),
         spec_agy(),
         spec_chatgpt_web(),
@@ -648,15 +650,32 @@ pub fn resolve_service_or_external_default(
     Ok(default_custom_mcp_service(id))
 }
 
-fn spec_codex() -> RegisteredService {
-    let roles = BTreeSet::from([TaskRole::Code, TaskRole::Review]);
+/// Used only for runs created before service contracts were stored.
+pub(crate) fn legacy_service(agent: &str) -> RegisteredService {
+    match agent {
+        "codex" => spec_native("codex", "Codex CLI", false),
+        "claude" => spec_native("claude", "Claude Code", false),
+        "agy-cli" => default_custom_mcp_service(agent),
+        _ => builtin_services()
+            .remove(agent)
+            .unwrap_or_else(|| default_custom_mcp_service(agent)),
+    }
+}
+
+fn spec_native(id: &str, name: &str, supports_planning: bool) -> RegisteredService {
+    let mut roles = BTreeSet::from([TaskRole::Code, TaskRole::Review]);
+    let mut outputs = BTreeSet::from([OutputFormat::GitWorktree, OutputFormat::Text]);
+    if supports_planning {
+        roles.extend([TaskRole::Plan, TaskRole::Report]);
+        outputs.insert(OutputFormat::DispatchPlan);
+    }
     RegisteredService {
-        id: "codex".into(),
-        display_name: "Codex CLI".into(),
+        id: id.into(),
+        display_name: name.into(),
         builtin: true,
         capability: ServiceCapability {
             supported_roles: roles.clone(),
-            supported_outputs: BTreeSet::from([OutputFormat::GitWorktree, OutputFormat::Text]),
+            supported_outputs: outputs,
             live_steering: LiveSteeringSupport::None,
             supports_snapshot_read: false,
         },
@@ -686,13 +705,6 @@ fn spec_codex() -> RegisteredService {
             intervention_budget: InterventionBudget::default(),
         },
     }
-}
-
-fn spec_claude() -> RegisteredService {
-    let mut s = spec_codex();
-    s.id = "claude".into();
-    s.display_name = "Claude Code".into();
-    s
 }
 
 fn spec_integrator() -> RegisteredService {
@@ -1034,7 +1046,7 @@ mod tests {
     #[test]
     fn builtin_services_validate_and_grok_bot_remains_host_managed() -> Result<()> {
         let map = builtin_services();
-        assert_eq!(map.len(), 7);
+        assert_eq!(map.len(), 8);
         for svc in map.values() {
             svc.validate()?;
         }
@@ -1045,6 +1057,24 @@ mod tests {
             Some("pro")
         );
         assert!(resolve_service_or_external_default("aider", &map).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn existing_runs_keep_their_original_native_service_grants() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("run.sqlite");
+        let old = legacy_service("codex");
+        assert_eq!(old.capability.supported_roles, BTreeSet::from([TaskRole::Code, TaskRole::Review]));
+        let mut db = crate::Inbox::open(&path)?;
+        db.register_run_service(&old, &old.default_grant)?;
+        drop(db);
+
+        let mut reopened = crate::Inbox::open(&path)?;
+        let current = builtin_services().remove("codex").unwrap();
+        assert!(current.capability.supported_roles.contains(&TaskRole::Plan));
+        assert!(reopened.register_run_service(&current, &current.default_grant).is_err());
+        reopened.register_run_service(&old, &old.default_grant)?;
         Ok(())
     }
 
@@ -1061,7 +1091,7 @@ mod tests {
     #[test]
     fn default_timeouts_and_legacy_adapter_json_deserialization() -> Result<()> {
         let map = builtin_services();
-        for id in ["codex", "claude"] {
+        for id in NATIVE_AGENT_IDS {
             assert_eq!(map[id].adapter.idle_timeout_secs, Some(600));
             assert_eq!(map[id].adapter.max_wall_time_secs, Some(3600));
         }

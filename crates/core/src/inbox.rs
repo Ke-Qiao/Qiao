@@ -287,8 +287,11 @@ impl Inbox {
         )?;
         if has_v5 {
             crate::state_machine::ensure_run_meta_and_default_policy(&tx)?;
+            let standalone_agy = agent == "agy-cli" && self.service_adapter(agent)?
+                .is_none_or(|adapter| adapter.transport == crate::contracts::TransportKind::NativeCli);
+            let role = standalone_agy.then_some(crate::contracts::TaskRole::Report);
             crate::state_machine::ensure_default_service_and_contract_in_tx(
-                &tx, task.id, None, agent, None, false, false, None,
+                &tx, task.id, None, agent, role, false, false, None,
             )?;
         }
         tx.commit()?;
@@ -691,6 +694,26 @@ mod tests {
         let view = Inbox::open_read_only(&path)?;
         assert_eq!(view.list()?.len(), 1);
         assert!(view.enqueue("codex", "write").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_agy_is_text_and_preserves_preexisting_custom_recipients() -> Result<()> {
+        use crate::contracts::{RequiredOutput, TaskRole, default_custom_mcp_service};
+
+        let tmp = tempfile::tempdir()?;
+        let fresh = Inbox::open(&tmp.path().join("fresh"))?;
+        let id = fresh.enqueue("agy-cli", "write a summary")?.id;
+        let contract = fresh.task_contract(id)?;
+        assert_eq!(contract.required_role, TaskRole::Report);
+        assert_eq!(contract.required_output, RequiredOutput::Text);
+        let mut legacy = Inbox::open(&tmp.path().join("legacy"))?;
+        let custom = default_custom_mcp_service("agy-cli");
+        legacy.register_run_service(&custom, &custom.default_grant)?;
+        let id = legacy.enqueue("agy-cli", "previous custom inbox")?.id;
+        assert_eq!(legacy.task_contract(id)?.required_role, TaskRole::Plan);
+        assert!(legacy.usage()?.agents.is_empty());
+        assert!(legacy.claim("agy-cli")?.is_some());
         Ok(())
     }
 

@@ -36,14 +36,14 @@ cargo test --manifest-path "$run_dir/project/Cargo.toml" --locked --offline
 
 ## 重新运行真实 Agent
 
-沿用上面刚克隆的样例，在基线创建新分支。以下命令用 `jq` 调整规划指令，随后启动后台执行器等待 AGY。两个原生 CLI 需要各自可用的模型入口。[动态模板](../examples/dispatch.json)
+沿用上面刚克隆的样例，在基线创建新分支。以下命令用 `jq` 调整规划指令，随后启动后台执行器等待 AGY。两个原生 CLI 需要各自可用的模型入口。[动态模板](../crates/cli/tests/fixtures/mcp-dispatch.json)
 
 ```sh
 PROJECT="$run_dir/project"
 DB="$run_dir/run.sqlite"
 git -C "$PROJECT" switch -c dual-check 08dafe0
 jq '.nodes[0].instruction = "Dispatch both assignments in one plan, honoring the requested file ownership."' \
-  examples/dispatch.json > "$run_dir/flow.json"
+  crates/cli/tests/fixtures/mcp-dispatch.json > "$run_dir/flow.json"
 target/release/qiao --db "$DB" pipeline --project "$PROJECT" --file "$run_dir/flow.json" \
   'Claude edits only src/body.rs: true gives ready, false gives unavailable. Codex edits only src/status.rs: true gives 200, false gives 503. Preserve the public signatures and existing tests.'
 target/release/qiao --db "$DB" start --project "$PROJECT" --work-dir "$run_dir/work" -- cargo test --locked --offline

@@ -380,7 +380,7 @@ public struct QiaoSettingsView: View {
 
                 SettingsRow(
                     title: "环境诊断",
-                    subtitle: "Codex 与 Claude 由后台执行器直接调度；AGY 通过 MCP 协议主动领取阶段任务"
+                    subtitle: "AGY CLI、Codex 和 Claude 由后台执行器启动。AGY 原聊天通过 MCP 接单。"
                 ) {
                     SettingsActionPill(title: "重新检测") {
                         store.refreshExecutableLocation()
@@ -397,7 +397,7 @@ public struct QiaoSettingsView: View {
 
             SettingsSectionGroup(title: "MCP 接入服务") {
                 SettingsRow(
-                    title: "AGY 规划与汇报 MCP",
+                    title: "AGY 原聊天 · 规划与汇报 MCP",
                     actionLinkTitle: store.selectedRun != nil ? "复制当前运行「\(store.selectedRun?.title ?? "")」的 MCP 配置…" : nil,
                     onActionLink: store.selectedRun != nil ? {
                         let payload = mcpCopyFormat == "json" ? sampleJSON : sampleCommand
@@ -424,7 +424,7 @@ public struct QiaoSettingsView: View {
                 }
                 if let codingConfig = store.agyCodingMCPConfig() {
                     SettingsRow(
-                        title: "AGY 编码 MCP",
+                        title: "AGY 原聊天 · 编码 MCP",
                         subtitle: "Qiao 新建的运行共用这份配置。每次把任务详情的提示贴到 AGY 即可。"
                     ) {
                         SettingsCopyIconButton(copied: copiedTag == "agy-coding-mcp") {
@@ -486,7 +486,7 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var modelsSections: some View {
-        if matches("模型", "目录", "来源", "Magpie", "CLI", "JSON", "Codex", "Claude") {
+        if matches("模型", "目录", "来源", "Magpie", "CLI", "JSON", "Codex", "Claude", "AGY") {
             let sourceBinding = Binding<String>(
                 get: { draftCatalog.source.rawValue },
                 set: { raw in
@@ -562,10 +562,10 @@ public struct QiaoSettingsView: View {
             }
 
             SettingsSectionGroup(title: "角色可见模型") {
-                ForEach(["codex", "claude"], id: \.self) { role in
+                ForEach(TaskWire.nativeAgents, id: \.self) { role in
                     SettingsRow(
                         title: "\(RoleStyle.name(role)) 可选模型",
-                        subtitle: role == "codex" ? "用于后端、系统组件与命令验证阶段" : "用于前端界面、交互与文档归纳阶段",
+                        subtitle: role == "agy-cli" ? "读取本机 AGY CLI 提供的模型" : nil,
                         leadingIcon: { RoleGlyph(agent: role, size: 24) }
                     ) {
                         HStack(spacing: 8) {
@@ -596,7 +596,7 @@ public struct QiaoSettingsView: View {
         case .failed(let message):
             SettingsStatusCapsule(ok: false, text: message)
         case .none:
-            if store.isPreview {
+            if store.isPreview && role != "agy-cli" {
                 SettingsStatusCapsule(
                     ok: true,
                     text: role == "codex" ? "cli · gpt-5-codex · o3 +2" : "cli · claude-sonnet-4-5 +2"
@@ -1152,7 +1152,7 @@ public struct QiaoCommands: Commands {
             Button("重新扫描本机 Agent 会话") { Task { await primaryStore.refreshExternalAgentProjects() } }
             Button("启动后台执行器…") { ui.startingRun = store.selectedRun }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(store.snapshot?.project == nil)
+                .disabled(store.snapshot?.tasks.contains { $0.isNative || $0.isIntegrator || ParsedTaskInstruction.parse($0.instruction).isDispatchPlanner } != true)
             Button("恢复后台执行器") { Task { await store.resumeDriver() } }
                 .disabled(store.savedRunConfig == nil)
         }

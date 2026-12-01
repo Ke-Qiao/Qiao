@@ -32,58 +32,97 @@ fn wait_for(mut check: impl FnMut() -> Result<bool>) -> Result<()> {
 #[test]
 fn submit_auto_uses_the_goal_with_or_without_a_project() -> Result<()> {
     let root = tempfile::tempdir()?;
+    // Exercise the public AGY headless protocol with a deterministic worker.
+    let agy = root.path().join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+set -eu
+if test "$1" = --version; then echo 1.5.21; exit; fi
+input=$(cat)
+case "$input" in
+    *"Dispatch result contract"*)
+        case "$input" in
+            *"invalid draft"*) result='broken-plan' ;;
+            *) result='{\"summary\":\"Settings only\",\"tasks\":[{\"id\":\"settings\",\"agent\":\"agy-cli\",\"instruction\":\"WRITE_SETTINGS\"}]}' ;;
+        esac ;;
+    *WRITE_SETTINGS*) test -f .git; echo checked > settings; result='Updated settings' ;;
+    *"Explain the release"*) test ! -e .git; result='Release notes' ;;
+    *"Summarize the tested"*) test -d .git; result='Reported the tested commit' ;;
+    *) exit 22 ;;
+esac
+printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","usage":{"output_tokens":3}}}\n' "$result"
+"#,
+    )?;
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
     let db = root.path().join("text.sqlite");
     let ids = request(
         &db,
         json!({"op":"submit_auto","request":"Explain the release"}),
     )?;
-    let mut host = mcp::Host::start(&db);
-    host.initialize("text-planner");
-    let task = host.call("claim_task", json!({}))?["task"].clone();
-    assert_eq!(task["id"], ids["auto"]);
-    assert!(
-        task["instruction"]
-            .as_str()
-            .unwrap()
-            .contains("Explain the release")
-    );
-    host.call(
-        "complete_task",
-        json!({"id":task["id"], "token":task["token"], "result":"Release notes"}),
+    assert_eq!(ids["auto"], 1);
+    request(
+        &db,
+        json!({"op":"start","work_dir":root.path().join("standalone-work")}),
     )?;
+    wait_for(|| Ok(request(&db, json!({"op":"driver"}))?["state"] == "completed"))?;
     let snapshot = request(&db, json!({"op":"snapshot"}))?;
     assert!(snapshot["project"].is_null());
-    assert_eq!(snapshot["status"], "completed");
+    assert_eq!(snapshot["tasks"][0]["result"], "Release notes");
+    assert_eq!(
+        request(&db, json!({"op":"run_config"}))?["project"],
+        Value::Null
+    );
 
     let repo = project(root.path())?;
     let db = root.path().join("coding.sqlite");
     let goal = json!({"op":"submit_auto","request":"Update the settings window","project":repo});
     let ids = request(&db, goal.clone())?;
     assert!(request(&db, goal).is_err());
-    let mut host = mcp::Host::start(&db);
-    host.initialize("coding-planner");
-    let planner = host.call("claim_task", json!({}))?["task"].clone();
-    assert_eq!(planner["id"], ids["plan"]);
-    assert!(
-        planner["instruction"]
-            .as_str()
-            .unwrap()
-            .contains("Update the settings window")
-    );
-    let plan = json!({"summary":"Settings only","tasks":[{"id":"settings","agent":"claude","instruction":"Update settings"}]});
-    host.call(
-        "complete_task",
-        json!({"id":planner["id"],"token":planner["token"],"result":plan.to_string()}),
+    request(
+        &db,
+        json!({"op":"start","project":repo,"work_dir":root.path().join("work"),
+                        "check":["test","-f","settings"]}),
     )?;
+    wait_for(|| Ok(request(&db, json!({"op":"driver"}))?["state"] == "completed"))?;
     let snapshot = request(&db, json!({"op":"snapshot"}))?;
     assert_eq!(snapshot["project"]["root"], json!(repo.canonicalize()?));
     let tasks = snapshot["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 4);
-    let worker = tasks.iter().find(|task| task["agent"] == "claude").unwrap();
+    let plan = request(&db, json!({"op":"dispatch_plan","task":ids["plan"]}))?;
+    let worker = &plan["tasks"][0];
+    assert_eq!(worker["agent"], "agy-cli");
     let edges = snapshot["edges"].as_array().unwrap();
-    assert!(edges.contains(&json!({"from":ids["plan"],"to":worker["id"]})));
-    assert!(edges.contains(&json!({"from":worker["id"],"to":ids["test"]})));
+    assert!(edges.contains(&json!({"from":ids["plan"],"to":worker["task_id"]})));
+    assert!(edges.contains(&json!({"from":worker["task_id"],"to":ids["test"]})));
     assert!(edges.contains(&json!({"from":ids["test"],"to":ids["report"]})));
+    let usage = request(&db, json!({"op":"usage"}))?;
+    assert_eq!(usage["agents"][0]["tokens"]["output_tokens"], 9);
+    assert!(!repo.join("settings").exists());
+    assert!(
+        request(&db, json!({"op":"review","task":ids["test"]}))?["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+checked")
+    );
+
+    let db = root.path().join("invalid.sqlite");
+    let ids = request(
+        &db,
+        json!({"op":"submit_auto","request":"invalid draft","project":repo}),
+    )?;
+    request(
+        &db,
+        json!({"op":"start","work_dir":root.path().join("invalid-work"),
+                        "check":["true"]}),
+    )?;
+    wait_for(|| Ok(request(&db, json!({"op":"driver"}))?["state"] == "failed"))?;
+    assert_eq!(
+        Inbox::open_read_only(&db)?
+            .get(ids["plan"].as_i64().unwrap())?
+            .status,
+        "failed"
+    );
     Ok(())
 }
 
@@ -126,7 +165,7 @@ esac
 "#,
     )?;
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
-    let template: Value = serde_json::from_str(include_str!("../../../examples/team.json"))?;
+    let template: Value = serde_json::from_str(include_str!("fixtures/mcp-team.json"))?;
     let ids = api(
         json!({"op":"submit","pipeline":template,"request":"private-example-prompt","project":repo}),
     )?;
