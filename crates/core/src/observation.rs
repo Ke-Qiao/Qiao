@@ -131,6 +131,8 @@ fn public_kind(raw: &str) -> &str {
         | "model_selected"
         | "model_policy_changed"
         | "review_requested"
+        | "auto_healed"
+        | "auto_heal_budget_exhausted"
         | "review_ready"
         | "candidate_invalidated"
         | "task_taken_over"
@@ -144,6 +146,11 @@ fn public_status(kind: &str, raw: &str) -> Option<String> {
     match raw {
         "queued" | "claimed" | "completed" | "failed" | "blocked" | "cancelled" | "approved"
         | "manual" | "automatic" | "info" | "warning" | "action_needed" => Some(raw.into()),
+        "max_revisions" | "max_tokens" | "usage_unknown"
+            if kind == "auto_heal_budget_exhausted" =>
+        {
+            Some(raw.into())
+        }
         _ if kind == "review_ready" => raw
             .strip_prefix('r')?
             .parse::<i64>()

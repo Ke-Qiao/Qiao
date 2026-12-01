@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, serde::Deserialize, Serialize)]
 pub struct RunEvent {
     pub seq: i64,
     pub task_id: Option<i64>,

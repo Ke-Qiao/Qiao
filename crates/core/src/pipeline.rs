@@ -7,7 +7,9 @@ use crate::contracts::{
 };
 pub use crate::dispatch::{Dispatch, DispatchPlan, DispatchTask};
 use crate::inbox::{Inbox, Task, validate_agent, validate_text};
+pub use crate::review_loop::AutoHealPolicy;
 use anyhow::{Context, Result, ensure};
+use qiao_protocol::placement::{Placement, RedispatchPolicy, WorkerPoolPolicy};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,6 +20,21 @@ use std::path::PathBuf;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pipeline {
+    #[serde(
+        default,
+        alias = "heal_budget",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_heal: Option<AutoHealPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_capsule: Option<crate::capsule::ContextCapsule>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_playbook: bool,
+    /// Bounded project file supplied by the local submitter, never accepted from JSON.
+    #[serde(skip)]
+    pub project_playbook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_pool: Option<WorkerPoolPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_conflict: Option<ConflictResolver>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +58,8 @@ pub struct Pipeline {
 pub struct ConflictResolver {
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -48,6 +67,10 @@ pub struct ConflictResolver {
 
 impl ConflictResolver {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=3).contains(&self.max_attempts.unwrap_or(1)),
+            "on_conflict.max_attempts must be within 1..=3"
+        );
         ensure!(
             crate::contracts::NATIVE_AGENT_IDS.contains(&self.agent.as_str()),
             "conflict resolution requires a native coding agent"
@@ -70,6 +93,18 @@ impl ConflictResolver {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_conflict: Option<ConflictResolver>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_lock_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_created_paths: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_red_check: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_on: Option<Placement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redispatch_policy: Option<RedispatchPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<Vec<CheckStep>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +337,12 @@ impl Pipeline {
         &self,
         registry: &BTreeMap<String, RegisteredService>,
     ) -> Result<ResolvedPipelinePlan> {
+        if let Some(policy) = &self.auto_heal {
+            policy.validate()?;
+        }
+        if let Some(capsule) = &self.context_capsule {
+            capsule.check_size()?;
+        }
         if let Some(model) = &self.default_model {
             crate::models::validate_model_id(model)?;
         }
@@ -357,7 +398,11 @@ impl Pipeline {
             resolved_services.insert(service_id.clone(), (svc, grant));
         }
 
-        if let Some(resolver) = &self.on_conflict {
+        for resolver in self
+            .on_conflict
+            .iter()
+            .chain(self.nodes.iter().filter_map(|n| n.on_conflict.as_ref()))
+        {
             resolver.validate()?;
             let svc = load_effective(&resolver.agent)?;
             ensure!(
@@ -415,6 +460,13 @@ impl Pipeline {
         let mut planner = None;
         for node in &self.nodes {
             validate_agent(&node.id).context("node id")?;
+            ensure!(
+                node.on_conflict.is_none() || node.agent == "integrator",
+                "only integrator nodes accept on_conflict"
+            );
+            if let Some(placement) = &node.runs_on {
+                placement.validate()?;
+            }
             if let Some(steps) = &node.checks {
                 ensure!(
                     node.agent == "integrator",
@@ -432,6 +484,7 @@ impl Pipeline {
 
             let svc = load_effective(&node.agent)?;
             let (role, output) = infer_role_and_output(&svc, node.role, node.dispatch.is_some())?;
+            crate::contract_gate::validate_node(node, role)?;
             let entry = resolved_services
                 .entry(node.agent.clone())
                 .or_insert_with(|| {
@@ -633,10 +686,8 @@ impl Inbox {
             "INSERT INTO qiao_request_summary(summary) VALUES (?1)",
             [summary],
         )?;
-        tx.execute(
-            "INSERT INTO qiao_pipeline_template(body) VALUES (?1)",
-            [serde_json::to_string(flow)?],
-        )?;
+        let (worker_request, handoff) =
+            flow.store_submission_context(&tx, request, project.is_some())?;
         let origin_base = if let Some(project) = project {
             let root = project.root.to_str().context("non-UTF8 project path")?;
             if let Some(path) = tx.path().filter(|p| !p.is_empty()) {
@@ -671,8 +722,11 @@ impl Inbox {
         for node in &flow.nodes {
             let mut prompt = format!(
                 "Task [{}]\n{}\n\nUser request\n{}",
-                node.id, node.instruction, request
+                node.id, node.instruction, worker_request
             );
+            if node.needs.is_empty() {
+                prompt.push_str(&handoff);
+            }
             if let Some(dispatch) = &node.dispatch {
                 prompt.push_str(&dispatch.instructions());
             }
@@ -682,6 +736,7 @@ impl Inbox {
                 params![node.agent, prompt],
             )?;
             let id = tx.last_insert_rowid();
+            crate::node_placement::store(&tx, id, flow.worker_pool, node)?;
             let (role, output) = resolved.node_contracts[&node.id];
             tx.execute(
                 "INSERT INTO qiao_task_contracts(
@@ -715,7 +770,7 @@ impl Inbox {
                 crate::models::write_reasoning_effort(&tx, id, 1, Some(effort))?;
             }
             if let Some(dispatch) = &node.dispatch {
-                dispatch.store(&tx, id, request)?;
+                dispatch.store(&tx, id, &worker_request)?;
             }
             ids.insert(node.id.clone(), id);
         }
@@ -746,7 +801,11 @@ impl Inbox {
         Ok(Some(serde_json::from_str(&body)?))
     }
 
-    fn task_template_node<'a>(&self, template: &'a Pipeline, id: i64) -> Result<Option<&'a Node>> {
+    pub(crate) fn task_template_node<'a>(
+        &self,
+        template: &'a Pipeline,
+        id: i64,
+    ) -> Result<Option<&'a Node>> {
         if crate::inbox::has_table(&self.conn, "qiao_dispatch_workers")?
             && self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM qiao_dispatch_workers WHERE worker=?1)",
@@ -771,6 +830,17 @@ impl Inbox {
             .task_template_node(&template, id)?
             .and_then(|n| n.retry_policy.as_ref())
             .or(template.retry_policy.as_ref())
+            .cloned())
+    }
+
+    pub fn task_conflict_resolver(&self, id: i64) -> Result<Option<ConflictResolver>> {
+        let Some(template) = self.pipeline_template()? else {
+            return Ok(None);
+        };
+        Ok(self
+            .task_template_node(&template, id)?
+            .and_then(|n| n.on_conflict.as_ref())
+            .or(template.on_conflict.as_ref())
             .cloned())
     }
 

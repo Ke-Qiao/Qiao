@@ -253,6 +253,10 @@ async fn execute(
     };
     if edit {
         cmd.envs(options.cache_env.iter().map(|(k, v)| (k, v)));
+    } else {
+        // Inspection must see the pinned objects and need no opportunistic Git index writes.
+        cmd.env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1");
     }
     let agy_input;
     let input = if agent == "agy-cli" {

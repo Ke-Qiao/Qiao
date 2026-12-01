@@ -87,19 +87,29 @@ pub(crate) fn record_conflict(
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS qiao_merge_conflicts (
         task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL,
-        diagnostic TEXT NOT NULL, checks TEXT, PRIMARY KEY(task_id,attempt)
+        diagnostic TEXT NOT NULL, checks TEXT,
+        worktree_path TEXT AS (json_extract(diagnostic,'$.worktree')),
+        base_commit TEXT AS (json_extract(diagnostic,'$.merge_bases[0]')),
+        ours_commit TEXT AS (json_extract(diagnostic,'$.parent_commits[0]')),
+        theirs_commit TEXT AS (json_extract(diagnostic,'$.parent_commits[1]')),
+        conflicted_paths_json TEXT AS (json_extract(diagnostic,'$.conflicted_files')),
+        resolution_commit TEXT AS (json_extract(diagnostic,'$.mediation.commit')),
+        resolution_diff_summary TEXT AS (json_extract(diagnostic,'$.mediation.diff')),
+        resolver_agent TEXT AS (json_extract(diagnostic,'$.mediation.agent')),
+        status TEXT AS (coalesce(json_extract(diagnostic,'$.mediation.status'),'conflicted')),
+        PRIMARY KEY(task_id,attempt)
     ) WITHOUT ROWID",
     )?;
     ensure!(
         tx.execute(
-            "INSERT INTO qiao_merge_conflicts VALUES(?1,?2,?3,?4)
-        ON CONFLICT(task_id,attempt) DO UPDATE SET diagnostic=excluded.diagnostic
-        WHERE diagnostic=excluded.diagnostic AND checks IS excluded.checks",
+            "INSERT INTO qiao_merge_conflicts(task_id,attempt,diagnostic,checks) VALUES(?1,?2,?3,?4)
+        ON CONFLICT(task_id,attempt) DO UPDATE SET checks=excluded.checks
+        WHERE json_remove(diagnostic,'$.mediation')=excluded.diagnostic AND checks IS excluded.checks",
             params![id, attempt, serde_json::to_string(conflict)?, checks]
         )? == 1,
         "conflict evidence already differs"
     );
-    Ok(())
+    crate::merge_conflict::record_resolution_failure(tx, id, attempt)
 }
 
 pub(crate) fn schedule_resolution(
@@ -127,6 +137,13 @@ pub(crate) fn schedule_resolution(
         "INSERT INTO qiao_conflict_resolutions VALUES(?1,?2,?3,?4)",
         params![id, attempt + 1, attempt, serde_json::to_string(resolution)?],
     )?;
+    let agent = match resolution {
+        ConflictResolution::Agent(r) => Some(r.agent.as_str()),
+        ConflictResolution::Manual { .. } => None,
+    };
+    tx.execute("UPDATE qiao_merge_conflicts SET diagnostic=json_set(diagnostic,
+        '$.mediation',json_object('status','resolving','agent',?3)) WHERE task_id=?1 AND attempt=?2",
+        params![id, attempt, agent])?;
     Ok(())
 }
 
@@ -136,8 +153,65 @@ pub struct CheckLogAttempt {
     pub legacy_result: Option<String>,
 }
 
+impl CheckLogAttempt {
+    pub(crate) fn load(db: &rusqlite::Connection, id: i64, attempt: u32) -> Result<Self> {
+        ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
+        let agent: String = db
+            .query_row("SELECT agent FROM inbox_tasks WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("unknown task id")?;
+        ensure!(agent == "integrator", "expected an integration task");
+        let (history, bindings): (bool, bool) = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_attempts'),
+                    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_check_logs')",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let log: Option<String> = if bindings {
+            db.query_row(
+                "SELECT identity FROM qiao_check_logs WHERE task_id=?1 AND attempt=?2",
+                params![id, attempt],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let log = if log.is_none() && crate::inbox::has_table(db, "qiao_review_checks")? {
+            db.query_row(
+                "SELECT log_identity FROM qiao_review_checks WHERE task_id=?1 AND attempt=?2",
+                params![id, attempt],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            log
+        };
+        let query = if history {
+            "SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM qiao_attempts
+             WHERE task_id=?1 AND number=?2
+             UNION ALL SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM inbox_tasks
+             WHERE id=?1 AND ?2=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)"
+        } else {
+            "SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM inbox_tasks WHERE id=?1 AND ?2=1"
+        };
+        let (status, legacy_result) = db
+            .query_row(query, params![id, attempt, log.is_none()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+            .context("unknown integration attempt")?;
+        Ok(CheckLogAttempt {
+            status,
+            log: log.map(|value| serde_json::from_str(&value)).transpose()?,
+            legacy_result,
+        })
+    }
+}
+
 /// Identity of the private log opened by the integration worker.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CheckLogIdentity {
     pub path: PathBuf,
     pub device: u64,
@@ -154,6 +228,8 @@ pub struct NativeProcess {
 
 #[derive(Serialize)]
 pub struct Attempt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<crate::operator_steering::TakeoverHistory>,
     pub number: u32,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,50 +540,10 @@ impl Inbox {
 
     /// Read only the requested attempt, including in databases without optional launch evidence.
     pub fn check_log_attempt(&self, id: i64, attempt: u32) -> Result<CheckLogAttempt> {
-        ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
         let tx = self.conn.unchecked_transaction()?;
-        let agent: String = tx
-            .query_row("SELECT agent FROM inbox_tasks WHERE id=?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .context("unknown task id")?;
-        ensure!(agent == "integrator", "expected an integration task");
-        let (history, bindings): (bool, bool) = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_attempts'),
-                    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_check_logs')",
-            [], |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let log: Option<String> = if bindings {
-            tx.query_row(
-                "SELECT identity FROM qiao_check_logs WHERE task_id=?1 AND attempt=?2",
-                params![id, attempt],
-                |r| r.get(0),
-            )
-            .optional()?
-        } else {
-            None
-        };
-        let query = if history {
-            "SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM qiao_attempts
-             WHERE task_id=?1 AND number=?2
-             UNION ALL SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM inbox_tasks
-             WHERE id=?1 AND ?2=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)"
-        } else {
-            "SELECT status,CASE WHEN ?3 AND status='completed' THEN result END FROM inbox_tasks WHERE id=?1 AND ?2=1"
-        };
-        let (status, legacy_result) = tx
-            .query_row(query, params![id, attempt, log.is_none()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?
-            .context("unknown integration attempt")?;
+        let record = CheckLogAttempt::load(&tx, id, attempt)?;
         tx.commit()?;
-        Ok(CheckLogAttempt {
-            status,
-            log: log.map(|value| serde_json::from_str(&value)).transpose()?,
-            legacy_result,
-        })
+        Ok(record)
     }
 
     pub fn attempt_number(&self, id: i64) -> Result<u32> {
@@ -599,12 +635,14 @@ impl Inbox {
                 );
             }
         }
+        let mut takeovers = crate::operator_steering::takeover_history(&tx, id)?;
         let mut usage = crate::activity::task_usage(&tx, id)?;
         let attempts = tx
             .prepare(&query)?
             .query_map([id], |r| {
                 let number = r.get(0)?;
                 Ok(Attempt {
+                    takeover: takeovers.remove(&number),
                     number,
                     conflict: conflicts.remove(&number),
                     resolution: resolutions.remove(&number),

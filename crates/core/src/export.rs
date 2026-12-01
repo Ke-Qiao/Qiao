@@ -9,6 +9,7 @@ pub use patch::{
     validate_unified_diff_against_snapshot,
 };
 pub use policy::{ExportPolicy, normalize_path};
+pub(crate) use policy::Glob;
 
 /// Even a single replacement makes the entire original file externally read-only.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]

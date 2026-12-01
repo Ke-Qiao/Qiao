@@ -1,3 +1,4 @@
+use crate::delivery_ext::{AttemptResult, Checks};
 use crate::{background, git, process_tree};
 use anyhow::{Context, Result, bail, ensure};
 use qiao_agents::{ExecutionOptions, ExecutionTimeouts};
@@ -17,6 +18,7 @@ use std::process::{Command, Stdio};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
+#[path = "conflict_resolver.rs"]
 mod conflict;
 pub(crate) use conflict::resolve_conflict;
 
@@ -169,7 +171,7 @@ fn execute_claim(
     db_path: &Path,
     inbox: &mut Inbox,
     agent: &str,
-    work: impl FnOnce(&Inbox, &Task) -> Result<String>,
+    work: impl FnOnce(&Inbox, &Task) -> Result<AttemptResult>,
 ) -> Result<Option<Task>> {
     let Some((task, _guard)) = inbox.claim_with_guard(agent, |id| {
         background::try_task_guard(db_path, id)?.context("task already has a local worker")
@@ -185,29 +187,42 @@ fn execute_claim(
     Ok(Some(task))
 }
 
-fn resolve_claim(inbox: &mut Inbox, task: &Task, outcome: Result<String>) -> Result<Task> {
+fn resolve_claim(inbox: &mut Inbox, task: &Task, outcome: Result<AttemptResult>) -> Result<Task> {
     let token = task.token.as_deref().context("missing claim receipt")?;
     let outcome = outcome.and_then(|output| {
         ensure!(
-            !output.trim().is_empty() && output.len() <= 1024 * 1024,
+            !output.text.trim().is_empty() && output.text.len() <= 1024 * 1024,
             "task result must fit within 1 MiB"
         );
         Ok(output)
     });
     match outcome {
-        Ok(result) => inbox.finish(task.id, token, &result),
+        Ok(result) => result.finish(inbox, task, token),
         Err(err) => {
             if inbox.is_cancelled()? {
                 bail!("run cancelled");
             }
             let detail = format!("{err:#}");
+            let feedback = if err.is::<crate::adversarial_review::FailedCheck>() {
+                let attempt = inbox.claimed_attempt_number(task.id, token)?;
+                inbox.failed_check_feedback(task.id, attempt, &detail)?
+            } else {
+                None
+            };
             if let Some(diagnostic) = err.downcast_ref::<qiao_core::retry::MergeConflict>() {
                 let context = err.downcast_ref::<conflict::ConflictChecks>();
                 let checks = context
                     .map(|c| serde_json::to_string(&c.checks))
                     .transpose()?;
                 let resolver = if context.is_some_and(|c| c.automatic) {
-                    inbox.pipeline_template()?.and_then(|p| p.on_conflict)
+                    let used = inbox.resolution_attempts_used(
+                        task.id,
+                        inbox.claimed_attempt_number(task.id, token)?,
+                        diagnostic,
+                    )?;
+                    inbox
+                        .task_conflict_resolver(task.id)?
+                        .filter(|r| used < r.max_attempts.unwrap_or(1))
                 } else {
                     None
                 };
@@ -215,14 +230,19 @@ fn resolve_claim(inbox: &mut Inbox, task: &Task, outcome: Result<String>) -> Res
                     .chars()
                     .take(8192)
                     .collect::<String>();
-                return inbox.fail_merge_conflict(
+                return inbox.fail_merge_with_check(
                     task.id,
                     token,
                     &message,
                     diagnostic,
                     checks.as_deref(),
                     resolver.as_ref(),
+                    feedback.as_deref(),
                 );
+            }
+            if let Some(feedback) = feedback {
+                let message = qiao_protocol::redaction::diagnostic_tail(&detail, 8192);
+                return inbox.fail_check(task.id, token, &message, &feedback);
             }
             let message = detail.chars().take(8192).collect::<String>();
             if let Some(class) = err.downcast_ref::<qiao_core::pipeline::TransientClass>() {
@@ -308,6 +328,7 @@ pub(super) fn native(
             codex_share_cache,
             config.worktree_setup.as_ref(),
         )
+        .map(AttemptResult::from)
     })
 }
 
@@ -429,10 +450,27 @@ fn native_output(
                       edit: bool,
                       codex_cargo_target_dir: Option<&Path>,
                       cache_env: &[(String, PathBuf)]| {
+        let mut instruction = task.instruction.clone();
+        let sidecar = edit
+            .then(|| crate::steering::NativeGuidance::new(cwd))
+            .transpose()?;
+        if let Some(file) = &sidecar {
+            file.describe(&mut instruction);
+        }
+        let guidance = inbox.operator_prompt(task.id, token, &mut instruction)?;
+        let poll = || {
+            if cancel()? {
+                return Ok(true);
+            }
+            if let Some(file) = &sidecar {
+                file.refresh(inbox, task.id, token)?;
+            }
+            Ok(false)
+        };
         qiao_agents::run_observed_with_options(
             agent,
             cwd,
-            &task.instruction,
+            &instruction,
             edit,
             ExecutionOptions {
                 model: model.as_deref(),
@@ -442,9 +480,12 @@ fn native_output(
                 cache_env,
                 ..Default::default()
             },
-            &cancel,
+            &poll,
             qiao_agents::WorkerHooks {
-                on_start: &|pid| record_process(inbox, task.id, token, cwd, pid, None),
+                on_start: &|pid| {
+                    record_process(inbox, task.id, token, cwd, pid, None)?;
+                    inbox.record_operator_delivery(task.id, token, &guidance, true)
+                },
                 on_activity: &|observation| {
                     inbox.record_activity(task.id, token, observation)?;
                     Ok(())
@@ -453,7 +494,13 @@ fn native_output(
         )
         .map_err(classify_native_error)
     };
-    let output = inbox.task_contract(task.id)?.required_output;
+    let contract = inbox.task_contract(task.id)?;
+    if contract.required_role == TaskRole::Review {
+        return crate::adversarial_review::run(inbox, task, project, target, |cwd| {
+            run_native(cwd, false, None, &[])
+        });
+    }
+    let output = contract.required_output;
     if output != RequiredOutput::GitCandidate {
         let empty;
         let cwd = match project {
@@ -471,20 +518,11 @@ fn native_output(
     }
     let project = project.context("a Git project is required for a coding task")?;
     if let Some(path) = target(task.id, inbox.claimed_attempt_number(task.id, token)?) {
-        let previous = inbox
-            .attempts(task.id)?
-            .into_iter()
-            .rev()
-            .find(|attempt| attempt.status == "completed")
-            .map(|attempt| -> Result<git::Change> {
-                Ok(serde_json::from_str(
-                    attempt
-                        .result
-                        .as_deref()
-                        .context("prior attempt has no Git candidate")?,
-                )?)
-            })
-            .transpose()?;
+        let previous = crate::steering::prior_change(
+            inbox,
+            task.id,
+            inbox.claimed_attempt_number(task.id, token)?,
+        )?;
         let ancestors = inbox
             .worktree_inputs(task.id)?
             .into_iter()
@@ -501,6 +539,7 @@ fn native_output(
                 git::bind_owner(inbox, task.id, p)?;
                 inbox.record_local_worktree(task.id, token, p)
             })?;
+        let contract = git::contract_input(inbox, task.id, &dir)?;
         let owned_cache_dir =
             if build_cache_dir.is_none() && (codex_share_build_cache || setup.is_some()) {
                 dir.parent()
@@ -530,9 +569,11 @@ fn native_output(
         let summary = run_native(&dir, true, codex_cargo_target.as_deref(), &cache_env)
             .with_context(|| format!("inspect retained worktree {}", dir.display()))?;
         ensure!(!cancel()?, "run cancelled");
-        return Ok(serde_json::to_string(&git::capture(
-            project, &dir, &summary,
-        )?)?);
+        let change = git::capture(project, &dir, &summary)?;
+        if let Some((gate, base)) = contract {
+            git::verify_contract_capture(gate, inbox, task.id, token, &base, &change)?;
+        }
+        return Ok(serde_json::to_string(&change)?);
     }
     ensure!(
         inbox.project()?.is_none(),
@@ -556,6 +597,7 @@ pub(super) fn integrate(
         target,
         check,
         TimeoutOverrides::default(),
+        Default::default(),
     )
 }
 
@@ -566,8 +608,11 @@ pub(super) fn integrate_with_timeouts(
     target: impl FnOnce(i64, u32) -> PathBuf,
     check: &[String],
     cli_check_timeouts: TimeoutOverrides,
+    mut visual: crate::visual_gate::Options,
 ) -> Result<Option<Task>> {
     let config = crate::config::Config::load(Some(&project.root))?;
+    visual.fill(config.visual);
+    visual.validate()?;
     if let Some((id, attempt)) = inbox.ready_direct_attempt("integrator")? {
         ensure!(
             !check.is_empty()
@@ -591,6 +636,7 @@ pub(super) fn integrate_with_timeouts(
             None,
             config.checks.as_deref(),
             config.worktree_setup.as_ref(),
+            &visual,
         )
     })?;
     if let Some(ref task) = task
@@ -636,7 +682,8 @@ fn integration_output(
     build_cache_dir: Option<&Path>,
     defaults: Option<&[qiao_core::pipeline::CheckStep]>,
     setup: Option<&crate::config::WorktreeSetup>,
-) -> Result<String> {
+    visual: &crate::visual_gate::Options,
+) -> Result<AttemptResult> {
     let token = task.token.as_deref().context("missing claim receipt")?;
     let attempt = inbox.claimed_attempt_number(task.id, token)?;
     if let Some(pending) = inbox.pending_resolution(task.id, attempt)? {
@@ -687,6 +734,12 @@ fn integration_output(
         check,
         git::IntegrateOptions {
             timeouts,
+            visual: Some(crate::visual_gate::Gate {
+                db: inbox.database_path()?,
+                task: task.id,
+                attempt,
+                settings: visual,
+            }),
             build_cache_dir: effective_cache,
             steps: &steps,
             setup,
@@ -702,8 +755,9 @@ fn integration_output(
     .map_err(|e| {
         if e.is::<qiao_core::retry::MergeConflict>() {
             e.context(conflict::ConflictChecks {
-                checks: conflict::Checks {
+                checks: Checks {
                     command: check.to_owned(),
+                    visual: visual.clone(),
                     steps,
                     setup: setup.cloned(),
                     cache: effective_cache.map(Path::to_owned),
@@ -716,10 +770,10 @@ fn integration_output(
             e
         }
     })?;
-    Ok(serde_json::to_string(&change)?)
+    AttemptResult::verified(change)
 }
 
-fn work_directory(dir: &Path, project: Option<&Project>) -> Result<PathBuf> {
+pub(super) fn work_directory(dir: &Path, project: Option<&Project>) -> Result<PathBuf> {
     let dir = git::destination(dir)?;
     ensure!(
         project.is_none_or(|project| !dir.starts_with(&project.root)),
@@ -779,6 +833,8 @@ struct WorkerSettings {
     checks: Option<Vec<qiao_core::pipeline::CheckStep>>,
     #[serde(default)]
     setup: Option<crate::config::WorktreeSetup>,
+    #[serde(default)]
+    visual: crate::visual_gate::Options,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "TimeoutOverrides::is_empty")]
@@ -856,6 +912,7 @@ fn execute_attempt(
             options.build_cache_dir.as_deref(),
             options.checks.as_deref(),
             options.setup.as_ref(),
+            &options.visual,
         )
     } else {
         native_output(
@@ -869,6 +926,7 @@ fn execute_attempt(
             options.codex_share_build_cache,
             options.setup.as_ref(),
         )
+        .map(AttemptResult::from)
     };
     let task = resolve_claim(&mut inbox, &task, outcome)?;
     eprintln!("{}: {} {}", task.id, task.agent, task.status);
@@ -986,6 +1044,7 @@ pub(super) fn drive(
         check: check.to_owned(),
         checks: opts.checks.clone(),
         setup: opts.worktree_setup.clone(),
+        visual: opts.visual.clone(),
         reasoning_effort: env_codex_reasoning_effort()?,
         agent_timeouts: env_agent_timeouts()?,
         check_timeouts: env_check_timeouts()?.with_fallback(cli_check_timeouts),
@@ -1039,6 +1098,9 @@ pub(super) fn drive(
                 last_seq = Some(seq);
                 retry_at = reader.retry_wakeup_ms()?;
                 ensure!(!reader.is_cancelled()?, "run cancelled");
+                if reader.advance_auto_heal(git::validate_commit)? {
+                    continue;
+                }
                 if hook_enabled && let Ok(attempts) = reader.external_ready_attempts() {
                     let ready: BTreeSet<_> = attempts.into_iter().collect();
                     for (id, agent, attempt) in ready.difference(&external_ready) {
@@ -1059,6 +1121,10 @@ pub(super) fn drive(
                         .map(|t| t.id),
                 );
                 if active.is_empty() && tasks.iter().all(|t| t.status == "completed") {
+                    if reader.latest_event_seq()? != seq {
+                        continue;
+                    }
+                    crate::adversarial_review::require_approval(&reader)?;
                     return Ok(true);
                 }
                 // Each claim enforces its own dependencies. A failed branch may have a ready sibling.
@@ -1085,11 +1151,17 @@ pub(super) fn drive(
                     && other_claims.is_empty()
                     && retry_at.is_none()
                     && !reader.cancelled_branch_has_external_work()?
+                    && !reader.has_pending_auto_heal()?
                     && reader.latest_event_seq()? == seq
                 {
                     if let Some(failed) = tasks.iter().find(|t| t.status == "failed") {
                         let task = reader.get(failed.id)?;
                         if task.status == "failed" {
+                            if let Some(reason) = reader.heal_status()?.exhausted_reason {
+                                return Err(failed_task(&task).context(format!(
+                                    "auto_heal_budget_exhausted ({reason}); inspect heal-status and review-verdicts"
+                                )));
+                            }
                             return Err(failed_task(&task));
                         }
                         continue;
@@ -1128,6 +1200,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_check_after_resolution_keeps_the_merge_and_queues_healing() -> Result<()> {
+        use qiao_core::retry::{ConflictResolution, MergeConflict};
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo)?;
+        git::git(&repo, &["init", "-b", "main"])?;
+        git::git(&repo, &["commit", "--allow-empty", "-m", "base"])?;
+        let project = git::project(&repo)?;
+        let mut inbox = Inbox::open(&tmp.path().join("run.db"))?;
+        let flow = serde_json::from_value(serde_json::json!({
+            "auto_heal":{"max_revisions":1,"on_check_failure":true},
+            "nodes":[{"id":"code","agent":"codex","instruction":"make a change"},
+                {"id":"verify","agent":"integrator","instruction":"check it","needs":["code"]}]
+        }))?;
+        inbox.submit_pipeline(&flow, "test", Some(&project))?;
+        let code = inbox.claim("codex")?.unwrap();
+        let result = serde_json::json!({"project":project,"commit":project.base});
+        inbox.finish(code.id, code.token.as_deref().unwrap(), &result.to_string())?;
+        let first = inbox.claim("integrator")?.unwrap();
+        let checks = Checks::effective(&["false".into()], &Default::default());
+        let conflict = MergeConflict {
+            worktree: tmp.path().join("integration"),
+            conflicted_files: vec!["answer".into()],
+            parent_commits: ["1".repeat(40), "2".repeat(40)],
+            merge_bases: vec![project.base.clone()],
+            summary: "overlapping edits".into(),
+        };
+        inbox.fail_merge_conflict(
+            first.id,
+            first.token.as_deref().unwrap(),
+            "conflict",
+            &conflict,
+            Some(&serde_json::to_string(&checks)?),
+            None,
+        )?;
+        let resolution = "3".repeat(40);
+        inbox.queue_conflict_resolution(
+            first.id,
+            1,
+            &ConflictResolution::Manual {
+                commit: resolution.clone(),
+            },
+        )?;
+        let second = inbox.claim("integrator")?.unwrap();
+        inbox.record_resolved_merge(
+            second.id,
+            second.token.as_deref().unwrap(),
+            &resolution,
+            "+both edits",
+            false,
+        )?;
+        let error = anyhow::Error::new(crate::adversarial_review::FailedCheck(
+            "check failed".into(),
+        ))
+        .context(conflict)
+        .context(conflict::ConflictChecks {
+            checks,
+            automatic: false,
+        });
+        assert_eq!(
+            resolve_claim(&mut inbox, &second, Err(error))?.status,
+            "failed"
+        );
+        let evidence = inbox.conflict_info(second.id)?.unwrap();
+        assert_eq!(evidence.status, "check_failed");
+        assert_eq!(evidence.resolution_commit, Some(resolution));
+        assert!(inbox.has_pending_auto_heal()?);
+        Ok(())
+    }
+
+    #[test]
     fn only_transient_native_diagnostics_are_classified() {
         use qiao_core::pipeline::TransientClass::*;
         for (detail, want) in [
@@ -1164,6 +1307,7 @@ mod tests {
             check: vec!["false".into()],
             checks: None,
             setup: None,
+            visual: Default::default(),
             reasoning_effort: None,
             agent_timeouts: TimeoutOverrides::default(),
             check_timeouts: TimeoutOverrides::default(),

@@ -610,10 +610,12 @@ fn snapshot_uses_authenticated_service_candidate_oid_not_arbitrary_summary_text(
     let f = Fixture::new()?;
     let changed = f.code("worker", "materialized service code\n")?;
     let mut db = Inbox::open(&f.db)?;
-    let flow = serde_json::from_value(json!({"nodes":[
-        {"id":"code","agent":"dot","role":"code","instruction":"implement"},
-        {"id":"review","agent":"chatgpt-web","role":"review","instruction":"inspect","needs":["code"]}
-    ]}))?;
+    let flow = serde_json::from_value(
+        json!({"auto_heal":{"max_revisions":1,"on_review_reject":true},"nodes":[
+            {"id":"code","agent":"dot","role":"code","instruction":"implement"},
+            {"id":"review","agent":"chatgpt-web","role":"review","instruction":"inspect","needs":["code"]}
+        ]}),
+    )?;
     db.submit_pipeline(&flow, "request", Some(&f.project))?;
     let (_, writer) = db.issue_service_credential("dot", 100)?;
     let (_, reader) = db.issue_service_credential("chatgpt-web", 100)?;
@@ -645,6 +647,42 @@ fn snapshot_uses_authenticated_service_candidate_oid_not_arbitrary_summary_text(
     let (base, tree, _, _) = f.stored(review.task_id)?;
     assert!(ancestor(&f.project.root, &changed, &base)?);
     assert_eq!(tree, tree_of(&f.project.root, &changed)?);
+    let reject = json!({"verdict":"changes_requested","summary":"Check a case","findings":[
+        {"severity":"major","file":"file.txt","line":1,"comment":"Cover this case"}]})
+    .to_string();
+    for (nonce, result) in [("bad", "free text"), ("valid", reject.as_str())] {
+        let outcome = db.submit_with_recovery(
+            &f.db,
+            &reader,
+            review.task_id,
+            review.claim_seq,
+            &review.token,
+            nonce,
+            OutputFormat::Text,
+            result.as_bytes(),
+            || 104,
+            |_, _, _| {
+                Ok(Ok(MaterializedCandidate {
+                    candidate_commit_oid: None,
+                    result_text: result.into(),
+                }))
+            },
+        )?;
+        assert_eq!(
+            matches!(
+                outcome,
+                crate::state_machine::SubmissionResult::Rejected { .. }
+            ),
+            nonce == "bad"
+        );
+    }
+    assert!(db.advance_auto_heal(|p, oid| {
+        assert_eq!(p, &f.project);
+        assert_eq!(oid, changed);
+        Ok(())
+    })?);
+    assert_eq!(db.review_verdicts()?.len(), 1);
+    assert_eq!(db.attempt_number(work.task_id)?, 2);
     Ok(())
 }
 

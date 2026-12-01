@@ -9,6 +9,7 @@ const DEFAULT_MAX_BLOB: usize = 2 * 1024 * 1024;
 pub struct ExportPolicy {
     pub max_blob_bytes: usize,
     globs: Vec<Glob>,
+    pub(super) sharing: bool,
     pub(super) pem: bool,
     pub(super) bearer: bool,
     pub(super) api_keys: bool,
@@ -65,6 +66,7 @@ impl ExportPolicy {
             "missing or unsupported export policy version"
         );
         let mut policy = Self {
+            sharing: false,
             max_blob_bytes: max.unwrap_or(DEFAULT_MAX_BLOB),
             globs: globs.context("missing deny_globs")?,
             pem: false,
@@ -101,6 +103,19 @@ impl ExportPolicy {
         Self::stored(version, &body, &digest)
     }
 
+    /// Portable text always uses the full credential scrubber. A run may
+    /// further restrict paths and sizes, including when its own policy is looser.
+    pub fn for_sharing(run: Option<Self>) -> Result<Self> {
+        use crate::state_machine::{DEFAULT_EXPORT_POLICY_TOML, SCRUBBER_VERSION};
+        let mut policy = Self::parse(SCRUBBER_VERSION, DEFAULT_EXPORT_POLICY_TOML)?;
+        policy.sharing = true;
+        if let Some(run) = run {
+            policy.globs.extend(run.globs);
+            policy.max_blob_bytes = policy.max_blob_bytes.min(run.max_blob_bytes);
+        }
+        Ok(policy)
+    }
+
     /// An unaddressable path is denied. Bare patterns match a component at any
     /// depth; a slash anchors a pattern to the tree root. Denying a directory
     /// denies its descendants. ASCII case folding is conservative for macOS.
@@ -110,6 +125,24 @@ impl ExportPolicy {
         };
         let parts: Vec<_> = path.split('/').collect();
         self.globs.iter().any(|g| g.matches(&parts))
+    }
+}
+
+impl crate::Inbox {
+    pub fn sharing_policy(&self) -> Result<ExportPolicy> {
+        let policy = if crate::inbox::has_table(&self.conn, "qiao_export_policies")? {
+            self.conn
+                .query_row(
+                    "SELECT MAX(policy_id) FROM qiao_export_policies",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?
+                .map(|id| ExportPolicy::load(&self.conn, id))
+                .transpose()?
+        } else {
+            None
+        };
+        ExportPolicy::for_sharing(policy)
     }
 }
 
@@ -143,10 +176,10 @@ pub fn normalize_path(path: &str) -> Result<String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Glob(Vec<Vec<char>>);
+pub(crate) struct Glob(Vec<Vec<char>>);
 
 impl Glob {
-    fn parse(s: String) -> Result<Self> {
+    pub(crate) fn parse(s: String) -> Result<Self> {
         ensure!(
             !s.is_empty()
                 && s.len() <= 1024
@@ -162,6 +195,10 @@ impl Glob {
         if self.0.len() == 1 {
             return path.iter().any(|p| component(&self.0[0], p));
         }
+        self.matches_rooted(path)
+    }
+
+    pub(crate) fn matches_rooted(&self, path: &[&str]) -> bool {
         // dp[k] means the first k path components matched the pattern so far.
         // ** consumes zero or more whole components; there is no recursive backtracking.
         let mut dp = vec![false; path.len() + 1];

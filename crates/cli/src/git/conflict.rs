@@ -162,6 +162,30 @@ fn new_markers(conflict: &MergeConflict, head: Option<&str>, name: &str) -> Resu
 
 fn ensure_no_markers(conflict: &MergeConflict, head: Option<&str>) -> Result<()> {
     for name in &conflict.conflicted_files {
+        // Inspect the actual blob, including markers inherited from either parent.
+        // A removed path has no blob; Git grep also handles that case and binary files.
+        let mut cmd = git_command(
+            &conflict.worktree,
+            &[
+                "--literal-pathspecs",
+                "grep",
+                "-a",
+                "-q",
+                "-E",
+                "-e",
+                "^[[:blank:]]*(<{7}|={7}|>{7})",
+            ],
+        );
+        if let Some(head) = head {
+            cmd.arg(head);
+        } else {
+            cmd.arg("--cached");
+        }
+        match cmd.args(["--", name]).status()?.code() {
+            Some(1) => {}
+            Some(0) => bail!("merge left conflict markers in {name}"),
+            _ => bail!("cannot inspect conflict markers in {name}"),
+        }
         ensure!(
             !new_markers(conflict, head, name)?,
             "merge left conflict markers in {name}"
@@ -179,7 +203,7 @@ pub(crate) fn agent_merge(
     path: &Path,
     original: &MergeConflict,
     run: impl FnOnce(&MergeConflict) -> Result<()>,
-) -> Result<()> {
+) -> Result<String> {
     let error = merge_commit(path, &original.parent_commits[1])
         .err()
         .context("the recorded merge no longer reproduces a conflict")?;
@@ -215,6 +239,90 @@ pub(crate) fn agent_merge(
         ensure_no_markers(&conflict, None)?;
         git(path, &["commit", "--no-edit", "--no-gpg-sign"])?;
     }
-    resolved_commit(source, db, task, &conflict)?;
-    Ok(())
+    let head = resolved_commit(source, db, task, &conflict)?;
+    ensure!(
+        git(path, &["show", "-s", "--format=%P", &head])? == conflict.parent_commits.join(" "),
+        "resolver must commit the two recorded merge parents in order"
+    );
+    Ok(head)
+}
+
+/// A check can fail after more upstream parents were merged. When the operator
+/// continues that checkout, locate the resolution inside the retained candidate.
+pub(crate) fn resolution_in(conflict: &MergeConflict, head: &str) -> Result<String> {
+    let parents = conflict.parent_commits.join(" ");
+    let range = format!("{}..{head}", conflict.parent_commits[0]);
+    let history = git(
+        &conflict.worktree,
+        &["rev-list", "--first-parent", "--parents", &range],
+    )?;
+    history
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(_, row)| *row == parents)
+        .map(|(oid, _)| oid.to_owned())
+        .context("could not locate the resolved merge of the recorded parents")
+}
+
+pub(crate) fn resolution_paths(conflict: &MergeConflict, commit: &str) -> Result<BTreeSet<String>> {
+    let mut paths: BTreeSet<_> = conflict.conflicted_files.iter().cloned().collect();
+    let bytes = git_bytes(
+        &conflict.worktree,
+        &[
+            "show",
+            "--remerge-diff",
+            "--format=",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            commit,
+            "--",
+        ],
+    )?;
+    for path in bytes.split(|&byte| byte == 0).filter(|p| !p.is_empty()) {
+        paths.insert(std::str::from_utf8(path)?.to_owned());
+    }
+    Ok(paths)
+}
+
+/// Git recreates the unresolved merge, then compares it to the captured merge tree.
+/// This also shows a deliberate choice of one parent, which a combined diff can omit.
+pub(crate) fn resolution_diff(conflict: &MergeConflict, commit: &str) -> Result<(String, bool)> {
+    let mut child = git_command(
+        &conflict.worktree,
+        &[
+            "--literal-pathspecs",
+            "show",
+            "--remerge-diff",
+            "--format=",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            commit,
+            "--",
+        ],
+    )
+    .args(&conflict.conflicted_files)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()?;
+    let read = read_limited(
+        child
+            .stdout
+            .take()
+            .context("missing resolution diff stream")?,
+    );
+    if !matches!(read, Ok((_, false))) {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let (diff, truncated) = read?;
+    ensure!(
+        truncated || status.success(),
+        "cannot compute resolution remerge diff ({status})"
+    );
+    let mut excerpt = qiao_protocol::redaction::scrub_diagnostic(&diff);
+    let truncated = truncated || excerpt.len() > REVIEW_LIMIT;
+    excerpt.truncate(excerpt.floor_char_boundary(REVIEW_LIMIT.min(excerpt.len())));
+    Ok((excerpt, truncated))
 }

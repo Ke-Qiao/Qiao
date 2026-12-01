@@ -213,13 +213,13 @@ fn clean_git(
                 if opts.keep_latest_attempt && a.number == last {
                     keep.insert(path.clone());
                 }
-                trees.insert(path, t.id);
+                trees.insert(path, (t.id, a.number));
             }
         }
     }
     let require_owner = pinned.is_none() || inbox.owns_run_artifacts()?.is_some();
     let mut plans = Vec::new();
-    for (path, task) in trees {
+    for (path, (task, attempt)) in trees {
         if keep.contains(&path) {
             continue;
         }
@@ -231,7 +231,7 @@ fn clean_git(
             }
         }
         let project = match pinned {
-            Some(p) => p.clone(),
+            Some(p) => inbox.attempt_project(p, task, attempt)?,
             None => git::worktree_origin(&path)?,
         };
         let Some(admin) = git::cleanup_tree(&project, db, task, &path, require_owner)? else {

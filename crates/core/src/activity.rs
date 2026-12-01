@@ -16,7 +16,7 @@ pub struct ActivityPage {
     pub usage: Option<TokenUsage>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, serde::Deserialize, Serialize)]
 pub struct AgentUsage {
     pub agent: String,
     pub attempts: u64,
@@ -25,7 +25,7 @@ pub struct AgentUsage {
     pub field_attempts: FieldAttempts,
 }
 
-#[derive(Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Debug, Default, Eq, PartialEq, serde::Deserialize, Serialize)]
 pub struct FieldAttempts {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -33,9 +33,69 @@ pub struct FieldAttempts {
     pub cache_write_tokens: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, serde::Deserialize, Serialize)]
 pub struct RunUsage {
     pub agents: Vec<AgentUsage>,
+}
+
+/// Timing and attribution for replay without loading tool arguments or receipts.
+#[derive(Default)]
+pub struct AttemptObservation {
+    pub first_activity: Option<String>,
+    pub last_activity: Option<String>,
+    pub activity_count: usize,
+    pub executor: Option<String>,
+    pub model: Option<String>,
+    pub takeover: bool,
+}
+
+impl Inbox {
+    pub fn attempt_observations(&self) -> Result<BTreeMap<(i64, u32), AttemptObservation>> {
+        let mut observations = BTreeMap::new();
+        if has_table(&self.conn, "qiao_activity")? {
+            let mut stmt = self.conn.prepare(
+                "SELECT task_id,attempt,MIN(timestamp),MAX(timestamp),COUNT(*)
+                FROM qiao_activity WHERE kind <> 'truncated' GROUP BY task_id,attempt",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                observations.insert(
+                    (r.get(0)?, r.get(1)?),
+                    AttemptObservation {
+                        first_activity: r.get(2)?,
+                        last_activity: r.get(3)?,
+                        activity_count: r.get(4)?,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        if has_table(&self.conn, "qiao_claim_leases")? {
+            let mut stmt = self.conn.prepare(
+                "SELECT task_id,attempt,executor_service,
+                COALESCE(selected_model,requested_model) FROM qiao_claim_leases ORDER BY claim_seq",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let entry = observations.entry((r.get(0)?, r.get(1)?)).or_default();
+                entry.executor = r.get(2)?;
+                entry.model = r.get(3)?;
+            }
+        }
+        if has_table(&self.conn, "qiao_interventions")? {
+            let mut stmt = self.conn.prepare(
+                "SELECT task_id,attempt FROM qiao_interventions WHERE kind='takeover' ORDER BY id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                observations
+                    .entry((r.get(0)?, r.get(1)?))
+                    .or_default()
+                    .takeover = true;
+            }
+        }
+        Ok(observations)
+    }
 }
 
 pub(crate) fn task_usage(conn: &Connection, task: i64) -> Result<BTreeMap<u32, TokenUsage>> {

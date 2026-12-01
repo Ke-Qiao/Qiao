@@ -5,6 +5,37 @@ use serde::Serialize;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// Scrub the complete verified log before selecting diagnostic lines or excerpts.
+pub(super) fn scrubbed(
+    inbox: &Inbox,
+    project: &qiao_core::pipeline::Project,
+    task: i64,
+    attempt: u32,
+    policy: &qiao_core::export::ExportPolicy,
+) -> Result<Option<String>> {
+    let record = inbox.check_log_attempt(task, attempt)?;
+    let Some(file) = record.open(&inbox.attempt_project(project, task, attempt)?)? else {
+        return Ok(None);
+    };
+    const LIMIT: u64 = 20 * 1024 * 1024;
+    ensure!(
+        file.metadata()?.len() <= LIMIT,
+        "check log exceeds replay limit"
+    );
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= LIMIT && !bytes.contains(&0),
+        "binary or oversized check log"
+    );
+    let text = std::str::from_utf8(&bytes)?;
+    let text = text
+        .strip_prefix("Qiao check ")
+        .and_then(|s| s.split_once('\n'))
+        .map_or(text, |(_, body)| body);
+    Ok(Some(policy.scrub(text).sanitized_text))
+}
+
 #[derive(Serialize)]
 pub(super) struct Page {
     task: i64,
@@ -29,15 +60,7 @@ pub(super) fn read(db: &Path, task: i64, attempt: u32, offset: u64, limit: usize
         let Some(project) = inbox.project()? else {
             return Ok(None);
         };
-        if let Some(log) = record.log {
-            return git::bound_check_log(&project, &log).map(Some);
-        }
-        if let Some(result) = record.legacy_result
-            && let Ok(change) = serde_json::from_str(&result)
-        {
-            return git::legacy_check_log(&project, &change);
-        }
-        Ok(None)
+        record.open(&inbox.attempt_project(&project, task, attempt)?)
     };
     let file = match open() {
         Err(err)

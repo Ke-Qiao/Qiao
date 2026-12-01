@@ -31,6 +31,7 @@ pub struct Task {
 }
 
 enum Failure<'a> {
+    Check(&'a str),
     Transient(
         &'a crate::pipeline::RetryPolicy,
         crate::pipeline::TransientClass,
@@ -39,6 +40,7 @@ enum Failure<'a> {
         &'a crate::retry::MergeConflict,
         Option<&'a str>,
         Option<&'a crate::pipeline::ConflictResolver>,
+        Option<&'a str>,
     ),
 }
 
@@ -72,8 +74,8 @@ fn local_service_predicate(conn: &Connection) -> Result<&'static str> {
     })
 }
 
-fn available_slots(conn: &Connection, local: &str) -> Result<u32> {
-    let limit = if has_table(conn, "qiao_scheduler")? {
+fn concurrency_limit(conn: &Connection) -> Result<u32> {
+    Ok(if has_table(conn, "qiao_scheduler")? {
         conn.query_row(
             "SELECT concurrency FROM qiao_scheduler WHERE id=1",
             [],
@@ -81,8 +83,11 @@ fn available_slots(conn: &Connection, local: &str) -> Result<u32> {
         )?
     } else {
         DEFAULT_CONCURRENCY
-    };
-    Ok(limit.saturating_sub(conn.query_row(
+    })
+}
+
+fn available_slots(conn: &Connection, local: &str) -> Result<u32> {
+    Ok(concurrency_limit(conn)?.saturating_sub(conn.query_row(
         &format!("SELECT COUNT(*) FROM inbox_tasks t WHERE t.status='claimed' AND {local}"),
         [],
         |r| r.get(0),
@@ -93,13 +98,14 @@ pub(crate) fn local_offers(conn: &Connection) -> Result<Vec<(i64, String, u32)>>
     // A detached helper checks the same ordered window again inside its claim transaction.
     let local = local_service_predicate(conn)?;
     let slots = available_slots(conn, local)?;
+    let placement = crate::node_placement::local_filter(conn)?;
     let model_ready = model_ready_predicate(conn)?;
     let attempt = current_attempt_expr(conn)?;
     let due = retry_due_predicate(conn)?;
     Ok(conn
         .prepare(&format!(
             "SELECT t.id,t.agent,{attempt} FROM inbox_tasks t WHERE t.status='queued'
-         AND {local} AND {DEPENDENCIES_READY} AND {model_ready} AND {due} ORDER BY t.id LIMIT ?1"
+         AND {local} AND {placement} AND {DEPENDENCIES_READY} AND {model_ready} AND {due} ORDER BY t.id LIMIT ?1"
         ))?
         .query_map([slots], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?)
@@ -113,7 +119,7 @@ fn model_ready_predicate(conn: &Connection) -> Result<&'static str> {
     })
 }
 
-fn current_attempt_expr(conn: &Connection) -> Result<&'static str> {
+pub(crate) fn current_attempt_expr(conn: &Connection) -> Result<&'static str> {
     Ok(if has_table(conn, "qiao_attempts")? {
         "(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id)"
     } else {
@@ -130,13 +136,22 @@ fn retry_due_predicate(conn: &Connection) -> Result<&'static str> {
         "1"
     })
 }
-pub(crate) const MANAGED_CODE: &str = "EXISTS (
-         SELECT 1 FROM qiao_task_contracts c
-         JOIN qiao_run_services s ON s.service_id=c.original_agent
-         WHERE c.task_id=t.id AND c.original_agent=t.agent AND (c.node_slug IS NOT NULL OR c.origin_base_commit_oid IS NOT NULL)
+pub(crate) fn managed_code_predicate(conn: &Connection) -> Result<String> {
+    // Only an explicit operator reassignment can transfer the original local
+    // worktree entitlement. Authenticated service takeovers use their own leases.
+    let assigned = if has_table(conn, "qiao_operator_takeovers")? {
+        "COALESCE((SELECT to_agent FROM qiao_operator_takeovers WHERE task_id=t.id
+                   ORDER BY attempt DESC LIMIT 1), c.original_agent)"
+    } else {
+        "c.original_agent"
+    };
+    Ok(format!("EXISTS (
+         SELECT 1 FROM qiao_task_contracts c JOIN qiao_run_services s ON s.service_id=t.agent
+         WHERE c.task_id=t.id AND t.agent={assigned} AND (c.node_slug IS NOT NULL OR c.origin_base_commit_oid IS NOT NULL)
              AND json_extract(s.adapter_json, '$.transport')='mcp_stdio'
              AND c.required_role='code' AND c.required_output='git_candidate'
-     )";
+     )"))
+}
 
 pub(crate) fn next_ready(conn: &Connection, agent: &str) -> Result<Option<(i64, u32)>> {
     find_ready(conn, agent, None, None)
@@ -159,16 +174,21 @@ fn find_ready(
     {
         return Ok(None);
     }
-    let managed = if contracts { MANAGED_CODE } else { "0" };
+    let managed = if contracts {
+        managed_code_predicate(conn)?
+    } else {
+        "0".into()
+    };
     if !contracts && managed_code == Some(true) {
         return Ok(None);
     }
     let model_ready = model_ready_predicate(conn)?;
     let attempt = current_attempt_expr(conn)?;
+    let placement = crate::node_placement::local_filter(conn)?;
     let query = format!(
         "SELECT t.id,{attempt}
          FROM inbox_tasks t WHERE t.agent=?1 AND t.status='queued' AND (?2 IS NULL OR t.id=?2)
-         AND {model_ready}
+         AND {model_ready} AND {placement}
          AND (?3 IS NULL OR ?3=({managed})) AND {DEPENDENCIES_READY} AND {due} ORDER BY t.id LIMIT 1"
     );
     Ok(conn
@@ -244,14 +264,15 @@ fn external_code_base(
     token: &str,
     allow_completed: bool,
 ) -> Result<String> {
+    let managed = managed_code_predicate(conn)?;
     conn.query_row(
         &format!("SELECT s.base_commit_oid
          FROM inbox_tasks t JOIN qiao_claim_leases l ON l.task_id=t.id
          JOIN qiao_input_snapshots s ON s.snapshot_id=l.snapshot_id
          WHERE t.id=?1 AND l.attempt=?2 AND t.token=?3 AND l.token_hash=?4
-           AND l.executor_service=t.agent AND {MANAGED_CODE}
+           AND l.executor_service=t.agent AND {managed}
            AND NOT EXISTS(SELECT 1 FROM qiao_idempotency_keys k WHERE k.claim_seq_ref=l.claim_seq AND k.op_kind IN ('claim','takeover'))
-           AND ((t.status='claimed' AND l.active=1) OR (?5 AND t.status='completed'))"),
+           AND ((t.status='claimed' AND l.active=1 AND s.input_version=(SELECT current_input_version FROM qiao_task_contracts WHERE task_id=t.id)) OR (?5 AND t.status='completed'))"),
         params![id, attempt, token, crate::crypto::sha256_hex(token.as_bytes()), allow_completed],
         |r| r.get::<_, Option<String>>(0),
     )
@@ -453,17 +474,18 @@ impl Inbox {
         let (key, managed) = if has_task_contracts(&self.conn)? {
             (
                 "(SELECT node_slug FROM qiao_task_contracts WHERE task_id=t.id)",
-                MANAGED_CODE,
+                managed_code_predicate(&self.conn)?,
             )
         } else {
-            ("NULL", "0")
+            ("NULL", "0".into())
         };
         let attempt = current_attempt_expr(&self.conn)?;
         let model_ready = model_ready_predicate(&self.conn)?;
+        let placement = crate::node_placement::local_filter(&self.conn)?;
         Ok(Some(format!(
             "SELECT t.id, {key}, {attempt}, t.instruction, {managed} AS managed_code
             FROM inbox_tasks t WHERE t.agent=?1 AND t.status='queued'
-            AND {DEPENDENCIES_READY} AND {model_ready}"
+            AND {DEPENDENCIES_READY} AND {model_ready} AND {placement}"
         )))
     }
 
@@ -581,6 +603,13 @@ impl Inbox {
         let offers = local_offers(&tx)?;
         tx.commit()?;
         Ok(offers)
+    }
+
+    pub fn local_slot_usage(&self) -> Result<(u32, u32)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let max = concurrency_limit(&tx)?;
+        let free = available_slots(&tx, local_service_predicate(&tx)?)?;
+        Ok((max - free, max))
     }
 
     pub fn set_concurrency(&mut self, limit: u32) -> Result<()> {
@@ -763,6 +792,7 @@ impl Inbox {
             params![id, token],
             |r| r.get(0),
         )?;
+        let stop = stop || crate::operator_steering::invalidated_claim(&tx, id, token)?;
         tx.commit()?;
         Ok(stop)
     }
@@ -815,12 +845,59 @@ impl Inbox {
 
     /// A receipt authorizes exactly one result. Identical retries are accepted.
     pub fn finish(&mut self, id: i64, token: &str, result: &str) -> Result<Task> {
-        self.resolve(id, token, "completed", result, None, None)
+        self.resolve(id, token, "completed", result, None, None, None)
+    }
+
+    /// Publish the local integrator result and its evidence in one receipt-checked transaction.
+    pub fn finish_verified(
+        &mut self,
+        id: i64,
+        token: &str,
+        result: &str,
+        evidence: &crate::review_evidence::Verification,
+    ) -> Result<Task> {
+        self.finish_local_result(id, token, result, Some(evidence))
+    }
+
+    pub(crate) fn finish_local_result(
+        &mut self,
+        id: i64,
+        token: &str,
+        result: &str,
+        evidence: Option<&crate::review_evidence::Verification>,
+    ) -> Result<Task> {
+        match self.resolve(id, token, "completed", result, None, None, evidence) {
+            Err(_) if crate::operator_steering::invalidated_claim(&self.conn, id, token)? => self
+                .fail(
+                    id,
+                    token,
+                    "operator invalidated this attempt before completion",
+                ),
+            outcome => outcome,
+        }
     }
 
     /// Records a failed attempt, keeping its dependents from becoming runnable.
     pub fn fail(&mut self, id: i64, token: &str, error: &str) -> Result<Task> {
-        self.resolve(id, token, "failed", error, None, None)
+        self.resolve(id, token, "failed", error, None, None, None)
+    }
+
+    pub fn fail_check(
+        &mut self,
+        id: i64,
+        token: &str,
+        error: &str,
+        feedback: &str,
+    ) -> Result<Task> {
+        self.resolve(
+            id,
+            token,
+            "failed",
+            error,
+            None,
+            Some(Failure::Check(feedback)),
+            None,
+        )
     }
 
     pub fn fail_merge_conflict(
@@ -832,13 +909,28 @@ impl Inbox {
         checks: Option<&str>,
         automatic: Option<&crate::pipeline::ConflictResolver>,
     ) -> Result<Task> {
+        self.fail_merge_with_check(id, token, error, conflict, checks, automatic, None)
+    }
+
+    /// A failed Green check can retain the resolved merge and queue a bounded coding revision.
+    pub fn fail_merge_with_check(
+        &mut self,
+        id: i64,
+        token: &str,
+        error: &str,
+        conflict: &crate::retry::MergeConflict,
+        checks: Option<&str>,
+        automatic: Option<&crate::pipeline::ConflictResolver>,
+        feedback: Option<&str>,
+    ) -> Result<Task> {
         self.resolve(
             id,
             token,
             "failed",
             error,
             None,
-            Some(Failure::Merge(conflict, checks, automatic)),
+            Some(Failure::Merge(conflict, checks, automatic, feedback)),
+            None,
         )
     }
 
@@ -1023,7 +1115,7 @@ impl Inbox {
         token: &str,
         result: &str,
     ) -> Result<Task> {
-        self.resolve(id, token, "completed", result, Some(attempt), None)
+        self.resolve(id, token, "completed", result, Some(attempt), None, None)
     }
 
     pub fn fail_transient(
@@ -1047,6 +1139,7 @@ impl Inbox {
             error,
             None,
             policy.as_ref().map(|p| Failure::Transient(p, class)),
+            None,
         )
     }
 
@@ -1058,6 +1151,7 @@ impl Inbox {
         result: &str,
         external_code_attempt: Option<u32>,
         failure: Option<Failure<'_>>,
+        evidence: Option<&crate::review_evidence::Verification>,
     ) -> Result<Task> {
         ensure!(id > 0, "task id must be positive");
         ensure!(
@@ -1065,6 +1159,7 @@ impl Inbox {
             "invalid claim receipt"
         );
         validate_text(result, "result")?;
+        let gated = status == "completed" && self.contract_gate(id)?.is_some();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1095,14 +1190,30 @@ impl Inbox {
             tx.commit()?;
             return Ok(task);
         }
+        let canonical;
+        let mut result = result;
         if status == "completed" {
+            ensure!(
+                !crate::operator_steering::invalidated_claim(&tx, id, token)?,
+                "operator invalidated this attempt; retry or take over the task"
+            );
+            if has_leases
+                && crate::state_machine::load_task_contract(&tx, id)?.required_role
+                    == TaskRole::Review
+            {
+                let verdict = crate::review_loop::ReviewVerdict::parse(result)?;
+                canonical = serde_json::to_string(&verdict)?;
+                result = &canonical;
+                crate::review_loop::record_verdict(&tx, id, &verdict)?;
+            }
             if let Some(attempt) = external_code_attempt {
                 external_code_base(&tx, id, attempt, token, true)?;
             } else if has_leases {
+                let managed = managed_code_predicate(&tx)?;
                 let external_code: bool = tx.query_row(
                     &format!(
                         "SELECT EXISTS(SELECT 1 FROM inbox_tasks t
-                             WHERE t.id=?1 AND t.token=?2 AND {MANAGED_CODE})"
+                             WHERE t.id=?1 AND t.token=?2 AND {managed})"
                     ),
                     params![id, token],
                     |r| r.get(0),
@@ -1133,7 +1244,16 @@ impl Inbox {
             )?;
         }
         if status == "failed" {
-            if let Some(Failure::Merge(conflict, checks, automatic)) = failure {
+            if let Some(Failure::Check(feedback) | Failure::Merge(_, _, _, Some(feedback))) =
+                failure
+            {
+                ensure!(
+                    task.agent == "integrator",
+                    "only an integrator can report a check failure"
+                );
+                crate::review_loop::queue_check_failure(&tx, id, feedback)?;
+            }
+            if let Some(Failure::Merge(conflict, checks, automatic, _)) = failure {
                 let attempt = tx.query_row(
                     "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
                     [id],
@@ -1166,6 +1286,16 @@ impl Inbox {
             }
             block_descendants(&tx, id)?;
         } else if status == "completed" {
+            if gated {
+                let change: serde_json::Value = serde_json::from_str(result)?;
+                let commit = change["commit"]
+                    .as_str()
+                    .context("missing contract candidate commit")?;
+                crate::contract_gate::publish(&tx, id, commit, None)?;
+            }
+            if let Some(evidence) = evidence {
+                evidence.record_completion(&tx, &task)?;
+            }
             crate::state_machine::maybe_publish_review_candidate_in_tx(
                 &tx,
                 id,
@@ -1270,7 +1400,7 @@ impl Inbox {
     }
 }
 
-fn cancellation_requested(conn: &Connection, id: i64) -> Result<bool> {
+pub(crate) fn cancellation_requested(conn: &Connection, id: i64) -> Result<bool> {
     Ok(has_table(conn, "qiao_task_cancellations")?
         && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM qiao_task_cancellations WHERE task_id=?1 AND

@@ -64,7 +64,7 @@ pub fn select_model(
     inbox.select_model_and_effort(task, expected_attempt, model_choice, effort_choice)
 }
 
-fn model_choice<'a>(
+pub(crate) fn model_choice<'a>(
     inbox: &Inbox,
     task: i64,
     model: Option<&'a str>,
@@ -84,7 +84,7 @@ fn model_choice<'a>(
     })
 }
 
-fn effort_choice<'a>(
+pub(crate) fn effort_choice<'a>(
     effort: Option<&'a str>,
     default_effort: bool,
 ) -> Result<ReasoningEffortChoice<'a>> {
@@ -180,7 +180,7 @@ pub fn cancel_task(db: &Path, id: i64) -> Result<Task> {
     }
 }
 
-fn check_native_processes(lineage: &NativeLineage) -> Result<ProcessCheck> {
+pub(crate) fn check_native_processes(lineage: &NativeLineage) -> Result<ProcessCheck> {
     ensure!(
         process_tree::host_id()? == lineage.host,
         "cannot verify a native attempt launched on another host"
@@ -253,7 +253,7 @@ pub fn submit(
     );
     let pinned = project.map(git::project).transpose()?;
     crate::config::Config::load(pinned.as_ref().map(|p| p.root.as_path()))?.apply_to(&mut flow);
-    Inbox::open(db)?.submit_pipeline(&flow, request, pinned.as_ref())
+    crate::playbook::submit(db, flow, request, pinned.as_ref())
 }
 
 pub fn start(db: &Path, options: &RunOptions) -> Result<background::DriverStatus> {
@@ -290,6 +290,7 @@ pub(super) fn launch(
     let snapshot = inbox.snapshot()?;
     if snapshot.status == "failed" {
         if !runner::has_ready_work(&inbox)?
+            && !inbox.has_pending_auto_heal()?
             && !inbox.cancelled_branch_has_external_work()?
             && inbox.retry_wakeup_ms()?.is_none()
             && !has_claimed_worker(db, &inbox, &snapshot.tasks)?
@@ -300,8 +301,11 @@ pub(super) fn launch(
             anyhow::bail!("run has blocked tasks; inspect 'qiao status'");
         }
     } else {
+        if snapshot.status == "completed" && !inbox.has_pending_auto_heal()? {
+            crate::adversarial_review::require_approval(&inbox)?;
+        }
         ensure!(
-            matches!(snapshot.status, "pending" | "running"),
+            matches!(snapshot.status, "pending" | "running") || inbox.has_pending_auto_heal()?,
             "run is not ready to start; inspect its status"
         );
     }
@@ -321,26 +325,35 @@ pub struct Review {
     attempt: u32,
     commit: String,
     review_revision: Option<i64>,
+    review_gate_passed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     resolution: Option<qiao_core::retry::PendingResolution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_resolution: Option<qiao_core::merge_conflict::ConflictReview>,
     #[serde(flatten)]
     artifacts: git::ReviewArtifacts,
 }
 
 pub fn review_json(db: &Path, id: i64) -> Result<serde_json::Value> {
-    if let Some(failure) = Inbox::open_read_only(db)?.failed_conflict(id)? {
-        return Ok(serde_json::json!({
+    let inbox = Inbox::open_read_only(db)?;
+    if let Some(failure) = inbox.failed_conflict(id)? {
+        let mut result = serde_json::json!({
             "task_id": id, "attempt": failure.attempt, "status": "failed",
             "conflict": failure.conflict, "result": failure.result,
             "commit": null, "review_revision": null
-        }));
+        });
+        if let Some(resolution) = inbox.conflict_review(id, failure.attempt)? {
+            result["conflict_resolution"] = serde_json::to_value(resolution)?;
+        }
+        return Ok(result);
     }
     Ok(serde_json::to_value(review(db, id)?)?)
 }
 
 pub fn review(db: &Path, id: i64) -> Result<Review> {
     let inbox = Inbox::open_read_only(db)?;
-    let (project, record, attempt, review_revision) = inbox.review_candidate_with_revision(id)?;
+    let (project, record, attempt, review_revision, review_gate_passed) =
+        inbox.review_candidate_with_gate(id)?;
     let change = task_change(&record)?;
     let artifacts = git::review_artifacts(&project, &change)?;
     Ok(Review {
@@ -348,23 +361,35 @@ pub fn review(db: &Path, id: i64) -> Result<Review> {
         attempt,
         commit: change.commit,
         review_revision,
+        review_gate_passed,
         resolution: inbox.pending_resolution(id, attempt)?,
+        conflict_resolution: inbox.conflict_review(id, attempt)?,
         artifacts,
     })
 }
 
-fn task_change(record: &Task) -> Result<git::Change> {
+pub(crate) fn task_change(record: &Task) -> Result<git::Change> {
     serde_json::from_str(record.result.as_deref().context("no candidate result")?)
         .context("task has no Git candidate")
 }
 
-fn verify_included(inbox: &Inbox, project: &Project, task: i64, expect: &str) -> Result<()> {
+pub(crate) fn verify_included(
+    inbox: &Inbox,
+    project: &Project,
+    task: i64,
+    expect: &str,
+) -> Result<()> {
     let workers = inbox
         .coding_ancestors(task)?
         .iter()
         .map(task_change)
         .collect::<Result<Vec<_>>>()?;
-    git::ensure_included(project, expect, &workers)
+    let source = inbox.inclusion_commit(task, expect)?;
+    if source == expect {
+        return git::ensure_included(project, expect, &workers);
+    }
+    git::validate_commit(project, expect)?;
+    git::ensure_included(&inbox.coding_baseline(project)?, &source, &workers)
 }
 
 pub struct ExportedPatch {

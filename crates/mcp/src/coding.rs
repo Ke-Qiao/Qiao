@@ -41,6 +41,9 @@ pub struct CodeStatus {
     #[serde(default)]
     #[schemars(range(max = 30))]
     pub wait_seconds: u8,
+    /// IDs previously returned in pending_guidance that this worker has received.
+    #[serde(default)]
+    pub ack_guidance: Vec<i64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -78,8 +81,8 @@ impl Worker {
     }
 
     #[tool(
-        description = "Check a coding attempt with its original receipt and run, including after a lost finish_code reply. A completed integration with a commit confirms Qiao tested a candidate containing the delivered commit. Set wait_seconds (0–30) to wait for pending checks after delivery.",
-        annotations(read_only_hint = true, idempotent_hint = true)
+        description = "Check a coding attempt with its original receipt and run, including after a lost finish_code reply. A completed integration with a commit confirms Qiao tested a candidate containing the delivered commit. Read pending_guidance during work and pass received IDs in ack_guidance. Set wait_seconds (0–30) to wait for pending checks after delivery.",
+        annotations(idempotent_hint = true)
     )]
     async fn code_status(&self, Parameters(args): Parameters<CodeStatus>) -> CallToolResult {
         result(self.wait_for_status(&args).await)

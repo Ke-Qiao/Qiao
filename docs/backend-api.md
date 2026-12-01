@@ -23,17 +23,24 @@
 | `doctor` | 无 | 返回 Codex、Claude、AGY CLI（`agy-cli`）的 `[{id,executable}]`。完整工具、登录和运行库诊断见下方的 `qiao doctor` 命令 |
 | `inventory` | 无 | 本机工具、运行绑定的 `project`、执行器 `driver` 及逐角色的任务和 MCP 会话。选择尚未创建的数据库时，可先查看本机工具 |
 | `project_runs` | `project`、可选 `library` | 返回该项目在指定运行库中的 `runs`、跳过数量和 `truncated`。排序和字段见「查看同一项目的多个运行」 |
+| `context_capsule` | 无 | 当前运行保存的脱敏会话胶囊。未传入胶囊或旧库中没有胶囊时返回 `null` |
+| `playbook_read` | `project` | 项目守则的 `{path,markdown}`。文件缺失时 `markdown` 为 `null` |
+| `playbook_distill` | `project`、`library`、可选布尔 `write` | 返回完整的拟议 Markdown、候选规则和扫描计数。显式传入 `write:true` 才写回项目 |
+| `timeline` | 无 | 当前运行的实测时间范围、依赖关键路径、耗时最多的任务和按尝试排列的 `spans` |
+| `analytics` | `project`、`library` | 项目汇总 `summary`、按 Agent、模型和推理深度分组的 `groups`，以及扫描范围 |
+| `export_bundle` | `out` | 在指定新文件写入脱敏回放包，返回 `{format,sha256,path,bytes}` |
+| `inspect_bundle` | `file`（也可用 `path`） | 验证格式、摘要和字段后返回完整回放包。只需要归档文件 |
 | `models` | `agent` | 该 Agent 当前可选的模型或路由名，返回 `{agent,source,models}`。可在创建运行前调用 |
 | `model_policy` | 无 | 返回 `require_choice` 和 `awaiting`。后者列出等待选择的任务，每项含 `task_id`、`agent`、`attempt` |
 | `set_model_policy` | 布尔 `require_choice` | 更新本次运行的选模方式并返回当前策略。设为 true 后，未选择的原生任务等待用户决定 |
 | `select_model` | `task`、`expected_attempt`，以及 `model` / `default_model:true` 和/或 `reasoning_effort` / `default_effort:true`（至少指定一项，同一维度二选一） | 为尚未被领取的原生任务指定模型和/或推理深度（`none`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max`，AGY 支持的档位见下文），或显式恢复原生默认值，成功返回该任务 |
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
-| `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
-| `submit_auto` | `request`（需求文字）、可选的 `project` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，原生 AGY 规划节点按目标发布分工和依赖。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行。 |
+| `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填）、可选 `context_capsule` 和 `disable_playbook` | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
+| `submit_auto` | `request`（需求文字）、可选 `project`、`context_capsule` 和 `disable_playbook` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，原生 AGY 规划节点按目标发布分工和依赖。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
-| `start` | 可选 `project`、`work_dir`、正整数 `concurrency`、`check` 或 `checks`、`worktree_setup`、`check_idle_timeout_secs`、`check_wall_timeout_secs` | 启动后台驱动并返回取得锁的进程状态。可省略已绑定的项目。集成任务需要一条命令或一组检查。单条命令保持 argv 边界，例如 `["cargo","test","--offline"]`。多步格式见下方项目配置。 |
-| `run_config` | 无 | 已保存的启动参数，含绝对路径 `project`、`work_dir` 和原样的 `check`，以及生效的可选并发、超时、`checks` 和 `worktree_setup`。未启动过返回 `null`。 |
+| `start` | 可选 `project`、`work_dir`、正整数 `concurrency`、`check` 或 `checks`、`worktree_setup`、`check_idle_timeout_secs`、`check_wall_timeout_secs`、`snapshot_command`、`snapshot_dir`、`preview_command` | 启动后台驱动并返回取得锁的进程状态。可省略已绑定的项目。集成任务需要一条命令或一组检查。单条命令保持 argv 边界，例如 `["cargo","test","--offline"]`。多步格式见下方项目配置。 |
+| `run_config` | 无 | 已保存的启动参数，含绝对路径 `project`、`work_dir` 和原样的 `check`，以及生效的可选并发、超时、`checks`、`worktree_setup` 和视觉预览设置。未启动过返回 `null`。 |
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
 | `status` | 可选 `task` | 指定编号返回单个任务，省略时返回任务数组。合并失败的任务附带 `conflict`。 |
@@ -48,16 +55,31 @@
 | `usage` | 无 | 按原生 Agent 返回尝试总数、上报过用量的尝试数和各 token 字段的已知小计 |
 | `check_log` | `task`、`attempt`，可选字节位置 `offset`（默认 0）、`limit`（默认 4096，1–65536） | 分页读取指定集成尝试的测试日志，可在测试进行中轮询 |
 | `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`reasoning_effort`、`default_effort`、`abandon_claim`、`feedback` | 重排一个失败任务。反馈与重排同时保存，只传给新的一次尝试。换模型/推理深度或显式改回默认值时须提供失败尝试的编号。省略对应字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
-| `guidance` | `task`、`text` | 追加持续有效的指导，返回投递结果。支持在线指导的服务可通过心跳接收，原生 CLI 在下次领取时读取。 |
+| `collisions` | 无 | 返回本次运行的并行编码任务、无法读取的任务和重叠路径。 |
+| `steer` | `task`、`message`，可选 `expected_attempt`、`mode`、`invalidate_in_flight` | 写入操作者指导，返回 `guidance_id`、`task_id`、`input_version` 和 `outcome`。 |
+| `guidance` | `task` | 按指导编号返回数组，包含内容、作者、目标尝试及投递回执。兼容旧客户端携带 `text` 写入持续有效的指导。 |
+| `takeover` | `task`、`to`、`expected_attempt`，可选 `model`、`effort`、`reason`、`preserve_worktree`、`force_stop` | 返回已重新排队的任务、新 `attempt`、`handoff_commit` 和 `handoff_summary`。没有保留改动时后两项为 null。 |
+| `human_patch` | `task`、`expected_attempt`，可选 `summary` | 将保留工作树中的人工改动作为编码候选提交，返回任务、`attempt`、`commit` 和 `actor:"human"`。 |
 | `cancel_task` | `task` | 停止指定的已领取任务。本机执行器清理其子进程，MCP 执行器的领取凭据失效。任务记为 `failed`，可调用 `retry`。原生执行器已丢失且无法确认原进程退出时，保留领取状态并返回原因。 |
 | `resolve_conflict` | 集成任务的 `task`、`agent`，可选 `model`、`reasoning_effort`、`expected_attempt` | 让选定的原生编码代理处理这次合并，随后执行原集成检查，返回任务。 |
+| `conflict_info` | `task` | 只读。返回该任务最近一次合并冲突的路径、父提交、化解状态和差异。没有冲突记录时返回 `null`。 |
+| `contract_locks` | 无 | 只读。返回 `{"locks":[...],"violations":[...]}`，包括契约提交、Red 命令退出码和曾被拒绝的路径。 |
 | `continue_integration` | 集成任务的 `task`，可选 `expected_attempt` | 校验保留工作树中手动完成的合并提交，随后执行原集成检查，返回任务。 |
 | `reclaim` | `task`、`keep_worktree:true`，可选 `expected_attempt` | 回收外部 MCP 编码凭据。返回与 `claim_code` 相同的 `task` 和 `worktree`，新尝试复用暂存区和全部本地编辑。以新 `task.attempt` 和 `task.token` 调用 `finish_code`。 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。同时返回 `review_revision`：可批准的集成候选为正整数，普通开发任务或尚未发布的集成结果为 `null`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` / `default_model:true`、`reasoning_effort` / `default_effort:true` | 重新排队该开发节点及受影响的后继。新工作树沿用运行基线和上一次开发提交。主仓可切换分支、提交热修复、保留暂存和未暂存的编辑。省略选模或推理深度时继承上次设置 |
+| `diff_attribution` | 集成任务的 `task` | 只读。返回 `{task_id,commit,files}`。每个文件含上游负责人和逐段的新侧行号。 |
+| `revise_comments` | `integration_task`、`comments` 数组，可选 `model`、`reasoning_effort` | 按编码任务合并反馈，一次事务返回 `{revised_tasks:[{task_id,new_attempt,comment_count}]}`。 |
+| `preview_artifacts` | `task`，可选 `attempt`，默认当前尝试 | 只读。返回 `{pairs:[…]}`。没有快照的尝试返回空数组。 |
+| `delivery_status` | `project`、`task` | 只读。返回 `head_diverged`、`current_head`、`behind_commits`、`can_fast_forward` 和 `worktree_clean`。 |
+| `rebase_verify` | `project`、`task`、`expect`、`review_revision`，可选 `onto` | 在独立工作树重放受测差异并复跑检查。成功后返回 `{task_id,attempt,base,commit,review_revision}`。 |
+| `pr_draft` | `project`、`task`，可选 `title` | 只读。返回 Markdown `body`、`title`、`task_id`、`commit`、`review_revision` 和 `check_log_sha256`。 |
+| `create_pr`（别名 `deliver_pr`） | `project`、`task`、`expect`、`review_revision`、`target_branch`，可选 `base_branch`、`push`、`dry_run` | 默认返回 PR 草稿、参数数组 `commands` 和本地分支交付目标。显式推送成功后返回 `url`。 |
 | `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`，可选 `mode`、`target_branch`、`message`、布尔值 `cleanup` | `expect` 与版本取自同一份 `review`。默认返回 `{"approved":"<受测提交号>","review_revision":N}`。分支和压缩交付另含 `mode`、`target_branch` 和 `delivered_commit`。启用清理时，另含 `cleanup` 报告 |
 | `export_patch` | 集成任务的 `task` | 返回当前受测候选的 `task_id`、`base`、`commit`、`review_revision` 及完整补丁。可在批准前使用 |
 | `templates` | 无 | 模板列表，每项含 `name`、`source`（`builtin` 或 `user`）及 `path`。内置模板的路径为 null。 |
+| `review_verdicts` | 无 | 各审查任务历次尝试的结构化判定、摘要和全部发现。 |
+| `heal_status` | 无 | 自动返工的策略、累计用量、停止原因和每轮返工明细。 |
 | `stop` | 无 | 当前驱动状态。接到停止请求后返回 `stopping`，已运行的本地尝试结束后为 `stopped`。重复请求也返回当前状态。 |
 | `cleanup`、`gc` | 可选 `run`（数据库路径）或 `library`，以及非负天数 `older_than`、布尔值 `keep_latest_attempt`、`dry_run` | 默认处理本连接绑定的数据库。结果给出计划、实际回收、跳过原因和逐库错误，见下文。 |
 | `snapshot_tree` | `auth`、`snapshot_id` | 冻结输入的 `base_commit_oid`、`tree_oid`、`entries` 和 `omitted_manifest`。文件项含路径、大小、可读、已脱敏和可写补丁标记。 |
@@ -169,7 +191,17 @@ qiao --db "$DB" resolve-conflict 4 --agent codex --model "$MODEL" --effort high 
 {"op":"resolve_conflict","task":4,"agent":"codex","reasoning_effort":"high","expected_attempt":1}
 ```
 
-在提交的管线顶层加入 `"on_conflict":{"agent":"codex","model":"...","reasoning_effort":"high"}` 可让执行器自动开始下一次化解尝试。`model` 和 `reasoning_effort` 均可省略。Qiao 为 Claude 和 AGY CLI 化解任务接受 `low`、`medium`、`high`、`xhigh`、`max`，可用档位取决于所选模型。代理执行失败、仍有未解决路径或检查失败时，该次尝试保留现场，等待操作者处理。继续合并剩余父提交时遇到新的冲突，会生成对应的新诊断。[Claude CLI 参数](https://code.claude.com/docs/en/cli-reference)
+在 `integrator` 节点上配置 `on_conflict` 可自动化解冲突。节点设置优先于旧模板的管线顶层默认值。只需指定一个本地编码服务 `codex`、`claude` 或 `agy-cli`。`model`、`reasoning_effort` 和 `max_attempts` 可省略。每对冲突父提交默认自动尝试一次，上限可设为 1–3。代理失败或留下冲突标记会消耗一次尝试。用尽次数后可用 `resolve-conflict` 手动再试。确定性集成检查失败会保留现场，等待操作者处理。
+
+```json
+{"id":"verify","agent":"integrator","needs":["left","right"],"instruction":"运行项目测试","on_conflict":{"agent":"codex","max_attempts":2},"checks":[{"name":"green","command":["cargo","test","--offline"]}]}
+```
+
+代理在独立工作树收到原计划、冲突文件和两侧编码任务摘要。Qiao 验证未合并索引为空，并检查冲突文件中的标记行。它先记录 `conflict_resolved`，随后纳入其余父提交并运行原检查。`{"op":"conflict_info","task":4}` 或 `qiao --db "$DB" conflict-info 4` 可读取 `attempt`、`worktree_path`、`base_commit`（多个合并基点时取第一个，完整列表见 `conflict.merge_bases`）、`ours_commit`、`theirs_commit`、`conflicted_paths`、`resolver_agent` 和 `status`。成功化解后还有 `resolution_commit` 和 `resolution_diff_summary`。差异使用 Git 的 `--remerge-diff`，只展示冲突文件从带标记的合并到实际解法的变化。预览限 256 KiB，超限时 `diff_truncated` 为真。
+
+审查中的 `conflict_resolution` 提供相同证据，连续化解多个冲突时其 `previous` 数组保存较早的解法。化解发生后可能还需合并其他父提交，批准时请使用已经通过检查的顶层 `review.commit` 和 `review_revision`。
+
+`status` 从 `conflicted` 进入 `resolving`。成功捕获解法时是 `resolved`，代理留下无效解法时是 `resolution_failed`。解法已提交、随后集成检查失败时，`conflict_info` 显示 `check_failed` 和已有的调解差异。已进入合并的上游契约同样约束代理对文件的编辑，调解中改写锁定测试会留下违规记录。
 
 **手动处理。** 在 `conflict.worktree` 修改列出的文件，暂存并提交合并，然后提交继续请求。
 
@@ -188,6 +220,75 @@ qiao --db "$DB" continue-integration 4 --expected-attempt 1
 服务器核对工作树归属、未合并索引和 MERGE_HEAD，要求已跟踪文件及暂存区干净，HEAD 是包含两个记录父提交的合并提交。未完成合并、陈旧编号或脏工作树会在建立新尝试前被拒绝。检查从已核实的提交在新的工作树中开始，操作者的未跟踪文件留在原目录。
 
 两条路径都在新的集成尝试中纳入其余开发提交，执行冲突发生时生效的设置命令、单条 `check` 或有序的多步 `checks` 及超时。`check_log` 按新尝试编号读取。当名额可用时，恢复调用等待集成检查完成。名额已满时返回 `queued`，执行器随后可领取已保存的恢复请求。后台运行在恢复后可以继续派发下游报告任务。使用前台 `drive` 的运行可再次执行原启动命令完成下游任务。图中任务全部完成后，从同一次 `review` 取 `commit` 和正整数 `review_revision` 进行批准，交付分支在批准时更新。
+
+## 契约先行和红绿测试闸门
+
+编码节点可先编写验收测试，再让下游节点实现需求。下面的管线让同一条命令在契约提交上先失败，在最终集成提交上再通过。
+
+```json
+{"nodes":[
+  {"id":"spec","agent":"codex","instruction":"编写验收测试","contract_lock_paths":["tests/contract/**"],"lock_created_paths":true,"verify_red_check":["sh","tests/contract/check.sh"]},
+  {"id":"implement","agent":"claude","needs":["spec"],"instruction":"实现功能并通过验收测试"},
+  {"id":"verify","agent":"integrator","needs":["implement"],"instruction":"运行验收测试","checks":[{"name":"green","command":["sh","tests/contract/check.sh"]}]}
+]}
+```
+
+- `verify_red_check` 是可选的非空参数数组。Qiao 在契约提交的独立工作树直接执行命令。正常退出且退出码非零时记录 `red_verified:true` 和实际退出码。退出 0 会使任务以 `contract_red_check_unexpectedly_passed` 失败。无法启动、被信号终止、超时或修改受测提交均使验证失败，下游继续等待。
+- `contract_lock_paths` 默认为空。路径相对仓库根目录，目录前缀会覆盖子目录。`*` 和 `?` 匹配一个路径分量中的字符，独立的 `**` 匹配零或多层目录。显式模式按 ASCII 忽略大小写。`lock_created_paths` 默认为 `false`，启用后还会按实际文件名锁住契约节点新增或修改的文件，文件名中的通配符按字面处理。
+- 契约节点完成时，Qiao 在同一数据库事务中启用锁并写入 `contract_locked` 事件。所有后代编码节点都要比较开始工作时的提交与交付提交，覆盖新增、修改、删除及重命名的两端。命中锁时返回 `contract_path_violation` 和具体路径，保留本次工作树。用失败尝试的编号执行 `retry` 后可修正实现并继续。
+- 人工补丁也要通过本节点的 Red 检查和上游路径锁。接管时保留的改动计入最终检查，因此原工作者和接管者修改的文件都受同一份契约约束。
+- 用 `qiao --db "$DB" contract-locks` 或 `{"op":"contract_locks"}` 查看证据。`locks[]` 给出 `contract_task_id`、`attempt`、`commit_oid`、`locked_paths`、`red_verified`、`red_exit_code` 和 `active`。未配置 Red 命令时退出码为 `null`。`violations[]` 保留违规任务、尝试、候选提交、对应契约尝试和路径。重试通过后仍可查看先前的违规记录。旧运行库首次只读查询返回空数组。
+
+## 跨模型审查与有界自愈
+
+要让另一个模型审查受测代码，将审查节点的 `role` 设为 `review`，`needs` 指向集成节点。下例由 Codex 开发、集成器测试、Claude 审查。`agy-cli` 和支持审查角色的 MCP 宿主也可承担审查。
+
+```json
+{
+  "auto_heal": {
+    "max_revisions": 2,
+    "max_tokens": 120000,
+    "on_check_failure": true,
+    "on_review_reject": true,
+    "min_severity": "major"
+  },
+  "nodes": [
+    {"id":"backend","agent":"codex","instruction":"实现用户需求"},
+    {"id":"test","agent":"integrator","needs":["backend"],"instruction":"验证候选","checks":[{"name":"Rust tests","command":["cargo","test","--locked","--offline"]}]},
+    {"id":"audit","agent":"claude","role":"review","needs":["test"],"instruction":"对照用户需求检查实现，指出具体缺陷"}
+  ]
+}
+```
+
+Qiao 在领取时组装审查材料，包含原始需求、上游开发任务编号和节点名、相对固定基线的统一差异，以及可用的集成检查日志尾部。导出策略先过滤路径、脱敏完整文件，再截断展示内容。整份材料取 128 KiB 与服务上下文上限中的较小值，每份日志最多 8 KiB。集成前有相互冲突的候选时，材料分别列出各自的差异。
+
+日志按任务和尝试编号读取。旧版运行缺少尝试标识时，Qiao 会核对项目、提交、工作树登记和私有集成记录。日志核验失败时，材料中会标明日志不可用。
+
+原生审查在冻结提交的独立工作树中运行。Codex 使用 `read-only`，Claude 仅开放 `Read,Glob,Grep`，AGY CLI 使用 `plan` 并禁止写文件和运行命令。Qiao 在调用前后核对 HEAD 和工作树。MCP 宿主用 `claim_task` 接收材料，用 `complete_task` 的 `result` 字符串提交判定。
+
+### 判定格式
+
+`ReviewVerdict` 接受原始 JSON 或单个 Markdown JSON 代码块。`verdict` 可取 `approve` 或 `changes_requested`。`summary` 和 `findings` 必填。每项发现包含 `critical`、`major`、`minor` 三选一的 `severity`、仓库相对路径 `file`、从 1 开始的 `line` 和 `comment`。`target_node` 可省略。无发现时使用空数组。
+
+```json
+{"verdict":"changes_requested","summary":"空输入会使服务退出","findings":[{"severity":"major","file":"src/input.rs","line":42,"target_node":"backend","comment":"处理空输入并补上回归测试"}]}
+```
+
+### 返工与停止条件
+
+- `auto_heal` 是可选管线字段，也接受 `heal_budget`。`max_revisions` 可取 0 到 5，默认 0 表示关闭。两个触发开关默认关闭。`min_severity` 默认 `major`。
+- 检查命令退出失败或超时时，`on_check_failure` 使用错误摘要和脱敏日志尾部，要求直接上游的开发任务返工。合并冲突走原有的 `resolve_conflict` 或 `continue_integration` 流程。解决冲突后执行的检查可以触发返工。
+- `on_review_reject` 在收到 `changes_requested` 且至少一项发现达到门槛时触发。反馈按 `target_node` 发给该审查的上游开发节点。省略目标的发现发给所有上游开发节点。无法对应上游节点的名字保留在判定中，供操作者处理。
+- 同一轮涉及多个开发节点时只扣一轮。每个目标收到 `[Auto-Heal Round K/N]` 反馈。返工、受影响任务重新排队、账本与 `auto_healed` 事件在同一事务中提交。驱动重启会接续尚未处理的当前尝试。
+- `max_tokens` 统计整次运行各尝试上报的输入与输出 token，缓存输入已计入。驱动在启动下一轮前检查上限，已经启动的尝试可继续完成。轮数或 token 达到上限且再次需要返工时，记录一次 `auto_heal_budget_exhausted`。配置了 token 上限且缺少完整用量时，驱动也会停下并给出 `usage_unknown`。此后可人工 `revise` 并重新执行检查与审查。
+- `snapshot.review_gate_passed` 和已完成 Git 任务的 `review.review_gate_passed` 表示所有审查节点的当前尝试是否均已同意。没有审查节点时为 `true`。即使发现低于自动返工门槛，`changes_requested` 也会阻止批准。返工后需要新的判定。
+
+```sh
+qiao --db "$DB" review-verdicts
+qiao --db "$DB" heal-status
+```
+
+只读 IPC 请求为 `{"op":"review_verdicts"}` 和 `{"op":"heal_status"}`。前者按 `task_id`、`attempt` 返回完整判定和 `created_at`。后者返回 `policy`、`rounds_used`、`tokens_used`、`usage_complete`、`budget_exhausted`、`exhausted_reason` 和 `ledger`。账本每个目标一行，含轮次、触发任务及尝试、`trigger_kind`（`check_failure` 或 `review_reject`）、目标任务、新尝试编号、该轮启动时的用量、反馈和时间。旧库可直接只读查询，缺少记录时相应数组为空。
 
 ## 运行清理
 
@@ -237,6 +338,65 @@ git -C "$BASE_CHECKOUT" apply --check /absolute/path/to/candidate.patch
 
 `--task "$TASK"` 也可指定任务。IPC 请求为 `{"op":"export_patch","task":3}`。UTF-8 补丁在 `patch` 字符串中，需要按原样写出，包括末尾换行。遇到非 UTF-8 的文本差异时，`patch` 为 `null`，`patch_bytes` 为完整字节数组。导出没有 `review.diff` 的 256 KiB 预览上限。
 
+## 行内评论与批量返工
+
+`diff_attribution` 读取基线与集成提交之间的差异，结合编码任务的提交、上游依赖、逐行 Git blame 以及每个编码提交到集成结果的行号变化。路径是相对仓库根的原始名称。文件的 `owners` 元素含 `task_id`、`node_slug`、`agent`、`attempt`。每个 `hunks` 元素含 `new_start`、`new_count`、`attributed_task_id`、`attributed_agent`、`ambiguous`。归属变化时拆分行段。两边独立写出相同内容、或合并时才出现的行，都可能需要人工指定负责人。二进制或仅模式变化的文件可以只有文件级记录。
+
+评论用新侧行号，`line_start` 和 `line_end` 均从 1 开始，包含两端。纯删除保留 Git 的 `new_count:0` 和删除锚点，评论行号取 `max(1,new_start)`。跨负责人、包含未改动行或归属不明的范围需要 `override_task_id`。覆盖目标须为该集成的上游编码任务，范围须与差异相交。所有评论先校验，然后在一个事务中重开受影响任务并使旧集成失效。任何一项失败都会回滚整批。后台运行可用 `resume` 继续。
+
+```json
+{"op":"diff_attribution","task":3}
+{"op":"revise_comments","integration_task":3,"comments":[{"file":"src/login.rs","line_start":12,"line_end":14,"body":"请覆盖空令牌的分支","override_task_id":1}]}
+```
+
+CLI 为 `qiao --db "$DB" diff-attribution 3` 和 `qiao --db "$DB" revise-comments 3 --file comments.json`。文件内容就是上例中的评论数组。可加 `--model` 或 `--effort`，省略时沿用各任务的已有选择。
+
+## 视觉快照与运行时预览
+
+`start` 的这三个可选字段也可写入项目或用户 TOML 配置。CLI 的 `start`、`drive`、`integrate` 接受 `--snapshot-command`、`--snapshot-dir` 和 `--preview-command`，两个命令行参数各接收一个 JSON argv 数组字符串。
+
+```json
+{"op":"start","work_dir":"/work/run/trees","check":["make","test"],"snapshot_command":["./ci/screens","{out_dir}"],"snapshot_dir":"{out_dir}","preview_command":["./ci/runtime-smoke"]}
+{"op":"preview_artifacts","task":3,"attempt":1}
+```
+
+`preview_command` 是在候选工作树运行并返回退出码的一次性检查。非零退出、超时或快照采集错误均使本次验证失败。快照命令在基线和候选各自的临时工作树运行，继承集成超时和配置的工作树准备步骤。命令参数中的 `{out_dir}` 和环境变量 `QIAO_SNAPSHOT_DIR` 都指向实际输出目录。默认使用私有的临时输出目录。相对 `snapshot_dir` 位于快照工作树内，也可写成 `{out_dir}/子目录`。
+
+基线缓存按项目、基线提交、快照命令和输出设置隔离，完整生成后才可复用。每次均重新生成候选图像。两侧合计最多 32 张 PNG、SVG、JPG/JPEG，每个文件最大 16 MiB。采集拒绝符号链接、硬链接及非常规图像文件。图像按相对名称配对，复制到运行的私有 `<数据库>.driver/visual/`。对相同名称按文件字节比较。每项返回以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `name`、`status`、`changed` | 状态为 `added`、`removed`、`changed` 或 `unchanged`。前三种的 `changed` 为 true。 |
+| `baseline_path`、`candidate_path` | 私有副本的绝对路径，缺少的一侧为 null。 |
+| `baseline_sha256`、`candidate_sha256` | 文件字节的 SHA-256 十六进制，缺少的一侧为 null。读取副本时校验摘要。 |
+| `baseline_width`、`baseline_height`、`candidate_width`、`candidate_height` | 可从 PNG 或 JPEG 头读取的像素尺寸，其余为 null。 |
+
+CLI 为 `qiao --db "$DB" preview-artifacts 3 --attempt 1`。旧运行可直接只读查询，缺少视觉表时返回空数组。
+
+## 基线前进后的重验与 PR 交付
+
+先读 `delivery_status`。`current_head` 是绑定目标分支的提交，`head_diverged` 比较它与运行基线是否相同。`behind_commits` 统计基线至该分支新增的提交。`can_fast_forward` 表示当前分支和提交满足既有 ff-only 策略的引用条件。真正批准还要求 `worktree_clean` 为 true。
+
+```sh
+qiao --db "$DB" delivery-status --project "$PROJECT" --task 3
+qiao --db "$DB" rebase-verify --project "$PROJECT" --task 3 --expect "$OLD_COMMIT" --review-revision "$OLD_REV"
+qiao --db "$DB" review 3
+qiao --db "$DB" approve --project "$PROJECT" --task 3 --expect "$NEW_COMMIT" --review-revision "$NEW_REV" --mode ff-only
+```
+
+`rebase_verify` 默认选取绑定分支当前检出的 HEAD，可用 `onto`（CLI 为 `--onto`）指定 Git 引用。在全新分离工作树上将原基线到受测候选的完整差异重放为一个提交，其唯一父提交是所选 HEAD。原合并中的冲突处理也包括在差异中。重验使用原尝试保存的检查、准备步骤、超时和视觉配置。冲突会返回路径。冲突、检查失败、审核版本过期或重验期间目标移动，均保留已有审核。原仓库的文件、索引与分支只在后续显式批准时才可能更新。
+
+成功后，新的基线、集成尝试、证据和审核版本同时生效。旧尝试按原编号查询。开发节点保留原编码基线，后续要求其返工时恢复这条基线，再次集成后可重新执行重验。旧版成功尝试可从已绑定日志及保存的检查计划恢复；无法确认命令时会报错。
+
+```sh
+qiao --db "$DB" pr-draft --project "$PROJECT" --task 3 --title "Login preview"
+qiao --db "$DB" create-pr --project "$PROJECT" --task 3 --expect "$COMMIT" --review-revision "$REV" --target-branch review/login --base-branch main --dry-run
+```
+
+`pr_draft` 汇总需求、DAG 和各节点最后一次请求的模型与推理档位、尝试数、受测提交、审核版本、检查 argv、完整日志摘要、视觉摘要及各 Agent 的已报 token 用量。正文含按任务和尝试读取证据的本地命令。缺失计数显示为未上报。
+
+`create_pr` 默认只预览。只有 `push:true`（CLI 为 `--push`）才会通过既有 `branch` 模式批准到本地目标分支，将指定提交推到 `origin`，并调用 `gh pr create --draft`。即使同时传入 `push:true`，`dry_run:true` 仍只预览。`base_branch` 默认使用绑定项目的分支短名，`commands` 保留参数边界，`body` 是提供给 `gh --body-file -` 的标准输入。网络操作在本地分支交付后执行。创建失败时，`recovery_command` 给出查询既有 PR 的参数；只有同仓库、同分支、同提交且标题和证据正文完全匹配的开放 PR 才会作为成功回执。
+
 ## 配置宿主与诊断
 
 `setup` 通过 CLI 运行。使用 `qiao setup <agy|claude-desktop|cursor|codex> --library <Runs绝对路径>` 可生成宿主配置并验证 MCP 握手。`--agent <角色>` 可覆盖默认角色。省略 `--library` 时，macOS 使用 `~/Library/Application Support/Qiao/Runs`。
@@ -273,6 +433,65 @@ git -C "$BASE_CHECKOUT" apply --check /absolute/path/to/candidate.patch
 桌面客户端可发送 IPC 请求 `{"op":"project_runs","project":"<Git 项目>","library":"<运行库目录>"}`，也可执行 `qiao project-runs --project <Git 项目> --library <运行库目录>` 并读取标准输出的 JSON。该命令只读，查找库目录及一级运行子目录中的 `.sqlite`、`.sqlite3` 和 `.db`，按项目根目录筛选。各窗口对具体运行的操作仍使用各自的 `--db … api` 连接。
 
 `runs` 按最新活动时间 `latest_activity` 倒序排列，同一时间按数据库路径排序。`created_at` 与 `latest_activity` 使用 UTC，旧库中未知时间为 `null`。`request_summary` 是脱敏后最多 160 个字符的请求摘要，`approved` 表示是否已有最终批准回执。每条含 `database`、Git 基线 `base`、分支 `branch`、运行 `status`、各状态任务数 `task_counts`、后台状态 `driver_state`、在线 MCP 会话数 `live_sessions` 以及与 `usage` 接口同格式的用量。后三项各自采样，暂时无法读取的项返回 `null`。合法但属于其他项目、尚未绑定项目的库分别计入 `other_projects`、`unbound`，无法读取的条目计入 `skipped`。一次最多枚举 4096 个目录项、检查 128 个候选库；`truncated` 为 true 时可选更小的目录查询。
+
+## 会话胶囊与项目守则
+
+`submit` 可在请求或 `pipeline` 内传入一个 `context_capsule`。两处同时提供会报错。`submit_auto` 接受相同的请求字段。文件形式使用 `qiao --db "$DB" pipeline --file flow.json --capsule handoff.json --project "$PROJECT" "需求"`。
+
+```json
+{
+  "source_agent": "codex",
+  "source_session_id": "session-17",
+  "source_title": "解析器回归",
+  "distilled_summary": "已复现空行导致读取提前结束。",
+  "decisions": ["继续兼容旧格式"],
+  "constraints": ["保持输出顺序"],
+  "referenced_files": ["src/parser.rs"],
+  "open_questions": ["空输入应该返回什么？"]
+}
+```
+
+四个列表可省略，默认是空列表。胶囊文件及胶囊紧凑 JSON 最大 64 KiB。写库前对全部文本脱敏，并再次检查大小。无前置依赖的节点会收到 `Context Capsule` 段。已保存模板也只含脱敏副本。`{"op":"context_capsule"}` 直接返回上面的对象。
+
+项目管线提交时读取 Git 项目根目录下的 `.qiao/playbook.md`。这是最多 32 KiB 的 UTF-8 普通文件。`.qiao` 目录和文件都按持有的目录句柄打开，拒绝符号链接。缺失文件时照常提交，文件类型、大小或编码无效时返回错误。脱敏守则进入所有初始任务和动态派工任务的 `Project Playbook` 段。提交请求或模板的 `disable_playbook:true`、CLI 的 `--disable-playbook` 均可关闭自动读取。
+
+```sh
+qiao playbook show --project "$PROJECT"
+qiao playbook distill --project "$PROJECT" --library "$RUNS"
+qiao playbook distill --project "$PROJECT" --library "$RUNS" --write
+```
+
+CLI 输出 Markdown。`playbook_distill` 的 IPC 结果包含 `path`、`markdown`、`candidates`、`omitted_candidates`、`scanned_runs`、`skipped`、`truncated` 和 `written`。候选来自有返工事件的反馈、失败集成检查的诊断、胶囊约束、有效硬约束和模板中明确要求遵守的规则。至少两个匹配运行出现同一规则才会推荐，忽略大小写、标点和空白差异。拟议文本保留已有守则，按出现频率追加缺失条目。超出 32 KiB 预算的候选数计入 `omitted_candidates`。显式写入会原子替换文件。运行库沿用 `project_runs` 的目录深度、文件类型、项目身份和数量上限。
+
+## 时间线、ROI 与离线归档
+
+```sh
+qiao --db "$DB" timeline
+qiao analytics --project "$PROJECT" --library "$RUNS"
+qiao --db "$DB" export-bundle --out review.qiaorun
+qiao inspect-bundle review.qiaorun
+```
+
+`timeline` 返回 `run_started_at`、`run_ended_at`、`total_duration_ms`、`critical_path_task_ids`、`bottleneck_task_id` 和 `spans`。每个 span 包含 `task_id,node_slug,agent,attempt,model,reasoning_effort,status,queued_at,started_at,ended_at,wait_ms,active_ms,input_tokens,output_tokens,activity_count`。时间为 UTC，每项尝试单独计量。排队至领取为等待时间，领取至结束为工作时间。进行中的运行保持 `run_ended_at:null`，时长截至最近的已记录事件或活动。没有时间证据时对应时间为 `null`，无法计算的时长为零。迁移时写入的状态快照不作领取或完成时间。用量缺失为 `null`，工作量计数来自保留的活动记录。
+
+关键路径沿 DAG 依赖累加每个任务各次尝试的工作时间。分支并行时选耗时最大的链，耗时相同时优先较长路径，再以任务编号稳定排序。瓶颈为累计工作时间最大的单个任务，并列取较小编号，没有可测工作时间时为 `null`。
+
+`analytics.summary` 含 `total_runs,approved_runs,failed_runs,total_revisions`。每条 `groups` 记录以 `agent,model,reasoning_effort` 区分，模型和深度均可为 `null`。优先使用记录的执行者与选中模型，再使用该尝试的请求值。各指标如下。
+
+| 字段 | 口径 |
+| --- | --- |
+| `attempts,completed_attempts,failed_attempts` | 所有尝试数、完成数、失败数。失败数包括放弃和租约到期。仅等待依赖的任务可计入总数 |
+| `first_pass_rate` | 该组已完成或失败的首次尝试中，首次即完成且无需再次尝试的比例。无样本时为 0 |
+| `avg_revisions_per_task` | 归属于该组的正式返工请求数除以该组涉及的不同任务数。一次返工只归属于被审查的尝试 |
+| `median_active_ms` | 有起止时间的尝试的工作时长中位数，偶数样本取中间两项的整数均值。无样本时为 0 |
+| `total_input_tokens,total_output_tokens,cache_read_tokens` | 每次尝试取已持久化的累计用量，各字段分别求和。缺失字段对合计贡献为 0 |
+| `approved_runs` | 有最终批准回执且含该组的不同运行数，每次运行在同一组只计一次 |
+
+`analytics` 同时返回 `project,library,skipped,truncated`。若扫描跳过文件或触及上限，汇总反映成功读取的范围。
+
+`.qiaorun` 是 UTF-8 JSON 信封，包含 `format:"qiaorun.v1"`、`sha256` 和 `payload`。摘要采用 payload 递归按对象键排序、紧凑序列化后的 UTF-8 字节。它用于检验内容完整性。payload 包含 `metadata,snapshot,timeline,usage,events,reviews,approval`。每项审查关联任务和尝试，保留能验证的 Git 差异和检查日志摘录。文件内容先整份脱敏再生成差异，遵循内置和运行级拒绝路径。归档保留导出器生成的完整差异。日志校验所属尝试或历史集成凭证后整份脱敏，再截取最多 64 KiB。`log_truncated` 标明日志截断，`omitted_files` 记录差异中省略的文件数，`unavailable` 列出无法取得的审查材料。回放保留数字用量，并清理凭据、领取令牌和自由文本中的裸 64 位十六进制值。
+
+导出只创建新文件，最大 64 MiB。`inspect_bundle` 校验格式、SHA-256 摘要、回放字段和脱敏状态，成功时返回整个信封。检查不需要原数据库、Git 仓库或工作树，也不会启动执行器。
 
 ## Claude 工作树测试权限
 
@@ -421,6 +640,53 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 
 命令行对应操作为 `qiao guidance <task> "<text>"`、`qiao cancel-task <task>`、`qiao retry <task> --feedback "<text>"` 和 `qiao reclaim <task> --keep-worktree`。可在回收时加 `--expected-attempt <n>`，防止误替换别的会话刚领到的凭据。
 
+## 并行冲突雷达
+
+运行 `qiao --db "$DB" collisions`，或向 v1 IPC 发送请求对象 `{"op":"collisions"}`。雷达读取 Git 和任务图，支持在执行器运行时轮询。示例结果如下。
+
+```json
+{
+  "checked_at": "2026-12-02T09:40:00Z",
+  "parallel_tasks": [3, 4, 7],
+  "unreadable_tasks": [7],
+  "overlaps": [{
+    "path": "src/main.rs",
+    "severity": "high",
+    "tasks": [
+      {"task_id": 3, "attempt": 1, "agent": "codex", "status": "completed", "touch": "committed"},
+      {"task_id": 4, "attempt": 2, "agent": "claude", "status": "claimed", "touch": "dirty"}
+    ]
+  }]
+}
+```
+
+`parallel_tasks` 收录至少有一个独立编码同伴的任务。通过任意中间节点相依的两个任务不会彼此触发警报。已完成任务使用运行基线与固定候选提交计算路径。已领取任务和保留了原生进程工作目录的任务还可提供现场 Git 状态。`dirty` 表示本地暂存、未暂存或未跟踪的文件，`both` 表示已有提交的路径上又有本地编辑。至少两个互相独立的任务在同一路径上有提交或已跟踪编辑时，级别为 `high`。其余重叠为 `warning`。读取某个目录或提交失败时，`unreadable_tasks` 标出证据缺失的任务，其余可读路径仍会返回。`checked_at` 为 RFC 3339 时间，工作进程可以在检查期间继续编辑文件。
+
+## 活体纠偏、中途接管与人工补丁
+
+```sh
+qiao --db "$DB" steer 4 --expected-attempt 1 --mode current_turn "请保留原有接口"
+qiao --db "$DB" guidance 4
+qiao --db "$DB" takeover 4 --to claude --expected-attempt 1 --preserve-worktree --reason "继续完成测试"
+qiao --db "$DB" resume
+```
+
+`steer` 的默认模式 `next_turn` 把指导交给下一次领取。正在尝试第 1 次的任务会在第 2 次领取时收到它。对尚在队列中的第 1 次尝试，两种模式均随第 1 次领取投递。`current_turn` 将补充指导交给正在执行的编码宿主。缺少在线通道时会留给下一次尝试。`--invalidate-in-flight` 提升输入版本，旧凭据无法再交付成功结果，本机监督进程会停止旧尝试。通过 `retry` 或 `takeover` 后，新尝试收到这条指导。
+
+`guidance` 每条记录含 `guidance_id`、`task_id`、`actor`、`content`、`effect_mode`、`target_attempt`、`created_at_ms`、`status`、`delivery_attempt`、`delivered_at_ms` 和 `acked_at_ms`。持久指导的目标尝试可为 null，投递状态取最近一次领取。`effect_mode` 的存储值分别为 `next_attempt`、`supplement_in_flight` 和 `hard_constraint`。时间戳为 Unix 毫秒，尚未发生的投递或确认时间为 null。
+
+- `pending` 表示等待投递。`steer.outcome` 表示路由结果，实际确认时间以 `guidance` 查询为准。
+- `delivered` 表示指导已进入领取快照、原生工作树 Git 管理目录的私有 `qiao-guidance.md` 文件，或 MCP 的状态回复。运行中的原生宿主原子替换该文件，提示词中会给出路径。
+- `acked` 表示宿主已接收提示词，或 MCP 编码客户端已确认这条指导。MCP 的 `code_status` 会重复返回 `pending_guidance: [{guidance_id,content}]`。客户端可在下一次查询用 `ack_guidance: [编号]` 确认已收到的项目。只有对应领取凭据可以确认，模型是否已执行指导要看实际改动。
+
+`takeover` 接受 `codex`、`claude`、`agy-cli` 以及本次运行已授权编码的 MCP 服务。运行必须仍可修改，尝试编号必须匹配。已排队、已领取或失败的编码任务均可接管。模型和推理深度随目标服务校验，跨服务接管可显式通过 `--model` 和 `--effort` 指定新选择。接管记录会出现在 `attempts` 的新尝试下，含 `takeover.from_agent`、`to_agent`、`reason` 及交接提交和摘要。
+
+原生工作进程仍在运行时，普通接管会返回错误。`--force-stop` 请求本机监督进程终止进程组，等任务锁释放后再检查进程树。如果原组长仍在，后端核对其 PID、进程创建标识和进程组，再终止该组。如果组长已退出，后端逐个核对仍存活的后代，只向身份匹配的进程发送终止信号。后端最多复查 3 秒。仍有进程存活或归属无法确认时，接管会返回错误并保留原尝试。对于外部 MCP 宿主，接管撤销旧任务凭据，新宿主从独立工作树继续。
+
+`--preserve-worktree` 从旧工作树的当前文件内容生成私有 Git 提交，包含已提交改动、暂存与未暂存改动、未跟踪且未忽略的文件。旧工作树保留自己的 HEAD 和暂存区。新尝试从返回的提交开始，接管本身不会改动项目主分支。暂存与工作文件内容不同时，交接使用工作文件的内容。若工作区撤销了已有提交中的改动，交接提交保留该提交作为父提交，新尝试看到撤销后的内容。
+
+`qiao --db "$DB" human-patch 4 --expected-attempt 2 --summary "修正边界条件"` 提交操作者在第 2 次尝试工作树中的改动。任务必须已领取或失败，工作树须属于该任务，且相对于固定输入有实际改动。任何存活的原生工作进程、未解决的合并或过期尝试编号都会使操作失败。成功后运行 `resume` 执行下游检查，用集成任务的 `review` 读取受测提交和版本，再调用 `approve`。事件流分别发出 `guidance_injected`、`task_taken_over`、`human_patched`，可据此刷新对应任务。
+
 ## 状态与重连
 
 首次连接用 `snapshot` 取得同一数据库事务中的任务、依赖和游标。布尔字段 `can_enqueue` 表示是否可以追加独立任务。已取消的运行和已提交的管线（包括未绑定 Git 的单节点管线）均返回假。从该游标请求 `events`，翻页到空页。需要刷新完整内容时重新取快照，从新游标继续。事件含 `seq`、`task_id`、`kind`、`status`、UTC `timestamp`。事件只记录状态，不含领取凭据、需求文字或模型输出。旧数据库第一次由新版本写入时生成基线快照事件，时间是迁移时间。
@@ -450,3 +716,98 @@ macOS 使用内核分配的进程代际和出生时的父进程代际。Linux �
 例如，用户审查任务 5 的第一次尝试后，可以发送 `{"op":"revise","task":5,"expected_attempt":1,"feedback":"请保留响应值，并把成功响应文字提取为常量","model":"<该 Agent 目录中的 ID>"}`，随后发送 `{"op":"resume"}`。如果尝试编号已过期或模型不在该 Agent 的目录，后端会返回错误，原候选仍可审查。
 
 后端持有 SQLite、Git 与本机进程。客户端只需掌握这份协议，无需写数据库、解析 CLI 提示文字或向进程号发送信号。
+
+## Wave 6 工作节点与放置策略
+
+管线可设置 `"worker_pool":"auto"` 或 `"local_only"`。缺省值为 `local_only`。节点可设置 `runs_on` 和 `redispatch_policy`。下例仅允许这个节点使用符合条件的 Linux 工作机。其他没有选择器的节点仍在主机执行。
+
+```json
+{
+  "nodes": [{
+    "id": "gpu-review", "agent": "codex", "role": "review",
+    "instruction": "Review the CUDA build.",
+    "runs_on": {"os":"linux","arch":"x86_64","labels":["gpu=cuda","docker"]},
+    "redispatch_policy": "require_verified_stop"
+  }]
+}
+```
+
+`runs_on` 的 `os` 可为 `macos`、`linux` 或 `windows`，`arch` 可为 `aarch64` 或 `x86_64`。`node` 指向配对返回的稳定节点 ID，本机使用 `local`。每项约束都必须满足。最多 32 个标签，每个标签为 1–64 个小写 ASCII 字母、数字或 `._=/-`。一个非空选择器只为对应任务开放远端。空选择器沿用池策略。调度跳过离线、冷却中和满载节点，优先选择已用槽位比例最低的节点。无约束且负载相等时优先本机。
+
+已提交的放置条件保存在运行库的 `qiao_node_placements` 中，旧库只读打开时采用缺省策略。IPC `{"op":"hub_route","task":1}` 根据该运行的任务、节点工具、放置条件和当前容量返回 `{"node":{...}}` 或 `{"node":null}`。查询本身不预留槽位。集成器在控制主机生成权威合并提交。
+
+### 配对、轮换和节点清单
+
+```sh
+qiao hub init
+qiao hub start --bind 0.0.0.0:7443 --advertise-mdns
+# 在另一终端签发配对邀请，并通过可信渠道交给工作机。
+qiao hub enroll --host hub.example.org --port 7443 --ttl-secs 300
+qiao worker pair "$PAIRING_URI" --name build-linux --labels gpu=cuda,docker --max-concurrency 2
+qiao worker connect --once
+qiao worker connect
+qiao hub nodes
+```
+
+各子命令支持 `--state-dir <DIR>`。macOS 默认使用 `~/Library/Application Support/Qiao/{Hub,Worker}`，Linux 使用 `$XDG_STATE_HOME/qiao/{Hub,Worker}`（缺省 `~/.local/state/qiao`），Windows 客户端使用 `%LOCALAPPDATA%\Qiao\Worker`。默认监听 `127.0.0.1:7443`。`--bind 127.0.0.1:0` 选择空闲端口。启动时输出一行含实际 `addr` 的 JSON，随后签发邀请可省略端口。mDNS 通过系统 Bonjour 或 Avahi 发布 `_qiao-hub._tcp`，只发布服务地址。
+
+`hub init` 返回 `pin`、`staged_pin` 和 `transport`。`hub enroll` 返回 `pairing_uri`、`expires_at_ms`、`addr` 和 `pin`。URI 格式为 `qiao-pair://v1?addr=HOST:PORT&pin=sha256:HEX&token=TOKEN`。有效期为 1–3600 秒，默认 300 秒，一次成功配对即消费。配对成功时终端仅显示节点 ID、名称和指纹。长期 bearer 保存在工作机私有的 `worker.json`，Hub 保存凭据摘要。Unix 状态目录和凭据分别使用 0700、0600 权限。Windows 工作机给凭据设置所有者专用的 ACL。邀请和这个文件都属于凭据。
+
+LAN 连接使用 HTTP/1.1 over TLS。Hub 使用系统 OpenSSL 生成私钥和自签证书，Unix 服务端传输适配器使用 OpenSSL 3。Unix 客户端也可使用支持公钥固定的系统 curl。工作机在同一 TLS 连接上验证证书公钥 DER SubjectPublicKeyInfo 的 SHA-256 后才发送凭据。缺少系统 OpenSSL 时，新 Hub 可以生成仅限数字回环地址的 HMAC 测试身份。这一模式通过邀请内单独的共享密钥验证随机挑战及连接两端的实际地址，回环上的 HTTP 内容可见。已有 TLS 邀请始终要求 TLS。Windows 工作机使用系统 `curl.exe` 的公钥固定功能。
+
+`qiao hub init --rotate-cert --stage` 保留当前证书并返回下一指纹。此时签发的邀请含 `next_pin`。回环测试模式还随新邀请发放第二把节点专用挑战密钥。已配对工作机可用 `worker connect --tls-pin sha256:<下一指纹>` 加载第二个可信指纹。`qiao hub init --rotate-cert` 切换到已暂存的证书。
+
+桌面 IPC 沿用本文开头的 `v/id/request` 格式。以下操作可在创建运行库前使用。
+
+| request | result |
+| --- | --- |
+| `{"op":"hub_nodes"}` | `{"nodes":[...]}`，含 `node_id,name,os,arch,tools,labels,online,last_seen_ms,used,max_concurrency,cooldown_until_ms,rtt_ms` |
+| `{"op":"hub_enroll","host":"buildhost.local","port":7443,"ttl_secs":300}` | 与 CLI 签发邀请相同。可省略 host、port 和 ttl_secs |
+| `{"op":"recipes","project":"/path/to/repo"}` | `{"recipes":[...]}`，每项包含可直接交给 `validate`、`submit` 的 `pipeline` |
+
+`hub_nodes`、`hub_enroll` 和 `hub_route` 支持可选的绝对路径 `state_dir`。前两个操作分别读取和写入全局 Hub 状态。
+
+Hub 打开 `hub.sqlite` 前会解析上级目录的符号链接，包括 macOS 上的 `/var`。数据库文件本身必须是权限为 `0600` 的普通文件，指向数据库的符号链接会被拒绝。注册表尚未创建时，`hub_nodes` 返回空列表。
+
+### Hub HTTP/1.1
+
+所有写操作接受 JSON。消息头上限为 8 KiB，正文上限为 128 KiB。每个连接处理一条请求。除配对外，所有端点要求 `Authorization: Bearer qnode_<64hex>`。服务端根据 bearer 取得唯一的节点身份。正文里的 `node_id` 如存在，必须与认证结果相等。
+
+| 方法和路径 | 正文与结果 |
+| --- | --- |
+| `POST /v1/pair` | `{token,name,capabilities}` → `{node_id,bearer,pin,next_pin,local_key,next_local_key}`。密钥字段仅在回环模式下有值。`capabilities` 为 `{os,arch,labels,tools,max_concurrency}`。并发上限范围 1–256 |
+| `POST /v1/nodes/heartbeat` | `{capabilities,hb_seq,rtt_ms?,cooldown_until_ms?,active_reservations?}` → `{node_id,hb_seq,ttl_remaining_ms}`。冷却用 Unix 毫秒时间。30 秒无心跳则离线。客户端从发送时刻计算剩余时间 |
+| `GET /v1/nodes` | 与 `hub_nodes` 返回相同的节点清单 |
+| `POST /v1/slots/reserve` | `{run_uuid,task_id,attempt?,redispatch_policy?}` → `{reservation_id}`。默认 attempt 为 1。Hub 用一个跨运行事务检查节点容量、冷却和已占槽位，活跃请求重试返回原 ID |
+| `POST /v1/slots/release` | `{reservation_id,stopped?}` → `{released:true}`。严格模式需要该节点监管器的 `stopped:{cleanup_status:"verified_empty",containment_level:...}` |
+| `POST /v1/receipts` | `{reservation_id,receipt}` 或 `{reservation_id,bundle_digest}` → `{registered:true}`。只接收该节点与槽位绑定的登记，同一内容可重放，冲突重放被拒绝 |
+
+预留独立于工作机当前进程，Hub 重启后从私有 SQLite 账本读取。心跳只为明确上报且仍有效的预留续租。`fenced_lease` 在过期后释放容量。`require_verified_stop` 在到期后停止接收新结果，继续占用容量直至收到对应旧预留的严格停机确认。预留仅表示容量。运行服务授权、任务 claim 和审查批准各有自己的凭据与校验。
+
+`CheckReceipt` 包含 `candidate_commit_oid,review_revision,exported_test_tree_oid,export_policy_digest,check_spec_digest,worker_node_id,os,arch,containment_level,exit_code,log_sha256`。登记表示收到了节点报告。要判定检查通过，控制端用 `verify_check_receipt` 对照自己冻结的合并提交、版本、测试树、策略、检查命令、节点、平台及监管等级，再核对实际日志字节和退出码。非零退出码保留为失败证据。
+
+候选 Bundle 使用冻结孤儿提交作为唯一前置，唯一候选引用为 `refs/heads/qiao-candidate`。`verify_quarantined_bundle` 先检查 64 MiB 压缩边界、50,000 个对象和 256 MiB 解压/重建边界，控制主机使用系统 zlib 预检对象，再由 Git 在私有临时对象库中解包。三树检查以真实基线为底，仅叠加冻结清单允许的改动。省略项和经脱敏的只读项须保留原模式及对象 ID。路径大小写冲突与文件/目录替换均被拒绝。对于不能原生保存执行位的文件系统，审计调用方传入 `FileModes::Inherit` 和显式模式改动。已有普通文件默认继承真实基线的执行位。校验返回对象清单，原仓库的引用和工作树保持原值。
+
+`worker connect` 当前负责上报节点和心跳。远端原生程序执行、上传完整 Bundle 以及把检查收据用于最终批准，需要运行调度器接入这些接口。单独运行 `cross-platform-gate` 配方不会生成三个平台的检查凭证。
+
+## 仓库配方
+
+```sh
+qiao recipes list
+qiao recipes list --project "$REPO"
+qiao recipes validate --project "$REPO"
+qiao recipes show feature-duo --project "$REPO"
+```
+
+内置 ID 为 `feature-duo`、`bug-detective`、`contract-refactor`、`adversarial-heal` 和 `cross-platform-gate`。给定项目后，按 ID 排序合并内置配方和 `.qiao/recipes/*.json`。省略项目时只列内置配方。以下 JSON 可保存为 `.qiao/recipes/review.json`。
+
+```json
+{
+  "id":"repo-review","name":"项目审查","description":"检查本次接口修改。",
+  "tags":["review"],"source":"repo",
+  "pipeline":{"nodes":[{"id":"review","agent":"codex","role":"review","instruction":"Review the public API changes."}]},
+  "recommended_check":["cargo","test","--locked","--offline"]
+}
+```
+
+`recommended_check` 是可选的 argv 建议，发现或查看配方时不会执行。列表返回完整配方，`show` 返回单个对象，`validate` 成功返回 `{"valid":true,"count":N}`。无效管线、重复 ID、伪造来源、非普通文件或目录/文件符号链接会使操作失败。每个文件最多 256 KiB，最多 128 个仓库配方，合计最多 1 MiB。

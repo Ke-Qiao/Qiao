@@ -125,7 +125,8 @@ fn unified_library_discovers_claims_previews_and_delivers_for_custom_roles() -> 
     assert_eq!(review["task"]["id"], ids["review"]);
     host.call(
         "complete_task",
-        json!({"id":ids["review"],"token":review["task"]["token"],"result":"reviewed"}),
+        json!({"id":ids["review"],"token":review["task"]["token"],
+            "result":json!({"verdict":"approve","summary":"Reviewed the design","findings":[]}).to_string()}),
     )?;
     assert!(host.call("claim_task", json!({"run":run}))?["task"].is_null());
     let mut other = library_host(tmp.path(), "agy-fe");

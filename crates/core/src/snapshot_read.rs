@@ -1,8 +1,10 @@
 //! Service-facing snapshot queries. Only an owned, fully scrubbed view crosses the boundary.
 //! The caller never supplies a Git object id, a worktree, or a filesystem log path.
 mod artifact;
-pub(crate) use artifact::read_bound_check_log;
-pub use artifact::{ArtifactKind, ArtifactPage, open_bound_check_log};
+mod check_log;
+pub use artifact::{ArtifactKind, ArtifactPage, open_bound_check_log, scrubbed_commit_diff};
+pub(crate) use artifact::{export_diff, read_bound_check_log, read_check_text};
+pub use check_log::open_verified_integration_log;
 
 use crate::{
     Inbox,
@@ -174,20 +176,23 @@ impl Inbox {
         &self,
         auth: &SnapshotReadAuth,
         sid: i64,
-        target: Option<i64>,
+        artifact: Option<(i64, u32)>,
         op: impl FnOnce(&ExportedView) -> Result<T>,
     ) -> Result<T> {
         let tx = self.conn.unchecked_transaction()?;
+        let target = artifact.map(|(id, _)| id);
         authorize(&tx, auth, sid, target)?;
         let (task, attempt, base, tree, policy_id, redacted, omitted): (i64,u32,Option<String>,Option<String>,i64,String,String) = tx.query_row(
             "SELECT task_id,attempt,base_commit_oid,tree_oid,export_policy_id,redacted_paths_json,omitted_manifest_json
              FROM qiao_input_snapshots WHERE snapshot_id=?1", [sid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
         let omissions: Vec<Omission> = serde_json::from_str(&omitted)?;
+        let project = self.project()?.context("snapshot has no Git project")?;
+        let (project_task, project_attempt) = artifact.unwrap_or((task, attempt));
         let view = ExportedView {
             id: sid,
             task,
             attempt,
-            project: self.project()?.context("snapshot has no Git project")?,
+            project: self.attempt_project(&project, project_task, project_attempt)?,
             base: base.context("snapshot has no frozen Git commit")?,
             tree: tree.context("snapshot has no frozen Git tree")?,
             policy: ExportPolicy::load(&tx, policy_id)?,

@@ -406,6 +406,7 @@ pub(crate) fn expand(tx: &Transaction<'_>, id: i64, token: &str, result: &str) -
             params![task.agent, task.worker_prompt(&planner.request)],
         )?;
         let worker = tx.last_insert_rowid();
+        crate::node_placement::inherit_pool(tx, id, worker)?;
         if has_contracts {
             crate::state_machine::ensure_default_service_and_contract_in_tx(
                 tx,

@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 
-#[derive(Serialize)]
+#[derive(serde::Deserialize, Serialize)]
 pub struct Edge {
     pub from: i64,
     pub to: i64,
@@ -24,6 +24,7 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_review_task_id: Option<i64>,
     pub can_enqueue: bool,
+    pub review_gate_passed: bool,
 }
 
 #[derive(Serialize)]
@@ -53,6 +54,8 @@ pub struct CodingStatus {
     #[serde(flatten)]
     pub task: CodingAttemptStatus,
     pub integrations: Vec<CodingAttemptStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_guidance: Vec<crate::state_machine::InFlightGuidanceItem>,
 }
 
 impl CodingStatus {
@@ -214,6 +217,23 @@ fn run_status<'a>(
 }
 
 impl Inbox {
+    /// Compose independently transactional read APIs on this connection. A
+    /// concurrent commit (even activity with no journal event) invalidates the sample.
+    pub fn consistent_read<T>(&self, read: impl Fn() -> Result<T>) -> Result<T> {
+        let version = || {
+            self.conn
+                .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+        };
+        for _ in 0..3 {
+            let before = version()?;
+            let result = read();
+            if before == version()? {
+                return result;
+            }
+        }
+        anyhow::bail!("run changed during replay; retry the read")
+    }
+
     pub(crate) fn status_tasks(&self, id: Option<i64>) -> Result<Vec<Task>> {
         let (diagnostic, join) = if crate::inbox::has_table(&self.conn, "qiao_merge_conflicts")? {
             (
@@ -349,6 +369,7 @@ impl Inbox {
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
+        let excluded = crate::node_placement::locally_excluded(&tx)?;
         let mut assigned_next: HashSet<String> = HashSet::new();
         let mut tasks = Vec::with_capacity(rows.len());
         for (id, agent, task_status) in rows {
@@ -399,7 +420,7 @@ impl Inbox {
                 && if local {
                     offers.contains(&id)
                 } else {
-                    assigned_next.insert(agent.clone())
+                    !excluded.contains(&id) && assigned_next.insert(agent.clone())
                 };
 
             tasks.push(TaskReadiness {
@@ -456,6 +477,7 @@ impl Inbox {
         let project = self.project()?;
         let approval = self.approval()?;
         let candidate = self.active_review_candidate()?;
+        let review_gate_passed = self.review_gate_passed()?;
         let can_enqueue = status != "cancelled"
             && project.is_none()
             && edges.is_empty()
@@ -471,6 +493,7 @@ impl Inbox {
             active_review_revision: candidate.as_ref().map(|c| c.review_revision),
             active_review_task_id: candidate.map(|c| c.integrator_task_id),
             can_enqueue,
+            review_gate_passed,
         })
     }
 
@@ -506,7 +529,7 @@ impl Inbox {
                AND l.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id)
                AND t.agent=?4 AND l.executor_service=t.agent AND {}
                AND NOT EXISTS(SELECT 1 FROM qiao_idempotency_keys k
-                              WHERE k.claim_seq_ref=l.claim_seq AND k.op_kind IN ('claim','takeover'))", crate::inbox::MANAGED_CODE),
+                              WHERE k.claim_seq_ref=l.claim_seq AND k.op_kind IN ('claim','takeover'))", crate::inbox::managed_code_predicate(&tx)?),
             params![id, attempt, crate::crypto::sha256_hex(token.as_bytes()), agent],
             row,
         ).optional()?.context(UNAVAILABLE)?;
@@ -526,18 +549,25 @@ impl Inbox {
             .project()?
             .context("coding status requires a pinned Git project")?;
         let cancelled = self.is_cancelled()?;
+        let pending_guidance = if task.2 == "claimed" && !cancelled {
+            crate::operator_steering::pending_for_status(&tx, id, token)?
+        } else {
+            Vec::new()
+        };
         tx.commit()?;
 
-        let task = CodingAttemptStatus::from_row(task, &project, cancelled)?;
+        let coding = self.coding_baseline(&project)?;
+        let task = CodingAttemptStatus::from_row(task, &coding, cancelled)?;
         if let Some(commit) = &task.commit {
             ensure!(
-                crate::frozen_git::ancestor(&project.root, &project.base, commit)?,
+                crate::frozen_git::ancestor(&coding.root, &coding.base, commit)?,
                 "coding candidate does not descend from the pinned baseline"
             );
         }
         let integrations = integrations
             .into_iter()
             .map(|row| {
+                let project = self.attempt_project(&project, row.0, row.1)?;
                 let mut check = CodingAttemptStatus::from_row(row, &project, cancelled)?;
                 if check.status == "failed"
                     && let Some(log) = self.check_log_attempt(check.id, check.attempt)?.log
@@ -556,7 +586,11 @@ impl Inbox {
                 if let Some(commit) = &check.commit {
                     // A graph dependency alone does not prove this exact revision was tested.
                     let included = match &task.commit {
-                        Some(code) => crate::frozen_git::ancestor(&project.root, code, commit)?,
+                        Some(code) => crate::frozen_git::ancestor(
+                            &project.root,
+                            code,
+                            &self.inclusion_commit(check.id, commit)?,
+                        )?,
                         None => false,
                     };
                     if !included {
@@ -567,7 +601,11 @@ impl Inbox {
                 Ok(check)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(CodingStatus { task, integrations })
+        Ok(CodingStatus {
+            task,
+            integrations,
+            pending_guidance,
+        })
     }
 }
 

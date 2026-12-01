@@ -1,5 +1,5 @@
-//! Object-only Git snapshots. These commands never consult the index or read a checked-out file.
-//! Only object creation and our private refs mutate the repository; nothing updates HEAD.
+//! Snapshot construction uses Git objects and private refs. Contract verification also
+//! creates a temporary detached checkout. Neither operation moves the source HEAD.
 use crate::crypto::new_uuid_v4;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -12,7 +12,9 @@ use std::{
 };
 
 mod binding;
+mod contract;
 pub(crate) use binding::{Basis, Prepared};
+pub(crate) use contract::{changed_paths, changed_tree_paths, check_worktree};
 #[cfg(test)]
 mod tests;
 
@@ -88,7 +90,7 @@ fn execute(cmd: &mut Command, input: &[u8], cap: usize) -> Result<(ExitStatus, V
     })
 }
 
-fn run(root: &Path, args: &[&str], input: &[u8], cap: usize) -> Result<Vec<u8>> {
+pub(crate) fn run(root: &Path, args: &[&str], input: &[u8], cap: usize) -> Result<Vec<u8>> {
     let (status, bytes) = execute(&mut command(root, args), input, cap)?;
     ensure!(
         status.success(),
@@ -103,6 +105,7 @@ fn oid_cmd(root: &Path, args: &[&str], input: &[u8]) -> Result<String> {
     ensure!(valid_oid(s), "Git did not return a full object id");
     Ok(s.into())
 }
+
 pub(crate) fn common_dir(root: &Path) -> Result<PathBuf> {
     let raw = run(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"], &[], 64 * 1024)?;
     let path = std::str::from_utf8(&raw)?.strip_suffix('\n').context("invalid Git common directory")?;
@@ -480,6 +483,5 @@ fn synthesis(root: &Path, origin: &str, inputs: &[String]) -> Result<(String, St
         }
     }
     let tree = tree_of(root, &head)?;
-    let candidate = commit(root, &tree, &[&head])?;
-    Ok((candidate, tree))
+    Ok((head, tree))
 }

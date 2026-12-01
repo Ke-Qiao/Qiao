@@ -22,6 +22,30 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Operation {
+    ReviewVerdicts,
+    HealStatus,
+    ContextCapsule,
+    PlaybookRead {
+        project: PathBuf,
+    },
+    PlaybookDistill {
+        project: PathBuf,
+        library: PathBuf,
+        #[serde(default)]
+        write: bool,
+    },
+    Timeline,
+    Analytics {
+        project: PathBuf,
+        library: PathBuf,
+    },
+    ExportBundle {
+        out: PathBuf,
+    },
+    InspectBundle {
+        #[serde(alias = "path")]
+        file: PathBuf,
+    },
     SnapshotTree { auth: qiao_core::snapshot_read::SnapshotReadAuth, snapshot_id: i64 },
     SnapshotReadFile { auth: qiao_core::snapshot_read::SnapshotReadAuth, snapshot_id: i64, path: String, start_line: usize, end_line: usize },
     SnapshotSearch { auth: qiao_core::snapshot_read::SnapshotReadAuth, snapshot_id: i64, query: String, path_prefix: Option<String>, max_matches: usize },
@@ -30,6 +54,18 @@ pub(super) enum Operation {
     AckServiceEvents { service_token: String, acked_seq: i64 },
     PostFollowUp { service_token: String, request_id: String, task_id: Option<i64>, severity: String, summary: String, external_ref: Option<String> },
     FollowUps { after_id: i64, limit: usize },
+    HubRoute {
+        task: i64,
+        state_dir: Option<PathBuf>,
+    },
+    HubNodes { state_dir: Option<PathBuf> },
+    HubEnroll {
+        state_dir: Option<PathBuf>,
+        ttl_secs: Option<u32>,
+        host: Option<String>,
+        port: Option<u16>,
+    },
+    Recipes { project: Option<PathBuf> },
     Doctor,
     Inventory,
     ProjectRuns {
@@ -62,10 +98,16 @@ pub(super) enum Operation {
         pipeline: Pipeline,
         request: String,
         project: Option<PathBuf>,
+        context_capsule: Option<qiao_core::capsule::ContextCapsule>,
+        #[serde(default)]
+        disable_playbook: bool,
     },
     SubmitAuto {
         request: String,
         project: Option<PathBuf>,
+        context_capsule: Option<qiao_core::capsule::ContextCapsule>,
+        #[serde(default)]
+        disable_playbook: bool,
     },
     Enqueue {
         agent: String,
@@ -113,14 +155,22 @@ pub(super) enum Operation {
         offset: u64,
         limit: Option<usize>,
     },
+    Collisions,
+    Steer(crate::steering::Steer),
+    Takeover(crate::steering::Takeover),
+    HumanPatch(crate::steering::HumanPatch),
     Guidance {
         task: i64,
         #[serde(alias = "content")]
-        text: String,
+        text: Option<String>,
     },
     CancelTask {
         task: i64,
     },
+    ConflictInfo {
+        task: i64,
+    },
+    ContractLocks,
     ResolveConflict {
         task: i64,
         agent: String,
@@ -156,6 +206,24 @@ pub(super) enum Operation {
         #[serde(default)]
         default_effort: bool,
     },
+    DiffAttribution {
+        task: i64,
+    },
+    ReviseComments {
+        integration_task: i64,
+        comments: Vec<crate::diff_attribution::Comment>,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+    },
+    PreviewArtifacts {
+        task: i64,
+        attempt: Option<u32>,
+    },
+    DeliveryStatus(crate::delivery_ext::Target),
+    RebaseVerify(crate::delivery_ext::Rebase),
+    PrDraft(crate::delivery_ext::Draft),
+    #[serde(alias = "deliver_pr")]
+    CreatePr(crate::delivery_ext::Create),
     Review {
         task: i64,
     },
@@ -189,6 +257,19 @@ pub(super) enum Operation {
 
 pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
     Ok(match op {
+        Operation::ContextCapsule => to_value(Inbox::open_read_only(db)?.context_capsule()?)?,
+        Operation::PlaybookRead { project } => to_value(crate::playbook::show(&project)?)?,
+        Operation::PlaybookDistill {
+            project,
+            library,
+            write,
+        } => to_value(crate::playbook::distill(&project, &library, write)?)?,
+        Operation::Timeline => to_value(crate::analytics::timeline(db)?)?,
+        Operation::Analytics { project, library } => {
+            to_value(crate::analytics::project(&project, &library)?)?
+        }
+        Operation::ExportBundle { out } => to_value(crate::qiaorun::export(db, &out)?)?,
+        Operation::InspectBundle { file } => to_value(crate::qiaorun::inspect(&file)?)?,
         Operation::SnapshotTree{auth,snapshot_id}=>to_value(Inbox::open_read_only(db)?.snapshot_tree(&auth,snapshot_id)?)?,
         Operation::SnapshotReadFile{auth,snapshot_id,path,start_line,end_line}=>to_value(Inbox::open_read_only(db)?.snapshot_read_file(&auth,snapshot_id,&path,start_line,end_line)?)?,
         Operation::SnapshotSearch{auth,snapshot_id,query,path_prefix,max_matches}=>to_value(Inbox::open_read_only(db)?.snapshot_search(&auth,snapshot_id,&query,path_prefix.as_deref(),max_matches)?)?,
@@ -197,6 +278,15 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::AckServiceEvents{service_token,acked_seq}=>to_value(backend::existing(db)?.ack_service_events(&service_token,acked_seq)?)?,
         Operation::PostFollowUp{service_token,request_id,task_id,severity,summary,external_ref}=>to_value(backend::existing(db)?.post_follow_up(&service_token,&request_id,task_id,&severity,&summary,external_ref.as_deref())?)?,
         Operation::FollowUps{after_id,limit}=>to_value(Inbox::open_read_only(db)?.list_follow_ups(after_id,limit)?)?,
+        Operation::HubRoute { task, state_dir } => qiao::hub::route(db, state_dir.as_deref(), task)?,
+        Operation::HubNodes { state_dir } => qiao::hub::nodes(state_dir.as_deref())?,
+        Operation::HubEnroll { state_dir, ttl_secs, host, port } => qiao::hub::enroll(
+            state_dir.as_deref(),
+            ttl_secs.unwrap_or(qiao::hub::DEFAULT_TTL),
+            host.as_deref().unwrap_or("127.0.0.1"),
+            port,
+        )?,
+        Operation::Recipes { project } => qiao::recipes::list(project.as_deref())?,
         Operation::Doctor => to_value(qiao_agents::discover())?,
         Operation::Inventory => to_value(inventory::inspect(db)?)?,
         Operation::ProjectRuns { project, library } => {
@@ -231,18 +321,31 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             json!({"valid": true})
         }
         Operation::Submit {
-            pipeline,
+            mut pipeline,
             request,
             project,
-        } => to_value(backend::submit(db, pipeline, &request, project.as_deref())?)?,
-        Operation::SubmitAuto { request, project } => {
-            let pipeline = crate::templates::auto(project.is_some())?;
+            context_capsule,
+            disable_playbook,
+        } => {
+            pipeline.set_handoff(context_capsule, disable_playbook)?;
+            to_value(backend::submit(db, pipeline, &request, project.as_deref())?)?
+        }
+        Operation::SubmitAuto {
+            request,
+            project,
+            context_capsule,
+            disable_playbook,
+        } => {
+            let mut pipeline = crate::templates::auto(project.is_some())?;
+            pipeline.set_handoff(context_capsule, disable_playbook)?;
             to_value(backend::submit(db, pipeline, &request, project.as_deref())?)?
         }
         Operation::Enqueue { agent, instruction } => {
             to_value(Inbox::open(db)?.enqueue(&agent, &instruction)?)?
         }
         Operation::Snapshot => to_value(Inbox::open_read_only(db)?.snapshot()?)?,
+        Operation::ReviewVerdicts => to_value(Inbox::open_read_only(db)?.review_verdicts()?)?,
+        Operation::HealStatus => to_value(Inbox::open_read_only(db)?.heal_status()?)?,
         Operation::Status { task } => {
             let inbox = Inbox::open_read_only(db)?;
             match task {
@@ -291,10 +394,16 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             offset,
             limit.unwrap_or(4096),
         )?)?,
-        Operation::Guidance { task, text } => {
-            to_value(backend::existing(db)?.operator_guidance(task, &text)?)?
-        }
+        Operation::Collisions => to_value(crate::collisions::report(db)?)?,
+        Operation::Steer(op) => crate::steering::steer(db, op)?,
+        Operation::Takeover(op) => crate::steering::takeover(db, op)?,
+        Operation::HumanPatch(op) => crate::steering::human_patch(db, op)?,
+        Operation::Guidance { task, text } => crate::steering::guidance(db, task, text)?,
         Operation::CancelTask { task } => to_value(backend::cancel_task(db, task)?)?,
+        Operation::ConflictInfo { task } => {
+            to_value(Inbox::open_read_only(db)?.conflict_info(task)?)?
+        }
+        Operation::ContractLocks => to_value(Inbox::open_read_only(db)?.contract_locks()?)?,
         Operation::ResolveConflict {
             task,
             agent,
@@ -307,6 +416,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             expected_attempt,
             Some(qiao_core::pipeline::ConflictResolver {
                 agent,
+                max_attempts: None,
                 model,
                 reasoning_effort,
             }),
@@ -340,6 +450,26 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             default_effort,
             feedback.as_deref(),
         )?)?,
+        Operation::DiffAttribution { task } => to_value(crate::diff_attribution::read(db, task)?)?,
+        Operation::ReviseComments {
+            integration_task,
+            comments,
+            model,
+            reasoning_effort,
+        } => crate::diff_attribution::revise(
+            db,
+            integration_task,
+            &comments,
+            model.as_deref(),
+            reasoning_effort.as_deref(),
+        )?,
+        Operation::PreviewArtifacts { task, attempt } => {
+            crate::visual_gate::preview(db, task, attempt)?
+        }
+        Operation::DeliveryStatus(args) => crate::delivery_ext::status(db, &args)?,
+        Operation::RebaseVerify(args) => crate::delivery_ext::rebase(db, &args)?,
+        Operation::PrDraft(args) => crate::delivery_ext::draft(db, &args)?,
+        Operation::CreatePr(args) => crate::delivery_ext::create(db, &args)?,
         Operation::Review { task } => backend::review_json(db, task)?,
         Operation::ExportPatch { task } => {
             let mut bytes = Vec::new();

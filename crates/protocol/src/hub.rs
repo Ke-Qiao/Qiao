@@ -1,0 +1,210 @@
+//! Shared contracts for the worker registry, placement and deterministic check results.
+pub mod host;
+
+use crate::{
+    crypto::{constant_time_eq, sha256_hex},
+    lineage::ContainmentLevel,
+    placement::{Placement, TargetArch, TargetOs, WorkerPoolPolicy},
+};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{cmp::Ordering, collections::BTreeSet};
+
+pub const HEARTBEAT_TTL_MS: i64 = 30_000;
+pub const MAX_CONCURRENCY: u32 = 256;
+
+pub fn valid_label(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._=/-".contains(&b))
+}
+
+pub fn validate_labels(labels: &BTreeSet<String>) -> Result<()> {
+    ensure!(
+        labels.len() <= 32 && labels.iter().all(|label| valid_label(label)),
+        "expected at most 32 labels of 1–64 lowercase ASCII letters, digits or ._=/-"
+    );
+    Ok(())
+}
+
+pub fn hex_of_len(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn valid_pin(s: &str) -> bool {
+    s.strip_prefix("sha256:").is_some_and(|h| hex_of_len(h, 64))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Capabilities {
+    pub os: TargetOs,
+    pub arch: TargetArch,
+    #[serde(default)]
+    pub labels: BTreeSet<String>,
+    #[serde(default)]
+    pub tools: BTreeSet<String>,
+    pub max_concurrency: u32,
+}
+
+impl Capabilities {
+    pub fn validate(&self) -> Result<()> {
+        validate_labels(&self.labels)?;
+        ensure!(
+            self.tools
+                .iter()
+                .all(|t| crate::NATIVE_AGENT_IDS.contains(&t.as_str())),
+            "unknown worker tool"
+        );
+        ensure!(
+            (1..=MAX_CONCURRENCY).contains(&self.max_concurrency),
+            "invalid max_concurrency"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HubNode {
+    pub node_id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub capabilities: Capabilities,
+    pub is_local: bool,
+    pub online: bool,
+    pub last_seen_ms: i64,
+    pub used: u32,
+    pub cooldown_until_ms: i64,
+    pub rtt_ms: Option<u32>,
+}
+
+impl HubNode {
+    pub fn available(&self, now_ms: i64) -> bool {
+        self.online
+            && (0..HEARTBEAT_TTL_MS).contains(&now_ms.saturating_sub(self.last_seen_ms))
+            && self.used < self.capabilities.max_concurrency
+            && self.cooldown_until_ms <= now_ms
+    }
+}
+
+/// Compare integer load fractions exactly. Resolve equal loads deterministically.
+pub fn select_best_node<'a>(
+    nodes: &'a [HubNode],
+    pool: WorkerPoolPolicy,
+    placement: &Placement,
+    now_ms: i64,
+) -> Option<&'a HubNode> {
+    nodes
+        .iter()
+        .filter(|n| {
+            let cap = &n.capabilities;
+            n.available(now_ms)
+                && placement.matches_candidate(
+                    pool,
+                    n.is_local,
+                    cap.os,
+                    cap.arch,
+                    &cap.labels,
+                    &n.node_id,
+                )
+        })
+        .min_by(|a, b| {
+            let load = (u64::from(a.used) * u64::from(b.capabilities.max_concurrency))
+                .cmp(&(u64::from(b.used) * u64::from(a.capabilities.max_concurrency)));
+            load.then_with(|| {
+                if placement.is_unconstrained() {
+                    b.is_local.cmp(&a.is_local)
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .then_with(|| a.node_id.cmp(&b.node_id))
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CheckBinding {
+    pub candidate_commit_oid: String,
+    pub review_revision: i64,
+    pub exported_test_tree_oid: String,
+    pub export_policy_digest: String,
+    pub check_spec_digest: String,
+    pub worker_node_id: String,
+    pub os: TargetOs,
+    pub arch: TargetArch,
+    pub containment_level: ContainmentLevel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckReceipt {
+    #[serde(flatten)]
+    pub binding: CheckBinding,
+    pub exit_code: i32,
+    pub log_sha256: String,
+}
+
+impl CheckReceipt {
+    pub fn validate(&self) -> Result<()> {
+        let b = &self.binding;
+        let size = b.candidate_commit_oid.len();
+        ensure!(
+            matches!(size, 40 | 64)
+                && hex_of_len(&b.candidate_commit_oid, size)
+                && hex_of_len(&b.exported_test_tree_oid, size),
+            "invalid check Git object ID"
+        );
+        ensure!(
+            b.review_revision > 0 && valid_label(&b.worker_node_id),
+            "invalid revision or worker"
+        );
+        ensure!(
+            [
+                &b.export_policy_digest,
+                &b.check_spec_digest,
+                &self.log_sha256
+            ]
+            .into_iter()
+            .all(|d| hex_of_len(d, 64)),
+            "invalid check digest"
+        );
+        ensure!(
+            matches!(
+                (b.os, b.containment_level),
+                (TargetOs::Macos, ContainmentLevel::StrictKernelGeneration)
+                    | (
+                        TargetOs::Linux,
+                        ContainmentLevel::StrictCgroupV2 | ContainmentLevel::BestEffortSession
+                    )
+                    | (TargetOs::Windows, ContainmentLevel::StrictJobObject)
+            ),
+            "containment does not match OS"
+        );
+        Ok(())
+    }
+}
+
+/// The caller supplies the controller's frozen expectation and actual log bytes.
+pub fn verify_check_receipt(
+    receipt: &CheckReceipt,
+    expected: &CheckBinding,
+    log: &[u8],
+) -> Result<()> {
+    receipt.validate()?;
+    ensure!(
+        &receipt.binding == expected,
+        "receipt does not match the required merged-candidate check"
+    );
+    ensure!(
+        constant_time_eq(receipt.log_sha256.as_bytes(), sha256_hex(log).as_bytes()),
+        "check log digest mismatch"
+    );
+    ensure!(
+        receipt.exit_code == 0,
+        "required check failed with exit code {}",
+        receipt.exit_code
+    );
+    Ok(())
+}

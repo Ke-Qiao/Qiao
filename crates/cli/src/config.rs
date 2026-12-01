@@ -52,6 +52,8 @@ pub struct Config {
     pub checks: Option<Vec<CheckStep>>,
     pub worktree_setup: Option<WorktreeSetup>,
     pub cleanup_on_approve: Option<bool>,
+    #[serde(flatten)]
+    pub visual: crate::visual_gate::Options,
 }
 
 pub fn user_dir() -> Option<PathBuf> {
@@ -136,6 +138,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        self.visual.validate()?;
         ensure!(self.concurrency != Some(0), "concurrency must be positive");
         if let Some(id) = &self.default_model {
             qiao_agents::models::validate_model_id(id)?;

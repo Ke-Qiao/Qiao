@@ -94,6 +94,12 @@ pub struct Placement {
 }
 
 impl Placement {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        crate::hub::validate_labels(&self.labels)?;
+        anyhow::ensure!(self.node.as_deref().is_none_or(crate::hub::valid_label), "invalid placement node ID");
+        Ok(())
+    }
+
     pub fn is_unconstrained(&self) -> bool {
         self.os.is_none() && self.arch.is_none() && self.labels.is_empty() && self.node.is_none()
     }

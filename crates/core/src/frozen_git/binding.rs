@@ -36,6 +36,8 @@ pub(crate) struct Basis {
     guidance: Vec<(i64, String)>,
     // Raw DB results are retained until after the read tx; parsing/Git never runs in a writer.
     sources: Vec<Source>,
+    first_source_is_handoff: bool,
+    review_inputs: Option<Vec<crate::review_loop::dossier::Ancestor>>,
     // Distinguish a Git-output handoff from arbitrary text even when its immutable
     // candidate oid lives in a service receipt instead of the human-facing result.
     git_parents: BTreeMap<i64, Option<String>>,
@@ -122,11 +124,21 @@ impl Basis {
             None
         };
         let mut sources = Vec::new();
+        let mut first_source_is_handoff = false;
+        let review_inputs = (contract.required_role == TaskRole::Review)
+            .then(|| crate::review_loop::dossier::ancestors(conn, task_id))
+            .transpose()?;
         if project.is_some() {
             if contract.required_role == TaskRole::Code {
-                // Same revision base used by the native worker: the last completed coding attempt,
-                // not an abandoned working directory or an old integration candidate.
-                if let Some(s) = conn
+                // Native and hosted workers start with the same saved handoff or completed revision.
+                if let Some(result) = crate::operator_steering::handoff_for(conn, task_id, attempt)?
+                {
+                    first_source_is_handoff = true;
+                    sources.push(Source {
+                        result,
+                        committed_oid: None,
+                    });
+                } else if let Some(s) = conn
                     .query_row(
                         "SELECT a.result, (SELECT s.candidate_commit_oid FROM qiao_submissions s
                         WHERE s.task_id=a.task_id AND s.attempt=a.number AND s.state='committed')
@@ -156,9 +168,10 @@ impl Basis {
                     WHERE s.task_id=t.id AND s.state='committed' AND
                       s.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id))
                 FROM ranked r JOIN inbox_tasks t ON t.id=r.id
-                JOIN qiao_task_contracts c ON c.task_id=t.id WHERE t.status='completed' AND c.required_role='code'
-                ORDER BY r.depth DESC,t.id")?;
-            for row in sql.query_map([task_id], source_row)? {
+                JOIN qiao_task_contracts c ON c.task_id=t.id WHERE t.status='completed'
+                AND (c.required_role='code' OR (?2 AND c.required_role='integrate'))
+                ORDER BY (c.required_role='integrate') DESC,r.depth DESC,t.id")?;
+            for row in sql.query_map(params![task_id, review_inputs.is_some()], source_row)? {
                 sources.push(row?);
             }
         }
@@ -185,6 +198,8 @@ impl Basis {
             upstream: collect_upstream_summary_json(conn, task_id)?,
             guidance: active_guidance_for_attempt(conn, task_id, attempt)?,
             sources,
+            first_source_is_handoff,
+            review_inputs,
             adapter,
             snapshot_read,
         })
@@ -329,17 +344,35 @@ impl Prepared {
         let adapter = serde_json::from_str::<AdapterBinding>(&b.adapter)?;
         let limit = adapter.max_initial_input_bytes;
         let include_files = b.snapshot_read
+            && b.review_inputs.is_none()
             && !managed_worktree
             && !matches!(
                 adapter.transport,
                 TransportKind::NativeCli | TransportKind::Builtin
             );
-        let mut prompt = policy.scrub(&b.instruction).sanitized_text;
+        // Scrub decoded fields before serializing them into the review prompt. JSON
+        // escaping would otherwise hide multiline values from the diagnostic scrubber.
+        let scrub = |text: &str| {
+            if b.review_inputs.is_some() {
+                qiao_protocol::redaction::scrub_diagnostic(text)
+            } else {
+                policy.scrub(text).sanitized_text
+            }
+        };
+        let mut prompt = if b.review_inputs.is_some() {
+            crate::review_loop::dossier::assignment(&b.instruction, limit)
+        } else {
+            scrub(&b.instruction)
+        };
         let mut omitted = Vec::<Value>::new();
         let mut redacted = Vec::new();
         let project = b.project_for_objects();
         if !b.guidance.is_empty() {
-            let guidance:Vec<_>=b.guidance.iter().map(|(id,text)|json!({"guidance_id":id,"content":policy.scrub(text).sanitized_text})).collect();
+            let guidance: Vec<_> = b
+                .guidance
+                .iter()
+                .map(|(id, text)| json!({"guidance_id":id,"content":scrub(text)}))
+                .collect();
             prompt.push_str("\n\nActive guidance (data)\n");
             prompt.push_str(&serde_json::to_string(&guidance)?);
         }
@@ -372,9 +405,9 @@ impl Prepared {
                         Value::Null if !raw.trim_start().starts_with(['{', '[']) => raw,
                         _ => "",
                     };
-                    json!({"commit":oid,"summary":policy.scrub(summary).sanitized_text}).to_string()
+                    json!({"commit":oid,"summary":scrub(summary)}).to_string()
                 } else {
-                    policy.scrub(raw).sanitized_text
+                    scrub(raw)
                 };
                 item["result"] = Value::String(result);
             }
@@ -385,21 +418,39 @@ impl Prepared {
         }
         // Goal, acceptance criteria, guidance, and the upstream handoff are indivisible. An
         // impossible budget is an error, not a silently incomplete assignment.
-        if prompt.len() > limit {
+        if prompt.len() > limit && b.review_inputs.is_none() {
             return Err(anyhow::Error::new(InputTooLarge).context(format!(
                 "mandatory snapshot context is {} bytes, exceeds connector limit {limit}; goal and guidance were not truncated",prompt.len())));
         }
         let mut base = b.contract.origin_base_commit_oid.clone();
         let mut tree = None;
         let mut new_blob_flags = None;
+        let mut separate_diffs = Vec::new();
         if let Some(p) = project {
             let inputs = b
                 .sources
                 .iter()
                 .map(|source| source.commit(p))
                 .collect::<Result<Vec<_>>>()?;
+            let handoff = inputs
+                .first()
+                .filter(|_| b.first_source_is_handoff)
+                .map(String::as_str);
             let (commit, tree_id) = match synthesis(&p.root, &p.base, &inputs) {
                 Ok(pair) => pair,
+                Err(e) if e.is::<super::SnapshotMergeConflict>() && b.review_inputs.is_some() => {
+                    // A review before integration can inspect each branch without resolving the merge.
+                    for oid in &inputs {
+                        ensure!(
+                            super::ancestor(&p.root, &p.base, oid)?,
+                            "candidate is outside the pinned baseline"
+                        );
+                        if !separate_diffs.contains(oid) {
+                            separate_diffs.push(oid.clone());
+                        }
+                    }
+                    (p.base.clone(), tree_of(&p.root, &p.base)?)
+                }
                 Err(e)
                     if e.is::<super::SnapshotMergeConflict>()
                         && matches!(
@@ -425,8 +476,17 @@ impl Prepared {
                 }
                 Err(e) => return Err(e),
             };
+            // Reviews and takeovers pin the exact commit the operator saw.
+            let commit = if !inputs.is_empty()
+                && b.review_inputs.is_none()
+                && handoff != Some(commit.as_str())
+            {
+                super::commit(&p.root, &tree_id, &[&commit])?
+            } else {
+                commit
+            };
             let manifest = manifest(conn, &p.root, &tree_id, &b.policy_digest, policy)?;
-            if !inputs.is_empty() {
+            if !inputs.is_empty() && b.review_inputs.is_none() {
                 let origin = entries(&p.root, &tree_of(&p.root, &p.base)?)?;
                 let mut old: BTreeMap<_, _> = origin
                     .into_iter()
@@ -478,6 +538,17 @@ impl Prepared {
             new_blob_flags = manifest.new_blob_flags;
             base = Some(commit);
             tree = Some(tree_id);
+        }
+        if let Some(inputs) = &b.review_inputs {
+            prompt = crate::review_loop::dossier::build(
+                conn,
+                inputs,
+                project.zip(base.as_deref()),
+                &separate_diffs,
+                policy,
+                &prompt,
+                limit,
+            )?;
         }
         Ok(Self {
             base,

@@ -16,18 +16,18 @@ const ENTRY_LIMIT: usize = 4096;
 const DATABASE_LIMIT: usize = 128;
 
 #[derive(Serialize)]
-pub struct Overview {
-    project: PathBuf,
-    library: PathBuf,
-    runs: Vec<Run>,
-    skipped: usize,
+pub struct Overview<T> {
+    pub project: PathBuf,
+    pub library: PathBuf,
+    pub runs: Vec<T>,
+    pub skipped: usize,
     other_projects: usize,
     unbound: usize,
-    truncated: bool,
+    pub truncated: bool,
 }
 
 #[derive(Serialize)]
-struct Run {
+pub struct Run {
     #[serde(flatten)]
     metadata: qiao_core::view::ProjectRunMetadata,
     database: PathBuf,
@@ -40,7 +40,7 @@ struct Run {
     usage: Option<RunUsage>,
 }
 
-impl Overview {
+impl<T> Overview<T> {
     fn scan_directory(
         &mut self,
         dir: &Path,
@@ -94,7 +94,11 @@ impl Overview {
         Ok(children)
     }
 
-    fn inspect(&mut self, path: PathBuf) -> Result<()> {
+    fn inspect(
+        &mut self,
+        path: PathBuf,
+        read: &impl Fn(&Path, &Inbox, qiao_core::pipeline::Project) -> Result<T>,
+    ) -> Result<()> {
         let metadata = fs::symlink_metadata(&path)?;
         ensure!(
             metadata.is_file() && metadata.nlink() == 1 && path.canonicalize()? == path,
@@ -110,23 +114,16 @@ impl Overview {
             self.other_projects += 1;
             return Ok(());
         }
-        let (status, task_counts) = db.task_counts()?;
-        self.runs.push(Run {
-            metadata: db.project_run_metadata()?,
-            driver_state: background::status(&path).ok().map(|s| s.state),
-            live_sessions: qiao_mcp::sessions::live_count(&path).ok(),
-            usage: db.usage().ok(),
-            database: path,
-            base: pinned.base,
-            branch: pinned.branch,
-            status,
-            task_counts,
-        });
+        self.runs.push(read(&path, &db, pinned)?);
         Ok(())
     }
 }
 
-pub fn list(project: &Path, library: &Path) -> Result<Overview> {
+pub fn scan<T>(
+    project: &Path,
+    library: &Path,
+    read: impl Fn(&Path, &Inbox, qiao_core::pipeline::Project) -> Result<T>,
+) -> Result<Overview<T>> {
     let project = git::project(project)?.root;
     ensure!(
         fs::symlink_metadata(library)
@@ -162,10 +159,28 @@ pub fn list(project: &Path, library: &Path) -> Result<Overview> {
     databases.sort();
     result.truncated |= databases.len() > DATABASE_LIMIT;
     for path in databases.into_iter().take(DATABASE_LIMIT) {
-        if result.inspect(path).is_err() {
+        if result.inspect(path, &read).is_err() {
             result.skipped += 1;
         }
     }
+    Ok(result)
+}
+
+pub fn list(project: &Path, library: &Path) -> Result<Overview<Run>> {
+    let mut result = scan(project, library, |path, db, pinned| {
+        let (status, task_counts) = db.task_counts()?;
+        Ok(Run {
+            metadata: db.project_run_metadata()?,
+            driver_state: background::status(path).ok().map(|s| s.state),
+            live_sessions: qiao_mcp::sessions::live_count(path).ok(),
+            usage: db.usage().ok(),
+            database: path.to_owned(),
+            base: pinned.base,
+            branch: pinned.branch,
+            status,
+            task_counts,
+        })
+    })?;
     result.runs.sort_by(|a, b| {
         b.metadata
             .latest_activity

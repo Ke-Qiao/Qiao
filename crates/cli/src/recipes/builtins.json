@@ -1,0 +1,267 @@
+[
+  {
+    "id": "feature-duo",
+    "name": "双人功能开发团",
+    "description": "先定接口，前后端并行开发，再合并、检查和报告。",
+    "tags": [
+      "feature",
+      "parallel"
+    ],
+    "source": "builtin",
+    "pipeline": {
+      "nodes": [
+        {
+          "id": "plan",
+          "agent": "agy-cli",
+          "role": "plan",
+          "instruction": "Produce a short implementation plan for the request, including a shared interface, a frontend assignment, a backend assignment and the acceptance criteria."
+        },
+        {
+          "id": "frontend",
+          "agent": "claude",
+          "needs": [
+            "plan"
+          ],
+          "instruction": "Implement the frontend assignment in this working directory following the shared interface. Report the files changed."
+        },
+        {
+          "id": "backend",
+          "agent": "codex",
+          "needs": [
+            "plan"
+          ],
+          "instruction": "Implement the backend assignment in this working directory following the shared interface. Report the files changed."
+        },
+        {
+          "id": "test",
+          "agent": "integrator",
+          "needs": [
+            "frontend",
+            "backend"
+          ],
+          "instruction": "Combine both candidate commits and run the operator-selected integration check."
+        },
+        {
+          "id": "report",
+          "agent": "agy-cli",
+          "role": "report",
+          "needs": [
+            "test"
+          ],
+          "instruction": "Summarize what was integrated, which check was run, its result, and what the user should review before approving the commit."
+        }
+      ]
+    },
+    "recommended_check": null
+  },
+  {
+    "id": "bug-detective",
+    "name": "疑难 Bug 双模型侦探团",
+    "description": "两位审查者独立复现和定位同一个故障，修复节点用回归测试验证结论。",
+    "tags": [
+      "debug",
+      "regression"
+    ],
+    "source": "builtin",
+    "pipeline": {
+      "nodes": [
+        {
+          "id": "trace",
+          "agent": "claude",
+          "instruction": "Trace the failing path and give a minimal reproduction with evidence.",
+          "role": "review"
+        },
+        {
+          "id": "hypotheses",
+          "agent": "codex",
+          "instruction": "Independently reproduce the bug and test competing causes.",
+          "role": "review"
+        },
+        {
+          "id": "fix",
+          "agent": "codex",
+          "instruction": "Compare both investigations, add a regression test and fix the confirmed cause.",
+          "needs": [
+            "trace",
+            "hypotheses"
+          ],
+          "role": "code"
+        },
+        {
+          "id": "verify",
+          "agent": "integrator",
+          "instruction": "Run the regression and the project checks on the merged fix.",
+          "needs": [
+            "fix"
+          ]
+        }
+      ]
+    },
+    "recommended_check": null
+  },
+  {
+    "id": "contract-refactor",
+    "name": "契约测试锁定安全重构",
+    "description": "先提交可执行的契约测试，再重构实现并验证兼容性。",
+    "tags": [
+      "refactor",
+      "contract"
+    ],
+    "source": "builtin",
+    "pipeline": {
+      "nodes": [
+        {
+          "id": "contract",
+          "agent": "claude",
+          "instruction": "Capture observable behavior in contract tests before modifying the implementation.",
+          "role": "code"
+        },
+        {
+          "id": "refactor",
+          "agent": "codex",
+          "instruction": "Refactor the implementation, preserving the contract tests and their behavior.",
+          "needs": [
+            "contract"
+          ],
+          "role": "code"
+        },
+        {
+          "id": "verify",
+          "agent": "integrator",
+          "instruction": "Check the combined candidate against the frozen contract.",
+          "needs": [
+            "contract",
+            "refactor"
+          ]
+        }
+      ]
+    },
+    "recommended_check": null
+  },
+  {
+    "id": "adversarial-heal",
+    "name": "对抗交叉审查管线",
+    "description": "让独立审查者寻找候选中的反例，再由实现者修复并复验。",
+    "tags": [
+      "review",
+      "repair"
+    ],
+    "source": "builtin",
+    "pipeline": {
+      "nodes": [
+        {
+          "id": "candidate",
+          "agent": "codex",
+          "instruction": "Implement a first candidate and record its assumptions.",
+          "role": "code"
+        },
+        {
+          "id": "challenge",
+          "agent": "claude",
+          "instruction": "Review the candidate. Give concrete failing counterexamples and their expected results.",
+          "needs": [
+            "candidate"
+          ],
+          "role": "review"
+        },
+        {
+          "id": "heal",
+          "agent": "codex",
+          "instruction": "Address each verified counterexample and add regression coverage.",
+          "needs": [
+            "candidate",
+            "challenge"
+          ],
+          "role": "code"
+        },
+        {
+          "id": "integrate",
+          "agent": "integrator",
+          "instruction": "Check the repaired candidate with the project test suite.",
+          "needs": [
+            "candidate",
+            "heal"
+          ]
+        }
+      ]
+    },
+    "recommended_check": null
+  },
+  {
+    "id": "cross-platform-gate",
+    "name": "跨平台多端构建验证门禁",
+    "description": "对同一合并候选安排 macOS、Linux 和 Windows 验证，汇总每个平台的收据。",
+    "tags": [
+      "cross-platform",
+      "check"
+    ],
+    "source": "builtin",
+    "pipeline": {
+      "nodes": [
+        {
+          "id": "candidate",
+          "agent": "codex",
+          "instruction": "Prepare the source change and its deterministic build or test command.",
+          "role": "code"
+        },
+        {
+          "id": "merge",
+          "agent": "integrator",
+          "instruction": "Produce the authoritative merged commit and freeze the test command.",
+          "needs": [
+            "candidate"
+          ]
+        },
+        {
+          "id": "macos",
+          "agent": "codex",
+          "instruction": "Review the supervisor check receipt for the exact merged candidate on macos. Report a missing or failed receipt as blocking.",
+          "needs": [
+            "merge"
+          ],
+          "role": "review",
+          "runs_on": {
+            "os": "macos"
+          }
+        },
+        {
+          "id": "linux",
+          "agent": "codex",
+          "instruction": "Review the supervisor check receipt for the exact merged candidate on linux. Report a missing or failed receipt as blocking.",
+          "needs": [
+            "merge"
+          ],
+          "role": "review",
+          "runs_on": {
+            "os": "linux"
+          }
+        },
+        {
+          "id": "windows",
+          "agent": "codex",
+          "instruction": "Review the supervisor check receipt for the exact merged candidate on windows. Report a missing or failed receipt as blocking.",
+          "needs": [
+            "merge"
+          ],
+          "role": "review",
+          "runs_on": {
+            "os": "windows"
+          }
+        },
+        {
+          "id": "report",
+          "agent": "agy-cli",
+          "instruction": "Report each platform, merged commit and check receipt. Flag every missing, mismatched or failing result.",
+          "needs": [
+            "macos",
+            "linux",
+            "windows"
+          ],
+          "role": "report"
+        }
+      ],
+      "worker_pool": "auto"
+    },
+    "recommended_check": null
+  }
+]

@@ -1056,7 +1056,7 @@ pub(crate) fn maybe_publish_review_candidate_in_tx(
         [],
         |r| r.get(0),
     )?;
-    if !all_done {
+    if !all_done || !crate::review_loop::review_gate_passed(tx)? {
         return Ok(None);
     }
     // Locate the completed integrator task (either `completed_task_id` itself or the run's integrator).
@@ -2169,6 +2169,10 @@ impl Inbox {
                 return Ok(view);
             }
             let contract = load_task_contract(&read, task_id)?;
+            ensure!(
+                !crate::node_placement::locally_excluded(&read)?.contains(&task_id),
+                "task placement excludes local takeover"
+            );
             let perm = EffectivePermission {
                 service: &caller.service,
                 grant: &caller.grant,
@@ -2272,6 +2276,10 @@ impl Inbox {
         );
 
         let contract = load_task_contract(&tx, task_id)?;
+        ensure!(
+            !crate::node_placement::locally_excluded(&tx)?.contains(&task_id),
+            "task placement excludes local takeover"
+        );
         let perm = EffectivePermission {
             service: &caller.service,
             grant: &caller.grant,
@@ -2667,6 +2675,7 @@ impl Inbox {
                 submission_seq,
                 exec_gen,
                 reason,
+                false,
                 clock,
             ),
         }
@@ -2682,6 +2691,7 @@ impl Inbox {
         submission_seq: i64,
         exec_gen: i64,
         reason: String,
+        fail_task: bool,
         clock: impl Fn() -> i64,
     ) -> Result<SubmissionResult> {
         let tx = self
@@ -2689,6 +2699,17 @@ impl Inbox {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_ms = clock();
         verify_live_claim(&tx, now_ms, service_token, task_id, claim_seq, claim_token)?;
+        if fail_task {
+            tx.execute(
+                "UPDATE inbox_tasks SET status='failed',result=?2 WHERE id=?1",
+                params![task_id, reason],
+            )?;
+            tx.execute(
+                "UPDATE qiao_claim_leases SET active=0 WHERE claim_seq=?1",
+                [claim_seq],
+            )?;
+            crate::inbox::block_descendants_pub(&tx, task_id)?;
+        }
         let outcome = SubmissionResult::Rejected {
             submission_seq,
             reason,
@@ -2710,7 +2731,7 @@ impl Inbox {
             changed == 1,
             "stale_exec_gen: submission changed before rejection"
         );
-        tx.commit()?; // The live lease is retained; the caller can submit a corrected payload.
+        tx.commit()?;
         Ok(outcome)
     }
 
@@ -2728,6 +2749,56 @@ impl Inbox {
         marker: &MarkerRecord,
         clock: impl Fn() -> i64,
     ) -> Result<SubmissionResult> {
+        // Verify materialized objects against the frozen claim before the publication transaction.
+        let contract_capture = if let Some(gate) = self.contract_gate(task_id)? {
+            let read = self.conn.unchecked_transaction()?;
+            verify_live_claim(
+                &read,
+                clock(),
+                service_token,
+                task_id,
+                claim_seq,
+                claim_token,
+            )?;
+            ensure!(
+                task_id == marker.task_id
+                    && claim_seq == marker.claim_seq
+                    && marker_matches_submission(&read, submission_seq, exec_gen, marker)?,
+                "marker does not match the submission, execution generation or snapshot"
+            );
+            read.commit()?;
+            let base = marker
+                .base_commit_oid
+                .as_deref()
+                .context("missing contract input")?;
+            let commit = marker
+                .candidate_commit_oid
+                .as_deref()
+                .context("missing contract candidate")?;
+            if !crate::contract_gate::verified_capture(&self.conn, task_id, commit, Some(base))?
+                && let Err(error) =
+                    gate.verify(self, task_id, claim_token, base, commit, |tree, argv| {
+                        crate::contract_gate::service_red_exit(tree, argv, || {
+                            self.claim_should_stop(task_id, claim_token)
+                        })
+                    })
+            {
+                return self.reject_submission(
+                    service_token,
+                    task_id,
+                    claim_seq,
+                    claim_token,
+                    submission_seq,
+                    exec_gen,
+                    format!("{error:#}"),
+                    true,
+                    clock,
+                );
+            }
+            Some((base, commit))
+        } else {
+            None
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2780,14 +2851,41 @@ impl Inbox {
             [task_id],
             |r| r.get(0),
         )?;
-        crate::dispatch::expand(&tx, task_id, &raw_claim_in_inbox, &marker.materialized_result)?;
+        let mut result = marker.materialized_result.clone();
+        if live.contract.required_role == TaskRole::Review {
+            match crate::review_loop::ReviewVerdict::parse(&result) {
+                Ok(verdict) if marker.candidate_commit_oid.is_none() => {
+                    result = serde_json::to_string(&verdict)?;
+                    crate::review_loop::record_verdict(&tx, task_id, &verdict)?;
+                }
+                invalid => {
+                    let reason = invalid.err().map_or_else(
+                        || "review cannot deliver code".to_owned(),
+                        |e| e.to_string(),
+                    );
+                    tx.rollback()?;
+                    return self.reject_submission(
+                        service_token,
+                        task_id,
+                        claim_seq,
+                        claim_token,
+                        submission_seq,
+                        exec_gen,
+                        reason,
+                        false,
+                        clock,
+                    );
+                }
+            }
+        }
+        crate::dispatch::expand(&tx, task_id, &raw_claim_in_inbox, &result)?;
 
         let outcome = SubmissionResult::Committed {
             submission_seq,
             task_id,
             attempt: live.attempt,
             candidate_commit_oid: marker.candidate_commit_oid.clone(),
-            result: marker.materialized_result.clone(),
+            result: result.clone(),
         };
         let updated = tx.execute(
             "UPDATE qiao_submissions
@@ -2809,9 +2907,12 @@ impl Inbox {
         )?;
         tx.execute(
             "UPDATE inbox_tasks SET status='completed', result=?2 WHERE id=?1 AND status='claimed'",
-            params![task_id, marker.materialized_result],
+            params![task_id, result],
         )?;
-        maybe_publish_review_candidate_in_tx(&tx, task_id, &marker.materialized_result, now_ms, true)?;
+        if let Some((base, commit)) = contract_capture {
+            crate::contract_gate::publish(&tx, task_id, commit, Some(base))?;
+        }
+        maybe_publish_review_candidate_in_tx(&tx, task_id, &result, now_ms, true)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -2962,6 +3063,7 @@ impl Inbox {
                     sub_seq,
                     new_gen,
                     reason,
+                    false,
                     clock,
                 );
             }
@@ -3095,6 +3197,10 @@ impl Inbox {
             )?,
             "run cancelled"
         );
+        ensure!(
+            !crate::inbox::cancellation_requested(tx, task_id)?,
+            "task is cancelled"
+        );
         let (scope, mode) = if attempt.is_some() {
             (
                 GuidanceScope::SingleAttempt,
@@ -3121,7 +3227,7 @@ impl Inbox {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_guidance(
+    pub(crate) fn write_guidance(
         tx: &Transaction,
         caller: Option<&AuthenticatedCaller>,
         task_id: i64,
@@ -3188,7 +3294,16 @@ impl Inbox {
                         .and_then(|s| serde_json::from_str::<ServiceCapability>(&s).ok())
                         .map(|c| c.live_steering)
                         .unwrap_or_default();
-                    if assigned_steering != crate::contracts::LiveSteeringSupport::None
+                    let operator_host = caller.is_none()
+                        && scope == GuidanceScope::SingleAttempt
+                        && contract.required_role == TaskRole::Code
+                        && tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM qiao_run_services WHERE service_id=?1 AND
+                         json_extract(adapter_json,'$.transport') IN ('native_cli','mcp_stdio'))",
+                            [&assigned_agent],
+                            |r| r.get::<_, bool>(0),
+                        )?;
+                    if (operator_host || assigned_steering != crate::contracts::LiveSteeringSupport::None)
                         && let Some(seq) = tx.query_row(
                             "SELECT claim_seq FROM qiao_claim_leases WHERE task_id=?1 AND active=1
                              AND (?2='persistent' OR ?3 IS NULL OR attempt=?3)",
@@ -3204,32 +3319,32 @@ impl Inbox {
                 }
                 GuidanceEffectMode::HardConstraint => {
                     if invalidate_in_flight {
-                        let caller =
-                            caller.context("hard constraint invalidation requires a service")?;
-                        ensure!(
-                            permission
-                                .as_ref()
-                                .is_some_and(|p| p.can_inject_action(&contract)),
-                            "invalidating an in-flight attempt requires inject_action permission"
-                        );
-                        enforce_and_check_budget_in_tx(
-                            tx,
-                            &caller.service_id,
-                            "revise",
-                            caller.grant.intervention_budget.max_auto_revises,
-                            caller.grant.intervention_budget.cooldown_secs,
-                            now_ms,
-                        )?;
+                        if let Some(caller) = caller {
+                            ensure!(
+                                permission
+                                    .as_ref()
+                                    .is_some_and(|p| p.can_inject_action(&contract)),
+                                "invalidating an in-flight attempt requires inject_action permission"
+                            );
+                            enforce_and_check_budget_in_tx(
+                                tx,
+                                &caller.service_id,
+                                "revise",
+                                caller.grant.intervention_budget.max_auto_revises,
+                                caller.grant.intervention_budget.cooldown_secs,
+                                now_ms,
+                            )?;
+                            tx.execute(
+                                "INSERT INTO qiao_interventions(
+                                    task_id, attempt, task_rev_after, actor_service, grant_seq, kind, reason, created_at_ms
+                                 ) VALUES (?1, (SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1), ?2, ?3, ?4, 'revise', 'hard_constraint invalidation', ?5)",
+                                params![task_id, contract.task_rev + 1, caller.service_id, caller.grant_seq, now_ms],
+                            )?;
+                        }
                         new_input_version += 1;
                         tx.execute(
                             "UPDATE qiao_task_contracts SET current_input_version=?2, task_rev=task_rev+1 WHERE task_id=?1",
                             params![task_id, new_input_version],
-                        )?;
-                        tx.execute(
-                            "INSERT INTO qiao_interventions(
-                                task_id, attempt, task_rev_after, actor_service, grant_seq, kind, reason, created_at_ms
-                             ) VALUES (?1, (SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1), ?2, ?3, ?4, 'revise', 'hard_constraint invalidation', ?5)",
-                            params![task_id, contract.task_rev + 1, caller.service_id, caller.grant_seq, now_ms],
                         )?;
                         GuidanceDeliveryOutcome::QueuedForNextAttempt
                     } else {
@@ -3262,6 +3377,12 @@ impl Inbox {
                 "INSERT INTO qiao_guidance_deliveries(guidance_id, claim_seq, status)
                  VALUES (?1, ?2, 'pending')",
                 params![guidance_id, active_claim_seq],
+            )?;
+        }
+        if caller.is_none() {
+            tx.execute(
+                "INSERT INTO qiao_events(task_id,kind,status) VALUES(?1,'guidance_injected',?2)",
+                params![task_id, status],
             )?;
         }
 
@@ -3510,6 +3631,29 @@ impl Inbox {
             });
         }
 
+        Self::validate_delivery_candidate(&tx, id, expect_commit, review_revision, &project)?;
+        tx.execute(
+            "INSERT INTO qiao_approval(singleton, state, review_revision, task_id, commit_oid)
+             VALUES (1, 'applying', ?1, ?2, ?3)",
+            params![review_revision, id, expect_commit],
+        )?;
+        crate::review::pin_delivery_options(&tx, options, delivery)?;
+        tx.commit()?;
+        Ok(ApprovalBeginOutcome::Proceed {
+            was_applying: false,
+            review_revision,
+            task_id: id,
+            commit_oid: expect_commit.to_owned(),
+        })
+    }
+
+    pub(crate) fn validate_delivery_candidate(
+        tx: &Transaction<'_>,
+        id: i64,
+        expect_commit: &str,
+        review_revision: i64,
+        project: &crate::pipeline::Project,
+    ) -> Result<()> {
         let item = tx.query_row(
             "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",
             [id],
@@ -3519,7 +3663,7 @@ impl Inbox {
             item.agent == "integrator" && item.status == "completed",
             "choose a completed integration check"
         );
-        let cand_commit = crate::review::checked_commit_pub(&item, &project)?;
+        let cand_commit = crate::review::checked_commit_pub(&item, project)?;
         ensure!(
             cand_commit == expect_commit,
             "expected commit differs from the tested candidate"
@@ -3557,6 +3701,10 @@ impl Inbox {
             |r| r.get(0),
         )?;
         ensure!(ready, "finish the entire run before approving");
+        ensure!(
+            crate::review_loop::review_gate_passed(&tx)?,
+            "model review requires a current approval; inspect review-verdicts"
+        );
 
         let covered: bool = tx.query_row(
             "WITH RECURSIVE upstream(id) AS (
@@ -3584,23 +3732,11 @@ impl Inbox {
             |r| r.get(0),
         )?;
         ensure!(
-            snap_upstream_raw == collect_upstream_summary_json(&tx, id)?,
+            snap_upstream_raw == collect_upstream_summary_json(tx, id)?,
             "candidate upstream input lineage changed since integration ran"
         );
 
-        tx.execute(
-            "INSERT INTO qiao_approval(singleton, state, review_revision, task_id, commit_oid)
-             VALUES (1, 'applying', ?1, ?2, ?3)",
-            params![review_revision, id, expect_commit],
-        )?;
-        crate::review::pin_delivery_options(&tx, options, delivery)?;
-        tx.commit()?;
-        Ok(ApprovalBeginOutcome::Proceed {
-            was_applying: false,
-            review_revision,
-            task_id: id,
-            commit_oid: expect_commit.to_owned(),
-        })
+        Ok(())
     }
 
     /// Erratum 4 Phase 2: Stamp `state = 'approved'` inside a short SQLite tx while still holding `approve.lock`.
@@ -3735,6 +3871,7 @@ impl Inbox {
             feedback,
             ModelChoice::Inherit,
             ReasoningEffortChoice::Inherit,
+            &mut Default::default(),
             |_, _| Ok(()),
         )?;
         let updated_contract = load_task_contract(&tx, task_id)?;

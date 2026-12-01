@@ -213,6 +213,11 @@ fn mask_tokens(p: &SecretPatterns, raw: &str) -> Option<String> {
             && s.get(5).is_some_and(u8::is_ascii_hexdigit)
         {
             hit = Some((i, token_end(b, i + 5), "[REDACTED:qiao_service_token]"));
+        } else if p.service_tokens
+            && let Some(tail) = s.strip_prefix(b"qnode_").or_else(|| s.strip_prefix(b"qenroll_"))
+            && tail.get(..64).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        {
+            hit = Some((i, token_end(b, i), "[REDACTED:qiao_service_token]"));
         } else if p.api_keys {
             let prefix = match *s.first().unwrap() {
                 b's' if s.starts_with(b"sk-") => 3,
@@ -247,6 +252,9 @@ fn mask_tokens(p: &SecretPatterns, raw: &str) -> Option<String> {
 }
 
 fn secret_name(s: &str) -> bool {
+    if s.eq_ignore_ascii_case("local_key") || s.eq_ignore_ascii_case("next_local_key") || s.eq_ignore_ascii_case("loopback_seed") {
+        return true;
+    }
     let key = s.as_bytes();
     [b"API_KEY".as_slice(), b"SECRET", b"TOKEN", b"PASSWORD"]
         .iter()

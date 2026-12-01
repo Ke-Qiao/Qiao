@@ -105,6 +105,8 @@ pub struct Run {
     #[arg(long, conflicts_with = "auto")]
     template: Option<String>,
     #[arg(long)]
+    disable_playbook: bool,
+    #[arg(long)]
     auto: bool,
     #[arg(long)]
     library: Option<PathBuf>,
@@ -142,6 +144,7 @@ impl Run {
             flow.default_effort = self.effort;
         }
         cfg.apply_to(&mut flow);
+        flow.disable_playbook |= self.disable_playbook;
         flow.validate()?;
         ensure!(!self.request.trim().is_empty(), "provide a request");
         let check = self.check.map(CheckCommand::Shell);
@@ -227,6 +230,7 @@ impl Run {
             dir.join("worktrees")
         };
         let mut opts = RunOptions {
+            visual: cfg.visual,
             project: Some(project.root.clone()),
             work_dir: Some(work),
             check: check.map(|c| c.argv()).unwrap_or_default(),
@@ -239,8 +243,7 @@ impl Run {
         if !opts.check.is_empty() {
             opts.checks = None;
         }
-        let tasks =
-            qiao_core::Inbox::open(&db)?.submit_pipeline(&flow, &self.request, Some(&project))?;
+        let tasks = crate::playbook::submit(&db, flow, &self.request, Some(&project))?;
         let driver = backend::launch(&db, &opts, false)
             .with_context(|| format!("start run at {}", db.display()))?;
         let started = json!({"run":name,"database":db,"work_dir":opts.work_dir,"tasks":tasks,"driver":driver,"check":opts.check,"checks":opts.checks,

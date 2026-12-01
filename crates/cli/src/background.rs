@@ -633,6 +633,7 @@ mod tests {
 
     fn options(db: &Path) -> RunOptions {
         RunOptions {
+            visual: Default::default(),
             concurrency: None,
             project: Some(db.with_file_name("source project")),
             work_dir: Some(db.with_file_name("worker trees")),

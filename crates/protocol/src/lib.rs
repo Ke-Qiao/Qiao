@@ -2,7 +2,9 @@
 //! shared between the Qiao control plane and headless worker nodes.
 
 pub mod activity;
+pub mod collisions;
 pub mod crypto;
+pub mod hub;
 pub mod lineage;
 pub mod placement;
 pub mod redaction;

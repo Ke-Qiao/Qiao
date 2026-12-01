@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, DirBuilder, OpenOptions},
-    io::{ErrorKind, Read, Seek, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -28,7 +28,11 @@ use std::{
 };
 
 mod conflict;
-pub(crate) use conflict::{agent_merge, resolved_commit};
+mod contract;
+pub(crate) use conflict::{
+    agent_merge, resolution_diff, resolution_in, resolution_paths, resolved_commit,
+};
+pub(crate) use contract::{contract_input, verify_contract_capture};
 
 pub const DEFAULT_CHECK_TIMEOUTS: ExecutionTimeouts = ExecutionTimeouts {
     idle: Some(Duration::from_secs(DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS)),
@@ -38,6 +42,7 @@ pub const DEFAULT_CHECK_TIMEOUTS: ExecutionTimeouts = ExecutionTimeouts {
 #[derive(Clone, Debug)]
 pub struct IntegrateOptions<'a> {
     pub timeouts: ExecutionTimeouts,
+    pub visual: Option<crate::visual_gate::Gate<'a>>,
     pub steps: &'a [CheckStep],
     pub setup: Option<&'a crate::config::WorktreeSetup>,
     pub build_cache_dir: Option<&'a Path>,
@@ -49,6 +54,7 @@ impl Default for IntegrateOptions<'_> {
     fn default() -> Self {
         Self {
             timeouts: DEFAULT_CHECK_TIMEOUTS,
+            visual: None,
             steps: &[],
             setup: None,
             build_cache_dir: None,
@@ -67,9 +73,13 @@ pub struct Change {
     pub summary: String,
     pub diffstat: String,
     pub check_log: Option<PathBuf>,
+    #[serde(skip)]
+    pub verification: Option<qiao_core::review_evidence::Verification>,
+    #[serde(skip)]
+    pub artifacts: Option<tempfile::TempDir>,
 }
 
-fn local_command(program: &str) -> Command {
+pub(crate) fn local_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
     // A caller running inside a Git hook can inherit an unrelated index or repo.
     for (key, _) in std::env::vars_os() {
@@ -80,7 +90,7 @@ fn local_command(program: &str) -> Command {
     cmd
 }
 
-fn git_command(root: &Path, args: &[&str]) -> Command {
+pub(crate) fn git_command(root: &Path, args: &[&str]) -> Command {
     let mut cmd = local_command("git");
     cmd.current_dir(root)
         .stdin(Stdio::null())
@@ -132,7 +142,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
     cmd.output().context("start local git")
 }
 
-fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = run_git(root, args)?;
     ensure!(
         output.status.success(),
@@ -144,7 +154,7 @@ fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(git_bytes(root, args)?)?
         .trim_end_matches('\n')
         .to_owned())
@@ -197,7 +207,7 @@ pub fn project(path: &Path) -> Result<Project> {
     })
 }
 
-fn common_dir(path: &Path) -> Result<PathBuf> {
+pub(crate) fn common_dir(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -205,7 +215,7 @@ fn common_dir(path: &Path) -> Result<PathBuf> {
     .canonicalize()?)
 }
 
-fn is_ancestor(root: &Path, base: &str, candidate: &str) -> Result<bool> {
+pub(crate) fn is_ancestor(root: &Path, base: &str, candidate: &str) -> Result<bool> {
     let result = run_git(root, &["merge-base", "--is-ancestor", base, candidate])?;
     match result.status.code() {
         Some(0) => Ok(true),
@@ -217,7 +227,7 @@ fn is_ancestor(root: &Path, base: &str, candidate: &str) -> Result<bool> {
     }
 }
 
-fn check_ancestor(root: &Path, base: &str, candidate: &str) -> Result<()> {
+pub(crate) fn check_ancestor(root: &Path, base: &str, candidate: &str) -> Result<()> {
     oid(base)?;
     oid(candidate)?;
     ensure!(
@@ -413,6 +423,26 @@ fn clean(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn verify_review_tree(project: &Project, path: &Path, commit: &str) -> Result<()> {
+    scratch(project, path)?;
+    ensure!(
+        git(path, &["rev-parse", "HEAD"])? == commit
+            && git(
+                path,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignored",
+                    "--ignore-submodules=none"
+                ]
+            )?
+            .is_empty(),
+        "read-only reviewer modified its pinned worktree"
+    );
+    Ok(())
+}
+
 fn change(
     source: &Project,
     path: PathBuf,
@@ -439,6 +469,8 @@ fn change(
         summary: summary.into(),
         diffstat,
         check_log,
+        verification: None,
+        artifacts: None,
     })
 }
 
@@ -447,7 +479,7 @@ pub fn capture(source: &Project, path: &Path, summary: &str) -> Result<Change> {
     capture_changes(source, path, summary, None)
 }
 
-fn capture_changes(
+pub(crate) fn capture_changes(
     source: &Project,
     path: PathBuf,
     summary: &str,
@@ -950,7 +982,7 @@ pub fn prepare_cargo_target_dir(
     prepare_cache_subdir(cache_dir, project_root, worktree, Path::new("cargo-target"))
 }
 
-fn prepare_cache_subdir(
+pub(crate) fn prepare_cache_subdir(
     cache_dir: &Path,
     project_root: &Path,
     worktree: &Path,
@@ -1154,6 +1186,7 @@ pub(crate) fn setup_worktree(
             &mut log,
             tree,
             "worktree setup",
+            false,
             &argv,
             DEFAULT_CHECK_TIMEOUTS,
             &env,
@@ -1164,7 +1197,7 @@ pub(crate) fn setup_worktree(
     Ok(())
 }
 
-fn admin(path: &Path) -> Result<PathBuf> {
+pub(crate) fn admin(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?)
 }
 
@@ -1226,16 +1259,49 @@ fn run_check_step(
     output: &mut StepLog,
     path: &Path,
     name: &str,
+    is_test: bool,
     check: &[String],
     timeouts: ExecutionTimeouts,
     extra_env: &[(String, Option<PathBuf>)],
     cancel: &dyn Fn() -> Result<bool>,
     record: &RecordCheck<'_>,
 ) -> Result<()> {
+    run_check_exit(
+        output,
+        path,
+        name,
+        is_test,
+        check,
+        timeouts,
+        extra_env,
+        cancel,
+        Some(record),
+    )?;
+    Ok(())
+}
+
+fn run_check_exit(
+    output: &mut StepLog,
+    path: &Path,
+    name: &str,
+    is_test: bool,
+    check: &[String],
+    timeouts: ExecutionTimeouts,
+    extra_env: &[(String, Option<PathBuf>)],
+    cancel: &dyn Fn() -> Result<bool>,
+    record: Option<&RecordCheck<'_>>,
+) -> Result<std::process::ExitStatus> {
     check_cancel(cancel)?;
     let file = &mut output.file;
     let identity = &output.identity;
     let log = &identity.path;
+    let command_failure = |message: String| -> anyhow::Error {
+        if is_test {
+            crate::adversarial_review::FailedCheck(message).into()
+        } else {
+            anyhow::Error::msg(message)
+        }
+    };
     writeln!(file, "Command {}", serde_json::to_string(check)?)?;
     writeln!(file, "=== {name} ===")?;
     // EOF means the worker died before authorizing the check. exec preserves the
@@ -1254,12 +1320,20 @@ case "$1" in
 esac
 exec "$@" </dev/null
 "#;
-    let mut command = local_command("/bin/sh");
+    let mut command = if record.is_some() {
+        let mut cmd = local_command("/bin/sh");
+        cmd.args(["-c", GATE, "qiao-check"])
+            .args(check)
+            .stdin(Stdio::piped());
+        cmd
+    } else {
+        // Spawn the Red command directly: an exec failure is never a test exit code.
+        let mut cmd = local_command(&check[0]);
+        cmd.args(&check[1..]).stdin(Stdio::null());
+        cmd
+    };
     command
-        .args(["-c", GATE, "qiao-check"])
-        .args(check)
         .current_dir(path)
-        .stdin(Stdio::piped())
         .stdout(file.try_clone()?)
         .stderr(file.try_clone()?);
     for (key, value) in extra_env {
@@ -1286,14 +1360,16 @@ exec "$@" </dev/null
     let pgid = Pid::from_raw(child.id() as i32);
     let mut last_log_len = file.metadata()?.len();
     let outcome = (|| {
-        record(path, child.id(), identity).context("record integration check process")?;
-        check_cancel(cancel)?;
-        child
-            .stdin
-            .take()
-            .context("missing integration check gate")?
-            .write_all(b"start\n")
-            .context("release integration check")?;
+        if let Some(record) = record {
+            record(path, child.id(), identity).context("record integration check process")?;
+            check_cancel(cancel)?;
+            child
+                .stdin
+                .take()
+                .context("missing integration check gate")?
+                .write_all(b"start\n")
+                .context("release integration check")?;
+        }
         let start = Instant::now();
         let mut last_activity = start;
         loop {
@@ -1313,18 +1389,18 @@ exec "$@" </dev/null
             }
             let now = Instant::now();
             if now.duration_since(start) >= timeouts.wall {
-                bail!(
+                return Err(command_failure(format!(
                     "check timed out after {:.1}s (wall-time timeout limit)",
                     timeouts.wall.as_secs_f32()
-                );
+                )));
             }
             if let Some(idle) = timeouts.idle
                 && now.duration_since(last_activity) >= idle
             {
-                bail!(
+                return Err(command_failure(format!(
                     "check timed out after {:.1}s without output (idle timeout limit)",
                     idle.as_secs_f32()
-                );
+                )));
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -1349,12 +1425,15 @@ exec "$@" </dev/null
     match outcome.and(reaped) {
         Ok(status) => {
             writeln!(file, "\nExit {status}")?;
-            ensure!(
-                status.success(),
-                "check failed ({status}); log {}",
-                log.display()
-            );
-            check_cancel(cancel)
+            if record.is_some() && !status.success() {
+                check_cancel(cancel)?;
+                return Err(command_failure(format!(
+                    "check failed ({status}); log {}",
+                    log.display()
+                )));
+            }
+            check_cancel(cancel)?;
+            Ok(status)
         }
         Err(error) => {
             writeln!(file, "\nCheck stopped: {error:#}")?;
@@ -1377,6 +1456,7 @@ fn check_command(
         &mut StepLog::create(log)?,
         path,
         "check",
+        true,
         check,
         timeouts,
         env,
@@ -1469,41 +1549,83 @@ pub(crate) fn integrate_with_worktree(
         merge_commit(&path, &candidate.commit)
             .with_context(|| format!("integration worktree retained at {}", path.display()))?;
     }
+    let head = git(&path, &["rev-parse", "HEAD"])?;
+    ensure_included(source, &head, changes)?;
+    verify_worktree(source, path, &head, check, options, cancel, record)
+}
+
+/// Run the same checks and bind the same kind of evidence for an integration or a replay.
+pub(crate) fn verify_worktree(
+    source: &Project,
+    path: PathBuf,
+    expected: &str,
+    check: &[String],
+    options: IntegrateOptions<'_>,
+    cancel: &dyn Fn() -> Result<bool>,
+    record: &RecordCheck<'_>,
+) -> Result<Change> {
+    ensure!(
+        !options.steps.is_empty() || check.first().is_some_and(|s| !s.is_empty()),
+        "missing integration check"
+    );
     let git_dir = admin(&path)?;
     let log = git_dir.join("qiao-check.log");
-    let candidate = change(
+    let mut candidate = change(
         source,
         path.clone(),
         "Combined worker changes passed the operator check",
         Some(log.clone()),
     )?;
-    ensure_included(source, &candidate.commit, changes)?;
+
+    ensure!(
+        candidate.commit == expected,
+        "integration HEAD changed before checking"
+    );
+    check_candidate(source, &candidate, true)?;
     let mut output = StepLog::create(&log)?;
     let setup = options.setup.cloned().unwrap_or_default();
     let mapped = configured_cache_env(&setup, source, &path, options.build_cache_dir)?;
-    let mut execute = |name: &str, argv: &[String], timeouts| -> Result<()> {
-        let env = check_cache_env(
+    let mut execute = |cwd: &Path,
+                       name: &str,
+                       is_test: bool,
+                       argv: &[String],
+                       timeouts,
+                       out: Option<&Path>|
+     -> Result<()> {
+        let mut env = check_cache_env(
             source,
-            &path,
+            cwd,
             argv,
             options.build_cache_dir,
             options.cargo_target_dir.as_deref(),
             &mapped,
         )?;
+        if let Some(dir) = out {
+            env.push(("QIAO_SNAPSHOT_DIR".into(), Some(dir.to_owned())));
+        }
+        // All steps share the integration attempt's log and process record.
         run_check_step(
             &mut output,
-            &path,
+            cwd,
             name,
+            is_test,
             argv,
             timeouts,
             &env,
             cancel,
-            record,
+            &|_, pid, log| record(&path, pid, log),
         )
         .with_context(|| format!("step {name} failed"))
     };
     if let Some(command) = &setup.command {
-        execute("worktree setup", &command.argv(), options.timeouts)?;
+        execute(
+            &path,
+            "worktree setup",
+            false,
+            &command.argv(),
+            options.timeouts,
+            None,
+        )?;
     }
     if check.is_empty() {
         for step in options.steps {
@@ -1517,11 +1639,30 @@ pub(crate) fn integrate_with_worktree(
                     .map(Duration::from_secs)
                     .unwrap_or(options.timeouts.wall),
             };
-            execute(&step.name, &step.command.argv(), timeouts)?;
+            execute(
+                &path,
+                &step.name,
+                true,
+                &step.command.argv(),
+                timeouts,
+                None,
+            )?;
         }
     } else {
-        execute("check", check, options.timeouts)?;
+        execute(&path, "check", true, check, options.timeouts, None)?;
     }
+    let captures = if let Some(gate) = options.visual {
+        crate::visual_gate::capture(
+            gate,
+            &candidate,
+            options.build_cache_dir,
+            options.setup,
+            cancel,
+            |cwd, name, argv, out| execute(cwd, name, false, argv, options.timeouts, out),
+        )?
+    } else {
+        Default::default()
+    };
     // Reject checks that change HEAD, modify tracked files, or alter the index.
     // Untracked temporary test artifacts are never included in the pinned candidate
     // commit and are noted at the end of qiao-check.log.
@@ -1560,6 +1701,16 @@ pub(crate) fn integrate_with_worktree(
         .open(git_dir.join("qiao-integration.json"))?;
     serde_json::to_writer(&mut evidence, &candidate)?;
     evidence.sync_all()?;
+    candidate.verification = Some(qiao_core::review_evidence::Verification {
+        recipe: serde_json::to_string(&crate::delivery_ext::Checks::effective(check, &options))?,
+        sha256: crate::delivery_ext::log_hash(qiao_core::snapshot_read::open_bound_check_log(
+            source,
+            &output.identity,
+        )?)?,
+        log: output.identity,
+        pairs: captures.pairs,
+    });
+    candidate.artifacts = captures.directory;
     Ok(candidate)
 }
 
@@ -1598,77 +1749,8 @@ fn open_evidence(path: &Path) -> Result<fs::File> {
 }
 
 fn verified_log(source: &Project, path: &Path, commit: &str) -> Result<fs::File> {
-    let dir = admin(path)?;
-    verified_log_in(source, path, commit, &dir)
-}
-
-fn verified_log_in(source: &Project, path: &Path, commit: &str, dir: &Path) -> Result<fs::File> {
-    let evidence = open_evidence(&dir.join("qiao-integration.json"))
-        .context("no private successful integration record")?;
-    ensure!(
-        evidence.metadata()?.len() <= 1024 * 1024,
-        "integration evidence is too large"
-    );
-    #[derive(Deserialize)]
-    struct Verified {
-        project: Project,
-        worktree: PathBuf,
-        commit: String,
-        check_log: Option<PathBuf>,
-    }
-    let verified: Verified = serde_json::from_reader(evidence)?;
-    let log = dir.join("qiao-check.log");
-    ensure!(
-        verified.project == *source
-            && verified.worktree == path
-            && verified.commit == commit
-            && verified.check_log.as_deref() == Some(log.as_path()),
-        "candidate is missing matching integration evidence"
-    );
-    open_evidence(&log).context("open verified integration log")
-}
-
-fn check_log_directory(source: &Project, log: &Path) -> Result<PathBuf> {
-    let dir = log.parent().context("missing check log directory")?;
-    let worktrees = common_dir(&source.root)?.join("worktrees");
-    ensure!(
-        dir.parent() == Some(worktrees.as_path()) && log == dir.join("qiao-check.log"),
-        "check log is outside the project's Git worktree administration directory"
-    );
-    ensure!(
-        dir.canonicalize()? == dir,
-        "check log directory was redirected"
-    );
-    Ok(dir.to_owned())
-}
-
-pub(super) fn bound_check_log(source: &Project, identity: &CheckLogIdentity) -> Result<fs::File> {
-    qiao_core::snapshot_read::open_bound_check_log(source, identity)
-}
-
-pub(super) fn legacy_check_log(source: &Project, change: &Change) -> Result<Option<fs::File>> {
-    ensure!(
-        &change.project == source,
-        "integration project differs from this run"
-    );
-    let Some(path) = &change.check_log else {
-        return Ok(None);
-    };
-    let dir = check_log_directory(source, path)?;
-    ensure!(
-        change.worktree.canonicalize()? == change.worktree && admin(&change.worktree)? == dir,
-        "integration worktree was redirected"
-    );
-    verify_backlink(&dir, &change.worktree)?;
-    let mut file = verified_log_in(source, &change.worktree, &change.commit, &dir)?;
-    // A new run at the same path may have exactly the same candidate commit.
-    // Its nonce-bearing log cannot belong to an attempt from an older worker.
-    let mut prefix = [0; 8];
-    if file.read(&mut prefix)? != prefix.len() || &prefix != b"Command " {
-        return Ok(None);
-    }
-    file.rewind()?;
-    Ok(Some(file))
+    let log = admin(path)?.join("qiao-check.log");
+    qiao_core::snapshot_read::open_verified_integration_log(source, path, commit, &log)
 }
 
 pub fn review_artifacts(source: &Project, candidate: &Change) -> Result<ReviewArtifacts> {
@@ -1719,7 +1801,7 @@ pub fn review_artifacts(source: &Project, candidate: &Change) -> Result<ReviewAr
     })
 }
 
-fn tested_candidate(source: &Project, candidate: &Change, expect: &str) -> Result<()> {
+pub(crate) fn tested_candidate(source: &Project, candidate: &Change, expect: &str) -> Result<()> {
     oid(expect)?;
     ensure!(
         expect == candidate.commit,
@@ -2160,17 +2242,22 @@ mod tests {
             changes.push(capture(&source, &path, name)?);
         }
         let failed = temp.path().join("failed");
-        assert!(integrate(&source, &failed, &changes[..1], &["/usr/bin/false".into()]).is_err());
+        let check_error =
+            integrate(&source, &failed, &changes[..1], &["/usr/bin/false".into()]).unwrap_err();
+        assert!(check_error.is::<crate::adversarial_review::FailedCheck>());
         let log = admin(&failed)?.join("qiao-check.log");
         assert!(fs::read_to_string(log)?.contains("Exit"));
         assert!(!admin(&failed)?.join("qiao-integration.json").exists());
         let conflict = temp.path().join("conflict");
-        assert!(integrate(&source, &conflict, &changes, &["/usr/bin/true".into()]).is_err());
+        let merge_error =
+            integrate(&source, &conflict, &changes, &["/usr/bin/true".into()]).unwrap_err();
+        assert!(merge_error.is::<qiao_core::retry::MergeConflict>());
+        assert!(!merge_error.is::<crate::adversarial_review::FailedCheck>());
         assert!(git(&conflict, &["status", "--porcelain"])?.contains("UU base"));
         let coding = temp.path().join("coding-conflict");
         let err =
             worktree_with_inputs(&source, &coding, Some(&changes[0]), &changes[1..]).unwrap_err();
-        assert!(err.to_string().contains(path_arg(&coding)?));
+        assert!(err.to_string().contains(path_arg(&coding.canonicalize()?)?));
         assert!(git(&coding, &["status", "--porcelain"])?.contains("UU base"));
         assert_eq!(project(&source.root)?, source);
         Ok(())
@@ -2310,6 +2397,7 @@ mod tests {
 
     #[test]
     fn check_log_binding_survives_git_pointer_edits_and_rejects_replacement() -> Result<()> {
+        use qiao_core::{retry::CheckLogAttempt, snapshot_read::open_bound_check_log};
         let (tmp, source) = fixture()?;
         let worker = worktree(&source, &tmp.path().join("worker"))?;
         let change = capture(&source, &worker, "ready")?;
@@ -2327,32 +2415,38 @@ mod tests {
             },
         )?;
         let ident = ident.into_inner().unwrap();
-        assert!(legacy_check_log(&source, &result)?.is_none());
+        let legacy = CheckLogAttempt {
+            status: "completed".into(),
+            log: None,
+            legacy_result: Some(serde_json::to_string(&result)?),
+        };
+        assert!(legacy.open(&source)?.is_none());
         let original = fs::read_to_string(&ident.path)?;
         let git_file = fs::read(tree.join(".git"))?;
         fs::copy(worker.join(".git"), tree.join(".git"))?;
         let mut contents = String::new();
-        bound_check_log(&source, &ident)?.read_to_string(&mut contents)?;
+        open_bound_check_log(&source, &ident)?.read_to_string(&mut contents)?;
         assert_eq!(contents, original);
-        assert!(legacy_check_log(&source, &result).is_err());
+        assert!(legacy.open(&source).is_err());
         fs::write(tree.join(".git"), git_file)?;
 
         let other = ident.path.with_extension("other");
         fs::rename(&ident.path, &other)?;
         std::os::unix::fs::symlink(&other, &ident.path)?;
-        assert!(bound_check_log(&source, &ident).is_err());
+        assert!(open_bound_check_log(&source, &ident).is_err());
         fs::remove_file(&ident.path)?;
         fs::hard_link(&other, &ident.path)?;
-        assert!(bound_check_log(&source, &ident).is_err());
+        assert!(open_bound_check_log(&source, &ident).is_err());
         fs::remove_file(&ident.path)?;
         fs::copy(&other, &ident.path)?;
-        assert!(bound_check_log(&source, &ident).is_err());
+        assert!(open_bound_check_log(&source, &ident).is_err());
         fs::rename(other, &ident.path)?;
         let (_, historical) = original.split_once('\n').unwrap();
         fs::write(&ident.path, historical)?;
-        assert!(bound_check_log(&source, &ident).is_err()); // same inode, different check
+        assert!(open_bound_check_log(&source, &ident).is_err()); // same inode, different check
         let mut contents = String::new();
-        legacy_check_log(&source, &result)?
+        legacy
+            .open(&source)?
             .unwrap()
             .read_to_string(&mut contents)?;
         assert_eq!(contents, historical);

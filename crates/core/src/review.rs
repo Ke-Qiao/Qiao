@@ -49,7 +49,7 @@ pub struct DeliveryReceipt {
     pub delivered_commit: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Approval {
     pub task_id: i64,
     pub commit: String,
@@ -192,7 +192,7 @@ fn checked_commit(item: &Task, project: &Project) -> Result<String> {
     checked_commit_result(item.result.as_deref(), project)
 }
 
-pub(crate) fn checked_commit_result(result: Option<&str>, project: &Project) -> Result<String> {
+pub fn checked_commit_result(result: Option<&str>, project: &Project) -> Result<String> {
     let result = result.context("task has no Git candidate")?;
     let c: Candidate = serde_json::from_str(result).context("invalid Git candidate")?;
     ensure!(
@@ -218,6 +218,7 @@ pub(crate) fn revise_in_tx(
     feedback: &str,
     choice: ModelChoice<'_>,
     effort: ReasoningEffortChoice<'_>,
+    invalidated: &mut std::collections::BTreeSet<i64>,
     preflight: impl FnOnce(&Project, &str) -> Result<()>,
 ) -> Result<Task> {
     ensure!(
@@ -255,7 +256,16 @@ pub(crate) fn revise_in_tx(
             "model or reasoning effort selection requires a task whose service supports model choice"
         );
     }
-    let commit = checked_commit(&item, project)?;
+    // Reopening coding work restores the base shared by its existing worker worktrees.
+    // The archived delivery attempts retain their own bases and evidence.
+    let original = crate::review_evidence::coding_project(tx, project)?;
+    if original.base != project.base {
+        tx.execute(
+            "UPDATE qiao_project SET base=?1 WHERE base<>?1",
+            [&original.base],
+        )?;
+    }
+    let project = &original;
     let attempt: u32 = tx.query_row(
         "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
         [id],
@@ -265,6 +275,35 @@ pub(crate) fn revise_in_tx(
         attempt == expected_attempt,
         "review refers to a stale attempt"
     );
+    // Authenticated Git-patch submissions may keep the OID only in their attempt receipt.
+    let receipt: Option<String> = tx
+        .query_row(
+            "SELECT candidate_commit_oid FROM qiao_submissions
+        WHERE task_id=?1 AND attempt=?2 AND state='committed' AND candidate_commit_oid IS NOT NULL",
+            params![id, attempt],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let commit = if let Some(oid) = receipt {
+        ensure!(
+            full_oid(&oid) && oid.len() == project.base.len(),
+            "invalid candidate receipt"
+        );
+        if item
+            .result
+            .as_deref()
+            .and_then(|r| serde_json::from_str::<Candidate>(r).ok())
+            .is_some()
+        {
+            ensure!(
+                checked_commit(&item, project)? == oid,
+                "candidate differs from its committed receipt"
+            );
+        }
+        oid
+    } else {
+        checked_commit(&item, project)?
+    };
     let instruction = format!(
         "{}\n\nOperator feedback after attempt {attempt}\n{feedback}",
         item.instruction
@@ -276,7 +315,8 @@ pub(crate) fn revise_in_tx(
         let mut s = tx.prepare(
             "WITH RECURSIVE affected(id) AS (
                  SELECT ?1 UNION SELECT d.child_id FROM qiao_deps d JOIN affected a ON a.id=d.parent_id
-             ) SELECT t.id,t.agent,t.status FROM inbox_tasks t JOIN affected a ON a.id=t.id ORDER BY t.id",
+             ) SELECT t.id,c.required_role,t.status FROM inbox_tasks t JOIN affected a ON a.id=t.id
+             JOIN qiao_task_contracts c ON c.task_id=t.id ORDER BY t.id",
         )?;
         s.query_map([id], |r| {
             Ok((
@@ -288,8 +328,10 @@ pub(crate) fn revise_in_tx(
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     ensure!(
-        affected.iter().any(|(_, a, _)| a == "integrator"),
-        "coding task does not feed an integration check"
+        affected
+            .iter()
+            .any(|(_, role, _)| matches!(role.as_str(), "integrate" | "review")),
+        "coding task does not feed an integration check or review"
     );
     ensure!(
         affected.iter().all(|(_, _, s)| s != "claimed"),
@@ -310,6 +352,9 @@ pub(crate) fn revise_in_tx(
         |r| r.get(0),
     )?;
     for (affected_id, _, status) in &affected {
+        if !invalidated.insert(*affected_id) {
+            continue;
+        }
         if has_contracts {
             tx.execute(
                 "UPDATE qiao_task_contracts
@@ -368,6 +413,14 @@ impl Inbox {
         &self,
         id: i64,
     ) -> Result<(Project, Task, u32, Option<i64>)> {
+        let (project, task, attempt, revision, _) = self.review_candidate_with_gate(id)?;
+        Ok((project, task, attempt, revision))
+    }
+
+    pub fn review_candidate_with_gate(
+        &self,
+        id: i64,
+    ) -> Result<(Project, Task, u32, Option<i64>, bool)> {
         let tx = self.conn.unchecked_transaction()?;
         let project = self
             .project()?
@@ -378,9 +431,11 @@ impl Inbox {
             record.status == "completed" && contract.required_output == RequiredOutput::GitCandidate,
             "expected a completed Git task"
         );
-        let commit = checked_commit(&record, &project)?;
         let attempt = self.attempt_number(id)?;
-        let rev = if record.agent == "integrator" {
+        let project = self.attempt_project(&project, id, attempt)?;
+        let commit = checked_commit(&record, &project)?;
+        let gate_passed = crate::review_loop::review_gate_passed(&tx)?;
+        let rev = if record.agent == "integrator" && gate_passed {
             self.active_review_candidate()?
                 .filter(|c| {
                     c.integrator_task_id == id
@@ -392,7 +447,7 @@ impl Inbox {
             None
         };
         tx.commit()?;
-        Ok((project, record, attempt, rev))
+        Ok((project, record, attempt, rev, gate_passed))
     }
 
     pub fn approval(&self) -> Result<Option<Approval>> {
@@ -491,6 +546,7 @@ impl Inbox {
             feedback,
             choice,
             effort,
+            &mut Default::default(),
             preflight,
         )?;
         tx.commit()?;
@@ -534,7 +590,11 @@ impl Inbox {
         let delivery = if self.approval_state()?.is_some() {
             delivery_receipt(&self.conn)?
         } else {
-            let (project, task, _, revision) = self.review_candidate_with_revision(id)?;
+            let (project, task, _, revision, gate) = self.review_candidate_with_gate(id)?;
+            ensure!(
+                gate,
+                "model review requires a current approval; inspect review-verdicts and heal-status"
+            );
             ensure!(
                 revision == Some(review_revision),
                 "stale review_revision {review_revision}"

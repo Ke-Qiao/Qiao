@@ -42,16 +42,7 @@ pub struct ArtifactPage {
 /// checked and read, including the attempt nonce (the filesystem may reuse an inode).
 pub fn open_bound_check_log(project: &Project, identity: &CheckLogIdentity) -> Result<File> {
     let log = &identity.path;
-    let dir = log.parent().context("missing check log directory")?;
-    let worktrees = frozen_git::common_dir(&project.root)?.join("worktrees");
-    ensure!(
-        dir.parent() == Some(worktrees.as_path()) && *log == dir.join("qiao-check.log"),
-        "check log is outside the project's Git worktree administration directory"
-    );
-    ensure!(
-        dir.canonicalize()? == dir,
-        "check log directory was redirected"
-    );
+    super::check_log::log_directory(project, log)?;
     let mut f = crate::state_machine::open_private_regular(log, OpenOptions::new().read(true))?;
     let m = f.metadata()?;
     ensure!(
@@ -73,7 +64,10 @@ pub(crate) fn read_bound_check_log(
     project: &Project,
     identity: &CheckLogIdentity,
 ) -> Result<String> {
-    let file = open_bound_check_log(project, identity)?;
+    read_check_text(open_bound_check_log(project, identity)?)
+}
+
+pub(crate) fn read_check_text(file: File) -> Result<String> {
     ensure!(
         file.metadata()?.len() <= ARTIFACT_LIMIT as u64,
         "check log exceeds 20 MiB"
@@ -191,28 +185,23 @@ fn candidate(conn: &Connection, v: &ExportedView, task: i64, attempt: u32) -> Re
         }
         Err(_) => committed.context("missing attempt-bound Git candidate")?,
     };
-    ensure!(
-        frozen_git::ancestor(&v.project.root, &v.project.base, &oid)?,
-        "candidate does not descend from pinned baseline"
-    );
     Ok(oid)
 }
 
-fn line(out: &mut String, sign: char, text: &str) -> Result<()> {
-    ensure!(
-        out.len() + text.len() + 32 <= ARTIFACT_LIMIT,
-        "exported diff exceeds 20 MiB"
-    );
+fn line(out: &mut String, sign: char, text: &str, limit: usize) -> bool {
+    if out.len() + text.len() + 32 > limit {
+        return false;
+    }
     out.push(sign);
     out.push_str(text);
     if !text.ends_with('\n') {
         out.push_str("\n\\ No newline at end of file\n");
     }
-    Ok(())
+    true
 }
 // A single, valid unified hunk per changed file. Compute context on exported lines.
 // No raw Git hunk (which might contain only the middle of a PEM block) ever exists here.
-fn hunk(out: &mut String, old: &str, new: &str) -> Result<()> {
+fn hunk(out: &mut String, old: &str, new: &str, limit: usize) -> bool {
     let a: Vec<_> = old.split_inclusive('\n').collect();
     let b: Vec<_> = new.split_inclusive('\n').collect();
     let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
@@ -234,25 +223,38 @@ fn hunk(out: &mut String, old: &str, new: &str) -> Result<()> {
         start + usize::from(bc != 0),
         bc
     ));
-    for text in &a[start..same] {
-        line(out, ' ', text)?;
-    }
-    for text in &a[same..ae] {
-        line(out, '-', text)?;
-    }
-    for text in &b[same..be] {
-        line(out, '+', text)?;
-    }
-    for text in &b[be..be + tail.min(3)] {
-        line(out, ' ', text)?;
-    }
-    Ok(())
+    [
+        (' ', &a[start..same]),
+        ('-', &a[same..ae]),
+        ('+', &b[same..be]),
+        (' ', &b[be..be + tail.min(3)]),
+    ]
+    .into_iter()
+    .all(|(sign, lines)| lines.iter().all(|text| line(out, sign, text, limit)))
 }
-fn diff(v: &ExportedView, oid: &str) -> Result<(String, bool, usize)> {
+pub fn scrubbed_commit_diff(
+    project: &Project,
+    policy: &ExportPolicy,
+    oid: &str,
+) -> Result<(String, bool, usize)> {
+    export_diff(project, policy, oid, None)
+}
+
+pub(crate) fn export_diff(
+    project: &Project,
+    policy: &ExportPolicy,
+    oid: &str,
+    preview_limit: Option<usize>,
+) -> Result<(String, bool, usize)> {
+    let limit = preview_limit.unwrap_or(ARTIFACT_LIMIT).min(ARTIFACT_LIMIT);
+    ensure!(
+        frozen_git::ancestor(&project.root, &project.base, oid)?,
+        "candidate does not descend from pinned baseline"
+    );
     let mut paths = BTreeMap::new();
-    for (before, commit) in [(true, v.project.base.as_str()), (false, oid)] {
-        let tree = frozen_git::tree_of(&v.project.root, commit)?;
-        for e in frozen_git::entries(&v.project.root, &tree)? {
+    for (before, commit) in [(true, project.base.as_str()), (false, oid)] {
+        let tree = frozen_git::tree_of(&project.root, commit)?;
+        for e in frozen_git::entries(&project.root, &tree)? {
             let pair = paths.entry(e.path.clone()).or_insert((None, None));
             if before {
                 pair.0 = Some(e);
@@ -270,15 +272,21 @@ fn diff(v: &ExportedView, oid: &str) -> Result<(String, bool, usize)> {
         }
         let read = |entry: &Option<TreeEntry>| -> Result<Option<ExportedFile>> {
             match entry {
-                Some(e) => export_blob(&v.project, &v.policy, e),
-                None => Ok(Some(v.policy.scrub(""))),
+                Some(e) => export_blob(project, policy, e),
+                None => Ok(Some(policy.scrub(""))),
             }
         };
-        let (Some(a), Some(b)) = (read(&old)?, read(&new)?) else {
+        let (Some(mut a), Some(mut b)) = (read(&old)?, read(&new)?) else {
             omitted += 1;
             continue;
         };
         redacted |= a.redacted || b.redacted;
+        if preview_limit.is_some() {
+            // Review prompts always scrub full files, including when an export policy
+            // allows more. A hunk may start halfway through a multiline secret.
+            a.sanitized_text = qiao_protocol::redaction::scrub_diagnostic(&a.sanitized_text);
+            b.sanitized_text = qiao_protocol::redaction::scrub_diagnostic(&b.sanitized_text);
+        }
         let mode = |e: &Option<TreeEntry>| e.as_ref().map_or(String::new(), |x| x.mode.clone());
         let (old_mode, new_mode) = (mode(&old), mode(&new));
         if a.sanitized_text == b.sanitized_text && old_mode == new_mode {
@@ -301,9 +309,17 @@ fn diff(v: &ExportedView, oid: &str) -> Result<(String, bool, usize)> {
                 if old.is_some() { &a_path } else { "/dev/null" },
                 if new.is_some() { &b_path } else { "/dev/null" }
             ));
-            hunk(&mut out, &a.sanitized_text, &b.sanitized_text)?;
+            if !hunk(&mut out, &a.sanitized_text, &b.sanitized_text, limit) {
+                ensure!(preview_limit.is_some(), "exported diff exceeds 20 MiB");
+                out.push_str("\n[diff truncated]\n");
+                break;
+            }
         }
-        ensure!(out.len() <= ARTIFACT_LIMIT, "exported diff exceeds 20 MiB");
+        if out.len() > limit {
+            ensure!(preview_limit.is_some(), "exported diff exceeds 20 MiB");
+            out.push_str("\n[diff truncated]\n");
+            break;
+        }
     }
     Ok((out, redacted, omitted))
 }
@@ -320,7 +336,8 @@ impl Inbox {
         offset: usize,
         limit: usize,
     ) -> Result<ArtifactPage> {
-        self.with_export(auth, snapshot_id, Some(target_task_id), |v| {
+        let target = Some((target_task_id, target_attempt));
+        self.with_export(auth, snapshot_id, target, |v| {
             ensure!(
                 target_attempt > 0 && (1..=65536).contains(&limit),
                 "invalid artifact attempt or byte page limit"
@@ -330,9 +347,11 @@ impl Inbox {
                 "artifact attempt is not in frozen snapshot lineage"
             );
             let (text, redacted, omitted_files) = match kind {
-                ArtifactKind::Diff => diff(
-                    v,
+                ArtifactKind::Diff => export_diff(
+                    &v.project,
+                    &v.policy,
                     &candidate(&self.conn, v, target_task_id, target_attempt)?,
+                    None,
                 )?,
                 ArtifactKind::CheckLog => {
                     let rec = self.check_log_attempt(target_task_id, target_attempt)?;

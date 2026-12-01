@@ -162,7 +162,7 @@ pub(crate) fn reclaim(
         .project()?
         .context("coding requires a pinned project")?;
     let key = inbox.task_contract(id)?.node_slug;
-    let (task, attempt, path) = inbox.reclaim_external_code(
+    let (mut task, attempt, path) = inbox.reclaim_external_code(
         id,
         expected_attempt,
         |agent, original, hash, path, base| {
@@ -174,10 +174,24 @@ pub(crate) fn reclaim(
             Ok(())
         },
     )?;
+    let token = task.token.as_deref().context("missing reclaimed receipt")?;
+    if let Err(error) = deliver_prompt(&inbox, id, token, &mut task.instruction) {
+        inbox.fail(
+            id,
+            token,
+            &format!("could not deliver reclaimed prompt: {error:#}"),
+        )?;
+        return Err(error);
+    }
     let mut task = serde_json::to_value(task)?;
     task["attempt"] = json!(attempt);
     task["key"] = json!(key);
     Ok(json!({"task":task,"worktree":path}))
+}
+
+fn deliver_prompt(inbox: &Inbox, id: i64, token: &str, instruction: &mut String) -> Result<()> {
+    let ids = inbox.operator_prompt(id, token, instruction)?;
+    inbox.record_operator_delivery(id, token, &ids, true)
 }
 
 fn resolve_working_area(dir: &Path, project: &Path) -> Result<PathBuf> {
@@ -274,7 +288,7 @@ impl LocalCodingHost for Host {
         let Some(_guard) = background::try_task_guard(&db, id)? else {
             return Ok(json!({"task":null}));
         };
-        let Some(task) = inbox.claim_external_code_for(agent, id, args.attempt)? else {
+        let Some(mut task) = inbox.claim_external_code_for(agent, id, args.attempt)? else {
             return Ok(json!({"task":null}));
         };
         let token = task
@@ -316,6 +330,7 @@ impl LocalCodingHost for Host {
                     &|| inbox.claim_should_stop(id, token),
                 )?;
             }
+            deliver_prompt(&inbox, id, token, &mut task.instruction)?;
             Ok(binding.tree)
         };
         let tree = match setup() {
@@ -389,6 +404,13 @@ impl LocalCodingHost for Host {
                         binding.tree.path.display()
                     )
                 })?;
+            if let Some(gate) = inbox.contract_gate(args.id)?
+                && let Err(error) =
+                    git::verify_contract_capture(gate, &inbox, args.id, &args.token, &base, &change)
+            {
+                inbox.fail(args.id, &args.token, &format!("{error:#}"))?;
+                return Err(error);
+            }
             serde_json::to_string(&change)?
         };
         let task = inbox.finish_external_code(args.id, args.attempt, &args.token, &result)?;
@@ -399,7 +421,17 @@ impl LocalCodingHost for Host {
     fn status(&self, agent: &str, args: &CodeStatus) -> Result<CodingStatus> {
         let (db, _) = self.run_paths(args.run.as_deref())?;
         let inbox = Inbox::open_read_only(&db)?;
-        inbox.coding_status_for(agent, args.id, args.attempt, &args.token)
+        let mut status = inbox.coding_status_for(agent, args.id, args.attempt, &args.token)?;
+        if status.task.status == "claimed"
+            && (!status.pending_guidance.is_empty() || !args.ack_guidance.is_empty())
+        {
+            status.pending_guidance = backend::existing(&db)?.poll_operator_guidance(
+                args.id,
+                &args.token,
+                &args.ack_guidance,
+            )?;
+        }
+        Ok(status)
     }
 }
 

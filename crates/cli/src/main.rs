@@ -1,19 +1,28 @@
+mod adversarial_review;
+mod analytics;
 mod api;
 mod backend;
 mod background;
 mod check_log;
 mod coding_host;
+mod collisions;
 mod config;
+mod delivery_ext;
+mod diff_attribution;
 mod gc;
 mod git;
 mod inventory;
 mod output;
+mod playbook;
 mod process_tree;
 mod project_runs;
+mod qiaorun;
 mod runner;
 mod service_queries;
 mod setup;
+mod steering;
 mod templates;
+mod visual_gate;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -42,6 +51,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Replay recorded queue, work and dependency timing for this run.
+    Timeline,
+    /// Aggregate attempt outcomes, timing and token usage for a project.
+    Analytics {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        library: PathBuf,
+    },
+    /// Read or distill this project's Markdown guardrails.
+    Playbook {
+        #[command(subcommand)]
+        command: playbook::Command,
+    },
+    /// Export a scrubbed, self-contained run archive to a new file.
+    ExportBundle {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify and print a portable run archive.
+    InspectBundle { file: PathBuf },
+    /// Manage the worker registry and issue one-time pairing invitations.
+    #[command(subcommand)]
+    Hub(qiao::hub::CommandLine),
+    /// Pair a worker or maintain its heartbeat.
+    #[command(subcommand)]
+    Worker(qiao::worker::CommandLine),
+    /// Browse and validate pipeline recipes.
+    #[command(subcommand)]
+    Recipes(qiao::recipes::CommandLine),
     #[command(flatten)]
     ServiceQuery(service_queries::Query),
     /// Diagnose worker executables, optional login status and run-library permissions.
@@ -84,6 +123,10 @@ enum Action {
     Gc(gc::Options),
     /// Submit the automatic planning template to this database.
     SubmitAuto {
+        #[arg(long)]
+        capsule: Option<PathBuf>,
+        #[arg(long)]
+        disable_playbook: bool,
         #[arg(long)]
         project: Option<PathBuf>,
         request: String,
@@ -143,6 +186,10 @@ enum Action {
     /// Submit a DAG as a single run, optionally pinning a Git baseline.
     Pipeline {
         #[arg(long)]
+        capsule: Option<PathBuf>,
+        #[arg(long)]
+        disable_playbook: bool,
+        #[arg(long)]
         file: PathBuf,
         /// Read the export policy once at submission; cannot also set pipeline.export_policy_toml.
         #[arg(long)]
@@ -199,10 +246,22 @@ enum Action {
         #[arg(long, short = 'f')]
         follow: bool,
     },
-    /// Give this task guidance for its current supported session or its next attempt.
-    Guidance { task: i64, text: String },
+    /// Inspect file overlaps between independent coding attempts.
+    Collisions,
+    /// Send operator guidance to a task.
+    Steer(steering::Steer),
+    /// Queue a new coding agent for this task.
+    Takeover(steering::Takeover),
+    /// Publish changes in a retained worktree as a human candidate.
+    HumanPatch(steering::HumanPatch),
+    /// List guidance and its delivery receipts. Optional text sends persistent guidance.
+    Guidance { task: i64, text: Option<String> },
     /// Stop this claimed task and leave it available for retry.
     CancelTask { task: i64 },
+    /// Show the latest recorded merge conflict and its resolution evidence.
+    ConflictInfo { task: i64 },
+    /// List contract locks, Red check exit codes and rejected paths.
+    ContractLocks,
     /// Resolve a failed integration merge with a native coding agent and run its checks.
     ResolveConflict {
         task: i64,
@@ -275,6 +334,8 @@ enum Action {
     },
     /// Integrate completed parent changes in a new worktree and run a check after --.
     Integrate {
+        #[command(flatten)]
+        visual: visual_gate::Options,
         #[arg(long)]
         project: PathBuf,
         #[arg(long)]
@@ -290,6 +351,8 @@ enum Action {
     },
     /// Run ready native workers in parallel. External roles claim tasks over MCP.
     Drive {
+        #[command(flatten)]
+        visual: visual_gate::Options,
         #[arg(long)]
         project: Option<PathBuf>,
         /// New worktrees are created here and retained for review.
@@ -315,6 +378,10 @@ enum Action {
     Api,
     /// Show a consistent graph snapshot and a cursor for later events.
     Snapshot,
+    /// Show structured model reviews for every recorded attempt.
+    ReviewVerdicts,
+    /// Show the run's revision budget, token usage and automatic revisions.
+    HealStatus,
     /// List live MCP connections for this run or across a library.
     Sessions {
         #[arg(long, conflicts_with = "db")]
@@ -348,6 +415,32 @@ enum Action {
     Driver,
     /// Permanently cancel unfinished work in this run.
     Cancel,
+    /// Attribute candidate diff lines to upstream coding attempts.
+    DiffAttribution { task: i64 },
+    /// Reopen the coding tasks responsible for a JSON array of inline comments.
+    ReviseComments {
+        integration_task: i64,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, alias = "reasoning-effort")]
+        effort: Option<String>,
+    },
+    /// List private baseline/candidate image pairs for an integration attempt.
+    PreviewArtifacts {
+        task: i64,
+        #[arg(long)]
+        attempt: Option<u32>,
+    },
+    /// Inspect the pinned delivery branch and checkout.
+    DeliveryStatus(delivery_ext::Target),
+    /// Replay a reviewed diff on a new head and repeat its checks.
+    RebaseVerify(delivery_ext::Rebase),
+    /// Generate an evidence-linked Markdown PR draft.
+    PrDraft(delivery_ext::Draft),
+    /// Preview branch delivery, or push and open a draft PR with --push.
+    CreatePr(delivery_ext::Create),
     /// Read the actual candidate diff and integration check log.
     Review { task: i64 },
     /// Write the full, git-apply compatible patch for a tested integration task to stdout.
@@ -426,6 +519,9 @@ enum ChoiceMode {
 #[derive(Clone, Debug, PartialEq, Eq, clap::Args, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunOptions {
+    #[command(flatten)]
+    #[serde(flatten)]
+    visual: visual_gate::Options,
     /// Maximum simultaneous local tasks across all agents (default 2).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,6 +557,7 @@ impl RunOptions {
                     .unwrap_or_else(|| db.with_extension("worktrees")),
             );
         }
+        self.visual.fill(cfg.visual);
         self.concurrency = self.concurrency.or(cfg.concurrency);
         if self.checks.is_none() && self.check.is_empty() {
             self.checks = cfg.checks;
@@ -492,6 +589,7 @@ impl RunOptions {
         if let Some(setup) = &self.worktree_setup {
             setup.validate()?;
         }
+        self.visual.validate()?;
         self.check_timeouts().validate("check")
     }
 
@@ -556,6 +654,29 @@ fn main() -> Result<ExitCode> {
     let explicit_db = db.is_some();
     let db = std::cell::LazyCell::new(|| db.unwrap_or_else(git::default_database));
     match command {
+        Action::Timeline => print_json(&analytics::timeline(&db)?),
+        Action::Analytics { project, library } => {
+            print_json(&analytics::project(&project, &library)?)
+        }
+        Action::ExportBundle { out } => print_json(&qiaorun::export(&db, &out)?),
+        Action::InspectBundle { file } => print_json(&qiaorun::inspect(&file)?),
+        Action::Playbook { command } => {
+            let markdown = match command {
+                playbook::Command::Show { project } => {
+                    playbook::show(&project)?.markdown.unwrap_or_default()
+                }
+                playbook::Command::Distill {
+                    project,
+                    library,
+                    write,
+                } => playbook::distill(&project, &library, write)?.markdown,
+            };
+            print!("{markdown}");
+            Ok(())
+        }
+        Action::Hub(cmd) => print_json(&cmd.run()?),
+        Action::Worker(cmd) => print_json(&cmd.run()?),
+        Action::Recipes(cmd) => print_json(&cmd.run()?),
         Action::Doctor {
             check_auth,
             library,
@@ -615,9 +736,19 @@ fn main() -> Result<ExitCode> {
             }
             Ok(())
         }
-        Action::SubmitAuto { project, request } => print_json(&api::dispatch(
+        Action::SubmitAuto {
+            project,
+            request,
+            capsule,
+            disable_playbook,
+        } => print_json(&api::dispatch(
             &db,
-            api::Operation::SubmitAuto { project, request },
+            api::Operation::SubmitAuto {
+                project,
+                request,
+                context_capsule: capsule.as_deref().map(playbook::capsule_file).transpose()?,
+                disable_playbook,
+            },
         )?),
         Action::Validate { path, file } => {
             let path = file.or(path).context("provide a pipeline JSON file")?;
@@ -703,6 +834,8 @@ fn main() -> Result<ExitCode> {
         }
         Action::Pipeline {
             file,
+            capsule,
+            disable_playbook,
             export_policy,
             project,
             request,
@@ -718,6 +851,10 @@ fn main() -> Result<ExitCode> {
             );
             let mut flow: Pipeline =
                 serde_json::from_slice(&bytes).context("parse pipeline JSON")?;
+            flow.set_handoff(
+                capsule.as_deref().map(playbook::capsule_file).transpose()?,
+                disable_playbook,
+            )?;
             if let Some(path) = export_policy {
                 ensure!(
                     flow.export_policy_toml.is_none(),
@@ -750,10 +887,16 @@ fn main() -> Result<ExitCode> {
                 )
             }
         }
-        Action::Guidance { task, text } => {
-            print_json(&backend::existing(&db)?.operator_guidance(task, &text)?)
-        }
+        Action::Collisions => print_json(&collisions::report(&db)?),
+        Action::Steer(op) => print_json(&steering::steer(&db, op)?),
+        Action::Takeover(op) => print_json(&steering::takeover(&db, op)?),
+        Action::HumanPatch(op) => print_json(&steering::human_patch(&db, op)?),
+        Action::Guidance { task, text } => print_json(&steering::guidance(&db, task, text)?),
         Action::CancelTask { task } => print_json(&backend::cancel_task(&db, task)?),
+        Action::ConflictInfo { task } => {
+            print_json(&Inbox::open_read_only(&db)?.conflict_info(task)?)
+        }
+        Action::ContractLocks => print_json(&Inbox::open_read_only(&db)?.contract_locks()?),
         Action::ResolveConflict {
             task,
             agent,
@@ -766,6 +909,7 @@ fn main() -> Result<ExitCode> {
             expected_attempt,
             Some(qiao_core::pipeline::ConflictResolver {
                 agent,
+                max_attempts: None,
                 model,
                 reasoning_effort: effort,
             }),
@@ -862,6 +1006,7 @@ fn main() -> Result<ExitCode> {
             )?)
         }
         Action::Integrate {
+            visual,
             project,
             worktree,
             check_idle_timeout_secs,
@@ -880,9 +1025,11 @@ fn main() -> Result<ExitCode> {
                     idle_secs: check_idle_timeout_secs,
                     wall_secs: check_wall_timeout_secs,
                 },
+                visual,
             )?)
         }
         Action::Drive {
+            visual,
             project,
             work_dir,
             concurrency,
@@ -893,6 +1040,7 @@ fn main() -> Result<ExitCode> {
         } => {
             let project = driver_project(&Inbox::open(&db)?, project.as_deref())?;
             let mut options = RunOptions {
+                visual,
                 project: project.as_ref().map(|p| p.root.clone()),
                 work_dir,
                 check,
@@ -925,6 +1073,8 @@ fn main() -> Result<ExitCode> {
         Action::ServiceQuery(query) => query.run(&db),
         Action::Api => api::serve(&db),
         Action::Snapshot => print_json(&Inbox::open_read_only(&db)?.snapshot()?),
+        Action::ReviewVerdicts => print_json(&Inbox::open_read_only(&db)?.review_verdicts()?),
+        Action::HealStatus => print_json(&Inbox::open_read_only(&db)?.heal_status()?),
         Action::Sessions { library } => print_json(&inventory::visible_sessions(
             &db,
             explicit_db,
@@ -951,6 +1101,30 @@ fn main() -> Result<ExitCode> {
         Action::Cancel => {
             print_json(&serde_json::json!({"changed": backend::existing(&db)?.cancel_run()?}))
         }
+        Action::DiffAttribution { task } => print_json(&diff_attribution::read(&db, task)?),
+        Action::ReviseComments {
+            integration_task,
+            file,
+            model,
+            effort,
+        } => {
+            let bytes = qiao_sys::fs_private::read_regular_bounded(&file, 2 * 1024 * 1024)?;
+            let comments: Vec<diff_attribution::Comment> = serde_json::from_slice(&bytes)?;
+            print_json(&diff_attribution::revise(
+                &db,
+                integration_task,
+                &comments,
+                model.as_deref(),
+                effort.as_deref(),
+            )?)
+        }
+        Action::PreviewArtifacts { task, attempt } => {
+            print_json(&visual_gate::preview(&db, task, attempt)?)
+        }
+        Action::DeliveryStatus(args) => print_json(&delivery_ext::status(&db, &args)?),
+        Action::RebaseVerify(args) => print_json(&delivery_ext::rebase(&db, &args)?),
+        Action::PrDraft(args) => print_json(&delivery_ext::draft(&db, &args)?),
+        Action::CreatePr(args) => print_json(&delivery_ext::create(&db, &args)?),
         Action::Review { task } => print_json(&backend::review_json(&db, task)?),
         Action::ExportPatch { task_id, task } => {
             let task = task
