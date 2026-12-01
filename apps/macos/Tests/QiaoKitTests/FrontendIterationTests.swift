@@ -151,7 +151,7 @@ struct PipelineTemplateStoreTests {
         #expect(prompt.contains("在本聊天分别汇报"))
         let config = try #require(store.agyCodingMCPConfig(for: run))
         #expect(config == store.agyCodingMCPConfig())
-        #expect(config.contains("--coding-library") && !config.contains(folder))
+        #expect(config.contains("--library") && !config.contains(folder))
         #expect(store.mcpServerJSONSnippet(for: run)?.contains("qiao-inbox") == true)
 
         let imported = RunRecord(title: "Imported", databasePath: "/tmp/unmanaged/run.sqlite",

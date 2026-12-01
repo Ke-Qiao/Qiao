@@ -11,6 +11,10 @@ public struct DiscoveredProjectRun: Sendable, Equatable, Hashable, Identifiable 
     public let branch: String?
     public let status: String
     public let taskCounts: [String: UInt64]
+    public var requestSummary: String?
+    public var latestActivity: String?
+    public var createdAt: String?
+    public var approved: Bool?
 
     public init(
         canonicalDatabasePath: String,
@@ -49,14 +53,14 @@ public struct FineInspectedRun: Sendable, Equatable {
     public let snapshot: SnapshotWire
     public let driverStatus: DriverStatusWire?
     public let modelPolicy: ModelPolicyWire?
-    public let sessions: [MCPSessionWire]
+    public let sessions: [MCPSessionWire]?
     public let failedAttemptNumbers: [Int64: UInt32]
 
     public init(
         snapshot: SnapshotWire,
         driverStatus: DriverStatusWire?,
         modelPolicy: ModelPolicyWire?,
-        sessions: [MCPSessionWire],
+        sessions: [MCPSessionWire]?,
         failedAttemptNumbers: [Int64: UInt32]
     ) {
         self.snapshot = snapshot
@@ -106,7 +110,7 @@ public struct LiveRunStatusDataSource: RunStatusMonitorDataSource {
         let snap = try await snapTask
         let drv = try? await drvTask
         let pol = try? await polTask
-        let sess = (try? await sessTask) ?? []
+        let sess = try? await sessTask
 
         var failedAttempts: [Int64: UInt32] = [:]
         for task in snap.tasks where task.status == "failed" {
@@ -132,6 +136,8 @@ public struct RunCoarseSignature: Sendable, Equatable {
     public var taskCounts: [String: UInt64]
     public var driverState: String?
     public var liveSessions: Int?
+    public var latestActivity: String?
+    public var approved: Bool?
 
     public init(
         status: String,
@@ -202,7 +208,7 @@ public final class RunStatusMonitor {
         // Seed baseline intervention set for runs seen for the first time so pre-existing failed runs
         // at app launch don't spuriously mark unread until an actual transition occurs.
         for run in runs where seededInterventionIDs.insert(run.id).inserted {
-            if Self.recordNeedsIntervention(run) {
+            if run.needsAttention {
                 wasNeedingIntervention.insert(run.id)
             }
         }
@@ -272,7 +278,7 @@ public final class RunStatusMonitor {
 
                         // N2.4: Detect unregistered runs in this project
                         if !allRegisteredCanonicalDBs.contains(cdb) && !canonicalIgnored.contains(cdb) {
-                            let discovered = DiscoveredProjectRun(
+                            var discovered = DiscoveredProjectRun(
                                 canonicalDatabasePath: cdb,
                                 projectPath: overview.project,
                                 base: item.base,
@@ -280,6 +286,10 @@ public final class RunStatusMonitor {
                                 status: item.status,
                                 taskCounts: item.taskCounts
                             )
+                            discovered.requestSummary = item.requestSummary
+                            discovered.latestActivity = item.latestActivity
+                            discovered.createdAt = item.createdAt
+                            discovered.approved = item.approved
                             discoveredByProjectKey[bucket.groupKey, default: []].append(discovered)
                         }
                     }
@@ -295,29 +305,38 @@ public final class RunStatusMonitor {
 
                         // Preserve previous sampled values when `driverState` / `liveSessions` / `usage` are nil
                         let prevSig = signaturesByCanonicalDB[cdb]
-                        let mergedSig = RunCoarseSignature(
+                        var mergedSig = RunCoarseSignature(
                             status: sampled.status,
                             taskCounts: sampled.taskCounts,
                             driverState: sampled.driverState ?? prevSig?.driverState,
                             liveSessions: sampled.liveSessions ?? prevSig?.liveSessions
                         )
+                        let hasQueuedTasks = (sampled.taskCounts["queued"] ?? 0) > 0
+                        if hasQueuedTasks { mergedSig.latestActivity = sampled.latestActivity ?? prevSig?.latestActivity }
+                        mergedSig.approved = sampled.approved ?? prevSig?.approved
                         if let usage = sampled.usage {
                             cachedUsagesByRunID[run.id] = usage
                         }
 
-                        // Update RunRecord status immediately if coarse status changed
-                        if let idx = mutableRuns.firstIndex(where: { $0.id == run.id }),
-                           mutableRuns[idx].lastKnownStatus != sampled.status {
-                            mutableRuns[idx].lastKnownStatus = sampled.status
-                            didMutateRuns = true
+                        if let idx = mutableRuns.firstIndex(where: { $0.id == run.id }) {
+                            var updated = mutableRuns[idx]
+                            updated.lastKnownStatus = sampled.status
+                            updated.isApproved = sampled.approved ?? updated.isApproved
+                            updated.sidebarStatus.completed = sampled.taskCounts["completed"] ?? 0
+                            updated.sidebarStatus.total = sampled.taskCounts.values.reduce(0, +)
+                            if let driver = sampled.driverState { updated.sidebarStatus.driverState = driver }
+                            if updated != mutableRuns[idx] {
+                                mutableRuns[idx] = updated
+                                didMutateRuns = true
+                            }
                         }
 
-                        if prevSig != mergedSig {
+                        // Without model or per-role session facts in the overview, revisit queued
+                        // tasks periodically. This also advances the notification grace timer.
+                        let recheckQueued = hasQueuedTasks && runFallbackThisTick
+                        if prevSig != mergedSig || recheckQueued {
                             signaturesByCanonicalDB[cdb] = mergedSig
                             fineInspectionTargets.append(run)
-                        } else if sampled.driverState == nil && prevSig != nil {
-                            // Keep preserved signature intact
-                            signaturesByCanonicalDB[cdb] = mergedSig
                         }
                     }
                 } catch ProjectRunsScanError.unsupportedSubcommand {
@@ -352,23 +371,12 @@ public final class RunStatusMonitor {
         for (run, fine) in inspectedResults {
             guard let idx = mutableRuns.firstIndex(where: { $0.id == run.id }) else { continue }
             let snap = fine.snapshot
-            let approved = snap.approval != nil
-
-            if mutableRuns[idx].lastKnownStatus != snap.status {
-                mutableRuns[idx].lastKnownStatus = snap.status
-                didMutateRuns = true
-            }
-            if mutableRuns[idx].isApproved != approved {
-                mutableRuns[idx].isApproved = approved
-                didMutateRuns = true
-            }
-            if mutableRuns[idx].projectPath == nil, let root = snap.project?.root {
-                mutableRuns[idx].projectPath = root
-                didMutateRuns = true
-            }
+            let previous = mutableRuns[idx]
+            mutableRuns[idx].updateStatus(snapshot: snap, driver: fine.driverStatus, models: fine.modelPolicy, sessions: fine.sessions)
+            if mutableRuns[idx] != previous { didMutateRuns = true }
 
             let isFocused = isAppActive && activeViewedRunIDs.contains(run.id)
-            let nowNeedsIntervention = Self.fineStateNeedsIntervention(fine)
+            let nowNeedsIntervention = mutableRuns[idx].needsAttention
 
             if nowNeedsIntervention {
                 let wasAlreadyNeeding = !wasNeedingIntervention.insert(run.id).inserted
@@ -448,18 +456,5 @@ public final class RunStatusMonitor {
         let canonicalDB = ProjectRunsScanner.canonicalPath(dbPath)
         let prefix = canonicalLibrary.hasSuffix("/") ? canonicalLibrary : (canonicalLibrary + "/")
         return canonicalDB.hasPrefix(prefix)
-    }
-
-    private static func recordNeedsIntervention(_ run: RunRecord) -> Bool {
-        run.lastKnownStatus == "failed" || (run.lastKnownStatus == "completed" && !run.isApproved)
-    }
-
-    private static func fineStateNeedsIntervention(_ fine: FineInspectedRun) -> Bool {
-        let snap = fine.snapshot
-        guard snap.status != "cancelled", snap.approval == nil else { return false }
-        if snap.status == "failed" || snap.status == "completed" { return true }
-        if !(fine.modelPolicy?.awaiting.isEmpty ?? true) { return true }
-        if fine.driverStatus?.state == "interrupted" || fine.driverStatus?.state == "failed" { return true }
-        return false
     }
 }

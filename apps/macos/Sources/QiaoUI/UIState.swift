@@ -86,8 +86,7 @@ public enum SidebarRunFilter: String, CaseIterable, Identifiable, Sendable {
         case .all:
             return true
         case .needsAttention:
-            return run.lastKnownStatus == "failed"
-                || (run.lastKnownStatus == "completed" && !run.isApproved)
+            return run.needsAttention
         case .running:
             return run.lastKnownStatus == "running"
         case .unread:
@@ -133,12 +132,13 @@ public final class SplitPane: Identifiable {
             let secondaryStore = WorkbenchStore(persistsIndex: false)
             secondaryStore.resolvedExecutableURL = sourceStore?.resolvedExecutableURL ?? BackendLocator.resolve()
             if let sourceStore {
-                secondaryStore.onMetadataSync = { [weak sourceStore] runID, status, approved, proj in
+                secondaryStore.onMetadataSync = { [weak sourceStore, weak secondaryStore] runID, status, approved, proj in
                     sourceStore?.applyForwardedRunMetadata(
                         runID: runID,
                         status: status,
                         isApproved: approved,
-                        projectPath: proj
+                        projectPath: proj,
+                        sidebarStatus: secondaryStore?.selectedRun?.sidebarStatus
                     )
                 }
             }
@@ -154,11 +154,29 @@ public final class SplitPane: Identifiable {
 @MainActor
 public final class UIState {
     public var isPresentingComposer = false
+    var requestedSettingsCategory: QiaoSettingsCategory?
     public var prefilledProjectPath: String?
     public var prefilledRequest: String = ""
     public var prefilledOrchestrationMode: String?
     public var startingRun: RunRecord?
+    public var appendingTo: RunRecord?
     public var cancellingRun: RunRecord?
+    struct Toast: Identifiable, Equatable {
+        let id = UUID()
+        let message: String
+    }
+    var toast: Toast?
+
+    @discardableResult
+    func copy(_ value: String, feedback: String = "已复制") -> Bool {
+        guard Platform.copy(value) else {
+            toast = Toast(message: "复制失败，请重试。")
+            return false
+        }
+        toast = Toast(message: feedback)
+        return true
+    }
+
     public var isShowingInspector = false
     public var inspectorWidth: CGFloat = 384
     public var mode: FlowMode = .flow
@@ -177,6 +195,40 @@ public final class UIState {
     public var splitPane: SplitPane?
     public var splitFraction: CGFloat = 0.5
     public var activePane: ActivePane = .primary
+    private(set) var pendingNotificationTarget: RunNotificationTarget?
+
+    public func navigate(to target: RunNotificationTarget, in primaryStore: WorkbenchStore) {
+        guard primaryStore.runs.contains(where: { $0.id == target.runID }) else {
+            pendingNotificationTarget = nil
+            primaryStore.bannerErrorMessage = "这条通知对应的运行已从侧栏移除。"
+            return
+        }
+        pendingNotificationTarget = target
+        if visibleSplit(in: primaryStore)?.id == target.runID {
+            activePane = .split
+        } else {
+            if splitPane?.id == target.runID { closeSplit(in: primaryStore) }
+            activePane = .primary
+            primaryStore.selectedRunID = target.runID
+        }
+        primaryStore.markRunRead(target.runID)
+    }
+
+    func resolvePendingNotification(in primaryStore: WorkbenchStore) {
+        guard let target = pendingNotificationTarget else { return }
+        let pane = activeWorkspace(primaryStore: primaryStore)
+        guard pane.store.selectedRunID == target.runID else {
+            pendingNotificationTarget = nil
+            return
+        }
+        guard let snapshot = pane.store.snapshot else { return }
+        pane.store.selectedTaskID = target.taskID.flatMap { id in
+            snapshot.tasks.contains(where: { $0.id == id }) ? id : nil
+        }
+        pane.ui.inspectorTab = .overview
+        pane.ui.isShowingInspector = true
+        pendingNotificationTarget = nil
+    }
 
     public init() {}
 
@@ -185,10 +237,15 @@ public final class UIState {
     }
 
     public func activeWorkspace(primaryStore: WorkbenchStore) -> (store: WorkbenchStore, ui: UIState) {
-        if activePane == .split, let split = splitPane {
+        if activePane == .split, let split = visibleSplit(in: primaryStore) {
             return (split.store, split.ui)
         }
         return (primaryStore, self)
+    }
+
+    func visibleSplit(in store: WorkbenchStore) -> SplitPane? {
+        guard store.selectedRun != nil, store.isPreview || store.resolvedExecutableURL != nil else { return nil }
+        return splitPane
     }
 
     /// Opens the detail panel for an agent, or closes it if clicking the already-open agent card.
@@ -280,9 +337,10 @@ public final class UIState {
 }
 
 enum Platform {
-    static func copy(_ string: String) {
+    @discardableResult
+    static func copy(_ string: String) -> Bool {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(string, forType: .string)
+        return NSPasteboard.general.setString(string, forType: .string)
     }
 
     static func reveal(_ path: String) {

@@ -748,49 +748,10 @@ fn spec_integrator() -> RegisteredService {
 }
 
 fn spec_agy() -> RegisteredService {
-    let roles = BTreeSet::from([TaskRole::Plan, TaskRole::Review, TaskRole::Report]);
-    let mut supported_roles = roles.clone();
-    supported_roles.insert(TaskRole::Code);
-    RegisteredService {
-        id: "agy".into(),
-        display_name: "Antigravity (MCP)".into(),
-        builtin: true,
-        capability: ServiceCapability {
-            supported_roles: supported_roles.clone(),
-            supported_outputs: BTreeSet::from([
-                OutputFormat::Text,
-                OutputFormat::DispatchPlan,
-                OutputFormat::GitWorktree,
-            ]),
-            live_steering: LiveSteeringSupport::None,
-            supports_snapshot_read: true,
-        },
-        adapter: AdapterBinding {
-            locus: ExecutionLocus::LocalProcess,
-            transport: TransportKind::McpStdio,
-            wakeup_mode: WakeupMode::ManualTrigger,
-            heartbeat_owner: HeartbeatOwner::None,
-            model_control: ModelControl::HostManaged,
-            lease_ttl_secs: None,
-            idle_timeout_secs: None,
-            max_wall_time_secs: None,
-            max_initial_input_bytes: 1024 * 1024,
-        },
-        ceiling: OperatorCeiling {
-            allowed_stage_roles: supported_roles,
-            allowed_async_modes: BTreeSet::from([AsyncMode::FollowUp, AsyncMode::InjectContext]),
-            max_budget: InterventionBudget::default(),
-            allow_all_visible: true,
-        },
-        default_grant: RunAuthorization {
-            allowed_stage_roles: roles,
-            allowed_async_modes: BTreeSet::new(),
-            visible_scope: VisibleScope::AssignedOnly,
-            takeover_targets: TakeoverTargets::None,
-            subscribed_events: BTreeSet::new(),
-            intervention_budget: InterventionBudget::default(),
-        },
-    }
+    let mut service = default_custom_mcp_service("agy");
+    service.display_name = "Antigravity (MCP)".into();
+    service.builtin = true;
+    service
 }
 
 fn spec_chatgpt_web() -> RegisteredService {
@@ -960,13 +921,19 @@ fn spec_grok_bot() -> RegisteredService {
 
 pub fn default_custom_mcp_service(id: &str) -> RegisteredService {
     let roles = BTreeSet::from([TaskRole::Plan, TaskRole::Review, TaskRole::Report]);
+    let mut supported_roles = roles.clone();
+    supported_roles.insert(TaskRole::Code);
     RegisteredService {
         id: id.to_owned(),
         display_name: id.to_owned(),
         builtin: false,
         capability: ServiceCapability {
-            supported_roles: roles.clone(),
-            supported_outputs: BTreeSet::from([OutputFormat::Text, OutputFormat::DispatchPlan]),
+            supported_roles: supported_roles.clone(),
+            supported_outputs: BTreeSet::from([
+                OutputFormat::Text,
+                OutputFormat::DispatchPlan,
+                OutputFormat::GitWorktree,
+            ]),
             live_steering: LiveSteeringSupport::None,
             supports_snapshot_read: true,
         },
@@ -982,7 +949,7 @@ pub fn default_custom_mcp_service(id: &str) -> RegisteredService {
             max_initial_input_bytes: 1024 * 1024,
         },
         ceiling: OperatorCeiling {
-            allowed_stage_roles: roles.clone(),
+            allowed_stage_roles: supported_roles,
             allowed_async_modes: BTreeSet::from([AsyncMode::FollowUp, AsyncMode::InjectContext]),
             max_budget: InterventionBudget::default(),
             allow_all_visible: true,

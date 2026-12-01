@@ -324,7 +324,9 @@ impl Inbox {
             |r| r.get(0),
         )?;
         let policy = ExportPolicy::load(&tx, policy_id)?;
-        let scrub = |text: &str| redact_receipts(&policy.scrub(text).sanitized_text);
+        let scrub = |text: &str| {
+            qiao_protocol::redaction::redact_receipts(&policy.scrub(text).sanitized_text)
+        };
         let safe_summary = scrub(summary);
         let safe_ref = external_ref.map(scrub);
         let now = now_epoch_ms();
@@ -372,40 +374,4 @@ impl Inbox {
         }
         Ok(page)
     }
-}
-
-// Cards are operator-visible. Qiao-issued service credentials and 64-hex worker receipts
-// are never shareable, even under a custom export policy. Legacy receipts have no prefix,
-// so an ambiguous full 64-hex digest in free text is conservatively treated as a credential.
-fn redact_receipts(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let (mut copied, mut i) = (0, 0);
-    while i < bytes.len() {
-        let service =
-            bytes[i..].starts_with(b"qsvc_") && bytes.get(i + 5).is_some_and(u8::is_ascii_hexdigit);
-        if !service && !bytes[i].is_ascii_hexdigit() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        if service {
-            i += 5;
-        }
-        let hex_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-            i += 1;
-        }
-        if service || i - hex_start >= 64 {
-            out.push_str(&text[copied..start]);
-            out.push_str(if service {
-                "[REDACTED:qiao_service_token]"
-            } else {
-                "[REDACTED:qiao_claim_token]"
-            });
-            copied = i;
-        }
-    }
-    out.push_str(&text[copied..]);
-    out
 }

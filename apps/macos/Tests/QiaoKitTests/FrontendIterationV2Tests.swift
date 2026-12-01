@@ -361,6 +361,33 @@ private actor MockMonitorDataSource: RunStatusMonitorDataSource {
 @Suite("RunStatusMonitor Two-Tier Concurrency & State Sync Tests")
 struct RunStatusMonitorTests {
 
+    @Test @MainActor func backgroundAttentionClearsWhenModelDriverAndSessionRecover() async throws {
+        let source = MockMonitorDataSource()
+        let monitor = RunStatusMonitor()
+        let library = "/tmp/qiao-status-library", project = "/tmp/qiao-status-project"
+        let database = library + "/first/run.sqlite"
+        let run = RunRecord(title: "Background", databasePath: database, workDirPath: library + "/work", projectPath: project, checkCommand: [])
+        let tasks = [TaskWire(id: 1, agent: "agy", instruction: "Plan", status: "queued", token: nil, result: nil),
+                     TaskWire(id: 2, agent: "codex", instruction: "Code", status: "queued", token: nil, result: nil)]
+        let snapshot = SnapshotWire(project: nil, tasks: tasks, edges: [], status: "pending", cursor: 2, approval: nil)
+        func observe(_ runs: [RunRecord], driver: String, awaiting: [AwaitingModelWire], sessions: [MCPSessionWire]) async -> RunRecord? {
+            let item = ProjectRunWire(database: database, base: "abc", branch: nil, status: "pending",
+                                      taskCounts: ["queued": 2], driverState: driver, liveSessions: sessions.count)
+            await source.setOverview(.init(project: project, library: library, runs: [item]), for: project)
+            await source.setDetails(.init(snapshot: snapshot, driverStatus: nil, modelPolicy: .init(requireChoice: true, awaiting: awaiting),
+                                          sessions: sessions, failedAttemptNumbers: [:]), for: database)
+            let result = await monitor.performTick(runs: runs, managedLibraryPath: library, ignoredDiscoveredDatabases: [],
+                                                   activeViewedRunIDs: [], isAppActive: true, dataSource: source)
+            return result.updatedRuns.first
+        }
+        let waiting = try #require(await observe([run], driver: "interrupted", awaiting: [.init(taskID: 2, agent: "codex", attempt: 1)], sessions: []))
+        #expect(waiting.attentionReasons == [.interrupted, .awaitingModel, .waitingMCP])
+        #expect(waiting.isUnread && waiting.sidebarStatus.total == 2)
+        let online = MCPSessionWire(sessionID: "sid", agent: "agy", clientName: "test", source: "mcp-stdio", connectedAtMs: 1, lastSeenMs: 1)
+        let recovered = try #require(await observe([waiting], driver: "running", awaiting: [], sessions: [online]))
+        #expect(!recovered.needsAttention && recovered.isUnread)
+    }
+
     @Test("Skips unchanged signatures, caps fine inspections at <= 3, preserves nil optional fields, updates unread/status, and discovers unregistered runs")
     @MainActor
     func twoTierMonitorBehavior() async throws {
@@ -568,6 +595,8 @@ struct ProjectRunsScannerTests {
 
         #expect(overview.runs.count == 2)
         #expect(overview.unbound == 1)
+        #expect(Set(overview.runs.compactMap(\.requestSummary)) == ["First run", "Second run"])
+        #expect(overview.runs.allSatisfy { $0.createdAt != nil && $0.latestActivity != nil && $0.approved == false })
 
         let scannedCanonicalDBs = Set(overview.runs.map { ProjectRunsScanner.canonicalPath($0.database) })
         #expect(scannedCanonicalDBs.contains(ProjectRunsScanner.canonicalPath(run1DB.path)))

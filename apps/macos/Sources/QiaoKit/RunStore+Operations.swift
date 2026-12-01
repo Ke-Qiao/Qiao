@@ -8,36 +8,47 @@ extension WorkbenchStore {
         let probeDB = storageRootURL.appendingPathComponent("probe-nonexistent.sqlite")
         let client = QiaoIPCClient(executableURL: bin, databaseURL: probeDB)
         defer { Task { await client.close() } }
-        do {
-            async let docs = client.doctor()
-            async let inv = client.inventory()
-            discoveredTools = try await docs
-            let discoveredInventory = try await inv
-            if selectedRun == nil { inventory = discoveredInventory }
-        } catch {
-            // Non-fatal during startup probe
+        async let version = BackendLocator.diagnosticOutput(from: bin, arguments: ["--version"])
+        async let library = BackendLocator.diagnosticOutput(from: bin, arguments: ["inventory", "--library", managedRunsRootURL.path])
+        async let doctor = client.doctor()
+        let (versionData, libraryData, agents) = await (version, library, try? doctor)
+        let libraryInventory = libraryData.flatMap { try? JSONDecoder().decode(InventoryWire.self, from: $0) }
+        let probedInventory: InventoryWire?
+        if let libraryInventory { probedInventory = libraryInventory }
+        else { probedInventory = try? await client.inventory() }
+        guard bin == resolvedExecutableURL else { return }
+        backendVersion = versionData.flatMap { data in
+            let version = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return version.isEmpty ? nil : version
         }
+        environmentInventory = probedInventory
+        discoveredTools = agents ?? []
+        if selectedRun == nil { inventory = probedInventory }
     }
 
-    public func refreshExternalAgentProjects(customRoots: ExternalAgentDiscovery.SearchRoots? = nil) async {
+    public func refreshExternalAgentProjects(customRoots: ExternalAgentDiscovery.SearchRoots? = nil, force: Bool = true) async {
         guard !isPreview else { return }
         let enabled = UserDefaults.standard.object(forKey: Self.externalDiscoveryEnabledKey) as? Bool ?? true
         guard enabled else {
             externalScanID = nil
+            lastExternalScan = nil
             isScanningExternalAgents = false
             externalAgentProjects = []
             return
         }
         guard externalScanID == nil else { return }
+        let roots = customRoots ?? ExternalAgentDiscovery.SearchRoots()
+        let stamp = ExternalAgentDiscovery.ScanStamp(roots: roots, modificationDates: roots.modificationDates(), time: .now)
+        if !force, lastExternalScan?.isFresh(comparedTo: stamp) == true { return }
         let scanID = UUID()
         externalScanID = scanID
         isScanningExternalAgents = true
-        let roots = customRoots ?? ExternalAgentDiscovery.SearchRoots()
         let projects = await ExternalAgentDiscovery.scan(roots: roots)
         guard externalScanID == scanID else { return }
         externalScanID = nil
         isScanningExternalAgents = false
         let stillEnabled = UserDefaults.standard.object(forKey: Self.externalDiscoveryEnabledKey) as? Bool ?? true
+        lastExternalScan = stillEnabled ? stamp : nil
         externalAgentProjects = stillEnabled ? projects : []
     }
 
@@ -501,7 +512,8 @@ extension WorkbenchStore {
         }
     }
 
-    public func approveIntegrationCandidate(taskID: Int64, expectedCommit: String, reviewRevision: Int64) async throws {
+    public func approveIntegrationCandidate(taskID: Int64, expectedCommit: String, reviewRevision: Int64,
+                                            delivery: ApprovalDelivery = .init()) async throws {
         guard let activeClient,
                let projectPath = snapshot?.project?.root ?? selectedRun?.projectPath else {
             throw QiaoAPIError(code: "missing_project", message: "当前运行未绑定 Git 仓库路径")
@@ -514,7 +526,8 @@ extension WorkbenchStore {
             projectPath: projectPath,
             task: taskID,
             expectCommit: expectedCommit,
-            reviewRevision: reviewRevision
+            reviewRevision: reviewRevision,
+            delivery: delivery
         )
         await refreshRun(using: activeClient, full: true)
     }

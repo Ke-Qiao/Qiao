@@ -19,6 +19,47 @@ pub fn discover() -> Vec<Agent> {
         .collect()
 }
 
+/// Noninteractive status commands only. Their output can contain account details.
+pub fn doctor(check_auth: bool) -> anyhow::Result<Vec<serde_json::Value>> {
+    use std::{process::Stdio, time::Duration};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut tools = Vec::new();
+    for id in ["codex", "claude", "agy-cli", "git", "agy"] {
+        let path = executable(id);
+        let auth = match (id, check_auth, path.as_ref()) {
+            ("git", _, _) => "not_applicable",
+            (_, false, _) => "not_checked",
+            (_, _, None) => "unavailable",
+            ("agy" | "agy-cli", _, _) => "host_managed",
+            (_, true, Some(path)) => {
+                let args = if id == "codex" {
+                    ["login", "status"]
+                } else {
+                    ["auth", "status"]
+                };
+                let mut cmd = tokio::process::Command::new(path);
+                cmd.args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                rt.block_on(async {
+                    match tokio::time::timeout(Duration::from_secs(5), cmd.status()).await {
+                        Ok(Ok(s)) if s.success() => "authenticated",
+                        Ok(Ok(s)) if s.code() == Some(1) => "not_authenticated",
+                        Ok(_) => "probe_failed",
+                        Err(_) => "timed_out",
+                    }
+                })
+            }
+        };
+        tools.push(serde_json::json!({"id":id, "executable":path, "desktop_app":desktop_app(id), "auth":auth}));
+    }
+    Ok(tools)
+}
+
 #[cfg(unix)]
 fn executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -99,14 +140,15 @@ fn find_windows_in_dir(dir: &Path, id: &str, exts: &[String], check: impl Fn(&Pa
 
 pub fn executable(id: &str) -> Option<PathBuf> {
     let id = if id == "agy-cli" { "agy" } else { id };
-    let override_key = match id {
-        "codex" => "QIAO_CODEX_BIN",
-        "claude" => "QIAO_CLAUDE_BIN",
-        "agy" => "QIAO_AGY_BIN",
-        "aider" => "QIAO_AIDER_BIN",
+    let override_path = match id {
+        "codex" => env::var_os("QIAO_CODEX_BIN"),
+        "claude" => env::var_os("QIAO_CLAUDE_BIN"),
+        "agy" => env::var_os("QIAO_AGY_BIN"),
+        "aider" => env::var_os("QIAO_AIDER_BIN"),
+        "git" => None,
         _ => return None,
     };
-    if let Some(value) = env::var_os(override_key) {
+    if let Some(value) = override_path {
         return Some(PathBuf::from(value)).filter(|p| executable_file(p));
     }
 
@@ -149,6 +191,9 @@ pub fn executable(id: &str) -> Option<PathBuf> {
         {
             return Some(binary);
         }
+        if id == "git" {
+            return None; // Git subprocesses use PATH.
+        }
         let home = PathBuf::from(env::var_os("HOME")?);
         let local = home.join(".local/bin").join(id);
         if executable_file(&local) {
@@ -167,7 +212,7 @@ pub fn desktop_app(id: &str) -> Option<PathBuf> {
         return None;
     }
     let name = match id {
-        "agy" => "Antigravity",
+        "agy" | "agy-cli" => "Antigravity",
         "claude" => "Claude",
         "codex" => "Codex",
         _ => return None,

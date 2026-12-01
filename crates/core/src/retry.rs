@@ -33,6 +33,12 @@ pub struct NativeProcess {
 pub struct Attempt {
     pub number: u32,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<PathBuf>,
     pub result: Option<String>,
     pub requested_model: Option<String>,
     pub model_selected: bool,
@@ -44,6 +50,32 @@ pub struct Attempt {
     pub native_process: Option<NativeProcess>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::activity::TokenUsage>,
+}
+
+/// Lease transitions cover direct workers, services, takeovers, cancellation and recovery.
+/// Install atomically on the first writable open of an older v5 inbox.
+pub(crate) fn install_attempt_tracking(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qiao_attempt_details (
+            task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL,
+            started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER, worktree TEXT,
+            PRIMARY KEY(task_id,attempt)
+         ) WITHOUT ROWID;
+         INSERT OR IGNORE INTO qiao_attempt_details(task_id,attempt,started_at_ms)
+            SELECT task_id,attempt,MIN(claimed_at_ms) FROM qiao_claim_leases GROUP BY task_id,attempt;
+         CREATE TRIGGER IF NOT EXISTS qiao_attempt_started AFTER INSERT ON qiao_claim_leases BEGIN
+            INSERT INTO qiao_attempt_details(task_id,attempt,started_at_ms)
+            VALUES(NEW.task_id,NEW.attempt,NEW.claimed_at_ms)
+            ON CONFLICT(task_id,attempt) DO UPDATE SET ended_at_ms=NULL;
+         END;
+         CREATE TRIGGER IF NOT EXISTS qiao_attempt_ended AFTER UPDATE OF active ON qiao_claim_leases
+         WHEN OLD.active=1 AND NEW.active=0 BEGIN
+            UPDATE qiao_attempt_details
+            SET ended_at_ms=MAX(started_at_ms,CAST(unixepoch('subsec')*1000 AS INTEGER))
+            WHERE task_id=NEW.task_id AND attempt=NEW.attempt;
+         END;"
+    )?;
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -297,10 +329,19 @@ impl Inbox {
         let query = if has_efforts {
             format!(
                 "SELECT h.*,e.reasoning_effort,e.task_id IS NOT NULL FROM ({query}) h
-                 LEFT JOIN qiao_reasoning_efforts e ON e.task_id=?1 AND e.attempt=h.number ORDER BY h.number"
+                 LEFT JOIN qiao_reasoning_efforts e ON e.task_id=?1 AND e.attempt=h.number"
             )
         } else {
-            format!("SELECT h.*,NULL,0 FROM ({query}) h ORDER BY h.number")
+            format!("SELECT h.*,NULL,0 FROM ({query}) h")
+        };
+        let query = if crate::inbox::has_table(&tx, "qiao_attempt_details")? {
+            format!("SELECT h.*,d.started_at_ms,d.ended_at_ms,d.worktree FROM ({query}) h
+                LEFT JOIN qiao_attempt_details d ON d.task_id=?1 AND d.attempt=h.number ORDER BY h.number")
+        } else if crate::inbox::has_table(&tx, "qiao_claim_leases")? {
+            format!("SELECT h.*,(SELECT MIN(claimed_at_ms) FROM qiao_claim_leases
+                WHERE task_id=?1 AND attempt=h.number),NULL,NULL FROM ({query}) h ORDER BY h.number")
+        } else {
+            format!("SELECT h.*,NULL,NULL,NULL FROM ({query}) h ORDER BY h.number")
         };
         let mut usage = crate::activity::task_usage(&tx, id)?;
         let attempts = tx
@@ -309,6 +350,9 @@ impl Inbox {
                 let number = r.get(0)?;
                 Ok(Attempt {
                     number,
+                    started_at_ms: r.get(10)?,
+                    ended_at_ms: r.get(11)?,
+                    worktree: r.get::<_, Option<String>>(12)?.map(PathBuf::from),
                     status: r.get(1)?,
                     result: r.get(2)?,
                     requested_model: r.get(3)?,
@@ -546,6 +590,47 @@ pub(crate) fn refresh_blocked(tx: &rusqlite::Transaction<'_>, id: i64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_v5_attempts_survive_read_only_open_migration_retry_and_cancel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("run.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let id = db.enqueue("agy", "work")?.id;
+        assert!(db.attempts(id)?[0].started_at_ms.is_none());
+        let claim = db.claim("agy")?.unwrap().token.unwrap();
+        let started = db.attempts(id)?[0].started_at_ms.unwrap();
+        // Recreate the original v5 schema with an active lease.
+        db.conn.execute_batch("DROP TRIGGER qiao_attempt_started; DROP TRIGGER qiao_attempt_ended; DROP TABLE qiao_attempt_details;")?;
+        drop(db);
+        let reader = Inbox::open_read_only(&path)?;
+        let legacy = reader.attempts(id)?;
+        assert_eq!(legacy[0].started_at_ms, Some(started));
+        assert!(legacy[0].ended_at_ms.is_none() && legacy[0].worktree.is_none());
+        assert!(!crate::inbox::has_table(
+            &reader.conn,
+            "qiao_attempt_details"
+        )?);
+        let mut db = Inbox::open(&path)?;
+        db.fail(id, &claim, "failed")?;
+        let end = reader.attempts(id)?[0].ended_at_ms.unwrap();
+        assert!(end >= started);
+        db.fail(id, &claim, "failed")?;
+        db.retry(id, false)?;
+        let attempts = reader.attempts(id)?;
+        assert_eq!(attempts[0].ended_at_ms, Some(end));
+        assert!(attempts[1].started_at_ms.is_none());
+        db.claim("agy")?.unwrap();
+        db.cancel_run()?;
+        let attempts = reader.attempts(id)?;
+        assert!(attempts[1].started_at_ms.unwrap() >= end);
+        assert!(attempts[1].ended_at_ms.unwrap() >= attempts[1].started_at_ms.unwrap());
+        let version: i64 = reader
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 5);
+        Ok(())
+    }
 
     #[test]
     fn unrecorded_integration_claim_requires_its_original_worker() -> Result<()> {

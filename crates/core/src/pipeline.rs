@@ -2,7 +2,7 @@
 //! release a node only after all its direct parents have returned results.
 use crate::contracts::{
     MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, PipelineAttachment, PipelineServiceOverride,
-    RegisteredService, RequiredOutput, RunAuthorization, TaskRole, VisibleScope,
+    RegisteredService, RequiredOutput, RunAuthorization, TaskRole, TransportKind, VisibleScope,
     builtin_services, infer_role_and_output, resolve_service_or_external_default,
 };
 pub use crate::dispatch::{Dispatch, DispatchPlan, DispatchTask};
@@ -359,11 +359,13 @@ impl Inbox {
         ensure!(
             project.is_some()
                 || !flow.nodes.iter().any(|node| {
-                    node.agent == "agy" && resolved.node_contracts[&node.id].0 == TaskRole::Code
+                    resolved.services[&node.agent].0.adapter.transport == TransportKind::McpStdio
+                        && resolved.node_contracts[&node.id].0 == TaskRole::Code
                 }),
-            "AGY coding requires a pinned Git project"
+            "MCP coding requires a pinned Git project"
         );
         validate_text(request, "request")?;
+        let summary = crate::view::request_summary(request);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -373,7 +375,12 @@ impl Inbox {
         // The table also marks a frozen pipeline when no Git project was bound.
         tx.execute_batch(
             "CREATE TABLE qiao_project(root TEXT NOT NULL, base TEXT NOT NULL, branch TEXT);
-             CREATE TABLE qiao_pipeline_template(body TEXT NOT NULL)",
+             CREATE TABLE qiao_pipeline_template(body TEXT NOT NULL);
+             CREATE TABLE qiao_request_summary(summary TEXT NOT NULL)",
+        )?;
+        tx.execute(
+            "INSERT INTO qiao_request_summary(summary) VALUES (?1)",
+            [summary],
         )?;
         tx.execute(
             "INSERT INTO qiao_pipeline_template(body) VALUES (?1)",

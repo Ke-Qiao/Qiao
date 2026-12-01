@@ -1,12 +1,14 @@
-use crate::{backend, background, coding_library, git};
+use crate::{backend, background, git};
 use anyhow::{Context, Result, bail, ensure};
 use qiao_core::{
     Inbox,
     crypto::{constant_time_eq, random_hex, sha256_hex},
-    state_machine::control_dir,
     view::CodingStatus,
 };
-use qiao_mcp::{ClaimCode, CodeStatus, FinishCode, LocalCodingHost};
+use qiao_mcp::{
+    ClaimCode, CodeStatus, FinishCode, LocalCodingHost, PreviewCodeDiff, library,
+    sessions::SessionRegistry,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +27,7 @@ enum Host {
     Library(PathBuf),
 }
 
-pub(crate) fn serve_fixed(db: &Path, work_dir: PathBuf) -> Result<()> {
+pub(crate) fn serve_fixed(agent: &str, db: &Path, work_dir: PathBuf) -> Result<()> {
     ensure!(
         work_dir.is_absolute(),
         "expected an absolute --coding-work-dir"
@@ -33,20 +35,23 @@ pub(crate) fn serve_fixed(db: &Path, work_dir: PathBuf) -> Result<()> {
     Inbox::open_read_only(db)?;
     let db = db.canonicalize()?;
     qiao_mcp::serve_coding(
-        Some(&db),
+        agent,
         Host::Fixed {
             db: db.clone(),
             identity: database_identity(&db)?,
             work_dir,
         },
+        SessionRegistry::for_database(&db)?,
+        false,
     )
 }
 
-pub(crate) fn serve_library(path: PathBuf) -> Result<()> {
-    ensure!(path.is_absolute(), "expected an absolute --coding-library");
-    let path = path.canonicalize().context("resolve --coding-library")?;
+pub(crate) fn serve_library(agent: &str, path: PathBuf, unified: bool) -> Result<()> {
+    ensure!(path.is_absolute(), "expected an absolute run library path");
+    let path = path.canonicalize().context("resolve run library")?;
     ensure!(path.is_dir(), "expected a coding run library directory");
-    qiao_mcp::serve_coding(None, Host::Library(path))
+    let registry = SessionRegistry::for_library(&path)?;
+    qiao_mcp::serve_coding(agent, Host::Library(path), registry, unified)
 }
 
 impl Host {
@@ -70,7 +75,7 @@ impl Host {
                 );
                 Ok((db.clone(), work_dir.clone()))
             }
-            Self::Library(library) => coding_library::run_paths(
+            Self::Library(library) => library::run_paths(
                 library,
                 run.context("name exactly one run in the coding library")?,
             ),
@@ -93,10 +98,10 @@ fn database_identity(db: &Path) -> Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-fn binding_path(db: &Path, id: i64, attempt: u32) -> Result<PathBuf> {
-    let dir = control_dir(db)?;
+fn binding_path(db: &Path, agent: &str, id: i64, attempt: u32) -> Result<PathBuf> {
+    let dir = background::existing_directory(db)?;
     let (device, inode) = database_identity(db)?;
-    Ok(dir.join(format!("agy-{device:x}-{inode:x}-{id}-{attempt}.json")))
+    Ok(dir.join(format!("{agent}-{device:x}-{inode:x}-{id}-{attempt}.json")))
 }
 
 fn bind(path: &Path, binding: &Binding) -> Result<()> {
@@ -173,7 +178,46 @@ fn create_working_area(dir: &Path) -> Result<()> {
 }
 
 impl LocalCodingHost for Host {
-    fn claim(&self, args: ClaimCode) -> Result<Value> {
+    fn databases(&self, run: Option<&str>) -> Result<Vec<(String, PathBuf)>> {
+        match self {
+            Self::Library(root) => library::databases(root, run),
+            Self::Fixed { .. } => {
+                let (db, _) = self.run_paths(run)?;
+                let name = db
+                    .parent()
+                    .and_then(Path::file_name)
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                Ok(vec![(name, db)])
+            }
+        }
+    }
+
+    fn preview_diff(&self, agent: &str, args: PreviewCodeDiff) -> Result<Value> {
+        let (db, _) = self.run_paths(args.run.as_deref())?;
+        let inbox = Inbox::open_read_only(&db)?;
+        ensure!(
+            inbox.get(args.id)?.agent == agent,
+            "coding attempt belongs to another role"
+        );
+        let base = inbox.claimed_external_code_base(args.id, args.attempt, &args.token)?;
+        let binding = read_binding(
+            &binding_path(&db, agent, args.id, args.attempt)?,
+            &args.token,
+        )?;
+        ensure!(
+            base == binding.tree.base,
+            "worktree and frozen task input differ"
+        );
+        let project = inbox
+            .project()?
+            .context("coding requires a pinned project")?;
+        let (status, diffstat) = binding.tree.preview(&project)?;
+        Ok(json!({"status":status,"diffstat":diffstat}))
+    }
+
+    fn claim(&self, agent: &str, args: ClaimCode) -> Result<Value> {
         let (db, work_dir) = self.run_paths(args.run.as_deref())?;
         let mut inbox = backend::existing(&db)?;
         let id = match (args.id, args.key) {
@@ -193,25 +237,26 @@ impl LocalCodingHost for Host {
         let Some(_guard) = background::try_task_guard(&db, id)? else {
             return Ok(json!({"task":null}));
         };
-        let Some(task) = inbox.claim_external_code(id, args.attempt)? else {
+        let Some(task) = inbox.claim_external_code_for(agent, id, args.attempt)? else {
             return Ok(json!({"task":null}));
         };
         let token = task
             .token
             .as_deref()
             .context("claimed coding attempt is missing its receipt")?;
-        let setup = || -> Result<git::ManagedTree> {
+        let mut setup = || -> Result<git::ManagedTree> {
             let base = inbox.claimed_external_code_base(id, args.attempt, token)?;
             create_working_area(&work_dir)?;
-            let path = work_dir.join(format!("agy-{id}-{}-{}", args.attempt, random_hex(8)?));
+            let path = work_dir.join(format!("{agent}-{id}-{}-{}", args.attempt, random_hex(8)?));
             let tree = git::ManagedTree::create(&project, &path, base)
                 .with_context(|| format!("prepare coding worktree at {}", path.display()))?;
             let binding = Binding {
                 receipt_hash: sha256_hex(token.as_bytes()),
                 tree,
             };
-            bind(&binding_path(&db, id, args.attempt)?, &binding)
+            bind(&binding_path(&db, agent, id, args.attempt)?, &binding)
                 .with_context(|| format!("bind coding worktree at {}", path.display()))?;
+            inbox.record_external_worktree(id, args.attempt, token, &binding.tree.path)?;
             Ok(binding.tree)
         };
         let tree = match setup() {
@@ -230,7 +275,7 @@ impl LocalCodingHost for Host {
         Ok(json!({"task":task,"worktree":tree.path}))
     }
 
-    fn finish(&self, args: FinishCode) -> Result<Value> {
+    fn finish(&self, agent: &str, args: FinishCode) -> Result<Value> {
         ensure!(
             args.id > 0 && args.attempt > 0,
             "task and attempt must be positive"
@@ -247,10 +292,13 @@ impl LocalCodingHost for Host {
         let mut inbox = backend::existing(&db)?;
         let _guard = background::try_task_guard(&db, args.id)?
             .context("coding attempt is busy; retry shortly")?;
-        let binding = read_binding(&binding_path(&db, args.id, args.attempt)?, &args.token)?;
+        let binding = read_binding(
+            &binding_path(&db, agent, args.id, args.attempt)?,
+            &args.token,
+        )?;
         let task = inbox.get(args.id)?;
         ensure!(
-            task.agent == "agy" && inbox.attempt_number(args.id)? == args.attempt,
+            task.agent == agent && inbox.attempt_number(args.id)? == args.attempt,
             "coding attempt is no longer current"
         );
         if args.failed {
@@ -292,10 +340,10 @@ impl LocalCodingHost for Host {
         Ok(json!({"id":task.id,"status":task.status,"change":change}))
     }
 
-    fn status(&self, args: &CodeStatus) -> Result<CodingStatus> {
+    fn status(&self, agent: &str, args: &CodeStatus) -> Result<CodingStatus> {
         let (db, _) = self.run_paths(args.run.as_deref())?;
         let inbox = Inbox::open_read_only(&db)?;
-        inbox.coding_status(args.id, args.attempt, &args.token)
+        inbox.coding_status_for(agent, args.id, args.attempt, &args.token)
     }
 }
 

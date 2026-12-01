@@ -2,11 +2,11 @@ import QiaoKit
 import SwiftUI
 
 struct PromptInspectorCard: View {
+    let ui: UIState
     let task: TaskWire
     let snapshot: SnapshotWire
     @Binding var isExpanded: Bool
     @Binding var showRawPrompt: Bool
-    @State private var copiedPrompt = false
 
     var body: some View {
         let prompt = EffectiveAgentPrompt.build(for: task, in: snapshot)
@@ -41,16 +41,11 @@ struct PromptInspectorCard: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        Platform.copy(prompt.rawPrompt)
-                        copiedPrompt = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copiedPrompt = false
-                        }
+                        ui.copy(prompt.rawPrompt, feedback: "已复制完整提示词")
                     } label: {
-                        Text(copiedPrompt ? "已复制" : "复制")
+                        Text("复制")
                             .font(.caption)
-                            .foregroundStyle(copiedPrompt ? .green : .secondary)
+                            .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
                     .help("复制发送给该 Agent 的完整提示词")

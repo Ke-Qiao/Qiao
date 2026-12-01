@@ -122,16 +122,52 @@ private struct ReviseOpPayload: Encodable, Sendable {
     }
 }
 
-private struct ApproveOpPayload: Encodable, Sendable {
+public enum DeliveryMode: String, CaseIterable, Encodable, Sendable {
+    case ffOnly = "ff-only"
+    case branch, squash
+}
+
+public struct ApprovalDelivery: Equatable, Sendable {
+    public let mode: DeliveryMode
+    public let targetBranch: String?
+    public let message: String?
+
+    public init(mode: DeliveryMode = .ffOnly, targetBranch: String? = nil, message: String? = nil) {
+        func nonempty(_ value: String?) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+            return trimmed
+        }
+        self.mode = mode
+        self.targetBranch = mode == .ffOnly ? nil : nonempty(targetBranch)
+        self.message = mode == .squash ? nonempty(message) : nil
+    }
+}
+
+struct ApproveOpPayload: Encodable, Sendable {
     let op = "approve"
     let project: String
     let task: Int64
     let expect: String
     let reviewRevision: Int64
+    let mode: DeliveryMode?
+    let targetBranch: String?
+    let message: String?
+
+    init(project: String, task: Int64, expect: String, reviewRevision: Int64, delivery: ApprovalDelivery) {
+        self.project = project
+        self.task = task
+        self.expect = expect
+        self.reviewRevision = reviewRevision
+        // The default request is also accepted by helpers predating delivery modes.
+        self.mode = delivery.mode == .ffOnly ? nil : delivery.mode
+        self.targetBranch = delivery.targetBranch
+        self.message = delivery.message
+    }
 
     enum CodingKeys: String, CodingKey {
-        case op, project, task, expect
+        case op, project, task, expect, mode, message
         case reviewRevision = "review_revision"
+        case targetBranch = "target_branch"
     }
 }
 
@@ -366,9 +402,10 @@ public actor QiaoIPCClient {
     }
 
     @discardableResult
-    public func approve(projectPath: String, task: Int64, expectCommit: String, reviewRevision: Int64) async throws -> String {
+    public func approve(projectPath: String, task: Int64, expectCommit: String, reviewRevision: Int64,
+                        delivery: ApprovalDelivery = .init()) async throws -> String {
         let res: ApproveResponseWire = try await call(
-            ApproveOpPayload(project: projectPath, task: task, expect: expectCommit, reviewRevision: reviewRevision)
+            ApproveOpPayload(project: projectPath, task: task, expect: expectCommit, reviewRevision: reviewRevision, delivery: delivery)
         )
         return res.approved
     }

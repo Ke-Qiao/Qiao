@@ -3,6 +3,25 @@ import Observation
 
 // MARK: - Persisted Run Metadata
 
+public struct RunSidebarStatus: Codable, Sendable, Equatable, Hashable {
+    public var completed: UInt64?
+    public var total: UInt64?
+    public var driverState: String?
+    public var awaitingModel: Bool?
+    public var waitingMCP: Bool?
+    public var awaitingApproval: Bool?
+
+    public init() {}
+}
+
+public enum RunAttentionReason: String, Sendable {
+    case failed = "执行失败"
+    case interrupted = "已中断"
+    case awaitingModel = "待选模型"
+    case waitingMCP = "待连接 MCP"
+    case approval = "待合入"
+}
+
 public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var id: UUID
     public var title: String
@@ -11,12 +30,14 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var projectPath: String?
     public var checkCommand: [String]
     public var createdAt: Date
+    public var lastViewedAt: Date?
     public var lastKnownStatus: String
     public var isApproved: Bool
     public var isPinned: Bool
     public var isUnread: Bool
     public var isArchived: Bool
     public var isImported: Bool
+    public var sidebarStatus = RunSidebarStatus()
 
     public init(
         id: UUID = UUID(),
@@ -51,6 +72,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, title, databasePath, workDirPath, projectPath, checkCommand, createdAt
         case lastKnownStatus, isApproved, isPinned, isUnread, isArchived, isImported
+        case sidebarStatus, lastViewedAt
     }
 
     public init(from decoder: any Decoder) throws {
@@ -62,12 +84,49 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         projectPath = try c.decodeIfPresent(String.self, forKey: .projectPath)
         checkCommand = try c.decodeIfPresent([String].self, forKey: .checkCommand) ?? []
         createdAt = try c.decode(Date.self, forKey: .createdAt)
+        lastViewedAt = try c.decodeIfPresent(Date.self, forKey: .lastViewedAt)
         lastKnownStatus = try c.decodeIfPresent(String.self, forKey: .lastKnownStatus) ?? "pending"
         isApproved = try c.decodeIfPresent(Bool.self, forKey: .isApproved) ?? false
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         isUnread = try c.decodeIfPresent(Bool.self, forKey: .isUnread) ?? false
         isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
         isImported = try c.decodeIfPresent(Bool.self, forKey: .isImported) ?? false
+        sidebarStatus = try c.decodeIfPresent(RunSidebarStatus.self, forKey: .sidebarStatus) ?? .init()
+    }
+
+    public var attentionReasons: [RunAttentionReason] {
+        guard !isApproved, lastKnownStatus != "cancelled" else { return [] }
+        var reasons: [RunAttentionReason] = []
+        if lastKnownStatus == "failed" || sidebarStatus.driverState == "failed" { reasons.append(.failed) }
+        if sidebarStatus.driverState == "interrupted" || lastKnownStatus == "interrupted" { reasons.append(.interrupted) }
+        if sidebarStatus.awaitingModel == true || lastKnownStatus == "awaiting_model" { reasons.append(.awaitingModel) }
+        if sidebarStatus.waitingMCP == true || lastKnownStatus == "waiting_mcp" { reasons.append(.waitingMCP) }
+        if lastKnownStatus == "completed", sidebarStatus.awaitingApproval != false { reasons.append(.approval) }
+        return reasons
+    }
+
+    public var needsAttention: Bool { !isArchived && !attentionReasons.isEmpty }
+
+    mutating func updateStatus(snapshot: SnapshotWire, driver: DriverStatusWire?, models: ModelPolicyWire?, sessions: [MCPSessionWire]?) {
+        lastKnownStatus = snapshot.status
+        isApproved = snapshot.approval != nil
+        projectPath = projectPath ?? snapshot.project?.root
+        sidebarStatus.total = UInt64(snapshot.tasks.count)
+        sidebarStatus.completed = UInt64(snapshot.tasks.filter { $0.status == "completed" }.count)
+        sidebarStatus.awaitingApproval = snapshot.status == "completed"
+            ? snapshot.activeReviewRevision != nil && snapshot.approval == nil : nil
+        if let driver { sidebarStatus.driverState = driver.state }
+        if let models { sidebarStatus.awaitingModel = !models.awaiting.isEmpty }
+        else if !snapshot.tasks.contains(where: { $0.isNative && $0.status == "queued" }) {
+            sidebarStatus.awaitingModel = false
+        }
+        let ready = snapshot.readyExternalTasks
+        if ready.isEmpty {
+            sidebarStatus.waitingMCP = false
+        } else if let sessions {
+            let online = Set(sessions.map(\.agent))
+            sidebarStatus.waitingMCP = ready.contains { !online.contains($0.agent) }
+        }
     }
 
     public var projectDisplayName: String {
@@ -329,11 +388,16 @@ public final class WorkbenchStore {
     public static let runsIndexChangedNotification = Notification.Name("io.qiao.runsIndexChanged")
     public static let externalDiscoveryEnabledKey = "io.qiao.externalDiscoveryEnabled"
     public static let launchDestinationKey = "io.qiao.launchDestination"
+    public static let lastRunDestination = "lastRun"
 
     public var runs: [RunRecord] = []
     public var selectedRunID: UUID? {
         didSet {
             if oldValue != selectedRunID && !isPreview {
+                if persistsIndex, let index = runs.firstIndex(where: { $0.id == selectedRunID }) {
+                    runs[index].lastViewedAt = Date()
+                    savePersistedRuns()
+                }
                 resetAttachment()
                 Task { await attachToSelectedRun() }
             }
@@ -366,6 +430,7 @@ public final class WorkbenchStore {
     public var modelCatalogErrors: [String: String] = [:]
     public var inventory: InventoryWire?
     public var sessions: [MCPSessionWire] = []
+    public internal(set) var hasSessionSample = false
     public var events: [RunEventWire] = []
     public var discoveredTools: [DiscoveredAgentWire] = []
 
@@ -383,6 +448,7 @@ public final class WorkbenchStore {
     public var externalAgentProjects: [ExternalAgentProject] = []
     public var isScanningExternalAgents = false
     @ObservationIgnored var externalScanID: UUID?
+    @ObservationIgnored var lastExternalScan: ExternalAgentDiscovery.ScanStamp?
     public var activeSecondaryRunID: UUID?
     public var onMetadataSync: ((_ runID: UUID, _ status: String, _ isApproved: Bool, _ projectPath: String?) -> Void)?
 
@@ -406,6 +472,8 @@ public final class WorkbenchStore {
 
     // Diagnostics & User Feedback
     public var resolvedExecutableURL: URL?
+    public internal(set) var backendVersion: String?
+    public internal(set) var environmentInventory: InventoryWire?
     public var bannerErrorMessage: String?
 
     public let isPreview: Bool
@@ -502,23 +570,38 @@ public final class WorkbenchStore {
     }
 
     public func refreshExecutableLocation() {
-        resolvedExecutableURL = BackendLocator.resolve()
+        let located = BackendLocator.resolve()
+        if located != resolvedExecutableURL {
+            backendVersion = nil
+            environmentInventory = nil
+            discoveredTools = []
+        }
+        resolvedExecutableURL = located
     }
 
     public func bootstrap() async {
         guard !isPreview else { return }
         refreshExecutableLocation()
         async let envTask: Void = refreshEnvironmentDiagnostics()
-        async let extTask: Void = refreshExternalAgentProjects()
+        async let extTask: Void = refreshExternalAgentProjects(force: false)
         _ = await (envTask, extTask)
         startBackgroundMonitorIfNeeded()
-        let launchPref = UserDefaults.standard.string(forKey: Self.launchDestinationKey) ?? "home"
-        if launchPref == "last_run",
-           selectedRunID == nil,
-           let first = runs.first(where: { !$0.isArchived }) ?? runs.first {
-            selectedRunID = first.id
-        } else if selectedRunID != nil {
+        if selectedRunID != nil {
             await attachToSelectedRun()
+        } else {
+            let defaults = UserDefaults.standard
+            if defaults.string(forKey: Self.launchDestinationKey) == "last_run" {
+                defaults.set(Self.lastRunDestination, forKey: Self.launchDestinationKey)
+            }
+            restoreLaunchDestination(defaults.string(forKey: Self.launchDestinationKey))
         }
+    }
+
+    func restoreLaunchDestination(_ destination: String?) {
+        guard destination == Self.lastRunDestination, selectedRunID == nil else { return }
+        let visible = runs.filter { !$0.isArchived }
+        selectedRunID = visible.filter { $0.lastViewedAt != nil }.max {
+            ($0.lastViewedAt ?? .distantPast) < ($1.lastViewedAt ?? .distantPast)
+        }?.id ?? visible.first?.id ?? runs.first?.id
     }
 }

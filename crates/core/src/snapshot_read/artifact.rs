@@ -69,6 +69,25 @@ pub fn open_bound_check_log(project: &Project, identity: &CheckLogIdentity) -> R
     Ok(f)
 }
 
+pub(crate) fn read_bound_check_log(
+    project: &Project,
+    identity: &CheckLogIdentity,
+) -> Result<String> {
+    let file = open_bound_check_log(project, identity)?;
+    ensure!(
+        file.metadata()?.len() <= ARTIFACT_LIMIT as u64,
+        "check log exceeds 20 MiB"
+    );
+    let mut bytes = Vec::new();
+    file.take(ARTIFACT_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= ARTIFACT_LIMIT && !bytes.contains(&0),
+        "check log is binary or oversized"
+    );
+    String::from_utf8(bytes).context("check log is not UTF-8")
+}
+
 pub(super) fn export_blob(
     project: &Project,
     policy: &ExportPolicy,
@@ -321,24 +340,11 @@ impl Inbox {
                         matches!(rec.status.as_str(), "failed" | "completed"),
                         "only terminal check logs are exportable"
                     );
-                    let file = open_bound_check_log(
+                    let text = read_bound_check_log(
                         &v.project,
                         &rec.log.context("no attempt-bound check log")?,
                     )?;
-                    ensure!(
-                        file.metadata()?.len() <= ARTIFACT_LIMIT as u64,
-                        "check log exceeds 20 MiB"
-                    );
-                    let mut bytes = Vec::new();
-                    file.take(ARTIFACT_LIMIT as u64 + 1)
-                        .read_to_end(&mut bytes)?;
-                    ensure!(
-                        bytes.len() <= ARTIFACT_LIMIT && !bytes.contains(&0),
-                        "check log is binary or oversized"
-                    );
-                    let clean = v
-                        .policy
-                        .scrub(std::str::from_utf8(&bytes).context("check log is not UTF-8")?);
+                    let clean = v.policy.scrub(&text);
                     (clean.sanitized_text, clean.redacted, 0)
                 }
             };

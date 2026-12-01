@@ -20,8 +20,9 @@
 
 | op | 字段 | 成功结果 |
 | --- | --- | --- |
-| `doctor` | 无 | 本机原生 CLI 的标识和可执行路径 |
+| `doctor` | 无 | 返回 Codex、Claude、AGY CLI（`agy-cli`）的 `[{id,executable}]`。完整工具、登录和运行库诊断见下方的 `qiao doctor` 命令 |
 | `inventory` | 无 | 本机工具、运行绑定的 `project`、执行器 `driver` 及逐角色的任务和 MCP 会话。选择尚未创建的数据库时，可先查看本机工具 |
+| `project_runs` | `project`、`library` | 返回该项目在指定运行库中的 `runs`、跳过数量和 `truncated`。排序和字段见「查看同一项目的多个运行」 |
 | `models` | `agent` | 该 Agent 当前可选的模型或路由名，返回 `{agent,source,models}`。可在创建运行前调用 |
 | `model_policy` | 无 | 返回 `require_choice` 和 `awaiting`。后者列出等待选择的任务，每项含 `task_id`、`agent`、`attempt` |
 | `set_model_policy` | 布尔 `require_choice` | 更新本次运行的选模方式并返回当前策略。设为 true 后，未选择的原生任务等待用户决定 |
@@ -41,16 +42,65 @@
 | `pipeline_template` | 无 | 返回提交时的管线定义，可重新编辑并保存为模板。运行时派发的子任务不写入模板。旧运行和独立收件箱返回 `null` |
 | `events` | `after`（非负游标）、`limit`（1–1000） | 返回按序递增的事件页及 `next_cursor`。没有新事件时游标保持原值 |
 | `cancel` | 无 | 首次取消返回 `{"changed":true}`，重复取消返回 false。取消整次运行，已完成产物可继续查看 |
-| `attempts` | `task` | 当前和历史尝试的编号、状态、结果及模型/推理深度选择（已设置时包含 `requested_reasoning_effort` 与 `reasoning_effort_selected`）。编号从 1 开始。已登记的 Claude、Codex 和集成测试尝试还含 `native_process`。`cwd` 是实际工作目录，`worker_pid` 是 Qiao 工作进程号，`native_pid` 是原生 CLI 或集成测试命令的启动进程号 |
+| `attempts` | `task` | 当前和历史尝试的编号、状态、起止时间戳（`started_at_ms` / `ended_at_ms`）、外部编码工作树路径（`worktree`）、结果及模型/推理深度选择（已设置时包含 `requested_reasoning_effort` 与 `reasoning_effort_selected`）。编号从 1 开始。已登记的 Claude、Codex、AGY CLI 和集成测试尝试还含 `native_process`。`cwd` 是实际工作目录，`worker_pid` 是 Qiao 工作进程号，`native_pid` 是原生 CLI 或集成测试命令的启动进程号 |
 | `activity` | `task`、`attempt`，可选 `after`（默认 0）、`limit`（默认 100，1–1000） | 这次尝试的原生编码活动，返回 `events`、`next_cursor`、`truncated`、`usage` |
 | `usage` | 无 | 按原生 Agent 返回尝试总数、上报过用量的尝试数和各 token 字段的已知小计 |
 | `check_log` | `task`、`attempt`，可选字节位置 `offset`（默认 0）、`limit`（默认 4096，1–65536） | 分页读取指定集成尝试的测试日志，可在测试进行中轮询 |
 | `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`reasoning_effort`、`default_effort`、`abandon_claim` | 重排一个失败任务。换模型/推理深度或显式改回默认值时须提供失败尝试的编号。省略对应字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。同时返回 `review_revision`：可批准的集成候选为正整数，普通开发任务或尚未发布的集成结果为 `null`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
-| `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` / `default_model:true`、`reasoning_effort` / `default_effort:true` | 退回一个已完成的开发节点，重新排队受影响的后续节点。从已有提交继续修改，保留其他分支和旧尝试。选模、推理深度与反馈在同一事务生效，省略对应字段会继承上一次选择 |
-| `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`（必填） | 提交同一份 `review` 回复里的提交号和版本，成功返回 `{"approved":"<完整提交号>","review_revision":N}`。相同提交号的新审查版本也必须重新确认 |
+| `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` / `default_model:true`、`reasoning_effort` / `default_effort:true` | 重新排队该开发节点及受影响的后继。新工作树沿用运行基线和上一次开发提交。主仓可切换分支、提交热修复、保留暂存和未暂存的编辑。省略选模或推理深度时继承上次设置 |
+| `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`，可选 `mode`、`target_branch`、`message` | `expect` 与版本取自同一份 `review`。默认返回 `{"approved":"<受测提交号>","review_revision":N}`。分支和压缩交付另含 `mode`、`target_branch` 和 `delivered_commit` |
+| `export_patch` | 集成任务的 `task` | 返回当前受测候选的 `task_id`、`base`、`commit`、`review_revision` 及完整补丁。可在批准前使用 |
 
-审批先持有本次运行的 `approve.lock`，在短事务中固定任务、提交和版本并记为 `applying`，再在事务外操作 Git。若中途退出，以原请求重试：目标分支已到候选时只补记批准；仍在基线时校验证据和干净工作区后快进；在其他提交或分支时保留 `applying` 并报错，不重置仓库。最终批准及其事件只写一次。[Phase 1 故障验收与复验命令](service-phase1-acceptance.md)
+## 交付受测代码
+
+先运行 `qiao --db "$DB" review "$TASK"`。从这次回复复制完整的 `commit` 和正整数 `review_revision`。即使提交号相同，重新测试后也要使用新版本。三种模式共用同一次集成检查和上游提交包含关系的校验。
+
+| `--mode` / `mode` | 目标和结果 |
+| --- | --- |
+| `ff-only`（默认） | 在原仓库、原分支、干净工作区上，将基线快进到受测提交。沿用旧 CLI 输出和 JSON 回执。 |
+| `branch` | 在本机创建或快进 `target_branch`，使其指向受测提交。默认名为 `qiao/<运行 UUID 的前 12 个十六进制字符>`。主仓的 HEAD、文件和暂存区都保留，可处于分离 HEAD。需要移动的目标分支须在所有工作树中空闲。 |
+| `squash` | 创建一个提交，唯一父提交为运行的 `base`，文件树与受测候选完全相同。`message` 指定提交说明，默认是 `Apply Qiao candidate <候选短号>`。省略分支时，当前分支须干净且位于基线。指定分支时可创建或快进它。若指定的正是当前分支，也要满足工作区快进条件。 |
+
+`target_branch` 使用短分支名，如 `delivery/login`，适用于 `branch` 和 `squash`。`message` 仅用于 `squash`。目标上有独立提交时可选新的分支名。采集开发工作树和创建 squash 提交时，Git 使用项目内生效的 `user.name`、`user.email`，缺少的字段分别回退为 `Qiao`、`qiao@localhost`。
+
+```bash
+qiao --db "$DB" approve --project "$PROJECT" --task "$TASK" --expect "$COMMIT" \
+  --review-revision "$REV" --mode branch --target-branch delivery/login
+```
+
+```json
+{"op":"approve","project":"/work/app","task":3,"expect":"<review.commit>","review_revision":2,"mode":"squash","target_branch":"delivery/login","message":"修复登录表单"}
+```
+
+`approved` 始终指受测候选。对于 `squash`，`delivered_commit` 指新建的单父提交。成功后 `snapshot.approval` 同样保留受测的 `commit` 和新模式的交付字段。Qiao 在移动分支前持有 `approve.lock`，将版本、交付选项和实际提交写入 `applying` 记录。中断后重发原请求即可。目标已到实际交付提交时只补记回执，最终批准事件只写一次。[故障恢复验收](service-phase1-acceptance.md)
+
+如需交给其他人应用，可直接导出基线到受测提交的完整 Git 补丁。CLI 的标准输出保留原始字节，包含二进制补丁和文件模式。导出不产生批准记录。
+
+```bash
+qiao --db "$DB" export-patch "$TASK" > candidate.patch
+git -C "$BASE_CHECKOUT" apply --check /absolute/path/to/candidate.patch
+```
+
+`--task "$TASK"` 也可指定任务。IPC 请求为 `{"op":"export_patch","task":3}`。UTF-8 补丁在 `patch` 字符串中，需要按原样写出，包括末尾换行。遇到非 UTF-8 的文本差异时，`patch` 为 `null`，`patch_bytes` 为完整字节数组。导出没有 `review.diff` 的 256 KiB 预览上限。
+
+## 配置宿主与诊断
+
+`setup` 通过 CLI 运行。使用 `qiao setup <agy|claude-desktop|cursor|codex> --library <Runs绝对路径>` 可生成宿主配置并验证 MCP 握手。`--agent <角色>` 可覆盖默认角色。省略 `--library` 时，macOS 使用 `~/Library/Application Support/Qiao/Runs`。
+
+| 命令 | 结果 |
+| --- | --- |
+| `qiao setup cursor --library "$RUNS" --dry-run` | 在临时运行库校验工具，返回预览的 `config`、`config_path`、`library` 和 `smoke.tools`。 |
+| `qiao setup cursor --library "$RUNS" --write` | 在选定的私有运行库握手后合并宿主配置，成功时 `written` 为 true。默认调用也在选定库握手，仅 `--write` 写入宿主配置。 |
+| `qiao doctor --library "$RUNS" --check-auth` | 返回 `tools` 和 `runs`。`tools[]` 分别给出 Codex、Claude、AGY CLI（`agy-cli`）、Git、AGY 的 `id`、`executable`、`desktop_app`、`auth`。可省略的 `--check-auth` 启用本机 CLI 登录探测。`runs` 报告路径、状态及预期权限 `0700`。 |
+
+宿主使用 `qiao mcp --agent <角色> --library "$RUNS"` 连接整个运行库。每个运行位于 `$RUNS/<run>/run.sqlite`。一条连接提供以下九项工具。旧的单库 `--db` 和编码库 `--coding-library` 入口仍可使用。[MCP 字段和宿主示例](plugin.md)
+
+| 工具 | 用法 |
+| --- | --- |
+| `list_runs`、`list_ready_tasks` | 前者列出可访问的 `runs[].run`，后者可按 `run` 筛选，返回本角色的 `run`、`id`、`key`、`attempt`、`summary` 和 `claim_tool`。 |
+| `claim_task`、`preview_plan`、`complete_task` | 在运行库中领取收件箱任务、预览拆分计划、交回结果。 |
+| `claim_code`、`preview_code_diff`、`finish_code`、`code_status` | 编码工具使用明确的 `run`。领取后凭原 `id`、`attempt`、`token` 预览或交付。`preview_code_diff.status` 包含未跟踪路径，`diffstat` 比较已跟踪内容与冻结输入。 |
 
 ## 工具和会话清单
 
@@ -61,25 +111,35 @@
 | `id`、`adapter` | 角色名与内置接入方式。`codex`、`claude` 和 `agy-cli` 为 `native`，原聊天 `agy` 和自定义外部角色为 `mcp`，Aider 为 `discovery_only`，集成节点为 `builtin` |
 | `executable`、`desktop_app` | 找到的本机 CLI 路径与 macOS 应用路径。各字段独立，缺失时为 `null`。非标准路径的 AGY CLI 可用 `QIAO_AGY_BIN` 指定 |
 | `tasks` | 选中运行分给此角色的任务编号和持久化状态，例如 `{"id":4,"status":"claimed"}`。领取状态在执行者意外断开后也会保留 |
-| `sessions` | 这一运行中完成握手且连接仍存活的 MCP 宿主。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |
+| `sessions` | 完成握手且连接仍存活的 MCP 宿主。托管运行还包含其所在运行库的在线宿主。`scope` 为 `run` 或 `library`。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |
+
+使用 `qiao sessions --library <Runs>` 或 `qiao inventory --library <Runs>` 可汇总整个库的在线连接。同一库连接只计一次。
 
 ## 查看同一项目的多个运行
 
-桌面客户端可单独执行 `qiao project-runs --project <Git 项目> --library <运行库目录>` 并读取标准输出的 JSON。该命令只读，查找库目录及一级运行子目录中的 `.sqlite`、`.sqlite3` 和 `.db`，按项目根目录筛选。各窗口对具体运行的操作仍使用各自的 `--db … api` 连接。
+桌面客户端可发送 IPC 请求 `{"op":"project_runs","project":"<Git 项目>","library":"<运行库目录>"}`，也可执行 `qiao project-runs --project <Git 项目> --library <运行库目录>` 并读取标准输出的 JSON。该命令只读，查找库目录及一级运行子目录中的 `.sqlite`、`.sqlite3` 和 `.db`，按项目根目录筛选。各窗口对具体运行的操作仍使用各自的 `--db … api` 连接。
 
-`runs` 按数据库路径排序。每条含 `database`、Git 基线 `base`、分支 `branch`、运行 `status`、各状态任务数 `task_counts`、后台状态 `driver_state`、在线 MCP 会话数 `live_sessions` 以及与 `usage` 接口同格式的用量。后三项各自采样，暂时无法读取的项返回 `null`。合法但属于其他项目、尚未绑定项目的库分别计入 `other_projects`、`unbound`，无法读取的条目计入 `skipped`。一次最多枚举 4096 个目录项、检查 128 个候选库；`truncated` 为 true 时可选更小的目录查询。
+`runs` 按最新活动时间 `latest_activity` 倒序排列，同一时间按数据库路径排序。`created_at` 与 `latest_activity` 使用 UTC，旧库中未知时间为 `null`。`request_summary` 是脱敏后最多 160 个字符的请求摘要，`approved` 表示是否已有最终批准回执。每条含 `database`、Git 基线 `base`、分支 `branch`、运行 `status`、各状态任务数 `task_counts`、后台状态 `driver_state`、在线 MCP 会话数 `live_sessions` 以及与 `usage` 接口同格式的用量。后三项各自采样，暂时无法读取的项返回 `null`。合法但属于其他项目、尚未绑定项目的库分别计入 `other_projects`、`unbound`，无法读取的条目计入 `skipped`。一次最多枚举 4096 个目录项、检查 128 个候选库；`truncated` 为 true 时可选更小的目录查询。
+
+## Claude 工作树测试权限
+
+Claude 编码工作树默认使用 `edit_only`。设置 `QIAO_CLAUDE_TOOLS_PROFILE=edit_and_test` 后，Qiao 给受限的 Claude CLI 传入精确的 Bash 许可，包括 `cargo check`、`cargo test`、这两条命令的 `--locked --workspace` 形式，以及 `npm test`。Rust 调用方可用 `ExecutionOptions.claude_tools_profile` 覆盖环境设置。该模式要求 Claude 的 Bash 沙箱可用。
 
 ## 排查一次运行
 
-用 `attempts` 找到要查看的尝试编号。以下请求均针对调用方选择的运行数据库。
+用 `qiao --db "$DB" attempts "$TASK"` 或 `{"op":"attempts","task":3}` 找到尝试编号 `number`。`started_at_ms` 和 `ended_at_ms` 是领取和结束时的 Unix 毫秒数，两者都有值时可相减得到耗时。进行中的尝试和老记录可能缺少时间字段。`claim_code` 绑定成功后，`worktree` 给出该次外部编码的工作树路径。失败的 `result` 可含原生 CLI 的脱敏诊断尾部，最多 2 KiB。
+
+MCP 工具 `code_status` 使用领取时的 `run`、`id`、`attempt`、`token`，可传 `wait_seconds`（默认 0，最大 30）。顶层的 `status`、`commit` 描述编码任务的交付。`integrations[]` 中的每项给出下游检查的 `id`、`attempt`、`status` 和 `commit`。只有 `completed` 且带有提交号才表示这次改动通过了独立集成测试。`not_included` 表示该次提交未被候选包含。集成失败时可附带 `check_log_tail`，最多 4 KiB，取自通过身份校验并脱敏的日志。
+
+可用 `qiao --db "$DB" activity "$TASK" --attempt 1` 或下列 IPC 请求查看事件。
 
 ```json
 {"op":"activity","task":3,"attempt":1,"after":0,"limit":50}
 ```
 
-每条活动含 `seq`、UTC 时间 `timestamp` 和 `kind`。`turn_started` 表示回合开始，`tool_started` / `tool_completed` 表示工具执行，`message` 表示产生消息，`turn_completed` / `turn_failed` 表示原生 CLI 报告的回合结果。任务交付状态仍由 `snapshot` 或 `attempts` 给出，例如模型回合结束后，Git 提交仍可能失败。活动正文、工具参数和推理内容不会写入活动表。
+每条活动含 `seq`、UTC 时间 `timestamp` 和 `kind`。`turn_started` 表示回合开始，`tool_started` / `tool_completed` 表示工具执行，`message` 表示产生消息，`turn_completed` / `turn_failed` 表示原生 CLI 报告的回合结果。任务交付状态仍由 `snapshot` 或 `attempts` 给出，例如模型回合结束后，Git 提交仍可能失败。工具事件可含 `tool_name` 与 `detail`。详情只取工作树内的相对路径或已识别的命令名。
 
-下一次查询把 `next_cursor` 传给 `after`。该游标属于一个任务的一次尝试，与 `events` 的运行游标独立。每次尝试最多保留前 512 条活动，超过后 `truncated` 为 true，仍会保存收到的最终用量。旧运行及外部 MCP 角色可以返回空活动页。
+下一次查询把 `next_cursor` 传给 `after`。该游标属于一个任务的一次尝试，与 `events` 的运行游标独立。超过 512 条时保留最初 64 条和最新 448 条，`truncated` 为 true。页内序号可以跳过已淘汰的行。继续使用 `next_cursor` 即可读到随后到达的事件和最终用量。旧运行及外部 MCP 角色可以返回空活动页。
 
 ```json
 {"op":"usage"}
@@ -180,7 +240,7 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 }
 ```
 
-规划会话通过原有 MCP 工具 `complete_task` 交还结果。它的 `result` 是一个字符串，字符串内的 JSON 如下。这个回答只会创建一个 Codex 任务。
+原生规划节点（如 `agy-cli` / `codex` / `claude`）直接把下述 JSON 对象作为最终回复返回；外部 MCP 规划会话（如 `agy`）则通过 MCP 工具 `complete_task` 交还同一 JSON 字符串。这个回答只会创建一个 Codex 任务。
 
 ```json
 {"summary":"沿用现有就绪接口，现有测试必须通过","tasks":[{"agent":"codex","instruction":"修复后端的就绪状态返回值"}]}
@@ -190,7 +250,7 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 
 前端收到新的 `task_created` 事件后重新读取 `snapshot`，用其中的 `edges` 更新画布。原来的后继现在同时等待规划节点和所有新任务。批准集成提交、退回单个编码节点和恢复连接沿用现有操作。
 
-本地控制协议仍是 v1，数据库格式为 v4。新版可以只读打开旧数据库，首次写入时会迁移并保留原领取凭据。旧尝试缺失的选模信息按未知处理。升级前已连接的 MCP 服务仍可交付普通任务；使用动态派单或模型选择的新能力时应使用新版执行器。直接读取 SQLite 的桌面客户端需要使用新版 `qiao-core`。
+本地控制协议仍是 v1，数据库格式为 v5。新版可以只读打开旧数据库，首次写入时会迁移并保留原领取凭据。旧尝试缺失的选模信息按未知处理。使用动态派单、模型选择或新交付模式时应使用新版执行器。
 
 ## 状态与重连
 

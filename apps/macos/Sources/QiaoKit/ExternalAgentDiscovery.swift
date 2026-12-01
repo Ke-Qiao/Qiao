@@ -72,11 +72,31 @@ public struct ExternalAgentProject: Sendable, Equatable, Hashable, Identifiable 
 // MARK: - Read-Only Local Agent Session & Workspace Scanner
 
 public enum ExternalAgentDiscovery {
-    public struct SearchRoots: Sendable {
+    struct ScanStamp {
+        let roots: SearchRoots
+        let modificationDates: [Date?]
+        let time: ContinuousClock.Instant
+
+        func isFresh(comparedTo next: ScanStamp) -> Bool {
+            roots == next.roots && modificationDates == next.modificationDates && time.duration(to: next.time) < .seconds(60)
+        }
+    }
+
+    public struct SearchRoots: Equatable, Sendable {
         public let codexDirectory: URL
         public let claudeDirectory: URL
         public let antigravityDirectory: URL
         public let requireDirectoryExists: Bool
+
+        // Nested transcripts and SQLite pages can change without touching their parent directory.
+        // A timed rescan catches those edits even when these cheap signals stay the same.
+        func modificationDates() -> [Date?] {
+            let sources = [codexDirectory, codexDirectory.appendingPathComponent("session_index.jsonl"),
+                           claudeDirectory.appendingPathComponent("projects"),
+                           antigravityDirectory.appendingPathComponent("conversation_summaries.db"),
+                           antigravityDirectory.appendingPathComponent("conversation_summaries.db-wal")]
+            return sources.map { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+        }
 
         public init(
             codexDirectory: URL? = nil,

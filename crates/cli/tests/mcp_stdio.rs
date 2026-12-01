@@ -18,6 +18,407 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn library_host(root: &Path, role: &str) -> Host {
+    let mut host = Host::spawn(
+        Command::new(env!("CARGO_BIN_EXE_qiao"))
+            .args(["mcp", "--agent", role, "--library"])
+            .arg(root),
+    );
+    host.initialize(role);
+    host
+}
+
+fn rejected(host: &mut Host, tool: &str, args: Value) {
+    let reply = host.request("tools/call", json!({"name":tool,"arguments":args}));
+    assert_eq!(reply["result"]["isError"], true, "{tool}");
+    if let Some(receipt) = args["token"].as_str() {
+        assert!(
+            !reply.to_string().contains(receipt),
+            "{tool} echoed the receipt"
+        );
+    }
+}
+
+#[test]
+fn unified_library_discovers_claims_previews_and_delivers_for_custom_roles() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = project(tmp.path())?;
+    fs::write(repo.join("tracked"), "old\n")?;
+    let git = |dir: &Path, args: &[&str]| -> Result<Vec<u8>> {
+        let out = Command::new("git").current_dir(dir).args(args).output()?;
+        ensure!(out.status.success(), "git {} failed", args[0]);
+        Ok(out.stdout)
+    };
+    git(&repo, &["add", "tracked"])?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=test@localhost",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "Fixture",
+        ],
+    )?;
+    let run = "two roles";
+    let db = tmp.path().join(run).join("run.sqlite");
+    let ids = request(
+        &db,
+        json!({"op":"submit","project":repo,"request":"private original request","pipeline":{"nodes":[
+            {"id":"edit","agent":"cursor","role":"code","instruction":"Update tracked file"},
+            {"id":"review","agent":"cursor","role":"review","instruction":"Review the design"},
+            {"id":"later","agent":"cursor","role":"report","instruction":"After edit","needs":["edit"]},
+            {"id":"second","agent":"agy-fe","role":"code","instruction":"Other role"}
+        ]}}),
+    )?;
+    let mut host = library_host(tmp.path(), "cursor");
+    let tools = host.request("tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut names = tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "claim_code",
+            "claim_task",
+            "code_status",
+            "complete_task",
+            "finish_code",
+            "list_ready_tasks",
+            "list_runs",
+            "preview_code_diff",
+            "preview_plan"
+        ]
+    );
+    for name in ["list_ready_tasks", "list_runs", "preview_code_diff"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    }
+    let before = request(&db, json!({"op":"snapshot"}))?;
+    assert_eq!(
+        host.call("list_runs", json!({}))?,
+        json!({"runs":[{"run":run}]})
+    );
+    let ready = host.call("list_ready_tasks", json!({"run":run}))?;
+    assert_eq!(
+        ready,
+        json!({"tasks":[
+            {"run":run,"id":ids["edit"],"key":"edit","attempt":1,"summary":"Update tracked file","claim_tool":"claim_code"},
+            {"run":run,"id":ids["review"],"key":"review","attempt":1,"summary":"Review the design","claim_tool":"claim_task"}
+        ]})
+    );
+    assert_eq!(before, request(&db, json!({"op":"snapshot"}))?);
+    assert!(!db.parent().unwrap().join("worktrees").exists());
+    let review = host.call("claim_task", json!({}))?;
+    assert_eq!(review["run"], run);
+    assert_eq!(review["task"]["id"], ids["review"]);
+    host.call(
+        "complete_task",
+        json!({"id":ids["review"],"token":review["task"]["token"],"result":"reviewed"}),
+    )?;
+    assert!(host.call("claim_task", json!({"run":run}))?["task"].is_null());
+    let mut other = library_host(tmp.path(), "agy-fe");
+    assert!(
+        other.call("claim_code", json!({"run":run,"key":"edit","attempt":1}))?["task"].is_null()
+    );
+    let claimed = host.call("claim_code", json!({"run":run,"key":"edit","attempt":1}))?;
+    let tree = Path::new(claimed["worktree"].as_str().context("worktree")?);
+    let token = &claimed["task"]["token"];
+    let receipt = json!({"run":run,"id":ids["edit"],"attempt":1,"token":token});
+    let finish = json!({"run":run,"id":ids["edit"],"attempt":1,"token":token,"summary":"Updated tracked file."});
+    let discovery = host.call("list_ready_tasks", json!({}))?;
+    assert_eq!(discovery, json!({"tasks":[]}));
+    assert!(!discovery.to_string().contains(token.as_str().unwrap()));
+    for tool in ["preview_code_diff", "code_status"] {
+        rejected(&mut other, tool, receipt.clone());
+    }
+    rejected(&mut other, "finish_code", finish.clone());
+    rejected(
+        &mut host,
+        "complete_task",
+        json!({"run":run,"id":ids["edit"],"token":token,"failed":true,"result":"bypass"}),
+    );
+    let mut wrong = receipt.clone();
+    wrong["token"] = json!("0".repeat(64));
+    rejected(&mut host, "preview_code_diff", wrong);
+    let mut wrong = receipt.clone();
+    wrong["attempt"] = json!(2);
+    rejected(&mut host, "preview_code_diff", wrong);
+    fs::write(tree.join("already-committed"), "earlier edit\n")?;
+    git(tree, &["add", "already-committed"])?;
+    git(
+        tree,
+        &[
+            "-c",
+            "user.email=test@localhost",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "First edit",
+        ],
+    )?;
+    fs::write(tree.join("staged"), "staged edit\n")?;
+    git(tree, &["add", "staged"])?;
+    fs::write(tree.join("tracked"), "updated\n")?;
+    fs::write(tree.join("extra"), "new\n")?;
+    let head = git(tree, &["rev-parse", "HEAD"])?;
+    let index = git(tree, &["ls-files", "--stage"])?;
+    let preview = host.call("preview_code_diff", receipt.clone())?;
+    assert!(preview["status"].as_str().unwrap().contains("?? extra"));
+    assert!(preview["diffstat"].as_str().unwrap().contains("tracked"));
+    assert!(preview["diffstat"].as_str().unwrap().contains("staged"));
+    assert!(
+        preview["diffstat"]
+            .as_str()
+            .unwrap()
+            .contains("already-committed")
+    );
+    assert_eq!(head, git(tree, &["rev-parse", "HEAD"])?);
+    assert_eq!(index, git(tree, &["ls-files", "--stage"])?);
+    host.close();
+    let mut host = library_host(tmp.path(), "cursor");
+    let delivered = host.call("finish_code", finish.clone())?;
+    assert_eq!(host.call("finish_code", finish)?, delivered);
+    assert_eq!(
+        host.call("code_status", receipt.clone())?["commit"],
+        delivered["change"]["commit"]
+    );
+    rejected(&mut host, "preview_code_diff", receipt);
+    assert_eq!(
+        host.call("list_ready_tasks", json!({}))?["tasks"][0]["key"],
+        "later"
+    );
+    assert_eq!(fs::read(repo.join("tracked"))?, b"old\n");
+    let second = other.call("claim_code", json!({"run":run,"key":"second","attempt":1}))?;
+    other.call("finish_code",json!({"run":run,"id":ids["second"],"attempt":1,"token":second["task"]["token"],"failed":true,"summary":"retry this task"}))?;
+    request(
+        &db,
+        json!({"op":"retry","task":ids["second"],"expected_attempt":1}),
+    )?;
+    assert_eq!(
+        other.call("list_ready_tasks", json!({}))?["tasks"][0]["attempt"],
+        2
+    );
+    host.close();
+    other.close();
+    Ok(())
+}
+
+#[test]
+fn library_routes_inbox_receipts_across_restarts_and_excludes_unsafe_runs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let a = tmp.path().join("alpha/run.sqlite");
+    let b = tmp.path().join("beta/run.sqlite");
+    let secret = "f".repeat(64);
+    Inbox::open(&a)?.enqueue("planner", &format!("Review {secret}"))?;
+    request(
+        &b,
+        json!({"op":"submit","request":"plan","pipeline":{"nodes":[
+            {"id":"plan","agent":"planner","instruction":"assign work","dispatch":{"agents":["writer"],"max_tasks":2}},
+            {"id":"report","agent":"writer","instruction":"report","needs":["plan"]}
+        ]}}),
+    )?;
+    std::os::unix::fs::symlink(b.parent().unwrap(), tmp.path().join("alias"))?;
+    let broken = tmp.path().join("broken");
+    fs::create_dir(&broken)?;
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o700))?;
+    fs::write(broken.join("run.sqlite"), "not a database")?;
+    let mut host = library_host(tmp.path(), "planner");
+    assert_eq!(
+        host.call("list_runs", json!({}))?,
+        json!({"runs":[{"run":"alpha"},{"run":"beta"}]})
+    );
+    let ready = host.call("list_ready_tasks", json!({}))?;
+    assert_eq!(ready["tasks"].as_array().unwrap().len(), 2);
+    assert!(ready["tasks"][0]["key"].is_null());
+    assert!(!ready.to_string().contains(&secret));
+    for name in ["../beta", "alias", "missing", "broken"] {
+        rejected(&mut host, "list_ready_tasks", json!({"run":name}));
+        rejected(&mut host, "claim_task", json!({"run":name}));
+    }
+    let beta = host.call("claim_task", json!({"run":"beta"}))?;
+    let alpha = host.call("claim_task", json!({}))?;
+    assert_eq!(beta["run"], "beta");
+    assert_eq!(alpha["run"], "alpha");
+    assert_eq!(alpha["task"]["id"], beta["task"]["id"]);
+    host.close();
+    let plan =
+        json!({"summary":"write","tasks":[{"agent":"writer","instruction":"draft"}]}).to_string();
+    let args = json!({"id":beta["task"]["id"],"token":beta["task"]["token"],"result":plan});
+    let mut host = library_host(tmp.path(), "planner");
+    let mut wrong = args.clone();
+    wrong["run"] = json!("alpha");
+    rejected(&mut host, "preview_plan", wrong.clone());
+    rejected(&mut host, "complete_task", wrong);
+    assert_eq!(host.call("preview_plan", args.clone())?["summary"], "write");
+    assert_eq!(
+        host.call("complete_task", args.clone())?["status"],
+        "completed"
+    );
+    assert_eq!(host.call("complete_task", args)?["status"], "completed");
+    assert_eq!(Inbox::open_read_only(&a)?.get(1)?.status, "claimed");
+    host.call(
+        "complete_task",
+        json!({"run":"alpha","id":1,"token":alpha["task"]["token"],"result":"ready"}),
+    )?;
+    assert!(host.call("claim_task", json!({}))?["task"].is_null());
+    host.close();
+    Ok(())
+}
+
+#[test]
+fn library_and_fixed_sessions_are_counted_once_and_released_after_crashes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let a = tmp.path().join("alpha/run.sqlite");
+    let b = tmp.path().join("beta/run.sqlite");
+    Inbox::open(&a)?;
+    Inbox::open(&b)?;
+    let mut library = library_host(tmp.path(), "agy-be");
+    let mut fixed = Host::start_as(&a, "review");
+    fixed.initialize("fixed");
+    fixed.request("tools/list", json!({}));
+    library.request("tools/list", json!({}));
+    let registry = tmp.path().join(".qiao-library-sessions");
+    assert_eq!(fs::metadata(&registry)?.permissions().mode() & 0o777, 0o700);
+    for entry in fs::read_dir(&registry)? {
+        assert_eq!(entry?.metadata()?.permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(sessions::list(&a)?.len(), 2);
+    let visible = sessions::list(&b)?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].scope, sessions::SessionScope::Library);
+    assert_eq!(sessions::live_count(&a)?, 2);
+    let future = tmp.path().join("future/run.sqlite");
+    let future_inventory = request(&future, json!({"op":"inventory"}))?;
+    assert!(
+        future_inventory["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == "agy-be" && a["sessions"].as_array().unwrap().len() == 1)
+    );
+    assert!(!future.parent().unwrap().exists());
+    let inv = request(&a, json!({"op":"inventory"}))?;
+    assert!(
+        inv["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == "agy-be" && a["sessions"].as_array().unwrap().len() == 1)
+    );
+    for cmd in ["sessions", "inventory"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_qiao"))
+            .args([cmd, "--library"])
+            .arg(tmp.path())
+            .output()?;
+        ensure!(out.status.success(), "library {cmd} failed");
+        let value: Value = serde_json::from_slice(&out.stdout)?;
+        if cmd == "sessions" {
+            assert_eq!(value.as_array().unwrap().len(), 2);
+        } else {
+            assert_eq!(
+                value["agents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a["sessions"].as_array().unwrap().len())
+                    .sum::<usize>(),
+                2
+            );
+        }
+    }
+    library.child.kill()?;
+    library.child.wait()?;
+    assert_eq!(sessions::list(&a)?.len(), 1);
+    assert_eq!(fs::read_dir(registry)?.count(), 0);
+    fixed.close();
+    assert!(sessions::list_library(tmp.path())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn concurrent_library_workers_claim_each_inbox_item_once() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for run in ["one", "two"] {
+        Inbox::open(&tmp.path().join(run).join("run.sqlite"))?.enqueue("shared", "draft")?;
+    }
+    let mut workers = [
+        library_host(tmp.path(), "shared"),
+        library_host(tmp.path(), "shared"),
+    ];
+    for host in &mut workers {
+        host.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim_task","arguments":{}}}));
+    }
+    let mut runs = Vec::new();
+    for host in &mut workers {
+        let reply = host.receive(Duration::from_secs(5))?;
+        let claim = &reply["result"]["structuredContent"];
+        runs.push(
+            claim["run"]
+                .as_str()
+                .context("expected a claim")?
+                .to_owned(),
+        );
+        assert_eq!(
+            host.call(
+                "complete_task",
+                json!({"id":claim["task"]["id"],"token":claim["task"]["token"],"result":"done"})
+            )?["status"],
+            "completed"
+        );
+    }
+    runs.sort();
+    assert_eq!(runs, ["one", "two"]);
+    for host in workers {
+        host.close();
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_coding_library_keeps_its_catalog_and_registers_once_after_handshake() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut host = Host::spawn(
+        Command::new(env!("CARGO_BIN_EXE_qiao"))
+            .args(["mcp", "--agent", "agy", "--coding-library"])
+            .arg(tmp.path()),
+    );
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"legacy-config","version":"1"}});
+    host.request("server/discover", json!({"_meta":meta}));
+    assert!(sessions::list_library(tmp.path())?.is_empty());
+    let tools = host.request("tools/list", json!({"_meta":meta}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["claim_code", "code_status", "finish_code"]);
+    host.request("tools/list", json!({"_meta":meta}));
+    let live = sessions::list_library(tmp.path())?;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].client_name, "legacy-config");
+    assert_eq!(live[0].scope, sessions::SessionScope::Library);
+    host.close();
+    assert!(sessions::list_library(tmp.path())?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn legacy_mcp_host_claims_completes_and_disconnects() {
     let dir = tempfile::tempdir().unwrap();
@@ -452,6 +853,17 @@ fn named_backend_task_delivers_a_tested_change_through_the_coding_mcp() -> Resul
     let id = task["id"].as_i64().context("missing task ID")?;
     let tree = Path::new(claimed["worktree"].as_str().context("missing worktree")?);
     assert!(tree.starts_with(run_dir.canonicalize()?.join("worktrees")));
+    let attempts = request(&db, json!({"op":"attempts","task":id}))?;
+    assert_eq!(attempts[0]["worktree"], claimed["worktree"]);
+    assert!(attempts[0]["started_at_ms"].is_i64());
+    assert!(attempts[0]["ended_at_ms"].is_null());
+    assert!(
+        !task["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Snapshot file:")
+    );
+
     let status = json!({"run":run,"id":id,"attempt":1,"token":task["token"]});
     let mut finish = status.clone();
     finish["summary"] = json!("Fixed readiness; two tests passed.");
@@ -614,6 +1026,61 @@ fn named_backend_task_delivers_a_tested_change_through_the_coding_mcp() -> Resul
 }
 
 #[test]
+fn coding_worktree_and_timestamps_follow_the_attempt_across_host_restarts() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let repo = project(fixture.path())?;
+    let db = fixture.path().join("run.sqlite");
+    let worktrees = fixture.path().join("worktrees");
+    let id = request(
+        &db,
+        json!({"op":"submit","project":repo,"request":"test attempt tracking",
+        "pipeline":{"nodes":[{"id":"edit","agent":"agy","role":"code","instruction":"edit"}]}}),
+    )?["edit"]
+        .clone();
+    let start = || {
+        let mut host = Host::spawn(
+            Command::new(env!("CARGO_BIN_EXE_qiao"))
+                .arg("--db")
+                .arg(&db)
+                .args(["mcp", "--agent", "agy", "--coding-work-dir"])
+                .arg(&worktrees),
+        );
+        host.initialize("attempt-observer");
+        host
+    };
+    let mut host = start();
+    let claimed = host.call("claim_code", json!({"id":id,"attempt":1}))?;
+    let first = &request(&db, json!({"op":"attempts","task":id}))?[0];
+    assert_eq!(first["worktree"], claimed["worktree"]);
+    assert!(first["started_at_ms"].is_number() && first["ended_at_ms"].is_null());
+    assert!(
+        !claimed["task"]["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Snapshot file:")
+    );
+    host.close();
+    let mut host = start();
+    host.call("finish_code", json!({"id":id,"attempt":1,"token":claimed["task"]["token"],"failed":true,"summary":"fixture failure"}))?;
+    request(&db, json!({"op":"retry","task":id,"expected_attempt":1}))?;
+    let second = host.call("claim_code", json!({"id":id,"attempt":2}))?;
+    let attempts = request(&db, json!({"op":"attempts","task":id}))?;
+    assert_eq!(attempts[0]["worktree"], claimed["worktree"]);
+    assert_eq!(attempts[1]["worktree"], second["worktree"]);
+    assert_ne!(attempts[1]["worktree"], attempts[0]["worktree"]);
+    assert!(
+        attempts[0]["ended_at_ms"].as_i64().unwrap() >= first["started_at_ms"].as_i64().unwrap()
+    );
+    assert!(
+        !attempts
+            .to_string()
+            .contains(claimed["task"]["token"].as_str().unwrap())
+    );
+    host.close();
+    Ok(())
+}
+
+#[test]
 fn coding_status_keeps_failed_verification_separate_and_omits_unrelated_nodes() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let repo = project(fixture.path())?;
@@ -653,12 +1120,25 @@ fn coding_status_keeps_failed_verification_separate_and_omits_unrelated_nodes() 
         .arg(&repo)
         .arg("--work-dir")
         .arg(&worktrees)
-        .args(["--", "/bin/sh", "-c", "test -f status && exit 7"])
+        .args(["--", "/bin/sh", "-c", r#"test -f status && printf '%06000d\nBearer secret-check-token\nfinal check failed\n' 0 && exit 7"#])
         .output()?;
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("check failed (exit status: 7)"));
+    let mut report = host.call("code_status", status)?;
+    let tail = report["integrations"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("check_log_tail")
+        .unwrap();
+    let tail = tail.as_str().unwrap();
+    assert!(
+        tail.len() <= 4096
+            && tail.contains("final check failed")
+            && tail.contains("exit status: 7")
+    );
+    assert!(!tail.contains("secret-check-token"));
     assert_eq!(
-        host.call("code_status", status)?,
+        report,
         json!({
             "id":ids["backend"],"attempt":1,"status":"completed","commit":worker_commit,"integrations":[
                 {"id":ids["verify"],"attempt":1,"status":"failed","commit":null}

@@ -294,7 +294,7 @@ struct FlowView: View {
     }
 
     private var gatePhase: GateCard.Phase {
-        if let approval = snapshot.approval { return .merged(approval.commit) }
+        if let approval = snapshot.approval { return .merged(approval) }
         if snapshot.approvalTask(events: store.events) != nil { return .ready }
         if !snapshot.tasks.contains(where: \.isIntegrator) { return .unconfigured }
         return .waiting
@@ -648,7 +648,7 @@ private struct GateCard: View {
         case waiting
         case unconfigured
         case ready
-        case merged(String)
+        case merged(ApprovalWire)
     }
 
     let project: ProjectWire
@@ -703,7 +703,7 @@ private struct GateCard: View {
 
     private var title: String {
         switch phase {
-        case .merged: return "已合入 \(project.displayBranch)"
+        case .merged(let receipt): return "已交付 \(receipt.targetBranch ?? project.displayBranch)"
         case .ready: return "待合入 \(project.displayBranch)"
         case .waiting, .unconfigured: return project.displayBranch
         }
@@ -711,7 +711,7 @@ private struct GateCard: View {
 
     private var subtitle: String {
         switch phase {
-        case .merged(let commit): return String(commit.prefix(7))
+        case .merged(let receipt): return String((receipt.deliveredCommit ?? receipt.commit).prefix(7))
         case .ready: return "测试已通过"
         case .waiting: return "等待集成校验"
         case .unconfigured: return "此流程未配置集成测试"

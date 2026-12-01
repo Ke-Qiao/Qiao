@@ -5,8 +5,6 @@ use qiao_mcp::sessions::{self, Session};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -58,15 +56,42 @@ impl Agent {
     }
 }
 
+pub(crate) fn visible_sessions(
+    db: &Path,
+    explicit_db: bool,
+    library: Option<&Path>,
+) -> Result<Vec<Session>> {
+    if let Some(root) = library {
+        return sessions::list_library(root);
+    }
+    let mut live = sessions::list(db)?;
+    if !explicit_db {
+        let root = crate::setup::default_library()?;
+        if root.try_exists()? {
+            live.extend(sessions::list_library(&root)?);
+            live.sort_by(|a, b| {
+                (a.connected_at_ms, &a.session_id).cmp(&(b.connected_at_ms, &b.session_id))
+            });
+            live.dedup_by(|a, b| a.session_id == b.session_id);
+        }
+    }
+    Ok(live)
+}
+
 /// Agent IDs on MCP connections are routing roles, not authenticated executable identities.
 pub fn inspect(db: &Path) -> Result<Inventory> {
+    with_sessions(Some(db), visible_sessions(db, true, None)?)
+}
+
+pub(crate) fn with_sessions(db: Option<&Path>, live: Vec<Session>) -> Result<Inventory> {
     let mut agents: BTreeMap<String, Agent> = NATIVE_AGENT_IDS
         .into_iter()
         .chain(["agy", "aider"])
         .map(|id| (id.to_owned(), Agent::new(id)))
         .collect();
-    let (project, driver) = match fs::symlink_metadata(db) {
-        Ok(_) => {
+    let (project, driver) = match db.map(std::fs::symlink_metadata) {
+        Some(Ok(_)) => {
+            let db = db.unwrap();
             let inbox = Inbox::open_read_only(db)?;
             let (project, tasks) = inbox.inventory_tasks()?;
             for &id in &NATIVE_AGENT_IDS {
@@ -84,13 +109,6 @@ pub fn inspect(db: &Path) -> Result<Inventory> {
                         status: task.status,
                     });
             }
-            for session in sessions::list(db)? {
-                agents
-                    .entry(session.agent.clone())
-                    .or_insert_with_key(|id| Agent::new(id))
-                    .sessions
-                    .push(session);
-            }
             let driver = background::status(db)?;
             (
                 project,
@@ -101,9 +119,17 @@ pub fn inspect(db: &Path) -> Result<Inventory> {
                 }),
             )
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => (None, None),
-        Err(e) => return Err(e.into()),
+        None => (None, None),
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Some(Err(e)) => return Err(e.into()),
     };
+    for session in live {
+        agents
+            .entry(session.agent.clone())
+            .or_insert_with_key(|id| Agent::new(id))
+            .sessions
+            .push(session);
+    }
     Ok(Inventory {
         project,
         driver,

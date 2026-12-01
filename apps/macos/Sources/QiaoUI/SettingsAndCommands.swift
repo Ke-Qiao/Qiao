@@ -81,8 +81,33 @@ public enum QiaoSettingsCategory: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+enum SettingsSearchTopic: CaseIterable {
+    case appearance, launch, topology, motion, backend, adapters, mcp, models, discovery, notifications, about
+
+    private var keywords: String {
+        switch self {
+        case .appearance: "常规 外观 浅色 深色 跟随系统 appearance theme light dark"
+        case .launch: "常规 启动时打开 默认页 主页 上次运行 launch destination last run home"
+        case .topology: "常规 管线 拓扑 方向 横向 左到右 DAG pipeline"
+        case .motion: "常规 减弱动态效果 动画 脉冲 reduce motion animation"
+        case .backend: "常规 后端引擎 qiao 可执行文件 路径 自动检测 backend executable path cargo"
+        case .adapters: "代理与服务 编码代理 运行时 后台执行器 环境诊断 重新检测 连接 安装 AGY CLI agy-cli Antigravity Claude Code Codex Aider agent doctor runtime"
+        case .mcp: "代理与服务 MCP 接入服务 服务器 运行库 连接命令 配置 编码 规划 汇报 复制 AGY JSON library setup server"
+        case .models: "模型 模型目录 来源 可选模型 应用 还原 Magpie CLI JSON Codex Claude AGY agy-cli model catalog"
+        case .discovery: "会话发现 自动读取 本机 项目 会话扫描 只读 Codex Claude Antigravity AGY session discovery project"
+        case .notifications: "通知与数据 提醒 角标 程序坞 数据库 访达 模板 存储 需我处理 待选模型 待合入 已中断 集成失败 notification dock badge finder storage"
+        case .about: "关于 应用版本 后端版本 构建 Qiao 架构 Swift macOS version build about"
+        }
+    }
+
+    func matches(_ query: String) -> Bool {
+        query.split(whereSeparator: { $0.isWhitespace }).allSatisfy { keywords.localizedStandardContains(String($0)) }
+    }
+}
+
 public struct QiaoSettingsView: View {
     @Bindable var store: WorkbenchStore
+    private let ui: UIState?
     @State private var selectedCategory: QiaoSettingsCategory
     @State private var searchQuery = ""
     @State private var copiedTag: String?
@@ -109,8 +134,9 @@ public struct QiaoSettingsView: View {
         case failed(String)
     }
 
-    public init(store: WorkbenchStore, initialCategory: QiaoSettingsCategory = .general) {
+    public init(store: WorkbenchStore, initialCategory: QiaoSettingsCategory = .general, ui: UIState? = nil) {
         self.store = store
+        self.ui = ui
         self._selectedCategory = State(initialValue: initialCategory)
     }
 
@@ -122,10 +148,7 @@ public struct QiaoSettingsView: View {
         !trimmedSearch.isEmpty
     }
 
-    private func matches(_ keywords: String...) -> Bool {
-        guard isSearching else { return true }
-        return keywords.contains { $0.localizedStandardContains(trimmedSearch) }
-    }
+    private func matches(_ topic: SettingsSearchTopic) -> Bool { topic.matches(trimmedSearch) }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -161,9 +184,17 @@ public struct QiaoSettingsView: View {
         }
         .frame(minWidth: 760, idealWidth: 820, minHeight: 540, idealHeight: 600)
         .background(Palette.canvas)
+        .onChange(of: ui?.requestedSettingsCategory, initial: true) { _, category in
+            if let category {
+                searchQuery = ""
+                selectedCategory = category
+                ui?.requestedSettingsCategory = nil
+            }
+        }
         .task {
             if !store.isPreview {
                 await RunAttentionNotifier.shared.refreshAuthorizationStatus()
+                if store.backendVersion == nil { await store.refreshEnvironmentDiagnostics() }
             }
             await refreshCatalogPreview()
         }
@@ -253,14 +284,7 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var searchResultsBody: some View {
-        let anyMatch =
-            matches("外观", "浅色", "深色", "跟随系统", "启动", "主页", "动画", "动态效果", "横向", "可执行文件", "qiao", "后端")
-            || matches("代理", "AGY", "Claude", "Codex", "MCP", "连接", "服务器")
-            || matches("模型", "目录", "Magpie", "CLI", "JSON")
-            || matches("会话", "发现", "自动读取", "项目", "Antigravity")
-            || matches("通知", "角标", "数据", "访达", "重置", "清理")
-            || matches("关于", "版本", "Swift", "架构")
-
+        let anyMatch = SettingsSearchTopic.allCases.contains(where: matches)
         if !anyMatch {
             ContentUnavailableView.search(text: trimmedSearch)
                 .padding(.top, 48)
@@ -278,12 +302,12 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var generalSections: some View {
-        let showInterface = matches("外观", "浅色", "深色", "跟随系统", "启动", "主页", "上次运行", "减弱动态效果", "动画", "横向", "管线")
-        let showBackend = matches("后端", "可执行文件", "qiao", "路径", "自动检测")
+        let showInterface = [SettingsSearchTopic.appearance, .launch, .topology, .motion].contains(where: matches)
+        let showBackend = matches(.backend)
 
         if showInterface {
             SettingsSectionGroup(title: isSearching ? "常规 · 界面与交互" : nil) {
-                if matches("外观", "浅色", "深色", "跟随系统") {
+                if matches(.appearance) {
                     SettingsRow(title: "外观") {
                         SettingsSegmentedPill(
                             options: QiaoAppearanceMode.allCases.map { ($0.rawValue, $0.label) },
@@ -292,19 +316,19 @@ public struct QiaoSettingsView: View {
                     }
                 }
 
-                if matches("启动", "默认页", "主页", "上次运行") {
+                if matches(.launch) {
                     SettingsRow(
                         title: "启动时打开",
                         subtitle: "主页聚合展示本机已有 Agent 会话与自主编排快捷入口"
                     ) {
                         SettingsSegmentedPill(
-                            options: [("home", "主页"), ("lastRun", "上次运行")],
+                            options: [("home", "主页"), (WorkbenchStore.lastRunDestination, "上次运行")],
                             selection: $launchDestination
                         )
                     }
                 }
 
-                if matches("管线", "横向", "方向", "拓扑") {
+                if matches(.topology) {
                     SettingsRow(
                         title: "多角色管线拓扑方向",
                         subtitle: "单 Agent 活动时间线保持纵向阅读，多阶段协作管线固定从左至右推进"
@@ -313,7 +337,7 @@ public struct QiaoSettingsView: View {
                     }
                 }
 
-                if matches("减弱动态效果", "动画", "脉冲") {
+                if matches(.motion) {
                     SettingsRow(title: "减弱动态效果") {
                         SettingsBooleanPill(isOn: $reduceFlowMotion)
                     }
@@ -359,8 +383,8 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var agentsSections: some View {
-        let showAdapters = matches("代理", "AGY", "Claude", "Codex", "Aider", "连接", "安装")
-        let showMCP = matches("MCP", "服务器", "AGY", "连接命令", "JSON")
+        let showAdapters = matches(.adapters)
+        let showMCP = matches(.mcp)
 
         if showAdapters {
             SettingsSectionGroup(title: "编码代理与运行时") {
@@ -447,7 +471,7 @@ public struct QiaoSettingsView: View {
     }
 
     private var agentRows: [AgentDiagRow] {
-        if let agents = store.inventory?.agents, !agents.isEmpty {
+        if let agents = store.inventory?.agents ?? store.environmentInventory?.agents, !agents.isEmpty {
             return agents.filter { $0.adapter != "builtin" }.map { agent in
                 if agent.adapter == "mcp" {
                     let online = !agent.sessions.isEmpty
@@ -473,7 +497,7 @@ public struct QiaoSettingsView: View {
         return store.discoveredTools.map { tool in
             AgentDiagRow(
                 id: tool.id,
-                adapter: tool.id == "agy" ? "mcp" : "cli",
+                adapter: TaskWire.adapterKind(for: tool.id),
                 detail: tool.executable?.abbreviatingHome ?? "未安装",
                 isPath: tool.executable != nil,
                 status: tool.executable != nil ? "可用" : "未安装",
@@ -486,7 +510,7 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var modelsSections: some View {
-        if matches("模型", "目录", "来源", "Magpie", "CLI", "JSON", "Codex", "Claude", "AGY") {
+        if matches(.models) {
             let sourceBinding = Binding<String>(
                 get: { draftCatalog.source.rawValue },
                 set: { raw in
@@ -628,7 +652,7 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var discoverySections: some View {
-        if matches("会话", "发现", "自动读取", "本机", "Codex", "Claude", "Antigravity", "AGY", "项目") {
+        if matches(.discovery) {
             let roots = ExternalAgentDiscovery.SearchRoots()
             let claudeProjects = roots.claudeDirectory.appendingPathComponent("projects", isDirectory: true)
             let fm = FileManager.default
@@ -690,7 +714,7 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var notificationsSections: some View {
-        if matches("通知", "提醒", "角标", "程序坞", "数据", "访达", "模板", "存储") {
+        if matches(.notifications) {
             SettingsSectionGroup(title: "系统通知") {
                 SettingsRow(
                     title: "后台运行需介入时发送通知",
@@ -730,13 +754,19 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var aboutSections: some View {
-        if matches("关于", "版本", "Qiao", "架构", "Swift", "macOS") {
+        if matches(.about) {
             SettingsSectionGroup(title: "关于 Qiao") {
                 SettingsRow(
                     title: "Qiao 多代理编排工作台",
                     subtitle: "原生 Swift 6 + SwiftUI 构建 · 兼容 macOS 15+"
                 ) {
-                    SettingsStaticBadge(symbol: "sparkles", text: "v0.2 Workbench")
+                    let info = Bundle.main.infoDictionary
+                    let version = info?["CFBundleShortVersionString"] as? String
+                    let build = info?["CFBundleVersion"] as? String
+                    SettingsStaticBadge(symbol: "app", text: version.map { v in build.map { "\(v) (\($0))" } ?? v } ?? "未打包")
+                }
+                SettingsRow(title: "qiao 后端版本", subtitle: store.resolvedExecutableURL?.path(percentEncoded: false)) {
+                    SettingsStaticBadge(symbol: "terminal", text: store.backendVersion ?? "未检测到版本")
                 }
 
                 SettingsRow(
@@ -1192,7 +1222,7 @@ public struct QiaoCommands: Commands {
             Divider()
             Button("复制 MCP 连接命令") {
                 if let command = store.mcpCommandString(forRole: "agy") {
-                    Platform.copy(command)
+                    ui.copy(command, feedback: "已复制 MCP 连接命令")
                 }
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])

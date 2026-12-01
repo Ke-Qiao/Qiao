@@ -1,8 +1,8 @@
 //! A basis contains only SQLite facts. Read it in one short read transaction, build outside
 //! SQLite, and compare it again in the IMMEDIATE transaction that publishes the claim.
-use super::{blob, entries, run, synthesis, tree_of, valid_oid};
+use super::{TreeEntry, entries, run, synthesis, tree_of, valid_oid, visit_blobs};
 use crate::{
-    contracts::{AdapterBinding, TaskContract, TaskRole},
+    contracts::{AdapterBinding, TaskContract, TaskRole, TransportKind},
     export::{ExportPolicy, normalize_path},
     pipeline::{InputTooLarge, Project},
     state_machine::{
@@ -11,10 +11,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     path::{Path, PathBuf},
 };
@@ -40,6 +40,7 @@ pub(crate) struct Basis {
     // candidate oid lives in a service receipt instead of the human-facing result.
     git_parents: BTreeMap<i64, Option<String>>,
     adapter: String,
+    snapshot_read: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,10 +99,11 @@ impl Basis {
             |r| r.get(0),
         )?;
         let (policy_id, policy_digest)=conn.query_row("SELECT policy_id, policy_digest FROM qiao_export_policies ORDER BY policy_id DESC LIMIT 1", [], |r|Ok((r.get(0)?,r.get(1)?)))?;
-        let adapter = conn.query_row(
-            "SELECT adapter_json FROM qiao_run_services WHERE service_id=?1",
+        let (adapter, snapshot_read) = conn.query_row(
+            "SELECT adapter_json, COALESCE(json_extract(capability_json,'$.supports_snapshot_read'),0)
+             FROM qiao_run_services WHERE service_id=?1",
             [executor],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let project = if conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='qiao_project' AND type='table')",
@@ -176,6 +178,7 @@ impl Basis {
             guidance: active_guidance_for_attempt(conn, task_id, attempt)?,
             sources,
             adapter,
+            snapshot_read,
         })
     }
     fn project_for_objects(&self) -> Option<&Project> {
@@ -199,6 +202,7 @@ pub(crate) struct Prepared {
     pub instruction: String,
     redacted: String,
     omitted: String,
+    new_blob_flags: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -207,9 +211,121 @@ struct Candidate {
     commit: String,
 }
 
+struct ClassifiedFile {
+    entry: TreeEntry,
+    omission: Option<&'static str>,
+    redacted: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct BlobFlags {
+    redacted: BTreeSet<String>,
+    binary: BTreeSet<String>,
+}
+
+struct Manifest {
+    portable: bool,
+    files: Vec<ClassifiedFile>,
+    new_blob_flags: Option<String>,
+}
+
+// Native attempts can run in separate processes. Persist only the exceptional OIDs
+// for this immutable tree/policy, in the same transaction as its first snapshot.
+fn manifest(
+    conn: &Connection,
+    root: &Path,
+    tree: &str,
+    digest: &str,
+    policy: &ExportPolicy,
+) -> Result<Manifest> {
+    let mut portable = true;
+    let mut files = Vec::new();
+    for entry in entries(root, tree)? {
+        let omission = if normalize_path(&entry.path).as_deref().ok() != Some(entry.path.as_str()) {
+            portable = false;
+            Some("invalid_path")
+        } else if policy.denied(&entry.path) {
+            Some("filtered_by_export_policy")
+        } else if entry.mode == "120000" {
+            Some("symlink")
+        } else if entry.mode == "160000" {
+            Some("gitlink")
+        } else if entry.size > policy.max_blob_bytes {
+            Some("blob_too_large")
+        } else {
+            None
+        };
+        files.push(ClassifiedFile {
+            entry,
+            omission,
+            redacted: false,
+        });
+    }
+    let cached: Option<String> = if crate::inbox::has_table(conn, "qiao_manifest_cache")? {
+        conn.query_row(
+            "SELECT flags FROM qiao_manifest_cache WHERE tree_oid=?1 AND policy_digest=?2",
+            params![tree, digest],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let (flags, new_blob_flags) = match cached {
+        Some(json) => (serde_json::from_str::<BlobFlags>(&json)?, None),
+        None => {
+            let sizes = files
+                .iter()
+                .filter(|f| f.omission.is_none())
+                .map(|f| (f.entry.oid.as_str(), f.entry.size))
+                .collect();
+            let mut flags = BlobFlags::default();
+            visit_blobs(root, &sizes, |oid, bytes| {
+                match std::str::from_utf8(bytes)
+                    .ok()
+                    .filter(|_| !bytes.contains(&0))
+                {
+                    None => {
+                        flags.binary.insert(oid.to_owned());
+                    }
+                    Some(text) if policy.redacts(text) => {
+                        flags.redacted.insert(oid.to_owned());
+                    }
+                    _ => {}
+                }
+            })?;
+            let json = serde_json::to_string(&flags)?;
+            (flags, Some(json))
+        }
+    };
+    for file in files.iter_mut().filter(|f| f.omission.is_none()) {
+        file.redacted = flags.redacted.contains(&file.entry.oid);
+        if flags.binary.contains(&file.entry.oid) {
+            file.omission = Some("binary_blob");
+        }
+    }
+    Ok(Manifest {
+        portable,
+        files,
+        new_blob_flags,
+    })
+}
+
 impl Prepared {
-    pub(crate) fn build(b: &Basis, policy: &ExportPolicy) -> Result<Self> {
-        let limit = serde_json::from_str::<AdapterBinding>(&b.adapter)?.max_initial_input_bytes;
+    pub(crate) fn build(
+        conn: &Connection,
+        b: &Basis,
+        policy: &ExportPolicy,
+        managed_worktree: bool,
+    ) -> Result<Self> {
+        let adapter = serde_json::from_str::<AdapterBinding>(&b.adapter)?;
+        let limit = adapter.max_initial_input_bytes;
+        let include_files = b.snapshot_read
+            && !managed_worktree
+            && !matches!(
+                adapter.transport,
+                TransportKind::NativeCli | TransportKind::Builtin
+            );
         let mut prompt = policy.scrub(&b.instruction).sanitized_text;
         let mut omitted = Vec::<Value>::new();
         let mut redacted = Vec::new();
@@ -267,6 +383,7 @@ impl Prepared {
         }
         let mut base = b.contract.origin_base_commit_oid.clone();
         let mut tree = None;
+        let mut new_blob_flags = None;
         if let Some(p) = project {
             let inputs = b
                 .sources
@@ -274,10 +391,7 @@ impl Prepared {
                 .map(|source| source.commit(p))
                 .collect::<Result<Vec<_>>>()?;
             let (commit, tree_id) = synthesis(&p.root, &p.base, &inputs)?;
-            let files = entries(&p.root, &tree_id)?;
-            let portable = files
-                .iter()
-                .all(|e| normalize_path(&e.path).as_deref().ok() == Some(e.path.as_str()));
+            let manifest = manifest(conn, &p.root, &tree_id, &b.policy_digest, policy)?;
             if !inputs.is_empty() {
                 let origin = entries(&p.root, &tree_of(&p.root, &p.base)?)?;
                 let mut old: BTreeMap<_, _> = origin
@@ -286,7 +400,12 @@ impl Prepared {
                     .map(|e| (e.path, (e.mode, e.oid)))
                     .collect();
                 let (mut added, mut modified) = (0usize, 0usize);
-                for e in files.iter().filter(|e| !policy.denied(&e.path)) {
+                for e in manifest
+                    .files
+                    .iter()
+                    .map(|f| &f.entry)
+                    .filter(|e| !policy.denied(&e.path))
+                {
                     match old.remove(&e.path) {
                         None => added += 1,
                         Some((mode, oid)) if mode != e.mode || oid != e.oid => modified += 1,
@@ -302,55 +421,27 @@ impl Prepared {
                     &json!({"added":added,"modified":modified,"removed":old.len()}),
                 )?;
             }
-            // Content classification is a pure function of (policy, blob OID). Repeated
-            // blobs need only one full decode/scrub; cache flags, not the plaintext.
-            let mut inspected = BTreeMap::<String, Option<bool>>::new();
-            for e in files {
-                let reason = if normalize_path(&e.path).as_deref().ok() != Some(e.path.as_str()) {
-                    Some("invalid_path")
-                } else if policy.denied(&e.path) {
-                    Some("filtered_by_export_policy")
-                } else if e.mode == "120000" {
-                    Some("symlink")
-                } else if e.mode == "160000" {
-                    Some("gitlink")
-                } else if e.size > policy.max_blob_bytes {
-                    Some("blob_too_large")
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
+            for file in &manifest.files {
+                let e = &file.entry;
+                if let Some(reason) = file.omission {
                     omitted.push(json!({"path":e.path,"reason":reason}));
                     continue;
                 }
-                let flag = match inspected.get(&e.oid) {
-                    Some(flag) => *flag,
-                    None => {
-                        let raw = blob(&p.root, &e, policy.max_blob_bytes)?;
-                        let flag = std::str::from_utf8(&raw)
-                            .ok()
-                            .filter(|_| !raw.contains(&0))
-                            .map(|text| policy.scrub(text).redacted);
-                        inspected.insert(e.oid.clone(), flag);
-                        flag
-                    }
-                };
-                let Some(is_redacted) = flag else {
-                    omitted.push(json!({"path":e.path,"reason":"binary_blob"}));
-                    continue;
-                };
-                if is_redacted {
+                if file.redacted {
                     redacted.push(e.path.clone());
                 }
-                append_optional(
-                    &mut prompt,
-                    limit,
-                    &mut omitted,
-                    &e.path,
-                    "file",
-                    &json!({"path":e.path,"size":e.size,"patch_writable":portable && !is_redacted}),
-                )?;
+                if include_files {
+                    append_optional(
+                        &mut prompt,
+                        limit,
+                        &mut omitted,
+                        &e.path,
+                        "file",
+                        &json!({"path":e.path,"size":e.size,"patch_writable":manifest.portable && !file.redacted}),
+                    )?;
+                }
             }
+            new_blob_flags = manifest.new_blob_flags;
             base = Some(commit);
             tree = Some(tree_id);
         }
@@ -358,6 +449,7 @@ impl Prepared {
             base,
             tree,
             instruction: prompt,
+            new_blob_flags,
             redacted: serde_json::to_string(&redacted)?,
             omitted: serde_json::to_string(&omitted)?,
         })
@@ -408,6 +500,17 @@ impl Prepared {
                 !conflict,
                 "cas_conflict: snapshot ref already bound to different inputs"
             );
+        }
+        if let (Some(tree), Some(flags)) = (&self.tree, &self.new_blob_flags) {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS qiao_manifest_cache(
+                tree_oid TEXT NOT NULL, policy_digest TEXT NOT NULL, flags TEXT NOT NULL,
+                PRIMARY KEY(tree_oid,policy_digest)) WITHOUT ROWID",
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO qiao_manifest_cache VALUES(?1,?2,?3)",
+                params![tree, b.policy_digest, flags],
+            )?;
         }
         tx.execute("INSERT INTO qiao_input_snapshots(task_id,attempt,input_version,origin_base_commit_oid,base_commit_oid,tree_oid,upstream_json,redacted_paths_json,omitted_manifest_json,export_policy_id)
                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",

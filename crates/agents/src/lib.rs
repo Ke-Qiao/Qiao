@@ -7,7 +7,8 @@ mod observer;
 mod process;
 
 use anyhow::{Context, Result, bail, ensure};
-pub use discovery::{Agent, desktop_app, discover, executable};
+pub use claude::ClaudeToolsProfile;
+pub use discovery::{Agent, desktop_app, discover, doctor, executable};
 use qiao_protocol::activity::Observation;
 pub use qiao_sys::supervisor::ExecutionTimeouts;
 use std::{path::Path, time::Duration};
@@ -25,6 +26,7 @@ pub struct ExecutionOptions<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub timeouts: ExecutionTimeouts,
     pub codex_cargo_target_dir: Option<&'a Path>,
+    pub claude_tools_profile: Option<ClaudeToolsProfile>,
 }
 
 impl Default for ExecutionOptions<'_> {
@@ -34,6 +36,7 @@ impl Default for ExecutionOptions<'_> {
             reasoning_effort: None,
             timeouts: DEFAULT_AGENT_TIMEOUTS,
             codex_cargo_target_dir: None,
+            claude_tools_profile: None,
         }
     }
 }
@@ -221,7 +224,7 @@ async fn execute(
             )
             .await?
         }
-        "claude" => claude::command(binary, edit, options.model),
+        "claude" => claude::command(binary, edit, options.model, options.claude_tools_profile)?,
         "agy-cli" => {
             agy::command(
                 binary,
@@ -242,8 +245,8 @@ async fn execute(
     } else {
         instruction.as_bytes()
     };
-    let mut observations = observer::Stream::new(agent, hooks.on_activity);
-    let output = process::invoke(
+    let mut observations = observer::Stream::new(agent, project, hooks.on_activity);
+    let output = qiao_sys::supervisor::collect_with_timeouts(
         &mut cmd,
         project,
         input,
@@ -255,14 +258,14 @@ async fn execute(
     .await
     .with_context(|| format!("running {agent}"))?;
     if agent == "agy-cli" {
-        agy::result(&output)
+        output.check_result(agy::result(&output.stdout))
     } else if agent == "codex" {
-        codex::result(&output)
+        output.check_result(codex::result(&output.stdout))
     } else {
-        let result = claude::result(&output)?;
+        let result = output.check_result(claude::result(&output.stdout))?;
         // A legacy CLI can emit one pretty-printed result instead of JSONL.
         if !observations.terminal_seen() {
-            observations.line(&output)?;
+            observations.line(&output.stdout)?;
         }
         Ok(result)
     }
@@ -390,10 +393,16 @@ printf "%s\n" "$result"
                 }
                 let required = match (agent, edit) {
                     ("codex", false) => {
-                        vec!["read-only", "mcp_servers.calendar-demo.enabled=false"]
+                        vec![
+                            "read-only",
+                            r#"mcp_servers={"calendar-demo"={enabled=false}}"#,
+                        ]
                     }
                     ("codex", true) => {
-                        vec!["workspace-write", "mcp_servers.calendar-demo.enabled=false"]
+                        vec![
+                            "workspace-write",
+                            r#"mcp_servers={"calendar-demo"={enabled=false}}"#,
+                        ]
                     }
                     ("claude", false) => {
                         vec!["dontAsk", "Read,Glob,Grep", "--restricted", "mcp__*"]
@@ -494,6 +503,182 @@ esac
     }
 
     #[test]
+    fn claude_profile_environment_and_execution_override_reach_the_worktree() -> Result<()> {
+        // Use a child test process so changing the operator environment cannot race other tests.
+        if let Some(root) = std::env::var_os("QIAO_PROFILE_TEST_WORKTREE") {
+            let root = Path::new(&root);
+            let profile = std::env::var_os("QIAO_PROFILE_TEST_OVERRIDE")
+                .map(|_| ClaudeToolsProfile::EditOnly);
+            let reply = run_observed_with_options(
+                "claude",
+                root,
+                "edit",
+                true,
+                ExecutionOptions {
+                    claude_tools_profile: profile,
+                    ..Default::default()
+                },
+                &|| Ok(false),
+                WorkerHooks {
+                    on_start: &|_| Ok(()),
+                    on_activity: &|_| Ok(()),
+                },
+            )?;
+            assert_eq!(reply, "done");
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::write(root.join(".git"), "gitdir: fixture")?;
+        let binary = root.join("claude-fixture");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' "$@" > profile-args
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#,
+        )?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        for (value, override_profile, succeeds, checks) in [
+            ("edit_and_test", false, true, true),
+            ("edit_only", false, true, false),
+            ("invalid", false, false, false),
+            ("invalid", true, true, false),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe()?);
+            cmd.args([
+                "--exact",
+                "tests::claude_profile_environment_and_execution_override_reach_the_worktree",
+            ])
+            .env("QIAO_PROFILE_TEST_WORKTREE", root)
+            .env("QIAO_CLAUDE_BIN", &binary)
+            .env("QIAO_CLAUDE_TOOLS_PROFILE", value)
+            .env_remove("QIAO_PROFILE_TEST_OVERRIDE");
+            if override_profile {
+                cmd.env("QIAO_PROFILE_TEST_OVERRIDE", "1");
+            }
+            let output = cmd.output()?;
+            assert_eq!(
+                output.status.success(),
+                succeeds,
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            if succeeds {
+                let args = fs::read_to_string(root.join("profile-args"))?;
+                assert_eq!(
+                    args.contains("Bash(cargo test --locked --workspace)"),
+                    checks
+                );
+                fs::remove_file(root.join("profile-args"))?;
+            } else {
+                assert!(!root.join("profile-args").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_disables_quoted_literal_keys_and_rejects_controls_before_exec() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let binary = tmp.path().join("fixture");
+        fs::write(&binary, "#!/bin/sh\ncat inventory.json\n")?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let inventory = tmp.path().join("inventory.json");
+        let command = || {
+            runtime.block_on(codex::command(
+                &binary,
+                tmp.path(),
+                false,
+                None,
+                None,
+                None,
+                &|| Ok(false),
+            ))
+        };
+        let names = ["dot.name", "two words", "a\"b\\c", "x=1, extra", "库"];
+        fs::write(
+            &inventory,
+            serde_json::to_vec(&names.map(|name| serde_json::json!({ "name": name })))?,
+        )?;
+        let cmd = command()?;
+        let args: Vec<_> = cmd.as_std().get_args().filter_map(|a| a.to_str()).collect();
+        let expected = r#"mcp_servers={"dot.name"={enabled=false},"two words"={enabled=false},"a\"b\\c"={enabled=false},"x=1, extra"={enabled=false},"库"={enabled=false}}"#;
+        assert!(args.windows(2).any(|p| p == ["-c", expected]));
+        for invalid in ["", "one\ntwo", "x\t", "x\0", "x\u{7f}", "x\u{85}"] {
+            fs::write(
+                &inventory,
+                serde_json::to_vec(&serde_json::json!([{ "name": invalid }]))?,
+            )?;
+            assert!(
+                command()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid Codex MCP server name")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_failures_report_bounded_redacted_stderr_and_structured_details() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let binary = tmp.path().join("fixture");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+case "$1" in
+  mcp) echo '[]'; exit 0;;
+  --version) echo '1.5.21'; exit 0;;
+esac
+if test "$(cat exit-code)" = 0; then cat >/dev/null; else exec 0<&-; fi
+printf '%06000d\nAPI_KEY=private-stderr\nlast stderr line\n' 0 >&2
+case "$1" in
+  exec) echo '{"type":"turn.failed","error":{"message":"Bearer private-turn denied by provider"}}';;
+  -p) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Bearer private-turn denied by provider"]}';;
+  --input-format) echo '{"event":"result","result":{"status":"ERROR","error":{"message":"Bearer private-turn denied by provider"}}}';;
+esac
+exit "$(cat exit-code)"
+"#,
+        )?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        for code in ["0", "7"] {
+            fs::write(tmp.path().join("exit-code"), code)?;
+            for agent in qiao_protocol::NATIVE_AGENT_IDS {
+                let error = runtime
+                    .block_on(execute(
+                        (agent, &binary),
+                        tmp.path(),
+                        &"task".repeat(100_000),
+                        false,
+                        ExecutionOptions::default(),
+                        &|| Ok(false),
+                        WorkerHooks {
+                            on_start: &|_| Ok(()),
+                            on_activity: &|_| Ok(()),
+                        },
+                    ))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("denied by provider") && error.contains("last stderr line"),
+                    "{error}"
+                );
+                assert!(error.contains("[REDACTED:") && !error.contains("private-"));
+                assert!(error.split_once('\n').unwrap().1.len() <= 2048);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn codex_passes_reasoning_effort_and_rejects_invalid_values() -> Result<()> {
         let home = tempfile::tempdir()?;
         let binary = home.path().join("codex-fixture");
@@ -553,7 +738,7 @@ esac
                 .any(|pair| pair == ["-c", "model_reasoning_effort=\"max\""]),
             "missing -c model_reasoning_effort=\"max\" in {args:?}"
         );
-        assert!(args.contains(&"mcp_servers.calendar-demo.enabled=false"));
+        assert!(args.contains(&r#"mcp_servers={"calendar-demo"={enabled=false}}"#));
         assert_eq!(args.last(), Some(&"-"));
 
         let err = runtime

@@ -7,8 +7,11 @@
 //!   or `setsid` + `killpg` (`BestEffortSession`).
 //! - macOS: `process_group(0)` + `killpg` (`StrictKernelGeneration`).
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(windows, test))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use qiao_protocol::lineage::{CleanupStatus, ContainmentLevel};
+use qiao_protocol::redaction::diagnostic_tail;
 use std::{
     path::Path,
     pin::Pin,
@@ -17,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     process::Command,
     time::Instant,
 };
@@ -42,8 +45,82 @@ impl ExecutionTimeouts {
 
 pub struct InvocationOutcome {
     pub stdout: Vec<u8>,
+    stderr_tail: String,
+    exit_error: Option<String>,
     pub containment: ContainmentLevel,
     pub cleanup: CleanupStatus,
+}
+
+pub const DIAGNOSTIC_LIMIT: usize = 2048;
+
+impl InvocationOutcome {
+    /// Combine the exit status, adapter's structured error and stderr within one detail budget.
+    pub fn check_result<T>(&self, parsed: Result<T>) -> Result<T> {
+        if self.exit_error.is_none() && parsed.is_ok() {
+            return parsed;
+        }
+        let error = parsed.err().map(|e| format!("{e:#}")).unwrap_or_default();
+        let reason = self
+            .exit_error
+            .as_deref()
+            .unwrap_or("agent CLI result failed");
+        Err(diagnostic_error(reason, &error, &self.stderr_tail))
+    }
+}
+
+fn diagnostic_error(reason: &str, report: &str, stderr: &str) -> anyhow::Error {
+    let reason = diagnostic_tail(reason, DIAGNOSTIC_LIMIT);
+    let budget = DIAGNOSTIC_LIMIT.saturating_sub(reason.len() + 1);
+    let mut details = String::new();
+    if !report.is_empty() {
+        let limit = if stderr.is_empty() {
+            budget
+        } else {
+            budget / 2
+        };
+        details = diagnostic_tail(report, limit);
+    }
+    if !stderr.is_empty() {
+        let label = if details.is_empty() {
+            "stderr: "
+        } else {
+            "\nstderr: "
+        };
+        if details.len() + label.len() < budget {
+            details.push_str(label);
+            details.push_str(&diagnostic_tail(stderr, budget - details.len()));
+        }
+    }
+    if details.is_empty() {
+        anyhow::anyhow!("{reason}")
+    } else {
+        anyhow::anyhow!("{reason}\n{details}")
+    }
+}
+
+pub fn reported_error(reason: &str, message: &str) -> anyhow::Error {
+    diagnostic_error(reason, message, "")
+}
+
+// An early CLI error can close stdin before a long prompt fits in the pipe. Drain the
+// diagnostic streams and observe its exit status before reporting the incomplete delivery.
+async fn deliver_input(mut stdin: impl AsyncWrite + Unpin, input: &[u8]) -> Result<Option<String>> {
+    match stdin.write_all(input).await {
+        Ok(()) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(Some(format!(
+            "agent closed stdin before receiving its input: {e}"
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Preserve partial stderr when the timeout or cancellation wins the select. Keep the original
+// input cap; redaction needs the complete prefix, including any opening PEM or assignment.
+async fn read_stderr(reader: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> Result<()> {
+    const MAX: usize = 1 << 20;
+    reader.take(MAX as u64 + 1).read_to_end(bytes).await?;
+    ensure!(bytes.len() <= MAX, "agent stderr exceeded {MAX} bytes");
+    Ok(())
 }
 
 struct ActivityTracker {
@@ -250,8 +327,23 @@ pub async fn invoke_detailed(
     .await
 }
 
-#[cfg(unix)]
 pub async fn invoke_detailed_with_timeouts(
+    cmd: &mut Command,
+    cwd: &Path,
+    input: &[u8],
+    timeouts: ExecutionTimeouts,
+    cancel: &dyn Fn() -> Result<bool>,
+    on_start: Option<&dyn Fn(u32) -> Result<()>>,
+    on_line: Option<&mut ObserveLine<'_>>,
+) -> Result<InvocationOutcome> {
+    let outcome =
+        collect_with_timeouts(cmd, cwd, input, timeouts, cancel, on_start, on_line).await?;
+    outcome.check_result(Ok(()))?;
+    Ok(outcome)
+}
+
+#[cfg(unix)]
+pub async fn collect_with_timeouts(
     cmd: &mut Command,
     cwd: &Path,
     input: &[u8],
@@ -304,20 +396,16 @@ pub async fn invoke_detailed_with_timeouts(
     let mut child = cmd.spawn().context("could not launch agent CLI")?;
     let pid = child.id().expect("freshly spawned CLI");
     let group = Pid::from_raw(pid as i32);
-    let mut stdin = child.stdin.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let tracker = ActivityTracker::new();
+    let mut stderr_bytes = Vec::new();
 
     let operation = async {
         if let Some(on_start) = on_start {
             on_start(pid).context("record native task process")?;
         }
-        let write = async move {
-            stdin.write_all(input).await?;
-            drop(stdin);
-            Ok::<(), anyhow::Error>(())
-        };
         let tracked_stdout = ActivityReader {
             inner: stdout,
             tracker: &tracker,
@@ -326,17 +414,19 @@ pub async fn invoke_detailed_with_timeouts(
             inner: stderr,
             tracker: &tracker,
         };
-        let (_, out, err) = tokio::try_join!(
-            write,
+        let (delivery_error, out, ()) = tokio::try_join!(
+            deliver_input(stdin, input),
             read_stdout(tracked_stdout, on_line),
-            read_limited(tracked_stderr, 1 << 20)
+            read_stderr(tracked_stderr, &mut stderr_bytes)
         )?;
         let status = child.wait().await?;
-        if !status.success() {
-            let hint = failure_hint(&out, &err);
-            bail!("agent CLI exited with {status}; {hint}");
-        }
-        Ok(out)
+        let exit_error = (!status.success()).then(|| {
+            format!(
+                "agent CLI exited with {status}; {}",
+                failure_hint(&out, &stderr_bytes)
+            )
+        });
+        Ok((out, exit_error.or(delivery_error)))
     };
     let cancelled = async {
         loop {
@@ -376,10 +466,14 @@ pub async fn invoke_detailed_with_timeouts(
     #[cfg(target_os = "macos")]
     let cleanup = CleanupStatus::VerifiedEmpty;
 
-    let output = result?;
+    let stderr_tail = diagnostic_tail(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
+    let (stdout, exit_error) =
+        result.map_err(|e| diagnostic_error(&format!("{e:#}"), "", &stderr_tail))?;
     check_cancel(cancel)?;
     Ok(InvocationOutcome {
-        stdout: output,
+        stdout,
+        stderr_tail,
+        exit_error,
         containment,
         cleanup,
     })
@@ -441,7 +535,7 @@ mod linux_cgroup {
 }
 
 #[cfg(windows)]
-pub async fn invoke_detailed_with_timeouts(
+pub async fn collect_with_timeouts(
     cmd: &mut Command,
     cwd: &Path,
     input: &[u8],
@@ -772,7 +866,7 @@ pub async fn invoke_detailed_with_timeouts(
     }
     drop(thread_handle);
 
-    let mut stdin = tokio::fs::File::from_std(std::fs::File::from(OwnedHandle::from(stdin_tx)));
+    let stdin = tokio::fs::File::from_std(std::fs::File::from(OwnedHandle::from(stdin_tx)));
     let stdout = tokio::fs::File::from_std(std::fs::File::from(OwnedHandle::from(stdout_rx)));
     let stderr = tokio::fs::File::from_std(std::fs::File::from(OwnedHandle::from(stderr_rx)));
 
@@ -789,12 +883,8 @@ pub async fn invoke_detailed_with_timeouts(
     });
 
     let tracker = ActivityTracker::new();
+    let mut stderr_bytes = Vec::new();
     let operation = async {
-        let write = async move {
-            stdin.write_all(input).await?;
-            drop(stdin);
-            Ok::<(), anyhow::Error>(())
-        };
         let tracked_stdout = ActivityReader {
             inner: stdout,
             tracker: &tracker,
@@ -803,17 +893,21 @@ pub async fn invoke_detailed_with_timeouts(
             inner: stderr,
             tracker: &tracker,
         };
-        let (_, out, err) = tokio::try_join!(
-            write,
+        let (delivery_error, out, ()) = tokio::try_join!(
+            deliver_input(stdin, input),
             read_stdout(tracked_stdout, on_line),
-            read_limited(tracked_stderr, 1 << 20)
+            read_stderr(tracked_stderr, &mut stderr_bytes)
         )?;
-        let exit_code = (&mut wait_task).await.context("join Windows process waiter")??;
-        if exit_code != 0 {
-            let hint = failure_hint(&out, &err);
-            bail!("agent CLI exited with code {exit_code}; {hint}");
-        }
-        Ok(out)
+        let exit_code = (&mut wait_task)
+            .await
+            .context("join Windows process waiter")??;
+        let exit_error = (exit_code != 0).then(|| {
+            format!(
+                "agent CLI exited with code {exit_code}; {}",
+                failure_hint(&out, &stderr_bytes)
+            )
+        });
+        Ok((out, exit_error.or(delivery_error)))
     };
     let cancelled = async {
         loop {
@@ -834,10 +928,14 @@ pub async fn invoke_detailed_with_timeouts(
     if !wait_task.is_finished() {
         let _ = tokio::time::timeout(Duration::from_secs(2), wait_task).await;
     }
-    let output = result?;
+    let stderr_tail = diagnostic_tail(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
+    let (stdout, exit_error) =
+        result.map_err(|e| diagnostic_error(&format!("{e:#}"), "", &stderr_tail))?;
     check_cancel(cancel)?;
     Ok(InvocationOutcome {
-        stdout: output,
+        stdout,
+        stderr_tail,
+        exit_error,
         containment: ContainmentLevel::StrictJobObject,
         cleanup,
     })
@@ -974,7 +1072,7 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
-            "(sleep 0.7; touch survived-idle) & printf 'started\\n'; sleep 5",
+            "(sleep 0.7; touch survived-idle) & printf 'started\\n'; printf 'Bearer private-idle\\nwaiting for service\\n' >&2; sleep 5",
         ]);
         let start = std::time::Instant::now();
         let err = runtime
@@ -993,6 +1091,7 @@ mod tests {
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("without output (idle limit)"), "got: {msg}");
+        assert!(msg.contains("waiting for service") && !msg.contains("private-idle"));
         assert!(start.elapsed() < Duration::from_secs(2));
         std::thread::sleep(Duration::from_millis(800));
         assert!(!tmp.path().join("survived-idle").exists());

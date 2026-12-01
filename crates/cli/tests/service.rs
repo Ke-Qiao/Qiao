@@ -232,7 +232,12 @@ esac
     assert_eq!(overview["runs"][0]["driver_state"], "running");
     assert_eq!(overview["runs"][0]["live_sessions"], 1);
     assert_eq!(overview["runs"][0]["task_counts"]["claimed"], 2);
-    assert!(!overview.to_string().contains("private-example"));
+    assert_eq!(
+        overview["runs"][0]["request_summary"],
+        "private-example-prompt"
+    );
+    assert!(!overview.to_string().contains("private-example-id"));
+    assert!(!overview.to_string().contains("private-example-answer"));
     observer.close();
     fs::write(root.join("end-workers"), "")?;
     let bytes = |p: &Value| serde_json::from_value::<Vec<u8>>(p["data"].clone());

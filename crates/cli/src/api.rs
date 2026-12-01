@@ -2,6 +2,7 @@
 //! one run by the spawning process. Dropping the pipe does not stop a driver.
 use crate::{RunOptions, backend, background, check_log, inventory};
 use anyhow::{Result, ensure};
+use qiao_core::review::{DeliveryMode, DeliveryOptions};
 use qiao_core::{Inbox, pipeline::Pipeline};
 use serde::Deserialize;
 use serde_json::{Value, json, to_value};
@@ -31,6 +32,10 @@ pub(super) enum Operation {
     FollowUps { after_id: i64, limit: usize },
     Doctor,
     Inventory,
+    ProjectRuns {
+        project: PathBuf,
+        library: PathBuf,
+    },
     Models {
         agent: String,
     },
@@ -117,6 +122,9 @@ pub(super) enum Operation {
     Review {
         task: i64,
     },
+    ExportPatch {
+        task: i64,
+    },
     Revise {
         task: i64,
         expected_attempt: u32,
@@ -135,6 +143,9 @@ pub(super) enum Operation {
         task: i64,
         expect: String,
         review_revision: i64,
+        mode: Option<DeliveryMode>,
+        target_branch: Option<String>,
+        message: Option<String>,
     },
 }
 
@@ -150,6 +161,9 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::FollowUps{after_id,limit}=>to_value(Inbox::open_read_only(db)?.list_follow_ups(after_id,limit)?)?,
         Operation::Doctor => to_value(qiao_agents::discover())?,
         Operation::Inventory => to_value(inventory::inspect(db)?)?,
+        Operation::ProjectRuns { project, library } => {
+            to_value(crate::project_runs::list(&project, &library)?)?
+        }
         Operation::Models { agent } => to_value(qiao_agents::models::catalog(&agent)?)?,
         Operation::ModelPolicy => to_value(Inbox::open_read_only(db)?.model_policy()?)?,
         Operation::SetModelPolicy { require_choice } => {
@@ -261,6 +275,22 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             default_effort,
         )?)?,
         Operation::Review { task } => to_value(backend::review(db, task)?)?,
+        Operation::ExportPatch { task } => {
+            let mut bytes = Vec::new();
+            let export = backend::export_patch(db, task, &mut bytes)?;
+            let mut result = json!({
+                "task_id": task,
+                "base": export.base,
+                "commit": export.commit,
+                "review_revision": export.review_revision,
+                "patch": null
+            });
+            match String::from_utf8(bytes) {
+                Ok(patch) => result["patch"] = Value::String(patch),
+                Err(bytes) => result["patch_bytes"] = to_value(bytes.into_bytes())?,
+            }
+            result
+        }
         Operation::Revise {
             task,
             expected_attempt,
@@ -284,10 +314,21 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             task,
             expect,
             review_revision,
-        } => {
-            backend::approve(db, &project, task, &expect, review_revision)?;
-            json!({"approved":expect, "review_revision":review_revision})
-        }
+            mode,
+            target_branch,
+            message,
+        } => to_value(backend::approve(
+            db,
+            &project,
+            task,
+            &expect,
+            review_revision,
+            DeliveryOptions {
+                mode: mode.unwrap_or_default(),
+                target_branch,
+                message,
+            },
+        )?)?,
     })
 }
 

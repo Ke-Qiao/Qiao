@@ -640,16 +640,11 @@ struct ComposerSheet: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
 
-            if (appendingTo != nil || mode == .singleTask) && !canAssignSingleTask(to: singleAgent) {
-                Text("请选择可用代理，或输入有效的 MCP 角色 ID。")
+            if let reason = submitDisabledReason {
+                Label(reason, systemImage: "info.circle")
                     .font(.caption)
-                    .foregroundStyle(.red)
-            } else if appendingTo == nil, mode == .customPipeline, case .invalid(let reason) = validationState {
-                Text(reason)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer()
@@ -679,7 +674,7 @@ struct ComposerSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(!canSubmit || store.isPerformingAction)
+            .disabled(submitDisabledReason != nil)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 13)
@@ -700,9 +695,13 @@ struct ComposerSheet: View {
         return adapter == "mcp"
     }
 
+    static func canAssignSingleTask(to agent: String, appending: Bool, inventory: InventoryWire?) -> Bool {
+        if !appending && TaskWire.nativeAgents.contains(agent) { return true }
+        return canAssignInboxTask(to: agent, inventory: inventory)
+    }
+
     private func canAssignSingleTask(to agent: String) -> Bool {
-        if appendingTo == nil && TaskWire.nativeAgents.contains(agent) { return true }
-        return Self.canAssignInboxTask(to: agent, inventory: store.inventory)
+        Self.canAssignSingleTask(to: agent, appending: appendingTo != nil, inventory: store.inventory)
     }
 
     private var selectedSavedTemplate: SavedPipelineTemplate? {
@@ -730,27 +729,30 @@ struct ComposerSheet: View {
         }
     }
 
-    private var canSubmit: Bool {
-        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        if let appendingTo {
-            guard store.selectedRunID == appendingTo.id, store.snapshot?.canEnqueue == true else { return false }
+    var submitDisabledReason: String? {
+        if isSubmitting { return "正在提交任务…" }
+        if store.isPerformingAction { return "正在处理当前操作，请稍候。" }
+        if request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请先填写任务目标。" }
+        if let appendingTo, store.selectedRunID != appendingTo.id || store.snapshot?.canEnqueue != true {
+            return "当前运行无法追加任务，请重新选择收件箱。"
+        }
+        if appendingTo != nil || mode == .singleTask {
             return canAssignSingleTask(to: singleAgent)
+                ? nil
+                : (appendingTo != nil ? "请选择 AGY，或输入有效的 MCP 角色 ID。" : "请选择可用代理，或输入有效的 MCP 角色 ID。")
+        }
+        if mode == .customPipeline {
+            switch validationState {
+            case .checking: return "正在校验管线…"
+            case .invalid(let reason): return reason
+            case .valid: break
+            }
+            if currentCustomPipeline.requiresProject && projectPath.isEmpty { return "请为这条管线选择 Git 仓库。" }
         }
         if showsCheckField && startImmediately && (PipelinePresets.tokenizeCommand(checkCommand).first ?? "").isEmpty {
-            return false
+            return "请填写集成测试命令，或关闭立即启动。"
         }
-
-        switch mode {
-        case .singleTask:
-            return canAssignSingleTask(to: singleAgent)
-        case .autoDesign:
-            return true
-        case .customPipeline:
-            guard validationState.isValid else { return false }
-            let pipe = currentCustomPipeline
-            if pipe.requiresProject && projectPath.isEmpty { return false }
-            return true
-        }
+        return nil
     }
 
     private func loadBuiltinPreset(_ kind: BuiltinPresetKind) {

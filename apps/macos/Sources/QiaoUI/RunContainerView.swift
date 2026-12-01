@@ -1,3 +1,4 @@
+import Accessibility
 import AppKit
 import QiaoKit
 import SwiftUI
@@ -61,22 +62,17 @@ public struct StandaloneRunWindowView: View {
 struct RunContainerView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
-    @State private var appendingTo: RunRecord?
 
     var body: some View {
         content
-            .navigationTitle(store.selectedRun?.title ?? "Qiao")
+            .navigationTitle(ui.activeWorkspace(primaryStore: store).store.selectedRun?.title ?? "Qiao")
             .toolbar(removing: .title)
             .toolbar { toolbarContent }
-            .sheet(item: $appendingTo) { run in
-                ComposerSheet(store: store, appendingTo: run)
-            }
     }
 
     @ViewBuilder
     private var content: some View {
-        if let split = ui.splitPane, store.selectedRun != nil,
-           store.resolvedExecutableURL != nil || store.isPreview {
+        if let split = ui.visibleSplit(in: store) {
             splitWorkspace(split: split)
         } else {
             primaryPane(isInSplit: false)
@@ -85,7 +81,7 @@ struct RunContainerView: View {
 
     private func primaryPane(isInSplit: Bool) -> some View {
         Group {
-            if store.resolvedExecutableURL == nil && !store.isPreview {
+            if store.selectedRun != nil && store.resolvedExecutableURL == nil && !store.isPreview {
                 BackendMissingView(store: store)
             } else {
                 SingleRunWorkspacePane(
@@ -159,8 +155,20 @@ struct RunContainerView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        if store.selectedRun != nil {
-            if ui.splitPane == nil {
+        let target = ui.activeWorkspace(primaryStore: store)
+        let visibleSplit = ui.visibleSplit(in: store)
+        if let run = target.store.selectedRun {
+            if let split = visibleSplit {
+                ToolbarItem(placement: .principal) {
+                    let left = ui.activePane == .split ? split.side == .leading : split.side == .trailing
+                    Label("操作\(left ? "左栏" : "右栏") · \(run.title)", systemImage: "rectangle.split.2x1")
+                        .labelStyle(.titleAndIcon)
+                        .lineLimit(1)
+                        .font(.callout)
+                        .foregroundStyle(.tint)
+                        .help("工具栏操作将用于「\(run.title)」")
+                }
+            } else {
                 ToolbarItem(placement: .principal) {
                     Picker("视图", selection: $ui.mode) {
                         ForEach(FlowMode.allCases) { mode in
@@ -174,7 +182,7 @@ struct RunContainerView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if let action = driverAction {
+                if let action = driverAction(store: target.store, ui: target.ui) {
                     Button(action: action.perform) {
                         Label(action.title, systemImage: "play.fill")
                     }
@@ -182,7 +190,7 @@ struct RunContainerView: View {
                     .help(action.help)
                 }
 
-                if ui.splitPane != nil {
+                if visibleSplit != nil {
                     Button {
                         withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
                             ui.closeSplit(in: store)
@@ -195,35 +203,27 @@ struct RunContainerView: View {
 
                 Menu {
                     Button("刷新") {
-                        Task { await store.manualRefresh() }
+                        Task { await target.store.manualRefresh() }
                     }
                     .keyboardShortcut("r")
-                    if store.snapshot?.canEnqueue == true {
-                        Button("追加任务…") { appendingTo = store.selectedRun }
-                            .disabled(store.isPerformingAction)
+                    if target.store.snapshot?.canEnqueue == true {
+                        Button("追加任务…") { target.ui.appendingTo = run }
+                            .disabled(target.store.isPerformingAction)
                     }
                     Divider()
                     Button("复制 MCP 连接命令") {
-                        if let command = store.mcpCommandString(forRole: "agy") {
-                            Platform.copy(command)
-                        }
+                        target.ui.copy(target.store.mcpCommandString(for: run), feedback: "已复制 MCP 连接命令")
                     }
-                    if let run = store.selectedRun {
-                        Button("在访达中显示运行目录") {
-                            Platform.reveal(run.databasePath)
-                        }
-                    }
+                    Button("在访达中显示运行目录") { Platform.reveal(run.databasePath) }
                     Divider()
-                    Button("取消运行…", role: .destructive) {
-                        ui.cancellingRun = store.selectedRun
-                    }
-                    .disabled(!canCancel)
+                    Button("取消运行…", role: .destructive) { target.ui.cancellingRun = run }
+                        .disabled(!["pending", "running", "failed"].contains(target.store.snapshot?.status ?? ""))
                 } label: {
                     Label("更多", systemImage: "ellipsis")
                 }
                 .menuIndicator(.hidden)
 
-                if ui.splitPane == nil {
+                if visibleSplit == nil {
                     Button {
                         withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
                             if ui.isShowingInspector {
@@ -247,7 +247,7 @@ struct RunContainerView: View {
         let perform: () -> Void
     }
 
-    private var driverAction: DriverAction? {
+    private func driverAction(store: WorkbenchStore, ui: UIState) -> DriverAction? {
         guard let snapshot = store.snapshot,
               ["pending", "running", "failed"].contains(snapshot.status) else {
             return nil
@@ -268,10 +268,7 @@ struct RunContainerView: View {
         }
     }
 
-    private var canCancel: Bool {
-        guard let status = store.snapshot?.status else { return false }
-        return ["pending", "running", "failed"].contains(status)
-    }
+
 }
 
 struct SingleRunWorkspacePane: View {
@@ -327,6 +324,7 @@ struct SingleRunWorkspacePane: View {
 struct RunPaneActions: ViewModifier {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
+    @Environment(\.scenePhase) private var scenePhase
 
     func body(content: Content) -> some View {
         content
@@ -354,6 +352,25 @@ struct RunPaneActions: ViewModifier {
                     .padding(10)
                     .background(.regularMaterial)
                 }
+            }
+            .overlay(alignment: .bottom) {
+                if let toast = ui.toast, scenePhase == .active {
+                    Text(toast.message)
+                        .font(.callout)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.bottom, 12)
+                        .allowsHitTesting(false)
+                        .task(id: toast.id) {
+                            AccessibilityNotification.Announcement(toast.message).post()
+                            try? await Task.sleep(for: .seconds(2))
+                            if !Task.isCancelled, ui.toast?.id == toast.id { ui.toast = nil }
+                        }
+                }
+            }
+            .sheet(item: $ui.appendingTo) { run in
+                ComposerSheet(store: store, appendingTo: run)
             }
             .sheet(item: $ui.startingRun) { run in
                 StartDriverSheet(store: store, run: run)
@@ -388,6 +405,8 @@ struct RunPaneActions: ViewModifier {
             }
             .onChange(of: store.selectedTaskID) { _, _ in ui.revisePreviewTaskID = nil }
             .onChange(of: store.selectedRunID) { _, _ in
+                ui.appendingTo = nil
+                ui.toast = nil
                 ui.startingRun = nil
                 ui.cancellingRun = nil
                 ui.diffSheet = nil

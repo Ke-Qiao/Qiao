@@ -10,6 +10,19 @@ public struct QiaoRootView: View {
         self.ui = ui
     }
 
+    private struct NavigationState: Equatable {
+        let primaryRun: UUID?
+        let pane: ActivePane
+        let request: UUID?
+        let targetCursor: Int64?
+    }
+
+    private var navigationState: NavigationState {
+        let pending = ui.pendingNotificationTarget
+        return NavigationState(primaryRun: store.selectedRunID, pane: ui.activePane, request: pending?.id,
+                               targetCursor: pending == nil ? nil : ui.activeWorkspace(primaryStore: store).store.snapshot?.cursor)
+    }
+
     public var body: some View {
         NavigationSplitView {
             SidebarView(store: store, ui: ui)
@@ -44,31 +57,16 @@ public struct QiaoRootView: View {
         } message: { _ in
             Text("托管运行会删除本地数据库和工作树。外部运行只从列表移除，数据库里的任务会保留。")
         }
-        .onChange(of: store.selectedRunID) { _, _ in
-            ui.revisePreviewTaskID = nil
-            ui.inspectorTab = .overview
-            // Switching runs always reveals the unobstructed flow diagram first.
-            ui.isShowingInspector = false
+        .onChange(of: navigationState, initial: true) { previous, current in
+            if previous.primaryRun != current.primaryRun {
+                ui.revisePreviewTaskID = nil
+                ui.inspectorTab = .overview
+                ui.isShowingInspector = false
+            }
+            ui.resolvePendingNotification(in: store)
         }
         .onChange(of: store.runs) { _, newRuns in
             ui.syncSplitMetadata(from: newRuns)
-        }
-        .onAppear {
-            guard !store.isPreview else { return }
-            RunAttentionNotifier.shared.onSelectNotificationTarget = { runID, taskID in
-                ui.activePane = .primary
-                store.selectedRunID = runID
-                store.markRunRead(runID)
-                if let taskID {
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(120))
-                        if store.selectedRunID == runID {
-                            store.selectedTaskID = taskID
-                            ui.isShowingInspector = true
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -204,6 +202,7 @@ struct SidebarView: View {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     VStack(spacing: 4) {
                         HomeSidebarButton(isSelected: store.selectedRunID == nil) {
+                            ui.activePane = .primary
                             store.selectedRunID = nil
                         }
 
@@ -498,7 +497,7 @@ struct SidebarView: View {
                                 SidebarExternalSessionItem(
                                     session: session,
                                     searchQuery: trimmedSearchQuery,
-                                    onOpen: { Task { await Platform.openExternalSession(session, in: store) } },
+                                    onOpen: { Task { await Platform.openExternalSession(session, in: store, ui: ui) } },
                                     onCreateRun: {
                                         ui.openComposer(
                                             forProjectPath: session.projectPath,
@@ -810,16 +809,22 @@ private struct ProjectHeaderRow: View {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text(item.displayBranch)
+                                Text(item.requestSummary ?? item.displayBranch)
                                     .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                Text(RunStatusStyle.of(status: item.status, approved: false).label)
+                                    .lineLimit(1)
+                                Text(RunStatusStyle.of(status: item.status, approved: item.approved == true).label)
                                     .font(.caption2)
-                                    .foregroundStyle(RunStatusStyle.of(status: item.status, approved: false).tint)
+                                    .foregroundStyle(RunStatusStyle.of(status: item.status, approved: item.approved == true).tint)
                             }
                             Text("\(item.completedTasks)/\(item.totalTasks) 完成 · \(URL(fileURLWithPath: item.canonicalDatabasePath).deletingLastPathComponent().lastPathComponent)")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                                 .lineLimit(1)
+                            if let activity = item.latestActivity ?? item.createdAt, let date = TimeFormat.date(activity) {
+                                Text("\(item.displayBranch) · \(date.formatted())")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Spacer(minLength: 8)
                         Button("忽略") {
@@ -892,6 +897,7 @@ private struct SidebarRunItem: View {
                 inlineRenameField
             } else {
                 Button {
+                    ui.activePane = .primary
                     store.selectedRunID = run.id
                     store.markRunRead(run.id)
                 } label: {
@@ -1152,22 +1158,28 @@ private struct SidebarRunItem: View {
 
     @ViewBuilder
     private var trailingStatusIndicator: some View {
-        if run.lastKnownStatus == "running" {
-            ProgressView()
-                .controlSize(.mini)
-                .scaleEffect(0.8)
-                .frame(width: 14, height: 14)
-        } else if !run.isApproved && run.lastKnownStatus == "completed" {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 6, height: 6)
-                .help("待合入")
-        } else if run.lastKnownStatus == "failed" {
-            Circle()
-                .fill(Color.red)
-                .frame(width: 6, height: 6)
-                .help("需要处理")
+        if let done = run.sidebarStatus.completed, let total = run.sidebarStatus.total, total > 0 {
+            capsule("\(done)/\(total)", tint: .secondary)
+                .help("已完成 \(done) 个任务，共 \(total) 个")
         }
+        let reasons = run.attentionReasons
+        if let first = reasons.first {
+            capsule(first.rawValue + (reasons.count > 1 ? " +\(reasons.count - 1)" : ""),
+                    tint: first == .failed ? .red : .orange)
+                .help(reasons.map(\.rawValue).joined(separator: "、"))
+        } else if run.lastKnownStatus == "running", run.sidebarStatus.total == nil {
+            capsule("运行中", tint: .secondary)
+        }
+    }
+
+    private func capsule(_ label: String, tint: Color) -> some View {
+        Text(label)
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.10), in: Capsule())
+            .fixedSize()
     }
 }
 

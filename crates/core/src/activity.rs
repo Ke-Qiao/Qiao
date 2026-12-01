@@ -1,17 +1,12 @@
 //! Per-attempt observations contain normalized activity and provider-reported counts only.
-use crate::Inbox;
+use crate::{Inbox, inbox::has_table};
 use anyhow::{Context, Result, ensure};
-pub use qiao_protocol::activity::{ACTIVITY_LIMIT, ActivityKind, Observation, TokenUsage};
+pub use qiao_protocol::activity::{
+    ACTIVITY_HEAD, ACTIVITY_LIMIT, ActivityEvent, ActivityKind, Observation, TokenUsage,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::collections::BTreeMap;
-
-#[derive(Debug, Serialize)]
-pub struct ActivityEvent {
-    pub seq: i64,
-    pub kind: String,
-    pub timestamp: String,
-}
 
 #[derive(Debug, Serialize)]
 pub struct ActivityPage {
@@ -43,14 +38,6 @@ pub struct RunUsage {
     pub agents: Vec<AgentUsage>,
 }
 
-fn has_table(conn: &Connection, table: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-        [table],
-        |r| r.get(0),
-    )?)
-}
-
 pub(crate) fn task_usage(conn: &Connection, task: i64) -> Result<BTreeMap<u32, TokenUsage>> {
     let mut reports = BTreeMap::new();
     if has_table(conn, "qiao_token_usage")? {
@@ -66,7 +53,7 @@ pub(crate) fn task_usage(conn: &Connection, task: i64) -> Result<BTreeMap<u32, T
 }
 
 impl Inbox {
-    /// Returns false once extra activity is being dropped. Usage snapshots still belong in the ledger.
+    /// Returns false if the timeline has a gap. New events and final usage are always recorded.
     pub fn record_activity(
         &self,
         task: i64,
@@ -89,26 +76,47 @@ impl Inbox {
                 timestamp TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                 PRIMARY KEY(task_id,attempt,seq)
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS qiao_activity_details (
+                task_id INTEGER NOT NULL, attempt INTEGER NOT NULL, seq INTEGER NOT NULL,
+                tool_name TEXT, detail TEXT, PRIMARY KEY(task_id,attempt,seq),
+                FOREIGN KEY(task_id,attempt,seq) REFERENCES qiao_activity(task_id,attempt,seq) ON DELETE CASCADE
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS qiao_token_usage (
                 task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL,
                 usage TEXT NOT NULL, PRIMARY KEY(task_id,attempt)
              ) WITHOUT ROWID;",
         )?;
-        // Reserve one marker beyond the last visible row to tell a reader about overflow.
         let next: usize = tx.query_row(
             "SELECT COALESCE(MAX(seq),0)+1 FROM qiao_activity WHERE task_id=?1 AND attempt=?2",
             params![task, attempt],
             |r| r.get(0),
         )?;
-        if next <= ACTIVITY_LIMIT + 1 {
-            let kind = if next <= ACTIVITY_LIMIT {
-                observation.kind.as_str()
-            } else {
-                "truncated"
-            };
+        tx.execute(
+            "INSERT INTO qiao_activity(task_id,attempt,seq,kind) VALUES (?1,?2,?3,?4)",
+            params![task, attempt, next, observation.kind.as_str()],
+        )?;
+        if observation.tool_name.is_some() || observation.detail.is_some() {
             tx.execute(
-                "INSERT INTO qiao_activity(task_id,attempt,seq,kind) VALUES (?1,?2,?3,?4)",
-                params![task, attempt, next, kind],
+                "INSERT INTO qiao_activity_details VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    task,
+                    attempt,
+                    next,
+                    observation.tool_name,
+                    observation.detail
+                ],
+            )?;
+        }
+        if next > ACTIVITY_LIMIT {
+            // Old v5 writers used seq 513 for a permanent truncation marker.
+            tx.execute(
+                "DELETE FROM qiao_activity WHERE task_id=?1 AND attempt=?2 AND seq=?3 AND kind='truncated'",
+                params![task, attempt, ACTIVITY_LIMIT + 1],
+            )?;
+            tx.execute(
+                "DELETE FROM qiao_activity WHERE task_id=?1 AND attempt=?2 AND seq=(
+                    SELECT MIN(seq) FROM qiao_activity WHERE task_id=?1 AND attempt=?2 AND seq>?3)",
+                params![task, attempt, ACTIVITY_HEAD],
             )?;
         }
         if let Some(usage) = observation.usage.filter(|u| *u != TokenUsage::default()) {
@@ -157,21 +165,28 @@ impl Inbox {
             usage: None,
         };
         if has_table(&tx, "qiao_activity")? {
-            let mut stmt = tx.prepare(
-                "SELECT seq,kind,timestamp FROM qiao_activity WHERE task_id=?1 AND attempt=?2
-                 AND seq>?3 AND seq<=?4 ORDER BY seq LIMIT ?5",
-            )?;
+            let (fields, join) = if has_table(&tx, "qiao_activity_details")? {
+                (
+                    "d.tool_name,d.detail",
+                    "LEFT JOIN qiao_activity_details d USING(task_id,attempt,seq)",
+                )
+            } else {
+                ("NULL,NULL", "")
+            };
+            let mut stmt = tx.prepare(&format!(
+                "SELECT a.seq,a.kind,a.timestamp,{fields} FROM qiao_activity a {join}
+                 WHERE a.task_id=?1 AND a.attempt=?2 AND a.seq>?3 AND a.kind<>'truncated' ORDER BY a.seq LIMIT ?4"
+            ))?;
             page.events = stmt
-                .query_map(
-                    params![task, attempt, after, ACTIVITY_LIMIT, limit as i64],
-                    |r| {
-                        Ok(ActivityEvent {
-                            seq: r.get(0)?,
-                            kind: r.get(1)?,
-                            timestamp: r.get(2)?,
-                        })
-                    },
-                )?
+                .query_map(params![task, attempt, after, limit as i64], |r| {
+                    Ok(ActivityEvent {
+                        seq: r.get(0)?,
+                        kind: r.get(1)?,
+                        timestamp: r.get(2)?,
+                        tool_name: r.get(3)?,
+                        detail: r.get(4)?,
+                    })
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             page.next_cursor = page.events.last().map_or(after, |e| e.seq);
             page.truncated = tx.query_row(
@@ -296,6 +311,8 @@ mod tests {
         let viewer = Inbox::open_read_only(&path)?;
         let mut observation = Observation {
             kind: ActivityKind::TurnStarted,
+            tool_name: None,
+            detail: None,
             usage: None,
         };
         let agy_receipt = db.claim("agy")?.unwrap().token.unwrap();
@@ -404,6 +421,43 @@ mod tests {
     }
 
     #[test]
+    fn legacy_activity_overflow_resumes_without_reusing_a_cursor() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("old.db");
+        let mut db = Inbox::open(&path)?;
+        let id = db.enqueue("codex", "work")?.id;
+        let token = db.claim("codex")?.unwrap().token.unwrap();
+        db.conn.execute_batch("CREATE TABLE qiao_activity(task_id INTEGER,attempt INTEGER,seq INTEGER,kind TEXT,
+            timestamp TEXT DEFAULT '2026-01-01T00:00:00.000Z', PRIMARY KEY(task_id,attempt,seq)) WITHOUT ROWID;
+            CREATE TABLE qiao_token_usage(task_id INTEGER, attempt INTEGER, usage TEXT, PRIMARY KEY(task_id,attempt));
+            WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<513)
+            INSERT INTO qiao_activity(task_id,attempt,seq,kind) SELECT 1,1,x,CASE WHEN x=513 THEN 'truncated' ELSE 'message' END FROM n;")?;
+        let view = Inbox::open_read_only(&path)?;
+        let old = view.activity(id, 1, 0, 1000)?;
+        assert!(old.truncated && old.events.len() == 512);
+        assert!(
+            old.events
+                .iter()
+                .all(|e| e.detail.is_none() && e.tool_name.is_none())
+        );
+        let event: Observation =
+            serde_json::from_str(r#"{"kind":"tool_started","tool_name":"Bash","detail":"cargo"}"#)?;
+        db.record_activity(id, &token, &event)?;
+        let latest = view.activity(id, 1, 512, 1)?;
+        assert_eq!(latest.next_cursor, 514);
+        assert_eq!(latest.events[0].detail.as_deref(), Some("cargo"));
+        assert_eq!(latest.events[0].tool_name.as_deref(), Some("Bash"));
+        assert_eq!(view.activity(id, 1, 0, 1000)?.events.len(), 512);
+        assert_eq!(view.activity(id, 1, 64, 1)?.next_cursor, 66);
+        let old_event: Observation = serde_json::from_str(r#"{"kind":"message"}"#)?;
+        assert!(old_event.tool_name.is_none() && old_event.detail.is_none());
+        let old_row: ActivityEvent =
+            serde_json::from_str(r#"{"seq":7,"kind":"message","timestamp":"t"}"#)?;
+        assert!(old_row.tool_name.is_none() && old_row.detail.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn activity_cap_keeps_the_final_usage_and_limits_rows() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut db = Inbox::open(&root.path().join("run.db"))?;
@@ -411,6 +465,8 @@ mod tests {
         let receipt = db.claim("claude")?.unwrap().token.unwrap();
         let event = Observation {
             kind: ActivityKind::ToolCompleted,
+            tool_name: None,
+            detail: None,
             usage: None,
         };
         for _ in 0..ACTIVITY_LIMIT {
@@ -429,18 +485,36 @@ mod tests {
             &receipt,
             &Observation {
                 kind: ActivityKind::TurnCompleted,
+                tool_name: None,
+                detail: None,
                 usage: Some(usage),
             },
         )?;
         let end = db.activity(id, 1, full.next_cursor, 10)?;
-        assert!(end.events.is_empty() && end.truncated);
-        assert_eq!(end.next_cursor, full.next_cursor);
+        assert!(end.truncated);
+        assert_eq!(
+            end.events
+                .iter()
+                .map(|e| e.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["tool_completed", "turn_completed"]
+        );
+        assert_eq!(end.next_cursor, full.next_cursor + 2);
+        let all = db.activity(id, 1, 0, 1000)?.events;
+        assert_eq!(all.len(), ACTIVITY_LIMIT);
+        let head = ACTIVITY_HEAD as i64;
+        assert!(
+            all.iter()
+                .map(|e| e.seq)
+                .eq((1..=head).chain(head + 3..=end.next_cursor))
+        );
+        assert_eq!(db.activity(id, 1, head + 1, 1)?.events[0].seq, head + 3);
         assert_eq!(end.usage, Some(usage));
         assert_eq!(db.usage()?.agents[0].tokens, usage);
         let stored: usize = db
             .conn
             .query_row("SELECT COUNT(*) FROM qiao_activity", [], |r| r.get(0))?;
-        assert_eq!(stored, ACTIVITY_LIMIT + 1);
+        assert_eq!(stored, ACTIVITY_LIMIT);
         Ok(())
     }
 }

@@ -2,7 +2,7 @@
   "mcpServers": {
     "inbox": {
       "command": "${QIAO_BINARY}",
-      "args": ["--db", "${QIAO_DATABASE}", "mcp", "--agent", "${QIAO_AGENT}"],
+      "args": ["mcp", "--agent", "${QIAO_AGENT}", "--library", "${QIAO_LIBRARY}"],
       "variables": [
         {
           "name": "QIAO_BINARY",
@@ -10,14 +10,14 @@
           "description": "Absolute path to the installed qiao executable."
         },
         {
-          "name": "QIAO_DATABASE",
-          "title": "Inbox database",
-          "description": "Absolute path to the SQLite database used by your Qiao dispatcher."
+          "name": "QIAO_LIBRARY",
+          "title": "Qiao run library",
+          "description": "Absolute path to the Runs directory containing your Qiao runs."
         },
         {
           "name": "QIAO_AGENT",
           "title": "Worker identity",
-          "description": "Exact inbox recipient, for example agy."
+          "description": "Exact routing role used in the pipeline, for example agy, cursor or agy-fe."
         }
       ]
     }

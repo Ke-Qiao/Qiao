@@ -41,7 +41,7 @@ public struct RunAttentionTracker: Sendable {
         snapshot: SnapshotWire,
         driverStatus: DriverStatusWire?,
         modelPolicy: ModelPolicyWire?,
-        sessions: [MCPSessionWire],
+        sessions: [MCPSessionWire]?,
         events: [RunEventWire] = [],
         attemptNumbers: [Int64: UInt32] = [:],
         isFocusedByOperator: Bool
@@ -74,7 +74,7 @@ public struct RunAttentionTracker: Sendable {
         snapshot: SnapshotWire,
         driverStatus: DriverStatusWire?,
         modelPolicy: ModelPolicyWire?,
-        sessions: [MCPSessionWire],
+        sessions: [MCPSessionWire]?,
         events: [RunEventWire],
         attemptNumbers: [Int64: UInt32]
     ) -> [RunAttentionEvent] {
@@ -103,17 +103,10 @@ public struct RunAttentionTracker: Sendable {
         }
 
         // 2. Ready external MCP task with no connected session (60s grace period — D6)
-        let taskByID = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) })
-        var parentsByChild: [Int64: [Int64]] = [:]
-        for edge in snapshot.edges {
-            parentsByChild[edge.to, default: []].append(edge.from)
-        }
-
         var currentWaitingMCPKeys: Set<String> = []
-        for task in snapshot.tasks where task.adapterKind == "mcp" && task.status == "queued" {
-            let parentsReady = (parentsByChild[task.id] ?? []).allSatisfy { taskByID[$0]?.status == "completed" }
-            let hasOnlineSession = sessions.contains { $0.agent == task.agent }
-            if parentsReady && (task.isAGYCodingRole || !hasOnlineSession) {
+        for task in snapshot.readyExternalTasks {
+            let hasOnlineSession = sessions?.contains { $0.agent == task.agent }
+            if task.isAGYCodingRole || hasOnlineSession == false {
                 let graceKey = "\(run.id.uuidString):\(task.id)"
                 currentWaitingMCPKeys.insert(graceKey)
                 let firstObserved = mcpReadySince[graceKey] ?? currentTime
@@ -195,15 +188,22 @@ public struct RunAttentionTracker: Sendable {
     }
 
     public static func pendingAttentionBadgeCount(for runs: [RunRecord]) -> Int {
-        runs.filter { run in
-            guard !run.isArchived else { return false }
-            return run.lastKnownStatus == "failed"
-                || (run.lastKnownStatus == "completed" && !run.isApproved)
-        }.count
+        runs.filter(\.needsAttention).count
     }
 }
 
 // MARK: - macOS System Notification & Dock Badge Bridge (D5: Foreground-Only Auth)
+
+public struct RunNotificationTarget: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let runID: UUID
+    public let taskID: Int64?
+
+    public init(runID: UUID, taskID: Int64?) {
+        self.runID = runID
+        self.taskID = taskID
+    }
+}
 
 @Observable
 @MainActor
@@ -213,7 +213,7 @@ public final class RunAttentionNotifier: NSObject {
     public static let notificationsEnabledKey = "io.qiao.attentionNotificationsEnabled"
     public static let dockBadgeEnabledKey = "io.qiao.dockBadgeEnabled"
 
-    public var onSelectNotificationTarget: ((_ runID: UUID, _ taskID: Int64?) -> Void)?
+    public var pendingNotificationTarget: RunNotificationTarget?
     public private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
 
     private var tracker = RunAttentionTracker()
@@ -277,7 +277,7 @@ public final class RunAttentionNotifier: NSObject {
         snapshot: SnapshotWire,
         driverStatus: DriverStatusWire?,
         modelPolicy: ModelPolicyWire?,
-        sessions: [MCPSessionWire],
+        sessions: [MCPSessionWire]?,
         events: [RunEventWire],
         attemptNumbers: [Int64: UInt32],
         isRunFocusedInActiveApp: Bool
@@ -352,8 +352,7 @@ extension RunAttentionNotifier: UNUserNotificationCenterDelegate {
         guard let rawRunID, let runID = UUID(uuidString: rawRunID) else { return }
 
         await MainActor.run {
-            NSApplication.shared.activate()
-            RunAttentionNotifier.shared.onSelectNotificationTarget?(runID, taskID)
+            RunAttentionNotifier.shared.pendingNotificationTarget = RunNotificationTarget(runID: runID, taskID: taskID)
         }
     }
 }

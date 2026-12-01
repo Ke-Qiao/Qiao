@@ -14,5 +14,5 @@ qiao-protocol = { path = "../protocol" }
 qiao-sys = { path = "../sys" }
 serde.workspace = true
 serde_json.workspace = true
-
 tempfile.workspace = true
+toml_edit = "0.22"

@@ -241,7 +241,7 @@ struct ActivityView: View {
         case "candidate_invalidated": return "已使原合入候选失效"
         case "task_taken_over": return "已由另一执行者接手"
         case "follow_up_posted": return "收到了后续说明"
-        case "review_approved": return "已批准，快进合入"
+        case "review_approved": return "已批准交付"
         case "run_cancelled": return "已取消"
         case "model_selected": return "已选定模型"
         case "model_policy_changed": return event.status == "manual" ? "改为由你选择模型" : "改为使用默认模型"

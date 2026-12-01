@@ -95,7 +95,7 @@ extension WorkbenchStore {
             let state = try await client.snapshot()
             guard ["cancelled", "completed", "empty"].contains(state.status),
                   !["starting", "running"].contains(try await client.driver().state) else { throw inUse }
-            let blocked = Set(state.tasks.filter { $0.status == "blocked" && ($0.isCodingRole || $0.isIntegrator) }.map(\.id))
+            let blocked = Set(state.tasks.filter { $0.status == "blocked" && ($0.isNative || $0.isCodingRole || $0.isIntegrator) }.map(\.id))
             if !blocked.isEmpty {
                 var previous: [Int64: String] = [:]
                 var cursor: Int64 = 0
@@ -133,25 +133,18 @@ extension WorkbenchStore {
         runID: UUID,
         status: String,
         isApproved: Bool,
-        projectPath: String?
+        projectPath: String?,
+        sidebarStatus: RunSidebarStatus? = nil
     ) {
         guard let idx = runs.firstIndex(where: { $0.id == runID }) else { return }
-        var changed = false
-        if runs[idx].lastKnownStatus != status {
-            runs[idx].lastKnownStatus = status
-            changed = true
-        }
-        if runs[idx].isApproved != isApproved {
-            runs[idx].isApproved = isApproved
-            changed = true
-        }
-        if runs[idx].projectPath == nil, let projectPath, !projectPath.isEmpty {
-            runs[idx].projectPath = projectPath
-            changed = true
-        }
-        if changed {
-            savePersistedRuns()
-        }
+        var updated = runs[idx]
+        updated.lastKnownStatus = status
+        updated.isApproved = isApproved
+        if let sidebarStatus { updated.sidebarStatus = sidebarStatus }
+        if updated.projectPath == nil, let projectPath, !projectPath.isEmpty { updated.projectPath = projectPath }
+        guard updated != runs[idx] else { return }
+        runs[idx] = updated
+        savePersistedRuns()
     }
 
     // MARK: - MCP Configuration Helper
@@ -179,10 +172,18 @@ extension WorkbenchStore {
             args = ["--db", run.databasePath, "mcp", "--agent", "agy", "--coding-work-dir", run.workDirPath]
             name = boundAGYCodingServerName(for: run)
         } else {
-            args = ["mcp", "--agent", "agy", "--coding-library", agyCodingLibrary.path]
-            name = "qiao-coding"
+            args = ["mcp", "--agent", "agy", "--library", agyCodingLibrary.path]
+            name = "qiao"
         }
         return mcpServerJSONSnippet(name: name, args: args)
+    }
+
+    public func onboardingMCPConfig(for run: RunRecord, task: TaskWire) -> String? {
+        if task.isAGYCodingRole { return agyCodingMCPConfig(for: run) }
+        if agyCodingRunKey(for: run) != nil {
+            return mcpServerJSONSnippet(name: "qiao", args: ["mcp", "--agent", task.agent, "--library", agyCodingLibrary.path])
+        }
+        return mcpServerJSONSnippet(for: run, role: task.agent)
     }
 
     public func agyCodingPrompt(for run: RunRecord, task: TaskWire, attempt: UInt32) -> String? {
@@ -194,7 +195,7 @@ extension WorkbenchStore {
         guard let bytes = try? JSONSerialization.data(withJSONObject: args, options: .sortedKeys),
               let claim = String(data: bytes, encoding: .utf8) else { return nil }
         let receiptRun = runKey == nil ? "这两个工具都不要传 run。" : "这两个工具都传入与领取时相同的 run。"
-        let server = runKey == nil ? boundAGYCodingServerName(for: run) : "qiao-coding"
+        let server = runKey == nil ? boundAGYCodingServerName(for: run) : "qiao（旧配置名 qiao-coding）"
         return """
         请使用 \(server) MCP，仅执行本次指定的 AGY 编码任务。
         1. 调用 claim_code，参数：\(claim)。若未领取到任务或出现错误，请停止并报告，不要领取其他任务。
@@ -260,27 +261,14 @@ extension WorkbenchStore {
         return url
     }
 
-    func syncRunRecordMetadata(from snap: SnapshotWire) {
+    func syncRunRecordMetadata(from snap: SnapshotWire, sessions: [MCPSessionWire]?) {
         guard let idx = runs.firstIndex(where: { $0.id == selectedRunID }) else { return }
-        let approved = snap.approval != nil
-        let root = snap.project?.root
-        var changed = false
-        if runs[idx].lastKnownStatus != snap.status {
-            runs[idx].lastKnownStatus = snap.status
-            changed = true
-        }
-        if runs[idx].isApproved != approved {
-            runs[idx].isApproved = approved
-            changed = true
-        }
-        if runs[idx].projectPath == nil, let root {
-            runs[idx].projectPath = root
-            changed = true
-        }
-        if changed {
-            savePersistedRuns()
-            onMetadataSync?(runs[idx].id, snap.status, approved, runs[idx].projectPath)
-        }
+        var updated = runs[idx]
+        updated.updateStatus(snapshot: snap, driver: driverStatus, models: modelPolicy, sessions: sessions)
+        guard updated != runs[idx] else { return }
+        runs[idx] = updated
+        savePersistedRuns()
+        onMetadataSync?(updated.id, updated.lastKnownStatus, updated.isApproved, updated.projectPath)
     }
 
     func ensurePrivateDirectory(at url: URL) throws {

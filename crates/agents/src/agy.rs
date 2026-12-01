@@ -91,10 +91,23 @@ pub(super) fn result(bytes: &[u8]) -> Result<String> {
         );
         if kind == "result" {
             let terminal = &event["result"];
-            ensure!(
-                terminal["status"] == "SUCCESS",
-                "Antigravity reported an unsuccessful result"
-            );
+            if terminal["status"] != "SUCCESS" {
+                let detail = terminal["error"]["message"]
+                    .as_str()
+                    .or_else(|| terminal["error"].as_str())
+                    .or_else(|| terminal["message"].as_str())
+                    .or_else(|| {
+                        terminal["response"]
+                            .as_str()
+                            .filter(|s| terminal["status"] == "ERROR" && !s.trim().is_empty())
+                    })
+                    .or_else(|| terminal["status"].as_str())
+                    .unwrap_or("");
+                return Err(qiao_sys::supervisor::reported_error(
+                    "Antigravity reported an unsuccessful result",
+                    detail,
+                ));
+            }
             let text = terminal["response"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())

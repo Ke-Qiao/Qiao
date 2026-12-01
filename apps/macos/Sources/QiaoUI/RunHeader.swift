@@ -11,21 +11,20 @@ struct RunView: View {
     var body: some View {
         VStack(spacing: 0) {
             RunHeader(store: store, ui: ui, run: run, snapshot: snapshot)
+                .id(run.id)
                 .padding(.horizontal, 28)
                 .padding(.top, 20)
                 .padding(.bottom, 8)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    onActivatePane?()
-                    if ui.isShowingInspector {
-                        withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                            ui.dismissInspector(in: store)
-                        }
-                    }
-                }
 
             switch ui.mode {
             case .flow:
+                if let first = onboardingTask {
+                    MCPConnectionGuide(store: store, ui: ui, run: run, task: first)
+                        .id(first.id)
+                        .id(run.id)
+                        .padding(.horizontal, 24)
+                }
                 FlowView(store: store, ui: ui, snapshot: snapshot, onActivatePane: onActivatePane)
             case .activity:
                 ActivityView(store: store, ui: ui, snapshot: snapshot, events: store.events, onActivatePane: onActivatePane)
@@ -42,10 +41,20 @@ struct RunView: View {
             }
         }
         .animation(.smooth(duration: 0.3), value: readyIntegrator?.id)
+        .simultaneousGesture(TapGesture().onEnded { onActivatePane?() })
     }
 
     private var readyIntegrator: TaskWire? {
         snapshot.approvalTask(events: store.events)
+    }
+
+    var onboardingTask: TaskWire? {
+        guard store.hasSessionSample || store.isPreview else { return nil }
+        let awaiting = Set(store.modelPolicy?.awaiting.map(\.taskID) ?? [])
+        guard let first = snapshot.readyTasks.first(where: { !awaiting.contains($0.id) }),
+              !first.isNative, first.adapterKind == "mcp",
+              !store.sessions.contains(where: { $0.agent == first.agent }) else { return nil }
+        return first
     }
 }
 
@@ -54,6 +63,8 @@ struct RunHeader: View {
     @Bindable var ui: UIState
     let run: RunRecord
     let snapshot: SnapshotWire
+
+    @State private var showsAllAlerts = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -85,9 +96,21 @@ struct RunHeader: View {
                 Spacer(minLength: 0)
             }
 
-            if let attention {
-                AttentionLine(attention: attention)
-                    .transition(.opacity)
+            let alerts = attentions
+            if alerts.count > 1 {
+                DisclosureGroup("需处理 \(alerts.count) 项", isExpanded: $showsAllAlerts) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(alerts) { AttentionLine(attention: $0) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 140)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.callout.weight(.medium))
+            } else if let first = alerts.first {
+                AttentionLine(attention: first)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -134,139 +157,111 @@ struct RunHeader: View {
         return "\(done)/\(snapshot.tasks.count) 完成 · \(status)"
     }
 
-    private var attention: Attention? {
-        guard snapshot.status != "cancelled", snapshot.approval == nil else { return nil }
-
-        if let awaiting = store.modelPolicy?.awaiting, let first = awaiting.first {
-            return Attention(
-                symbol: "cpu", tint: .orange,
-                text: "\(awaiting.count) 个编码任务在等你选择模型。",
-                actionTitle: "去选择"
-            ) {
-                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                    store.selectedTaskID = first.taskID
-                    ui.isShowingInspector = true
-                }
+    var attentions: [Attention] {
+        guard snapshot.status != "cancelled", snapshot.approval == nil else { return [] }
+        var alerts: [Attention] = []
+        for item in store.modelPolicy?.awaiting ?? [] {
+            alerts.append(Attention(id: "model-\(item.taskID)", symbol: "cpu", tint: .orange,
+                                    text: "任务 #\(item.taskID) 等待选择模型。", actionTitle: "去选择") {
+                inspect(item.taskID)
+            })
+        }
+        for task in snapshot.tasks where task.status == "failed" {
+            alerts.append(Attention(id: "failed-\(task.id)", symbol: "exclamationmark.triangle.fill", tint: .red,
+                                    text: "\(store.nodeTitle(for: task)) 执行失败。", actionTitle: "查看原因") {
+                inspect(task.id)
+            })
+        }
+        let state = store.driverStatus?.state ?? "idle"
+        switch state {
+        case "failed":
+            let error = store.driverStatus?.error?.split(whereSeparator: \.isNewline).first
+            alerts.append(Attention(id: "driver", symbol: "exclamationmark.octagon.fill", tint: .red,
+                                    text: error.map { "后台执行器异常停止：\($0)" } ?? "后台执行器异常停止。",
+                                    actionTitle: "查看日志") { inspectDriverLog() })
+        case "interrupted":
+            alerts.append(Attention(id: "driver", symbol: "bolt.horizontal.circle", tint: .orange,
+                                    text: "后台执行器意外中断。", actionTitle: store.savedRunConfig == nil ? "查看日志" : "恢复") {
+                if store.savedRunConfig == nil { inspectDriverLog() }
+                else { Task { await store.resumeDriver() } }
+            })
+        case "idle", "released", "completed":
+            if snapshot.status != "completed",
+               snapshot.tasks.contains(where: { ($0.isNative || $0.isIntegrator) && $0.status == "queued" }) {
+                alerts.append(Attention(id: "driver", symbol: "pause.circle", tint: .secondary,
+                                        text: "启动后台执行器后，待处理的本地任务将开始运行。", actionTitle: store.savedRunConfig == nil ? "启动" : "恢复") {
+                    if store.savedRunConfig == nil { ui.startingRun = run }
+                    else { Task { await store.resumeDriver() } }
+                })
             }
+        default: break
         }
 
-        if let failed = snapshot.tasks.first(where: { $0.status == "failed" }) {
-            return Attention(
-                symbol: "exclamationmark.triangle.fill", tint: .red,
-                text: "\(store.nodeTitle(for: failed)) 执行失败，后续任务已暂停。",
-                actionTitle: "查看原因"
-            ) {
-                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                    store.selectedTaskID = failed.id
-                    ui.isShowingInspector = true
-                }
+        for task in snapshot.readyExternalTasks {
+            if task.isAGYCodingRole {
+                alerts.append(Attention(id: "handoff-\(task.id)", symbol: "antenna.radiowaves.left.and.right", tint: .orange,
+                                        text: "AGY 编码任务「\(store.nodeTitle(for: task))」已就绪。", actionTitle: "打开任务交接") {
+                    inspect(task.id)
+                })
+            } else if (store.hasSessionSample || store.isPreview), !store.sessions.contains(where: { $0.agent == task.agent }) {
+                alerts.append(Attention(id: "mcp-\(task.id)", symbol: "antenna.radiowaves.left.and.right", tint: .orange,
+                                        text: "「\(store.nodeTitle(for: task))」等待 \(RoleStyle.name(task.agent)) 连接。",
+                                        actionTitle: "复制连接命令") {
+                    ui.copy(store.mcpCommandString(for: run, role: task.agent), feedback: "已复制 MCP 连接命令")
+                })
             }
         }
-
-        if let driver = store.driverStatus, driver.state == "failed" {
-            let firstErrorLine = driver.error?
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .first { !$0.isEmpty }
-            let summary = firstErrorLine.map { "后台执行器异常停止：\($0)" } ?? "后台执行器异常停止。"
-            return Attention(
-                symbol: "exclamationmark.octagon.fill", tint: .red,
-                text: summary,
-                actionTitle: "查看日志"
-            ) {
-                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                    store.selectedTaskID = nil
-                    ui.isShowingInspector = true
-                }
-                Task { await store.refreshDriverLogTail(force: true) }
-            }
-        }
-
-        if store.driverStatus?.state == "interrupted" {
-            return Attention(
-                symbol: "bolt.horizontal.circle", tint: .orange,
-                text: "后台执行器意外中断。",
-                actionTitle: store.savedRunConfig != nil ? "恢复" : "查看日志"
-            ) {
-                if store.savedRunConfig != nil {
-                    Task { await store.resumeDriver() }
-                } else {
-                    withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                        store.selectedTaskID = nil
-                        ui.isShowingInspector = true
-                    }
-                    Task { await store.refreshDriverLogTail(force: true) }
-                }
-            }
-        }
-
-        if let waiting = waitingExternalTask {
-            if waiting.isAGYCodingRole {
-                return Attention(
-                    symbol: "antenna.radiowaves.left.and.right", tint: .orange,
-                    text: "AGY 编码任务「\(store.nodeTitle(for: waiting))」已就绪。",
-                    actionTitle: "打开任务交接"
-                ) {
-                    withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                        store.selectedTaskID = waiting.id
-                        ui.inspectorTab = .overview
-                        ui.isShowingInspector = true
-                    }
-                }
-            }
-            let online = store.sessions.filter { $0.agent == waiting.agent }
-            if online.isEmpty {
-                return Attention(
-                    symbol: "antenna.radiowaves.left.and.right", tint: .orange,
-                    text: "等待 \(RoleStyle.name(waiting.agent)) 领取「\(store.nodeTitle(for: waiting))」——还没有代理连接到这次运行。",
-                    actionTitle: "复制连接命令"
-                ) {
-                    if let command = store.mcpCommandString(forRole: waiting.agent) {
-                        Platform.copy(command)
-                    }
-                }
-            }
-            return Attention(
-                symbol: "antenna.radiowaves.left.and.right", tint: .green,
-                text: "\(online[0].clientName) 已连接，等待它领取「\(store.nodeTitle(for: waiting))」。",
-                actionTitle: nil, action: nil
-            )
-        }
-
-        let driverIdle = ["idle", "released", "completed", "failed"].contains(store.driverStatus?.state ?? "idle")
-        let hasNativeWork = snapshot.tasks.contains { ($0.isNative || $0.isIntegrator) && $0.status == "queued" }
-        if driverIdle && hasNativeWork && snapshot.status != "completed" {
-            return Attention(
-                symbol: "pause.circle", tint: .secondary,
-                text: "启动后台执行器后，待处理的本地任务将开始运行。",
-                actionTitle: store.savedRunConfig != nil ? "恢复" : "启动"
-            ) {
-                if store.savedRunConfig != nil {
-                    Task { await store.resumeDriver() }
-                } else {
-                    ui.startingRun = store.selectedRun
-                }
-            }
-        }
-        return nil
+        return alerts
     }
 
-    private var waitingExternalTask: TaskWire? {
-        let byID = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) })
-        var parents: [Int64: [Int64]] = [:]
-        for edge in snapshot.edges {
-            parents[edge.to, default: []].append(edge.from)
-        }
-        return snapshot.tasks.first { task in
-            guard task.adapterKind == "mcp" else { return false }
-            if task.status == "claimed" { return false }
-            let ready = (parents[task.id] ?? []).allSatisfy { byID[$0]?.status == "completed" }
-            return task.status == "queued" && ready
-        }
+    private func inspect(_ taskID: Int64?) {
+        store.selectedTaskID = taskID
+        ui.inspectorTab = .overview
+        ui.isShowingInspector = true
+    }
+
+    private func inspectDriverLog() {
+        inspect(nil)
+        Task { await store.refreshDriverLogTail(force: true) }
     }
 }
 
-struct Attention {
+private struct MCPConnectionGuide: View {
+    let store: WorkbenchStore
+    let ui: UIState
+    let run: RunRecord
+    let task: TaskWire
+    @State private var expanded = true
+
+    var body: some View {
+        let online = store.sessions.contains { $0.agent == task.agent }
+        DisclosureGroup(isExpanded: $expanded) {
+            HStack {
+                Text("打开 \(RoleStyle.name(task.agent)) 的 MCP 设置，粘贴配置并重新连接，即可领取任务 #\(task.id)。")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let config = store.onboardingMCPConfig(for: run, task: task) {
+                    Button("复制 MCP 配置") { ui.copy(config, feedback: "已复制 MCP 配置") }
+                        .controlSize(.small)
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            HStack(spacing: 6) {
+                Circle().fill(online ? Color.green : Color.orange).frame(width: 7, height: 7)
+                Text("\(RoleStyle.name(task.agent)) MCP · \(online ? "已连接" : "等待连接")")
+                    .font(.callout.weight(.medium))
+            }
+        }
+        .padding(10)
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
+        .onChange(of: online, initial: true) { _, connected in expanded = !connected }
+    }
+}
+
+struct Attention: Identifiable {
+    let id: String
     let symbol: String
     let tint: Color
     let text: String

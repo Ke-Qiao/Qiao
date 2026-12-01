@@ -28,6 +28,8 @@ pub struct Overview {
 
 #[derive(Serialize)]
 struct Run {
+    #[serde(flatten)]
+    metadata: qiao_core::view::ProjectRunMetadata,
     database: PathBuf,
     base: String,
     branch: Option<String>,
@@ -110,6 +112,7 @@ impl Overview {
         }
         let (status, task_counts) = db.task_counts()?;
         self.runs.push(Run {
+            metadata: db.project_run_metadata()?,
             driver_state: background::status(&path).ok().map(|s| s.state),
             live_sessions: qiao_mcp::sessions::live_count(&path).ok(),
             usage: db.usage().ok(),
@@ -163,5 +166,11 @@ pub fn list(project: &Path, library: &Path) -> Result<Overview> {
             result.skipped += 1;
         }
     }
+    result.runs.sort_by(|a, b| {
+        b.metadata
+            .latest_activity
+            .cmp(&a.metadata.latest_activity)
+            .then_with(|| a.database.cmp(&b.database))
+    });
     Ok(result)
 }

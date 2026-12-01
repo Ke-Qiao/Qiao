@@ -1,10 +1,9 @@
-//! Review applies to a frozen Git pipeline. The caller verifies the live Git
-//! branch and baseline. Approvals serialize that operation with database changes.
+//! Review and delivery of a pinned Git candidate.
 
 use crate::{
     Inbox, Task,
     contracts::RequiredOutput,
-    inbox::{task_from_row, validate_text},
+    inbox::{has_table, task_from_row, validate_text},
     pipeline::Project,
     retry::{ModelChoice, ReasoningEffortChoice},
     state_machine::ApprovalBeginOutcome,
@@ -13,12 +12,51 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeliveryMode {
+    #[default]
+    FfOnly,
+    Branch,
+    Squash,
+}
+
+impl std::str::FromStr for DeliveryMode {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "ff-only" => Ok(Self::FfOnly),
+            "branch" => Ok(Self::Branch),
+            "squash" => Ok(Self::Squash),
+            _ => Err("expected ff-only, branch or squash"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DeliveryOptions {
+    #[serde(default)]
+    pub mode: DeliveryMode,
+    pub target_branch: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DeliveryReceipt {
+    pub mode: DeliveryMode,
+    pub target_branch: String,
+    pub delivered_commit: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Approval {
     pub task_id: i64,
     pub commit: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_revision: Option<i64>,
+    #[serde(flatten)]
+    pub delivery: Option<DeliveryReceipt>,
 }
 
 #[derive(Deserialize)]
@@ -45,7 +83,7 @@ fn receipt(db: &Connection) -> Result<Option<Approval>> {
         |r| r.get(0),
     )?;
     if has_state {
-        Ok(db
+        let mut approval = db
             .query_row(
                 "SELECT task_id, commit_oid, review_revision
                  FROM qiao_approval WHERE singleton=1 AND state='approved'",
@@ -55,10 +93,15 @@ fn receipt(db: &Connection) -> Result<Option<Approval>> {
                         task_id: r.get(0)?,
                         commit: r.get(1)?,
                         review_revision: Some(r.get(2)?),
+                        delivery: None,
                     })
                 },
             )
-            .optional()?)
+            .optional()?;
+        if let Some(approval) = &mut approval {
+            approval.delivery = delivery_receipt(db)?;
+        }
+        Ok(approval)
     } else {
         Ok(db
             .query_row(
@@ -69,11 +112,62 @@ fn receipt(db: &Connection) -> Result<Option<Approval>> {
                         task_id: r.get(0)?,
                         commit: r.get(1)?,
                         review_revision: None,
+                        delivery: None,
                     })
                 },
             )
             .optional()?)
     }
+}
+
+// Legacy applying/approved rows and default approvals all describe ff-only delivery.
+// Only extended approvals need the companion row. Insert it in the same transaction
+// as 'applying', so a crash cannot change the delivery requested by the operator.
+pub(crate) fn pin_delivery_options(
+    tx: &Transaction<'_>,
+    options: &DeliveryOptions,
+    delivery: Option<&DeliveryReceipt>,
+) -> Result<()> {
+    if let Some(delivery) = delivery {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS qiao_approval_delivery (
+                 singleton INTEGER PRIMARY KEY REFERENCES qiao_approval(singleton) CHECK(singleton=1),
+                 options TEXT NOT NULL, receipt TEXT NOT NULL
+             )",
+        )?;
+        tx.execute(
+            "INSERT INTO qiao_approval_delivery(singleton, options, receipt) VALUES (1, ?1, ?2)",
+            [
+                serde_json::to_string(options)?,
+                serde_json::to_string(delivery)?,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn delivery_options(db: &Connection) -> Result<DeliveryOptions> {
+    if !has_table(db, "qiao_approval_delivery")? {
+        return Ok(DeliveryOptions::default());
+    }
+    let raw: String = db.query_row(
+        "SELECT options FROM qiao_approval_delivery WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn delivery_receipt(db: &Connection) -> Result<Option<DeliveryReceipt>> {
+    if !has_table(db, "qiao_approval_delivery")? {
+        return Ok(None);
+    }
+    let raw: String = db.query_row(
+        "SELECT receipt FROM qiao_approval_delivery WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Some(serde_json::from_str(&raw)?))
 }
 
 fn task(tx: &Transaction<'_>, id: i64) -> Result<Task> {
@@ -106,12 +200,12 @@ pub(crate) fn checked_commit_result(result: Option<&str>, project: &Project) -> 
             && project
                 .branch
                 .as_ref()
-                .is_some_and(|b| b.starts_with("refs/heads/"))
+                .is_none_or(|b| b.starts_with("refs/heads/"))
             && full_oid(&project.base)
             && c.project == *project
             && c.commit.len() == project.base.len()
             && full_oid(&c.commit),
-        "candidate does not match a pinned Git branch and baseline"
+        "candidate does not match the pinned Git project and baseline"
     );
     Ok(c.commit)
 }
@@ -124,7 +218,7 @@ pub(crate) fn revise_in_tx(
     feedback: &str,
     choice: ModelChoice<'_>,
     effort: ReasoningEffortChoice<'_>,
-    preflight: impl FnOnce(&Project) -> Result<()>,
+    preflight: impl FnOnce(&Project, &str) -> Result<()>,
 ) -> Result<Task> {
     ensure!(
         !crate::state_machine::has_approval_or_applying(tx)?,
@@ -161,7 +255,7 @@ pub(crate) fn revise_in_tx(
             "model or reasoning effort selection requires a task whose service supports model choice"
         );
     }
-    checked_commit(&item, project)?;
+    let commit = checked_commit(&item, project)?;
     let attempt: u32 = tx.query_row(
         "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
         [id],
@@ -201,7 +295,7 @@ pub(crate) fn revise_in_tx(
         affected.iter().all(|(_, _, s)| s != "claimed"),
         "an affected task is still claimed"
     );
-    preflight(project)?;
+    preflight(project, &commit)?;
     tx.execute(
         "INSERT INTO qiao_events(task_id,kind,status) VALUES (?1,'review_requested','queued')",
         [id],
@@ -255,6 +349,15 @@ pub(crate) fn revise_in_tx(
 }
 
 impl Inbox {
+    pub fn default_delivery_branch(&self) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT 'qiao/' || substr(replace(run_uuid, '-', ''), 1, 12)
+             FROM qiao_run_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Pins the evidence, its attempt number and active `review_revision` to the same read transaction.
     pub fn review_candidate(&self, id: i64) -> Result<(Project, Task, u32)> {
         let (project, record, attempt, _) = self.review_candidate_with_revision(id)?;
@@ -353,6 +456,26 @@ impl Inbox {
         effort: ReasoningEffortChoice<'_>,
         preflight: impl FnOnce(&Project) -> Result<()>,
     ) -> Result<Task> {
+        self.revise_git_candidate(
+            id,
+            expected_attempt,
+            feedback,
+            choice,
+            effort,
+            |project, _| preflight(project),
+        )
+    }
+
+    /// Check the previous attempt's pinned commit before invalidating any results.
+    pub fn revise_git_candidate(
+        &mut self,
+        id: i64,
+        expected_attempt: u32,
+        feedback: &str,
+        choice: ModelChoice<'_>,
+        effort: ReasoningEffortChoice<'_>,
+        preflight: impl FnOnce(&Project, &str) -> Result<()>,
+    ) -> Result<Task> {
         validate_text(feedback, "review feedback")?;
         let project = self
             .project()?
@@ -383,19 +506,66 @@ impl Inbox {
         review_revision: i64,
         apply: impl FnOnce(&Task, bool) -> Result<()>,
     ) -> Result<()> {
+        self.approve_with_delivery(
+            id,
+            expect,
+            review_revision,
+            &DeliveryOptions::default(),
+            |_| Ok(None),
+            |task, _, was_applying| apply(task, was_applying),
+        )
+        .map(|_| ())
+    }
+
+    pub fn approve_with_delivery(
+        &mut self,
+        id: i64,
+        expect: &str,
+        review_revision: i64,
+        options: &DeliveryOptions,
+        prepare: impl FnOnce(&Task) -> Result<Option<DeliveryReceipt>>,
+        apply: impl FnOnce(&Task, Option<&DeliveryReceipt>, bool) -> Result<()>,
+    ) -> Result<Option<DeliveryReceipt>> {
         let path = self
             .conn
             .path()
             .context("approval needs a file-backed inbox")?;
         let _approve_lock = crate::state_machine::acquire_approve_lock(std::path::Path::new(path))?;
-        match self.begin_approval_in_db(id, expect, review_revision)? {
-            ApprovalBeginOutcome::AlreadyApproved => Ok(()),
-            ApprovalBeginOutcome::Proceed { was_applying, .. } => {
-                let item = self.get(id)?;
-                apply(&item, was_applying)?;
-                self.finalize_approval_in_db(id, expect, review_revision)
-            }
+        let delivery = if self.approval_state()?.is_some() {
+            delivery_receipt(&self.conn)?
+        } else {
+            let (project, task, _, revision) = self.review_candidate_with_revision(id)?;
+            ensure!(
+                revision == Some(review_revision),
+                "stale review_revision {review_revision}"
+            );
+            ensure!(
+                checked_commit(&task, &project)? == expect,
+                "expected commit differs from the tested candidate"
+            );
+            // Before pinning the request, let the operator choose another destination if
+            // the checkout is dirty or a target has diverged. Preparation can create an
+            // unreferenced squash object, but cannot move a ref or alter a checkout.
+            let prepared = prepare(&task)?;
+            ensure!(
+                match &prepared {
+                    None => options.mode == DeliveryMode::FfOnly,
+                    Some(r) =>
+                        r.mode == options.mode
+                            && options.mode != DeliveryMode::FfOnly
+                            && full_oid(&r.delivered_commit),
+                },
+                "invalid Git delivery target"
+            );
+            prepared
+        };
+        let begin =
+            self.begin_delivery_in_db(id, expect, review_revision, options, delivery.as_ref())?;
+        if let ApprovalBeginOutcome::Proceed { was_applying, .. } = begin {
+            apply(&self.get(id)?, delivery.as_ref(), was_applying)?;
+            self.finalize_approval_in_db(id, expect, review_revision)?;
         }
+        Ok(delivery)
     }
 
     /// Convenience wrapper for unit tests that resolves the single unrevised candidate (`review_revision = 1`);
@@ -503,6 +673,7 @@ mod tests {
                 .is_err()
         );
         assert!(db.approval()?.is_none());
+        assert!(!db.project_run_metadata()?.approved);
         db.approve_review_revision(3, &hash, 1, |task, was_applying| {
             assert_eq!(task.id, 3);
             assert!(was_applying);
@@ -522,7 +693,11 @@ mod tests {
         let mut db = Inbox::open(&tmp.path().join("db"))?;
         db.approve_review_revision(3, &hash, 1, |_, _| panic!("already applied"))?;
         assert_eq!(db.approval()?.unwrap().commit, hash);
-        assert!(db.approve_review_revision(1, &hash, 1, |_, _| panic!()).is_err());
+        assert!(db.project_run_metadata()?.approved);
+        assert!(
+            db.approve_review_revision(1, &hash, 1, |_, _| panic!())
+                .is_err()
+        );
         assert!(db.revise(1, 1, "late").is_err());
         assert!(db.cancel_run().is_err());
         assert_eq!(

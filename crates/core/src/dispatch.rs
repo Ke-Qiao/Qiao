@@ -470,6 +470,8 @@ mod tests {
                 &receipt,
                 &Observation {
                     kind: ActivityKind::TurnCompleted,
+                    tool_name: None,
+                    detail: None,
                     usage: Some(TokenUsage {
                         output_tokens: Some(4),
                         ..Default::default()

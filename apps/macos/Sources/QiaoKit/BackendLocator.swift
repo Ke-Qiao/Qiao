@@ -81,4 +81,23 @@ public enum BackendLocator {
         }
         return FileManager.default.isExecutableFile(atPath: path)
     }
+
+    /// Read a short diagnostic response without blocking the UI or starting a run.
+    static func diagnosticOutput(from executable: URL, arguments: [String]) async -> Data? {
+        await Task.detached(priority: .utility) {
+            let process = Process()
+            let output = Pipe()
+            process.executableURL = executable
+            process.arguments = arguments
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                return process.terminationStatus == 0 ? data : nil
+            } catch { return nil }
+        }.value
+    }
 }

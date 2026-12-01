@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Serialize)]
@@ -32,8 +32,21 @@ pub struct Inbox {
     pub(crate) conn: Connection,
 }
 
+#[derive(Serialize)]
+pub struct ReadyTask {
+    pub id: i64,
+    pub key: Option<String>,
+    pub attempt: u32,
+    pub summary: String,
+    pub claim_tool: &'static str,
+}
+
 const APP_ID: i32 = i32::from_be_bytes(*b"QIAO");
 const SCHEMA_VERSION: i32 = 5;
+const DEPENDENCIES_READY: &str = "NOT EXISTS (
+    SELECT 1 FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
+    WHERE d.child_id=t.id AND p.status<>'completed'
+)";
 const NEXT_READY_TASK: &str =
     "SELECT t.id,(SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id) FROM inbox_tasks t
      WHERE t.agent=?1 AND t.status='queued'
@@ -41,13 +54,12 @@ const NEXT_READY_TASK: &str =
          SELECT 1 FROM inbox_tasks current WHERE current.agent=t.agent AND current.status='claimed'
      ))
      AND NOT EXISTS (SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)
-     AND NOT EXISTS (
-         SELECT 1 FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
-         WHERE d.child_id=t.id AND p.status<>'completed'
-     ) AND (?3 IS NULL OR t.id=?3)";
-const AGY_CODE_FILTER: &str = " AND ?4=EXISTS (
+     AND (?3 IS NULL OR t.id=?3)";
+pub(crate) const MANAGED_CODE: &str = "EXISTS (
          SELECT 1 FROM qiao_task_contracts c
-         WHERE c.task_id=t.id AND c.node_slug IS NOT NULL
+         JOIN qiao_run_services s ON s.service_id=c.original_agent
+         WHERE c.task_id=t.id AND c.original_agent=t.agent AND c.node_slug IS NOT NULL
+             AND json_extract(s.adapter_json, '$.transport')='mcp_stdio'
              AND c.required_role='code' AND c.required_output='git_candidate'
      )";
 
@@ -64,30 +76,38 @@ fn find_ready(
     agent: &str,
     one_per_role: bool,
     task_id: Option<i64>,
-    agy_code: Option<bool>,
+    managed_code: Option<bool>,
 ) -> Result<Option<(i64, u32)>> {
     let row = |r: &Row<'_>| Ok((r.get(0)?, r.get(1)?));
-    if let Some(agy_code) = agy_code {
+    if let Some(managed_code) = managed_code {
         if has_task_contracts(conn)? {
             return Ok(conn
                 .query_row(
-                    &format!("{NEXT_READY_TASK}{AGY_CODE_FILTER} ORDER BY t.id LIMIT 1"),
-                    params![agent, one_per_role, task_id, agy_code],
+                    &format!("{NEXT_READY_TASK} AND {DEPENDENCIES_READY} AND ?4={MANAGED_CODE} ORDER BY t.id LIMIT 1"),
+                    params![agent, one_per_role, task_id, managed_code],
                     row,
                 )
                 .optional()?);
         }
-        if agy_code {
+        if managed_code {
             return Ok(None);
         }
     }
     Ok(conn
         .query_row(
-            &format!("{NEXT_READY_TASK} ORDER BY t.id LIMIT 1"),
+            &format!("{NEXT_READY_TASK} AND {DEPENDENCIES_READY} ORDER BY t.id LIMIT 1"),
             params![agent, one_per_role, task_id],
             row,
         )
         .optional()?)
+}
+
+pub(crate) fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [table],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn has_task_contracts(conn: &Connection) -> Result<bool> {
@@ -102,19 +122,21 @@ pub(crate) fn has_task_contracts(conn: &Connection) -> Result<bool> {
 enum DirectClaim {
     Next,
     Offered(i64, u32),
-    AgyCode(i64, u32),
+    ManagedCode(i64, u32),
 }
 
 impl DirectClaim {
     fn ready(self, conn: &Connection, agent: &str) -> Result<Option<(i64, u32)>> {
-        let legacy = (agent == "agy").then_some(false);
         match self {
-            Self::Next => find_ready(conn, agent, false, None, legacy),
+            Self::Next => find_ready(conn, agent, false, None, Some(false)),
             Self::Offered(id, attempt) => {
-                Ok(find_ready(conn, agent, true, None, legacy)?.filter(|&p| p == (id, attempt)))
+                Ok(find_ready(conn, agent, true, None, Some(false))?
+                    .filter(|&p| p == (id, attempt)))
             }
-            Self::AgyCode(id, attempt) => Ok(find_ready(conn, agent, false, Some(id), Some(true))?
-                .filter(|&p| p == (id, attempt))),
+            Self::ManagedCode(id, attempt) => {
+                Ok(find_ready(conn, agent, false, Some(id), Some(true))?
+                    .filter(|&p| p == (id, attempt)))
+            }
         }
     }
 }
@@ -137,20 +159,19 @@ fn external_code_base(
     allow_completed: bool,
 ) -> Result<String> {
     conn.query_row(
-        "SELECT s.base_commit_oid
-         FROM inbox_tasks t JOIN qiao_task_contracts c ON c.task_id=t.id
-         JOIN qiao_claim_leases l ON l.task_id=t.id
+        &format!("SELECT s.base_commit_oid
+         FROM inbox_tasks t JOIN qiao_claim_leases l ON l.task_id=t.id
          JOIN qiao_input_snapshots s ON s.snapshot_id=l.snapshot_id
          WHERE t.id=?1 AND l.attempt=?2 AND t.token=?3 AND l.token_hash=?4
-           AND t.agent='agy' AND l.executor_service='agy'
-           AND c.node_slug IS NOT NULL AND c.required_role='code' AND c.required_output='git_candidate'
-           AND ((t.status='claimed' AND l.active=1) OR (?5 AND t.status='completed'))",
+           AND l.executor_service=t.agent AND {MANAGED_CODE}
+           AND NOT EXISTS(SELECT 1 FROM qiao_idempotency_keys k WHERE k.claim_seq_ref=l.claim_seq AND k.op_kind IN ('claim','takeover'))
+           AND ((t.status='claimed' AND l.active=1) OR (?5 AND t.status='completed'))"),
         params![id, attempt, token, crate::crypto::sha256_hex(token.as_bytes()), allow_completed],
         |r| r.get::<_, Option<String>>(0),
     )
     .optional()?
     .flatten()
-    .context("AGY code task, attempt or receipt has no matching frozen Git baseline")
+    .context("MCP code task, attempt or receipt has no matching frozen Git baseline")
 }
 
 fn schema_version(db: &Connection) -> Result<(i32, i32)> {
@@ -159,6 +180,18 @@ fn schema_version(db: &Connection) -> Result<(i32, i32)> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
+}
+
+fn sqlite_path(path: &Path) -> Result<PathBuf> {
+    // SQLite's NOFOLLOW also rejects symlinked parents, including /var on macOS.
+    // Resolve only the parent so SQLite can still reject a symlink at the filename.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(dir
+        .canonicalize()?
+        .join(path.file_name().context("expected a database file")?))
 }
 
 impl Inbox {
@@ -182,12 +215,18 @@ impl Inbox {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e).context("create private inbox file"),
         }
-        let metadata = fs::symlink_metadata(&path)?;
+        Self::open_existing(&path)
+    }
+
+    /// Open or migrate an existing run. A run removed after discovery stays removed.
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
         ensure!(metadata.is_file(), "inbox must be a regular file");
         ensure!(
-            metadata.permissions().mode() & 0o077 == 0,
-            "inbox requires owner-only permissions"
+            metadata.permissions().mode() & 0o7777 == 0o600,
+            "inbox requires owner-only read/write permissions (0600)"
         );
+        let path = sqlite_path(path)?;
         let mut db = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -195,12 +234,15 @@ impl Inbox {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
         // Reopening a current database does not acquire a migration write lock.
-        if schema_version(&db)? == (APP_ID, SCHEMA_VERSION) {
+        if schema_version(&db)? == (APP_ID, SCHEMA_VERSION)
+            && has_table(&db, "qiao_attempt_details")?
+        {
             return Ok(Self { conn: db });
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (app_id, version) = schema_version(&tx)?;
         if (app_id, version) == (APP_ID, SCHEMA_VERSION) {
+            crate::retry::install_attempt_tracking(&tx)?;
             tx.commit()?;
             return Ok(Self { conn: db });
         }
@@ -215,6 +257,7 @@ impl Inbox {
                 crate::models::migrate(&tx)?;
             }
             crate::state_machine::migrate_v5(&tx, Some(&path))?;
+            crate::retry::install_attempt_tracking(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(Self { conn: db });
@@ -263,6 +306,7 @@ impl Inbox {
         crate::dispatch::migrate(&tx)?;
         crate::models::migrate(&tx)?;
         crate::state_machine::migrate_v5(&tx, Some(&path))?;
+        crate::retry::install_attempt_tracking(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn: db })
@@ -304,16 +348,106 @@ impl Inbox {
         Ok(DirectClaim::Next.ready(&self.conn, agent)?.is_some())
     }
 
+    // Both discovery and unfiltered inbox claims read the same readiness view, including old schemas.
+    fn mcp_ready_query(&self, agent: &str) -> Result<Option<String>> {
+        if self.is_cancelled()?
+            || self.service_adapter(agent)?.is_some_and(|adapter| {
+                adapter.transport != crate::contracts::TransportKind::McpStdio
+                    || adapter.lease_ttl_secs.is_some()
+                    || adapter.max_wall_time_secs.is_some()
+            })
+        {
+            return Ok(None);
+        }
+        let (key, managed) = if has_task_contracts(&self.conn)? {
+            (
+                "(SELECT node_slug FROM qiao_task_contracts WHERE task_id=t.id)",
+                MANAGED_CODE,
+            )
+        } else {
+            ("NULL", "0")
+        };
+        let attempt = if has_table(&self.conn, "qiao_attempts")? {
+            "(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id)"
+        } else {
+            "1"
+        };
+        let model_ready = if has_table(&self.conn, "qiao_awaiting_model")? {
+            "NOT EXISTS (SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)"
+        } else {
+            "1"
+        };
+        Ok(Some(format!(
+            "SELECT t.id, {key}, {attempt}, t.instruction, {managed} AS managed_code
+            FROM inbox_tasks t WHERE t.agent=?1 AND t.status='queued'
+            AND {DEPENDENCIES_READY} AND {model_ready}"
+        )))
+    }
+
+    /// Check a run before opening it for writing, without loading any task instructions.
+    pub fn has_ready_mcp_inbox(&self, agent: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(query) = self.mcp_ready_query(agent)? else {
+            return Ok(false);
+        };
+        let ready = tx.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM ({query}) WHERE NOT managed_code)"),
+            [agent],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(ready)
+    }
+
+    /// Discover this stdio role's available work without reading receipts or preparing snapshots.
+    pub fn ready_mcp_tasks(&self, agent: &str) -> Result<Vec<ReadyTask>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(query) = self.mcp_ready_query(agent)? else {
+            return Ok(Vec::new());
+        };
+        let tasks = tx
+            .prepare(&format!("{query} ORDER BY t.id"))?
+            .query_map([agent], |row| {
+                let instruction: String = row.get(3)?;
+                let text = instruction
+                    .split("\n\nUser request\n")
+                    .next()
+                    .unwrap_or(&instruction);
+                let text = text
+                    .strip_prefix("Task [")
+                    .and_then(|s| s.split_once("]\n"))
+                    .map_or(text, |(_, body)| body);
+                Ok(ReadyTask {
+                    id: row.get(0)?,
+                    key: row.get(1)?,
+                    attempt: row.get(2)?,
+                    summary: crate::view::request_summary(text),
+                    claim_tool: if row.get(4)? {
+                        "claim_code"
+                    } else {
+                        "claim_task"
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(tasks)
+    }
+
+    /// Match a receipt when a library client omits the run on a subsequent call.
+    pub fn owns_receipt(&self, agent: &str, id: i64, token: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_tasks
+            WHERE agent=?1 AND id=?2 AND token=?3)",
+            params![agent, id, token],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Identifies one dispatchable attempt without passing a prompt or receipt to the scheduler.
     pub fn ready_attempt(&self, agent: &str) -> Result<Option<(i64, u32)>> {
         validate_agent(agent)?;
-        find_ready(
-            &self.conn,
-            agent,
-            true,
-            None,
-            (agent == "agy").then_some(false),
-        )
+        find_ready(&self.conn, agent, true, None, Some(false))
     }
 
     /// A delayed worker may claim only the offered attempt, with one active local worker per role.
@@ -324,20 +458,35 @@ impl Inbox {
             .map(|(task, ())| task))
     }
 
-    /// Checks a specific AGY coding node without claiming it or sharing its receipt.
+    /// The original AGY-only readiness API.
     pub fn ready_external_code_attempt(&self, id: i64) -> Result<Option<u32>> {
+        self.ready_external_code_attempt_for("agy", id)
+    }
+
+    /// Checks a specific MCP coding node without claiming it or sharing its receipt.
+    pub fn ready_external_code_attempt_for(&self, agent: &str, id: i64) -> Result<Option<u32>> {
         ensure!(id > 0, "task id must be positive");
         if self.is_cancelled()? {
             return Ok(None);
         }
-        Ok(find_ready(&self.conn, "agy", false, Some(id), Some(true))?.map(|(_, n)| n))
+        Ok(find_ready(&self.conn, agent, false, Some(id), Some(true))?.map(|(_, n)| n))
     }
 
-    /// Claims only the specified AGY coding attempt, even if another ready task sorts first.
+    /// The original AGY-only claim API.
     pub fn claim_external_code(&mut self, id: i64, attempt: u32) -> Result<Option<Task>> {
+        self.claim_external_code_for("agy", id, attempt)
+    }
+
+    /// Claims only the specified MCP coding attempt, even if another ready task sorts first.
+    pub fn claim_external_code_for(
+        &mut self,
+        agent: &str,
+        id: i64,
+        attempt: u32,
+    ) -> Result<Option<Task>> {
         ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
         Ok(self
-            .claim_ready("agy", DirectClaim::AgyCode(id, attempt), |_| Ok(()))?
+            .claim_ready(agent, DirectClaim::ManagedCode(id, attempt), |_| Ok(()))?
             .map(|(task, ())| task))
     }
 
@@ -377,7 +526,12 @@ impl Inbox {
                 read.commit()?;
                 (basis, policy)
             };
-            let prepared = crate::frozen_git::Prepared::build(&basis, &policy);
+            let prepared = crate::frozen_git::Prepared::build(
+                &self.conn,
+                &basis,
+                &policy,
+                matches!(selection, DirectClaim::ManagedCode(..)),
+            );
             let _ref_guard = match &prepared {
                 Ok(data) => data.reserve(&self.conn, &basis)?,
                 Err(_) => None,
@@ -439,9 +593,36 @@ impl Inbox {
         self.resolve(id, token, "failed", error, None)
     }
 
-    /// Reads the exact frozen Git baseline bound to this live AGY worktree receipt.
+    /// Reads the exact frozen Git baseline bound to this live MCP worktree receipt.
     pub fn claimed_external_code_base(&self, id: i64, attempt: u32, token: &str) -> Result<String> {
         external_code_base(&self.conn, id, attempt, token, false)
+    }
+
+    /// Record the managed tree only while the external coding receipt still owns this attempt.
+    pub fn record_external_worktree(
+        &mut self,
+        id: i64,
+        attempt: u32,
+        token: &str,
+        path: &Path,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        external_code_base(&tx, id, attempt, token, false)?;
+        ensure!(path.is_absolute(), "expected an absolute managed worktree");
+        let path = path.to_str().context("non-UTF8 worktree path")?;
+        let changed = tx.execute(
+            "UPDATE qiao_attempt_details SET worktree=?3 WHERE task_id=?1 AND attempt=?2
+             AND (worktree IS NULL OR worktree=?3)",
+            params![id, attempt, path],
+        )?;
+        ensure!(
+            changed == 1,
+            "coding attempt already bound to another worktree"
+        );
+        tx.commit()?;
+        Ok(())
     }
 
     /// Only the worktree-owning host may publish its verified Git change record here.
@@ -497,17 +678,16 @@ impl Inbox {
                 external_code_base(&tx, id, attempt, token, true)?;
             } else if has_leases {
                 let external_code: bool = tx.query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM inbox_tasks t JOIN qiao_task_contracts c ON c.task_id=t.id
-                         WHERE t.id=?1 AND t.token=?2 AND t.agent='agy'
-                         AND c.required_role='code' AND c.required_output='git_candidate'
-                     )",
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM inbox_tasks t
+                             WHERE t.id=?1 AND t.token=?2 AND {MANAGED_CODE})"
+                    ),
                     params![id, token],
                     |r| r.get(0),
                 )?;
                 ensure!(
                     !external_code,
-                    "AGY code requires a verified worktree result"
+                    "MCP code requires a verified worktree result"
                 );
             }
             crate::dispatch::expand(&tx, id, token, result)?;
@@ -586,15 +766,8 @@ impl Inbox {
             meta.permissions().mode() & 0o077 == 0,
             "inbox requires owner-only permissions"
         );
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let path = dir
-            .canonicalize()?
-            .join(path.file_name().context("expected a database file")?);
         let conn = Connection::open_with_flags(
-            path,
+            sqlite_path(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(busy_timeout)?;
@@ -676,6 +849,34 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn discovery_reads_legacy_ready_rows_without_migrating_or_returning_receipts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("run.sqlite");
+        assert!(Inbox::open_existing(&db).is_err());
+        assert!(!db.exists());
+        let conn = Connection::open(&db)?;
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600))?;
+        conn.execute_batch("CREATE TABLE inbox_tasks(id INTEGER PRIMARY KEY, agent TEXT, instruction TEXT, status TEXT, token TEXT, result TEXT);
+            CREATE TABLE qiao_deps(child_id INTEGER, parent_id INTEGER);
+            INSERT INTO inbox_tasks VALUES(1,'review','check results','queued',NULL,NULL),
+                (2,'review','active','claimed','private-receipt',NULL),
+                (3,'review','wait for parent','queued',NULL,NULL),
+                (4,'other','private other assignment','queued',NULL,NULL);
+            INSERT INTO qiao_deps VALUES(3,2);")?;
+        drop(conn);
+        let before = fs::read(&db)?;
+        let inbox = Inbox::open_read_only(&db)?;
+        let ready = serde_json::to_value(inbox.ready_mcp_tasks("review")?)?;
+        assert_eq!(
+            ready,
+            serde_json::json!([{"id":1,"key":null,"attempt":1,
+            "claim_tool":"claim_task","summary":"check results"}])
+        );
+        assert_eq!(fs::read(db)?, before);
+        Ok(())
+    }
 
     #[test]
     fn read_only_open_never_initializes_or_writes_a_database() -> Result<()> {
@@ -788,6 +989,29 @@ mod tests {
         assert!(Inbox::open(&link).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         assert!(Inbox::open(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn open_existing_accepts_a_symlinked_parent_but_requires_a_regular_0600_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("runs/run.sqlite");
+        Inbox::open(&db)?;
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink("runs", &alias)?;
+
+        let path = alias.join("run.sqlite");
+        let task = Inbox::open_existing(&path)?.enqueue("codex", "review")?;
+        assert_eq!(
+            Inbox::open_read_only(&db)?.get(task.id)?.instruction,
+            "review"
+        );
+
+        let link = alias.join("link.sqlite");
+        std::os::unix::fs::symlink("run.sqlite", &link)?;
+        assert!(Inbox::open_existing(&link).is_err());
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o700))?;
+        assert!(Inbox::open_existing(&path).is_err());
         Ok(())
     }
 

@@ -12,7 +12,9 @@ cargo test --locked --workspace
 ./target/debug/qiao doctor
 ```
 
-`doctor` 输出能找到的原生可执行文件。可用 `QIAO_AGY_BIN`、`QIAO_CODEX_BIN`、`QIAO_CLAUDE_BIN` 指定对应 CLI 的绝对路径。AGY 原生任务需要官方 Antigravity CLI 1.5.18 或更新版本，以使用其文件和工具权限控制。请先在官方 CLI 中登录。[官方安装说明](https://antigravity.google/docs/getting-started?tab=cli) · [第三方调用政策](https://antigravity.google/terms) · [macOS 客户端构建说明](apps/macos/README.md)
+`doctor` 检查 Git、AGY（`agy-cli` / `agy`）、Claude、Codex 和运行库的 `0700` 权限。可用 `QIAO_AGY_BIN`、`QIAO_CODEX_BIN`、`QIAO_CLAUDE_BIN` 指定对应 CLI 的绝对路径。`--check-auth` 使用 Codex 和 Claude 的本地登录状态命令；AGY 原生任务需要官方 Antigravity CLI 1.5.18 或更新版本，以使用其文件和工具权限控制，登录由官方 CLI 与宿主管理。用 `qiao setup cursor --dry-run` 预览统一 MCP 配置，用 `--write` 写入宿主。[官方安装说明](https://antigravity.google/docs/getting-started?tab=cli) · [第三方调用政策](https://antigravity.google/terms) · [运行库、插件和四种宿主的接入方式](docs/plugin.md)
+
+macOS 原生客户端单独构建，见[macOS 客户端说明](apps/macos/README.md)。
 
 **在 AGY 原聊天里做前端或后端。** 将实现节点的 Agent 设为 `agy`（原聊天），角色设为编码（`"role":"code"`），给节点起一个好认的名字，例如 `backend`。在官方 AGY 聊天里点名这次运行和节点后，AGY 通过 MCP 拿到独立 Git 工作目录，改代码、测试并交回实际变更。原聊天可用同一张领取凭据调用 `code_status`，确认交付是否入库，并查看 Qiao 独立复测的状态和提交号。[编码模板](examples/agy-code.json) · [连接与点名示例](docs/plugin.md#在原聊天中完成编码任务)
 

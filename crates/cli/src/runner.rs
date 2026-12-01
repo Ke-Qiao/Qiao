@@ -228,7 +228,7 @@ fn resolve_reasoning_effort(
     use qiao_core::models::ClaimedReasoningEffort;
     match claimed {
         ClaimedReasoningEffort::Set(effort) => {
-            qiao_agents::models::validate_reasoning_effort(&effort)?;
+            qiao_protocol::validate_agent_reasoning_effort(agent, &effort)?;
             Ok(Some(effort))
         }
         ClaimedReasoningEffort::Default => Ok(None),
@@ -339,7 +339,6 @@ fn native_output(
         qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)?;
     }
     let run_native = |cwd: &Path, edit: bool, codex_cargo_target_dir: Option<&Path>| {
-        let accept_events = std::cell::Cell::new(true);
         qiao_agents::run_observed_with_options(
             agent,
             cwd,
@@ -350,14 +349,13 @@ fn native_output(
                 reasoning_effort: reasoning_effort.as_deref(),
                 timeouts,
                 codex_cargo_target_dir,
+                ..Default::default()
             },
             &cancel,
             qiao_agents::WorkerHooks {
                 on_start: &|pid| record_process(inbox, task.id, token, cwd, pid, None),
                 on_activity: &|observation| {
-                    if accept_events.get() || observation.usage.is_some() {
-                        accept_events.set(inbox.record_activity(task.id, token, observation)?);
-                    }
+                    inbox.record_activity(task.id, token, observation)?;
                     Ok(())
                 },
             },
@@ -548,6 +546,7 @@ fn integration_output(
         git::IntegrateOptions {
             timeouts,
             build_cache_dir: effective_cache,
+            ..Default::default()
         },
         &|| inbox.is_cancelled(),
         &|cwd, pid, log| record_process(inbox, task.id, token, cwd, pid, Some(log)),

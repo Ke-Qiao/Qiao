@@ -199,6 +199,18 @@ echo '{"type":"turn.completed"}'
     let revision = change["review_revision"]
         .as_i64()
         .context("no review revision")?;
+    let patch = cli()
+        .args(["export-patch", "--task", &id.to_string()])
+        .output()?;
+    ensure!(
+        patch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&patch.stderr)
+    );
+    assert!(patch.stdout.starts_with(b"diff --git ") && patch.stdout.ends_with(b"\n"));
+    let file = dir.path().join("candidate.patch");
+    fs::write(&file, patch.stdout)?;
+    git(&["apply", "--check", file.to_str().unwrap()])?;
     let old_revision = old["review_revision"]
         .as_i64()
         .context("no prior review revision")?;

@@ -47,6 +47,7 @@ extension WorkbenchStore {
         modelCatalogErrors = [:]
         inventory = nil
         sessions = []
+        hasSessionSample = false
         events = []
         runUsage = nil
         taskActivityStreams = [:]
@@ -181,6 +182,7 @@ extension WorkbenchStore {
             modelPolicy = models
             inventory = tools
             self.sessions = sessions ?? []
+            hasSessionSample = sessions != nil
 
             // N1.3: Probe / refresh run-level token usage when full or when events arrived
             if full || !fresh.isEmpty {
@@ -202,13 +204,14 @@ extension WorkbenchStore {
                 }
             }
 
+            guard activeClient === client, snapshot?.cursor == snap.cursor else { return }
             if config != savedRunConfig {
                 savedRunConfig = config
                 if let config {
                     updateSelectedRunExecutionSettings(workDirPath: config.workDir, checkCommand: config.check)
                 }
             }
-            syncRunRecordMetadata(from: snap)
+            syncRunRecordMetadata(from: snap, sessions: sessions)
 
             if !isPreview, let currentRun = selectedRun {
                 let attemptsMap = taskAttempts.compactMapValues { $0.last?.number }
@@ -217,7 +220,7 @@ extension WorkbenchStore {
                     snapshot: snap,
                     driverStatus: driver,
                     modelPolicy: models,
-                    sessions: self.sessions,
+                    sessions: sessions,
                     events: events,
                     attemptNumbers: attemptsMap,
                     isRunFocusedInActiveApp: RunAttentionNotifier.isApplicationActive
@@ -453,6 +456,7 @@ extension WorkbenchStore {
 
     public func runBackgroundMonitorTick(overrideDataSource: (any RunStatusMonitorDataSource)? = nil) async {
         guard persistsIndex else { return }
+        if overrideDataSource == nil { await refreshExternalAgentProjects(force: false) }
         let source: any RunStatusMonitorDataSource
         if let overrideDataSource {
             source = overrideDataSource
@@ -468,8 +472,9 @@ extension WorkbenchStore {
         if let selectedRunID { viewed.insert(selectedRunID) }
         if let activeSecondaryRunID { viewed.insert(activeSecondaryRunID) }
 
+        let baseline = runs
         let output = await statusMonitor.performTick(
-            runs: runs,
+            runs: baseline,
             managedLibraryPath: runsFolder.path(percentEncoded: false),
             ignoredDiscoveredDatabases: ignoredDiscoveredDatabases,
             activeViewedRunIDs: viewed,
@@ -486,14 +491,27 @@ extension WorkbenchStore {
         discoveredProjectRuns = output.discoveredByProjectKey
 
         if output.didMutateRuns {
-            runs = output.updatedRuns
-            savePersistedRuns()
+            // Operator edits and live pane updates can arrive while a background scan is suspended.
+            let previous = Dictionary(uniqueKeysWithValues: baseline.map { ($0.id, $0) })
+            let updates = Dictionary(uniqueKeysWithValues: output.updatedRuns.map { ($0.id, $0) })
+            var merged = runs
+            for index in merged.indices {
+                let current = merged[index]
+                guard !current.isArchived, current.id != selectedRunID, current.id != activeSecondaryRunID,
+                      let old = previous[current.id], let update = updates[current.id], old != update else { continue }
+                merged[index].lastKnownStatus = update.lastKnownStatus
+                merged[index].isApproved = update.isApproved
+                merged[index].sidebarStatus = update.sidebarStatus
+                merged[index].projectPath = current.projectPath ?? update.projectPath
+                if old.isUnread != update.isUnread { merged[index].isUnread = update.isUnread }
+            }
+            if merged != runs {
+                runs = merged
+                savePersistedRuns()
+            }
         }
         if !output.attentionEvents.isEmpty {
             RunAttentionNotifier.shared.deliverPreEvaluatedEvents(output.attentionEvents)
-        }
-        if overrideDataSource == nil {
-            await refreshExternalAgentProjects()
         }
     }
 }

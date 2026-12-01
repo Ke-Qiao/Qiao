@@ -1,15 +1,12 @@
-use super::serve_worker;
+use super::{Backend, Worker, result, serve_worker, sessions::SessionRegistry};
 use anyhow::{Result, ensure};
-use qiao_core::view::CodingStatus;
+use qiao_core::{Inbox, inbox::validate_agent, view::CodingStatus};
 use rmcp::{
-    ServerHandler,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
-    schemars, tool, tool_handler, tool_router,
+    handler::server::wrapper::Parameters, model::CallToolResult, schemars, tool, tool_router,
 };
 use serde::Deserialize;
-use serde_json::Value;
-use std::{path::Path, time::Duration};
+use serde_json::{Value, json};
+use std::{path::PathBuf, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -46,32 +43,38 @@ pub struct CodeStatus {
     pub wait_seconds: u8,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewCodeDiff {
+    pub run: Option<String>,
+    pub id: i64,
+    pub attempt: u32,
+    pub token: String,
+}
+
 /// The CLI host owns run resolution and Git. Tool arguments never supply a filesystem path.
 pub trait LocalCodingHost: Send + Sync + 'static {
-    fn claim(&self, args: ClaimCode) -> Result<Value>;
-    fn finish(&self, args: FinishCode) -> Result<Value>;
-    fn status(&self, args: &CodeStatus) -> Result<CodingStatus>;
+    fn databases(&self, run: Option<&str>) -> Result<Vec<(String, PathBuf)>>;
+    fn preview_diff(&self, agent: &str, args: PreviewCodeDiff) -> Result<Value>;
+    fn claim(&self, agent: &str, args: ClaimCode) -> Result<Value>;
+    fn finish(&self, agent: &str, args: FinishCode) -> Result<Value>;
+    fn status(&self, agent: &str, args: &CodeStatus) -> Result<CodingStatus>;
 }
 
-struct CodingWorker {
-    host: Box<dyn LocalCodingHost>,
-    tool_router: ToolRouter<Self>,
-}
-
-#[tool_router]
-impl CodingWorker {
+#[tool_router(router = coding_tools)]
+impl Worker {
     #[tool(
-        description = "Claim exactly one ready AGY coding attempt by id or key and attempt number. In library mode, also name the run. Edit and test exclusively in the returned absolute worktree. A null task means this attempt was not available."
+        description = "Claim exactly one ready coding attempt for this role by id or key and attempt number. In library mode, also name the run. Edit and test exclusively in the returned absolute worktree. A null task means this attempt was not available."
     )]
     fn claim_code(&self, Parameters(args): Parameters<ClaimCode>) -> CallToolResult {
-        result(self.host.claim(args))
+        result(self.managed().and_then(|h| h.claim(&self.agent, args)))
     }
 
     #[tool(
         description = "Submit actual Git changes from the worktree returned by claim_code. Pass its id, attempt and token, and the same run when using library mode. Give a concise summary, or set failed=true and describe what prevented delivery. Do not supply a path, a commit id or a patch."
     )]
     fn finish_code(&self, Parameters(args): Parameters<FinishCode>) -> CallToolResult {
-        result(self.host.finish(args))
+        result(self.managed().and_then(|h| h.finish(&self.agent, args)))
     }
 
     #[tool(
@@ -83,7 +86,7 @@ impl CodingWorker {
     }
 }
 
-impl CodingWorker {
+impl Worker {
     async fn wait_for_status(&self, args: &CodeStatus) -> Result<Value> {
         ensure!(
             args.wait_seconds <= 30,
@@ -91,7 +94,7 @@ impl CodingWorker {
         );
         let deadline = Instant::now() + Duration::from_secs(u64::from(args.wait_seconds));
         loop {
-            let status = self.host.status(args)?;
+            let status = self.managed()?.status(&self.agent, args)?;
             let now = Instant::now();
             if !status.awaiting_integration() || now >= deadline {
                 return Ok(serde_json::to_value(status)?);
@@ -101,29 +104,76 @@ impl CodingWorker {
     }
 }
 
-fn result(value: Result<Value>) -> CallToolResult {
-    match value {
-        Ok(value) => CallToolResult::structured(value),
-        Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
+#[tool_router(router = discovery_tools)]
+impl Worker {
+    #[tool(
+        description = "List the names of accessible runs in this library.",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    fn list_runs(&self) -> CallToolResult {
+        result(self.managed().and_then(|h| {
+            let runs: Vec<_> = h
+                .databases(None)?
+                .into_iter()
+                .map(|(run, _)| json!({"run":run}))
+                .collect();
+            Ok(json!({"runs":runs}))
+        }))
     }
-}
 
-#[tool_handler(router = self.tool_router)]
-impl ServerHandler for CodingWorker {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("qiao-coding", env!("CARGO_PKG_VERSION")),
+    #[tool(
+        description = "List ready tasks for this role, optionally in one run. Includes the claim tool, key, ID, attempt and a short summary.",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    fn list_ready_tasks(&self, Parameters(args): Parameters<super::Claim>) -> CallToolResult {
+        result(self.managed().and_then(|h| {
+            let mut tasks = Vec::new();
+            for (run, db) in h.databases(args.run.as_deref())? {
+                for ready in Inbox::open_read_only(&db)?.ready_mcp_tasks(&self.agent)? {
+                    let mut row = serde_json::to_value(ready)?;
+                    row["run"] = json!(run);
+                    tasks.push(row);
+                }
+            }
+            Ok(json!({"tasks":tasks}))
+        }))
+    }
+
+    #[tool(
+        description = "Preview git status and tracked diffstat against the frozen input for your currently claimed worktree. Pass the original receipt.",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    fn preview_code_diff(&self, Parameters(args): Parameters<PreviewCodeDiff>) -> CallToolResult {
+        result(
+            self.managed()
+                .and_then(|h| h.preview_diff(&self.agent, args)),
         )
     }
 }
 
-pub fn serve_coding(db: Option<&Path>, host: impl LocalCodingHost) -> Result<()> {
+pub fn serve_coding(
+    agent: &str,
+    host: impl LocalCodingHost,
+    registry: SessionRegistry,
+    unified: bool,
+) -> Result<()> {
+    validate_agent(agent)?;
+    let mut tool_router = Worker::coding_tools();
+    if unified {
+        tool_router += Worker::inbox_tools() + Worker::discovery_tools();
+    }
     serve_worker(
-        CodingWorker {
-            host: Box::new(host),
-            tool_router: CodingWorker::tool_router(),
+        Worker {
+            agent: agent.to_owned(),
+            backend: Backend::Managed(Box::new(host)),
+            tool_router,
+            name: if unified {
+                "qiao-library"
+            } else {
+                "qiao-coding"
+            },
         },
-        "agy",
-        db,
+        agent,
+        registry,
     )
 }

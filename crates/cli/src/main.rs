@@ -3,18 +3,19 @@ mod backend;
 mod background;
 mod check_log;
 mod coding_host;
-mod coding_library;
 mod git;
 mod inventory;
 mod process_tree;
 mod project_runs;
 mod runner;
 mod service_queries;
+mod setup;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use qiao_core::Inbox;
 use qiao_core::pipeline::{Pipeline, Project};
+use qiao_core::review::{DeliveryMode, DeliveryOptions};
 use serde::Serialize;
 use std::fs;
 use std::io::{Read, Write};
@@ -39,10 +40,34 @@ struct Cli {
 enum Action {
     #[command(flatten)]
     ServiceQuery(service_queries::Query),
-    /// Discover installed native agent executables.
-    Doctor,
+    /// Diagnose worker executables, optional login status and run-library permissions.
+    Doctor {
+        #[arg(long)]
+        check_auth: bool,
+        #[arg(long)]
+        library: Option<PathBuf>,
+    },
+    /// Prepare and smoke-test the MCP configuration for a host.
+    Setup {
+        host: setup::Host,
+        #[arg(long)]
+        library: Option<PathBuf>,
+        /// Override the host's default MCP routing role.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Merge Qiao into the host's configuration after a successful smoke check.
+        #[arg(long, conflicts_with = "dry_run")]
+        write: bool,
+        /// Preview the configuration and smoke-test a temporary library.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show installed tools and the sessions and task states visible in this run.
-    Inventory,
+    Inventory {
+        /// Include online connections across this run library.
+        #[arg(long, conflicts_with = "db")]
+        library: Option<PathBuf>,
+    },
     /// List runs for one Git project in the selected run library.
     ProjectRuns {
         #[arg(long)]
@@ -147,12 +172,15 @@ enum Action {
     Mcp {
         #[arg(long)]
         agent: String,
-        /// Enable the AGY coding tools for one --db, using this absolute worktree directory.
-        #[arg(long, conflicts_with = "coding_library")]
+        /// Enable the coding tools for one --db, using this absolute worktree directory.
+        #[arg(long, conflicts_with_all = ["coding_library", "library"])]
         coding_work_dir: Option<PathBuf>,
-        /// Enable the AGY coding tools for explicitly named runs in this absolute directory.
+        /// Enable the coding tools for explicitly named runs in this absolute directory.
         #[arg(long)]
         coding_library: Option<PathBuf>,
+        /// Serve both inbox and coding tools for runs in this directory.
+        #[arg(long, conflicts_with = "coding_library")]
+        library: Option<PathBuf>,
     },
     /// Execute the next ready native task. Pass a new worktree path for edits.
     Work {
@@ -202,8 +230,11 @@ enum Action {
     Api,
     /// Show a consistent graph snapshot and a cursor for later events.
     Snapshot,
-    /// List MCP connections registered for this run.
-    Sessions,
+    /// List live MCP connections for this run or across a library.
+    Sessions {
+        #[arg(long, conflicts_with = "db")]
+        library: Option<PathBuf>,
+    },
     /// Read persisted events after an exclusive cursor.
     Events {
         #[arg(long, default_value_t = 0)]
@@ -223,6 +254,17 @@ enum Action {
     Cancel,
     /// Read the actual candidate diff and integration check log.
     Review { task: i64 },
+    /// Write the full, git-apply compatible patch for a tested integration task to stdout.
+    ExportPatch {
+        #[arg(
+            value_name = "TASK",
+            required_unless_present = "task",
+            conflicts_with = "task"
+        )]
+        task_id: Option<i64>,
+        #[arg(long, value_name = "TASK")]
+        task: Option<i64>,
+    },
     /// Request changes from a completed coding task and invalidate affected downstream results.
     Revise {
         task: i64,
@@ -253,7 +295,7 @@ enum Action {
         task: i64,
         attempt: u32,
     },
-    /// Fast-forward the reviewed project to a tested integration commit.
+    /// Deliver the reviewed integration candidate.
     Approve {
         #[arg(long)]
         project: PathBuf,
@@ -264,6 +306,15 @@ enum Action {
         /// Candidate revision from the same review response as --expect.
         #[arg(long)]
         review_revision: i64,
+        /// Delivery mode: ff-only, branch or squash.
+        #[arg(long, default_value = "ff-only")]
+        mode: DeliveryMode,
+        /// Local branch name for branch or squash delivery.
+        #[arg(long)]
+        target_branch: Option<String>,
+        /// Commit message for squash delivery.
+        #[arg(long)]
+        message: Option<String>,
     },
 }
 
@@ -308,16 +359,15 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 }
 
 fn project_for(inbox: &Inbox, path: &Path) -> Result<Project> {
-    let current = git::project(path)?;
     if let Some(pinned) = inbox.project()? {
         ensure!(
-            pinned.root == current.root,
+            pinned.root == git::project_root(path)?,
             "run belongs to {}",
             pinned.root.display()
         );
         Ok(pinned)
     } else {
-        Ok(current)
+        git::project(path)
     }
 }
 
@@ -328,13 +378,51 @@ fn driver_project(inbox: &Inbox, path: Option<&Path>) -> Result<Option<Project>>
     }
 }
 
+fn validate_mcp_role(agent: &str) -> Result<()> {
+    qiao_core::inbox::validate_agent(agent)?;
+    ensure!(
+        !backend::is_local(None, agent)?,
+        "{agent} is reserved for local workers; choose a separate MCP role"
+    );
+    Ok(())
+}
+
+fn library_or_default(path: Option<PathBuf>) -> Result<PathBuf> {
+    path.map_or_else(setup::default_library, Ok)
+}
+
 fn main() -> Result<ExitCode> {
     let Cli { db, command } = Cli::parse();
     let explicit_db = db.is_some();
-    let db = db.unwrap_or_else(git::default_database);
+    let db = std::cell::LazyCell::new(|| db.unwrap_or_else(git::default_database));
     match command {
-        Action::Doctor => print_json(&qiao_agents::discover()),
-        Action::Inventory => print_json(&inventory::inspect(&db)?),
+        Action::Doctor {
+            check_auth,
+            library,
+        } => print_json(&serde_json::json!({
+            "tools": qiao_agents::doctor(check_auth)?,
+            "runs": setup::library_diagnostic(&library_or_default(library)?),
+        })),
+        Action::Setup {
+            host,
+            library,
+            agent,
+            write,
+            dry_run,
+        } => print_json(&setup::run(
+            host,
+            library_or_default(library)?,
+            agent,
+            write,
+            dry_run,
+        )?),
+        Action::Inventory { library } => {
+            let live = inventory::visible_sessions(&db, explicit_db, library.as_deref())?;
+            print_json(&inventory::with_sessions(
+                library.is_none().then_some(db.as_path()),
+                live,
+            )?)
+        }
         Action::ProjectRuns { project, library } => {
             print_json(&project_runs::list(&project, &library)?)
         }
@@ -369,24 +457,25 @@ fn main() -> Result<ExitCode> {
             agent,
             coding_work_dir,
             coding_library,
+            library,
         } => {
-            let inbox = (agent == "agy-cli" && db.is_file()).then(|| Inbox::open(&db)).transpose()?;
+            qiao_core::inbox::validate_agent(&agent)?;
+            let inbox = (agent == "agy-cli"
+                && library.is_none()
+                && coding_library.is_none()
+                && db.is_file())
+            .then(|| Inbox::open(&db))
+            .transpose()?;
             ensure!(
                 !backend::is_local(inbox.as_ref(), &agent)?,
                 "{agent} is reserved for local workers; choose a separate MCP role"
             );
             if let Some(work_dir) = coding_work_dir {
-                ensure!(
-                    agent == "agy" && explicit_db,
-                    "--coding-work-dir requires --agent agy and --db"
-                );
-                coding_host::serve_fixed(&db, work_dir)
-            } else if let Some(library) = coding_library {
-                ensure!(
-                    agent == "agy" && !explicit_db,
-                    "--coding-library requires --agent agy without --db"
-                );
-                coding_host::serve_library(library)
+                ensure!(explicit_db, "--coding-work-dir requires --db");
+                coding_host::serve_fixed(&agent, &db, work_dir)
+            } else if let Some(path) = library.as_ref().or(coding_library.as_ref()) {
+                ensure!(!explicit_db, "choose a run library or --db");
+                coding_host::serve_library(&agent, path.clone(), library.is_some())
             } else {
                 qiao_mcp::serve(&db, &agent)
             }
@@ -550,7 +639,11 @@ fn main() -> Result<ExitCode> {
         Action::ServiceQuery(query) => query.run(&db),
         Action::Api => api::serve(&db),
         Action::Snapshot => print_json(&Inbox::open_read_only(&db)?.snapshot()?),
-        Action::Sessions => print_json(&qiao_mcp::sessions::list(&db)?),
+        Action::Sessions { library } => print_json(&inventory::visible_sessions(
+            &db,
+            explicit_db,
+            library.as_deref(),
+        )?),
         Action::Events { after, limit } => {
             print_json(&Inbox::open_read_only(&db)?.events(after, limit)?)
         }
@@ -579,6 +672,13 @@ fn main() -> Result<ExitCode> {
             print_json(&serde_json::json!({"changed": backend::existing(&db)?.cancel_run()?}))
         }
         Action::Review { task } => print_json(&backend::review(&db, task)?),
+        Action::ExportPatch { task_id, task } => {
+            let task = task
+                .or(task_id)
+                .context("expected an integration task ID")?;
+            backend::export_patch(&db, task, &mut std::io::stdout().lock())?;
+            Ok(())
+        }
         Action::Revise {
             task,
             expected_attempt,
@@ -602,9 +702,30 @@ fn main() -> Result<ExitCode> {
             task,
             expect,
             review_revision,
+            mode,
+            target_branch,
+            message,
         } => {
-            backend::approve(&db, &project, task, &expect, review_revision)?;
-            println!("Approved {expect} (review revision {review_revision})");
+            let approved = backend::approve(
+                &db,
+                &project,
+                task,
+                &expect,
+                review_revision,
+                DeliveryOptions {
+                    mode,
+                    target_branch,
+                    message,
+                },
+            )?;
+            if let Some(delivery) = approved.delivery {
+                println!(
+                    "Approved {expect} (review revision {review_revision}) on {} at {}",
+                    delivery.target_branch, delivery.delivered_commit
+                );
+            } else {
+                println!("Approved {expect} (review revision {review_revision})");
+            }
             Ok(())
         }
     }?;
