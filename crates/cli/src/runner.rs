@@ -17,6 +17,9 @@ use std::process::{Command, Stdio};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
+mod conflict;
+pub(crate) use conflict::resolve_conflict;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TimeoutOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,7 +200,31 @@ fn resolve_claim(inbox: &mut Inbox, task: &Task, outcome: Result<String>) -> Res
             if inbox.is_cancelled()? {
                 bail!("run cancelled");
             }
-            let message = format!("{err:#}").chars().take(8192).collect::<String>();
+            let detail = format!("{err:#}");
+            if let Some(diagnostic) = err.downcast_ref::<qiao_core::retry::MergeConflict>() {
+                let context = err.downcast_ref::<conflict::ConflictChecks>();
+                let checks = context
+                    .map(|c| serde_json::to_string(&c.checks))
+                    .transpose()?;
+                let resolver = if context.is_some_and(|c| c.automatic) {
+                    inbox.pipeline_template()?.and_then(|p| p.on_conflict)
+                } else {
+                    None
+                };
+                let message = qiao_protocol::redaction::scrub_diagnostic(&detail)
+                    .chars()
+                    .take(8192)
+                    .collect::<String>();
+                return inbox.fail_merge_conflict(
+                    task.id,
+                    token,
+                    &message,
+                    diagnostic,
+                    checks.as_deref(),
+                    resolver.as_ref(),
+                );
+            }
+            let message = detail.chars().take(8192).collect::<String>();
             if let Some(class) = err.downcast_ref::<qiao_core::pipeline::TransientClass>() {
                 return inbox.fail_transient(task.id, token, &message, *class);
             }
@@ -459,7 +486,7 @@ fn native_output(
             })
             .transpose()?;
         let ancestors = inbox
-            .coding_ancestors(task.id)?
+            .worktree_inputs(task.id)?
             .into_iter()
             .map(|task| -> Result<git::Change> {
                 Ok(serde_json::from_str(
@@ -541,15 +568,18 @@ pub(super) fn integrate_with_timeouts(
     cli_check_timeouts: TimeoutOverrides,
 ) -> Result<Option<Task>> {
     let config = crate::config::Config::load(Some(&project.root))?;
-    if let Some((id, _)) = inbox.ready_direct_attempt("integrator")? {
+    if let Some((id, attempt)) = inbox.ready_direct_attempt("integrator")? {
         ensure!(
-            !check.is_empty() || config.checks.is_some() || inbox.task_checks(id)?.is_some(),
+            !check.is_empty()
+                || config.checks.is_some()
+                || inbox.task_checks(id)?.is_some()
+                || inbox.pending_resolution(id, attempt)?.is_some(),
             "provide an integration test command after -- or configure checks"
         );
     }
     cli_check_timeouts.validate("check")?;
     let env_timeouts = env_check_timeouts()?;
-    execute_claim(db_path, inbox, "integrator", |db, task| {
+    let task = execute_claim(db_path, inbox, "integrator", |db, task| {
         integration_output(
             db,
             task,
@@ -562,7 +592,36 @@ pub(super) fn integrate_with_timeouts(
             config.checks.as_deref(),
             config.worktree_setup.as_ref(),
         )
-    })
+    })?;
+    if let Some(ref task) = task
+        && task.status == "queued"
+    {
+        let Some(_guard) = background::try_task_guard(db_path, task.id)? else {
+            return Ok(Some(inbox.get(task.id)?));
+        };
+        return Ok(Some(conflict::run_queued(inbox, task.id)?));
+    }
+    Ok(task)
+}
+
+fn integration_parents(inbox: &Inbox, id: i64) -> Result<Vec<git::Change>> {
+    let mut changes = Vec::new();
+    for parent in inbox.parents(id)? {
+        let contract = inbox.task_contract(parent.id)?;
+        if contract.required_role == TaskRole::Code
+            && contract.required_output == RequiredOutput::GitCandidate
+        {
+            changes.push(
+                serde_json::from_str(&parent.result.context("missing parent result")?)
+                    .context("parent has no Git change record; use an isolated write worktree")?,
+            );
+        }
+    }
+    ensure!(
+        !changes.is_empty(),
+        "integrator requires at least one parent change"
+    );
+    Ok(changes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -578,25 +637,12 @@ fn integration_output(
     defaults: Option<&[qiao_core::pipeline::CheckStep]>,
     setup: Option<&crate::config::WorktreeSetup>,
 ) -> Result<String> {
-    let mut changes = Vec::new();
-    for parent in inbox.parents(task.id)? {
-        // A dispatch planner stays attached for context, not as a Git change.
-        let contract = inbox.task_contract(parent.id)?;
-        if contract.required_role == TaskRole::Code
-            && contract.required_output == RequiredOutput::GitCandidate
-        {
-            let output = parent.result.context("missing parent result")?;
-            changes.push(
-                serde_json::from_str::<git::Change>(&output)
-                    .context("parent has no Git change record; use an isolated write worktree")?,
-            );
-        }
-    }
-    ensure!(
-        !changes.is_empty(),
-        "integrator requires at least one parent change"
-    );
     let token = task.token.as_deref().context("missing claim receipt")?;
+    let attempt = inbox.claimed_attempt_number(task.id, token)?;
+    if let Some(pending) = inbox.pending_resolution(task.id, attempt)? {
+        return conflict::resume(inbox, task, project, attempt, pending);
+    }
+    let changes = integration_parents(inbox, task.id)?;
     let (node_idle, node_wall) = inbox.task_node_timeouts(task.id)?;
     let adapter = inbox.service_adapter("integrator")?;
     let timeouts = resolve_timeouts(
@@ -610,7 +656,7 @@ fn integration_output(
         DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS,
         u64::from(DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS),
     );
-    let target_path = target(task.id, inbox.claimed_attempt_number(task.id, token)?);
+    let target_path = target(task.id, attempt);
     let owned_cache_dir = if build_cache_dir.is_none() {
         target_path
             .parent()
@@ -652,7 +698,24 @@ fn integration_output(
         },
         &|| inbox.claim_should_stop(task.id, token),
         &|cwd, pid, log| record_process(inbox, task.id, token, cwd, pid, Some(log)),
-    )?;
+    )
+    .map_err(|e| {
+        if e.is::<qiao_core::retry::MergeConflict>() {
+            e.context(conflict::ConflictChecks {
+                checks: conflict::Checks {
+                    command: check.to_owned(),
+                    steps,
+                    setup: setup.cloned(),
+                    cache: effective_cache.map(Path::to_owned),
+                    idle: timeouts.idle.map(|d| d.as_secs()),
+                    wall: timeouts.wall.as_secs(),
+                },
+                automatic: true,
+            })
+        } else {
+            e
+        }
+    })?;
     Ok(serde_json::to_string(&change)?)
 }
 
@@ -696,7 +759,10 @@ pub(super) fn prepare(
         ensure!(
             check.first().is_some_and(|cmd| !cmd.is_empty())
                 || checks.is_some()
-                || reader.task_checks(t.id)?.is_some(),
+                || reader.task_checks(t.id)?.is_some()
+                || reader
+                    .pending_resolution(t.id, reader.attempt_number(t.id)?)?
+                    .is_some(),
             "integrator requires a test command after -- or configured checks"
         );
     }

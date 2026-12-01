@@ -9,6 +9,29 @@ use qiao_core::{
 };
 use std::{collections::BTreeMap, path::Path};
 
+pub(crate) fn resolve_conflict(
+    db: &Path,
+    id: i64,
+    expected: Option<u32>,
+    resolver: Option<qiao_core::pipeline::ConflictResolver>,
+) -> Result<Task> {
+    let task = runner::resolve_conflict(db, id, expected, resolver)?;
+    let driver = background::status(db)?;
+    if driver.mode.as_deref() == Some("background") && driver.state == "failed" {
+        let inbox = Inbox::open_read_only(db)?;
+        if inbox
+            .inventory_tasks()?
+            .1
+            .iter()
+            .any(|t| t.status == "queued")
+            && (runner::has_ready_work(&inbox)? || !inbox.external_ready_attempts()?.is_empty())
+        {
+            resume(db)?;
+        }
+    }
+    Ok(task)
+}
+
 pub fn existing(db: &Path) -> Result<Inbox> {
     ensure!(db.is_file(), "select an existing run database");
     Inbox::open_existing(db)
@@ -298,13 +321,26 @@ pub struct Review {
     attempt: u32,
     commit: String,
     review_revision: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution: Option<qiao_core::retry::PendingResolution>,
     #[serde(flatten)]
     artifacts: git::ReviewArtifacts,
 }
 
+pub fn review_json(db: &Path, id: i64) -> Result<serde_json::Value> {
+    if let Some(failure) = Inbox::open_read_only(db)?.failed_conflict(id)? {
+        return Ok(serde_json::json!({
+            "task_id": id, "attempt": failure.attempt, "status": "failed",
+            "conflict": failure.conflict, "result": failure.result,
+            "commit": null, "review_revision": null
+        }));
+    }
+    Ok(serde_json::to_value(review(db, id)?)?)
+}
+
 pub fn review(db: &Path, id: i64) -> Result<Review> {
-    let (project, record, attempt, review_revision) =
-        Inbox::open_read_only(db)?.review_candidate_with_revision(id)?;
+    let inbox = Inbox::open_read_only(db)?;
+    let (project, record, attempt, review_revision) = inbox.review_candidate_with_revision(id)?;
     let change = task_change(&record)?;
     let artifacts = git::review_artifacts(&project, &change)?;
     Ok(Review {
@@ -312,6 +348,7 @@ pub fn review(db: &Path, id: i64) -> Result<Review> {
         attempt,
         commit: change.commit,
         review_revision,
+        resolution: inbox.pending_resolution(id, attempt)?,
         artifacts,
     })
 }

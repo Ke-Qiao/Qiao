@@ -140,6 +140,14 @@ impl Basis {
                     sources.push(s);
                 }
             }
+            for integrated in crate::retry::resolved_ancestors(conn, task_id)? {
+                sources.push(Source {
+                    result: integrated
+                        .result
+                        .context("missing resolved integration result")?,
+                    committed_oid: None,
+                });
+            }
             let mut sql=conn.prepare("WITH RECURSIVE upstream(id,depth) AS (
                     SELECT parent_id,1 FROM qiao_deps WHERE child_id=?1
                     UNION SELECT d.parent_id,u.depth+1 FROM qiao_deps d JOIN upstream u ON d.child_id=u.id WHERE u.depth<64
@@ -390,7 +398,33 @@ impl Prepared {
                 .iter()
                 .map(|source| source.commit(p))
                 .collect::<Result<Vec<_>>>()?;
-            let (commit, tree_id) = synthesis(&p.root, &p.base, &inputs)?;
+            let (commit, tree_id) = match synthesis(&p.root, &p.base, &inputs) {
+                Ok(pair) => pair,
+                Err(e)
+                    if e.is::<super::SnapshotMergeConflict>()
+                        && matches!(
+                            adapter.transport,
+                            TransportKind::NativeCli | TransportKind::Builtin
+                        )
+                        && matches!(
+                            b.contract.required_role,
+                            TaskRole::Code | TaskRole::Integrate
+                        ) =>
+                {
+                    // There is no merged tree to export. The local worker will materialize
+                    // these same parents in a retained worktree with Git's unmerged index.
+                    omitted.push(json!({"kind":"tree","reason":"merge_conflict"}));
+                    return Ok(Self {
+                        base: None,
+                        tree: None,
+                        instruction: prompt,
+                        new_blob_flags: None,
+                        redacted: "[]".into(),
+                        omitted: serde_json::to_string(&omitted)?,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
             let manifest = manifest(conn, &p.root, &tree_id, &b.policy_digest, policy)?;
             if !inputs.is_empty() {
                 let origin = entries(&p.root, &tree_of(&p.root, &p.base)?)?;

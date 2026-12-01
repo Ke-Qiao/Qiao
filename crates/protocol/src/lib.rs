@@ -13,6 +13,8 @@ pub const NATIVE_AGENT_IDS: [&str; 3] = ["codex", "claude", "agy-cli"];
 pub const VALID_REASONING_EFFORTS: &[&str] =
     &["none", "low", "medium", "high", "xhigh", "ultra", "max"];
 
+pub const CLAUDE_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
 /// Validate a reasoning effort value against the strict allowlist to prevent
 /// configuration or shell injection.
 pub fn validate_reasoning_effort(effort: &str) -> anyhow::Result<()> {

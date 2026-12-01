@@ -214,6 +214,36 @@ fn run_status<'a>(
 }
 
 impl Inbox {
+    pub(crate) fn status_tasks(&self, id: Option<i64>) -> Result<Vec<Task>> {
+        let (diagnostic, join) = if crate::inbox::has_table(&self.conn, "qiao_merge_conflicts")? {
+            (
+                "c.diagnostic",
+                "LEFT JOIN qiao_merge_conflicts c ON t.id=c.task_id AND t.status='failed'
+             AND c.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id)",
+            )
+        } else {
+            ("NULL", "")
+        };
+        let selection = if id.is_some() { "WHERE t.id=?1" } else { "" };
+        let sql = format!(
+            "SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result,{diagnostic}
+            FROM inbox_tasks t {join} {selection} ORDER BY t.id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(id), |r| {
+            Ok((
+                crate::inbox::task_from_row(r)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (mut task, json) = row?;
+            task.conflict = json.map(|raw| serde_json::from_str(&raw)).transpose()?;
+            Ok(task)
+        })
+        .collect()
+    }
+
     pub fn project_run_metadata(&self) -> Result<ProjectRunMetadata> {
         use crate::inbox::has_table;
         let tx = self.conn.unchecked_transaction()?;

@@ -72,6 +72,10 @@ pub(super) enum Operation {
         instruction: String,
     },
     Snapshot,
+    Status {
+        #[serde(alias = "id")]
+        task: Option<i64>,
+    },
     PipelineTemplate,
     Readiness,
     DispatchPlan {
@@ -116,6 +120,18 @@ pub(super) enum Operation {
     },
     CancelTask {
         task: i64,
+    },
+    ResolveConflict {
+        task: i64,
+        agent: String,
+        model: Option<String>,
+        #[serde(alias = "effort")]
+        reasoning_effort: Option<String>,
+        expected_attempt: Option<u32>,
+    },
+    ContinueIntegration {
+        task: i64,
+        expected_attempt: Option<u32>,
     },
     Reclaim {
         task: i64,
@@ -227,6 +243,13 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             to_value(Inbox::open(db)?.enqueue(&agent, &instruction)?)?
         }
         Operation::Snapshot => to_value(Inbox::open_read_only(db)?.snapshot()?)?,
+        Operation::Status { task } => {
+            let inbox = Inbox::open_read_only(db)?;
+            match task {
+                Some(id) => to_value(inbox.get(id)?)?,
+                None => to_value(inbox.list()?)?,
+            }
+        }
         Operation::PipelineTemplate => to_value(Inbox::open_read_only(db)?.pipeline_template()?)?,
         Operation::Readiness => to_value(Inbox::open_read_only(db)?.readiness()?)?,
         Operation::DispatchPlan { task } => to_value(Inbox::open_read_only(db)?.dispatch_plan(task)?)?,
@@ -272,6 +295,26 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             to_value(backend::existing(db)?.operator_guidance(task, &text)?)?
         }
         Operation::CancelTask { task } => to_value(backend::cancel_task(db, task)?)?,
+        Operation::ResolveConflict {
+            task,
+            agent,
+            model,
+            reasoning_effort,
+            expected_attempt,
+        } => to_value(backend::resolve_conflict(
+            db,
+            task,
+            expected_attempt,
+            Some(qiao_core::pipeline::ConflictResolver {
+                agent,
+                model,
+                reasoning_effort,
+            }),
+        )?)?,
+        Operation::ContinueIntegration {
+            task,
+            expected_attempt,
+        } => to_value(backend::resolve_conflict(db, task, expected_attempt, None)?)?,
         Operation::Reclaim {
             task,
             keep_worktree,
@@ -297,7 +340,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             default_effort,
             feedback.as_deref(),
         )?)?,
-        Operation::Review { task } => to_value(backend::review(db, task)?)?,
+        Operation::Review { task } => backend::review_json(db, task)?,
         Operation::ExportPatch { task } => {
             let mut bytes = Vec::new();
             let export = backend::export_patch(db, task, &mut bytes)?;

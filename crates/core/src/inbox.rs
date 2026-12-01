@@ -26,6 +26,20 @@ pub struct Task {
     pub role: Option<TaskRole>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<crate::retry::MergeConflict>,
+}
+
+enum Failure<'a> {
+    Transient(
+        &'a crate::pipeline::RetryPolicy,
+        crate::pipeline::TransientClass,
+    ),
+    Merge(
+        &'a crate::retry::MergeConflict,
+        Option<&'a str>,
+        Option<&'a crate::pipeline::ConflictResolver>,
+    ),
 }
 
 pub struct Inbox {
@@ -185,6 +199,7 @@ enum DirectClaim {
     Next,
     Offered(i64, u32),
     ManagedCode(i64, u32),
+    ConflictResolution(i64, u32),
 }
 
 impl DirectClaim {
@@ -202,6 +217,11 @@ impl DirectClaim {
             }
             Self::ManagedCode(id, attempt) => {
                 Ok(find_ready(conn, agent, Some(id), Some(true))?.filter(|&p| p == (id, attempt)))
+            }
+            Self::ConflictResolution(id, attempt) => {
+                // An operator selected this task. Its dependencies and the run's
+                // concurrency limit still apply when other ready tasks precede it.
+                Ok(find_ready(conn, agent, Some(id), Some(false))?.filter(|&p| p == (id, attempt)))
             }
         }
     }
@@ -588,6 +608,20 @@ impl Inbox {
             .map(|(task, ())| task))
     }
 
+    pub fn claim_conflict_resolution(&mut self, id: i64, attempt: u32) -> Result<Option<Task>> {
+        ensure!(
+            self.pending_resolution(id, attempt)?.is_some(),
+            "no scheduled conflict resolution"
+        );
+        Ok(self
+            .claim_ready(
+                "integrator",
+                DirectClaim::ConflictResolution(id, attempt),
+                |_| Ok(()),
+            )?
+            .map(|(task, ())| task))
+    }
+
     /// The original AGY-only readiness API.
     pub fn ready_external_code_attempt(&self, id: i64) -> Result<Option<u32>> {
         self.ready_external_code_attempt_for("agy", id)
@@ -787,6 +821,25 @@ impl Inbox {
     /// Records a failed attempt, keeping its dependents from becoming runnable.
     pub fn fail(&mut self, id: i64, token: &str, error: &str) -> Result<Task> {
         self.resolve(id, token, "failed", error, None, None)
+    }
+
+    pub fn fail_merge_conflict(
+        &mut self,
+        id: i64,
+        token: &str,
+        error: &str,
+        conflict: &crate::retry::MergeConflict,
+        checks: Option<&str>,
+        automatic: Option<&crate::pipeline::ConflictResolver>,
+    ) -> Result<Task> {
+        self.resolve(
+            id,
+            token,
+            "failed",
+            error,
+            None,
+            Some(Failure::Merge(conflict, checks, automatic)),
+        )
     }
 
     /// Reads the exact frozen Git baseline bound to this live MCP worktree receipt.
@@ -993,7 +1046,7 @@ impl Inbox {
             "failed",
             error,
             None,
-            policy.as_ref().map(|p| (p, class)),
+            policy.as_ref().map(|p| Failure::Transient(p, class)),
         )
     }
 
@@ -1004,10 +1057,7 @@ impl Inbox {
         status: &str,
         result: &str,
         external_code_attempt: Option<u32>,
-        retry: Option<(
-            &crate::pipeline::RetryPolicy,
-            crate::pipeline::TransientClass,
-        )>,
+        failure: Option<Failure<'_>>,
     ) -> Result<Task> {
         ensure!(id > 0, "task id must be positive");
         ensure!(
@@ -1064,7 +1114,7 @@ impl Inbox {
             }
             crate::dispatch::expand(&tx, id, token, result)?;
         }
-        let task = tx
+        let mut task = tx
             .query_row(
                 "UPDATE inbox_tasks SET status=?4,result=?3
              WHERE id=?1 AND token=?2 AND (status='claimed' OR (status=?4 AND result=?3))
@@ -1083,7 +1133,31 @@ impl Inbox {
             )?;
         }
         if status == "failed" {
-            if let Some((policy, class)) = retry
+            if let Some(Failure::Merge(conflict, checks, automatic)) = failure {
+                let attempt = tx.query_row(
+                    "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                crate::retry::record_conflict(&tx, id, attempt, conflict, checks)?;
+                if let Some(resolver) = automatic {
+                    ensure!(
+                        task.agent == "integrator" && checks.is_some(),
+                        "missing integration checks"
+                    );
+                    crate::retry::schedule_resolution(
+                        &tx,
+                        id,
+                        attempt,
+                        &crate::retry::ConflictResolution::Agent(resolver.clone()),
+                    )?;
+                    let queued = read_task(&tx, id)?;
+                    tx.commit()?;
+                    return Ok(queued);
+                }
+                task.conflict = Some(conflict.clone());
+            }
+            if let Some(Failure::Transient(policy, class)) = failure
                 && crate::retry::schedule_transient(&tx, id, policy, class)?
             {
                 let queued = read_task(&tx, id)?;
@@ -1107,7 +1181,9 @@ impl Inbox {
     /// Public status never includes the claim receipt.
     pub fn get(&self, id: i64) -> Result<Task> {
         ensure!(id > 0, "task id must be positive");
-        read_task(&self.conn, id)
+        self.status_tasks(Some(id))?
+            .pop()
+            .context("unknown task id")
     }
 
     /// Use a persisted node key, not text attributed to a worker or stored in the prompt.
@@ -1190,11 +1266,7 @@ impl Inbox {
 
     /// Lists tasks in insertion order for the operator, without any receipts.
     pub fn list(&self) -> Result<Vec<Task>> {
-        let mut statement = self.conn.prepare(
-            "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks ORDER BY id",
-        )?;
-        let rows = statement.query_map([], task_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.status_tasks(None)
     }
 }
 
@@ -1264,6 +1336,7 @@ pub(crate) fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         result: row.get(5)?,
         role: None,
         node_key: None,
+        conflict: None,
     })
 }
 

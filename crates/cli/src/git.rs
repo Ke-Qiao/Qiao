@@ -27,6 +27,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod conflict;
+pub(crate) use conflict::{agent_merge, resolved_commit};
+
 pub const DEFAULT_CHECK_TIMEOUTS: ExecutionTimeouts = ExecutionTimeouts {
     idle: Some(Duration::from_secs(DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS)),
     wall: Duration::from_secs(DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS as u64),
@@ -93,6 +96,8 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
             "commit.gpgSign=false",
             "-c",
             "merge.gpgSign=false",
+            "-c",
+            "rerere.enabled=false",
         ])
         .args(args);
     cmd
@@ -301,7 +306,7 @@ pub fn worktree_with_inputs_bound(
 }
 
 fn merge_commit(path: &Path, commit: &str) -> Result<()> {
-    git(
+    let output = run_git(
         path,
         &[
             "merge",
@@ -311,10 +316,20 @@ fn merge_commit(path: &Path, commit: &str) -> Result<()> {
             commit,
         ],
     )?;
-    Ok(())
+    if output.status.success() {
+        return Ok(());
+    }
+    if let Some(conflict) = conflict::diagnose(path, commit)? {
+        return Err(conflict.into());
+    }
+    bail!(
+        "git merge at {} failed: {}",
+        path.display(),
+        qiao_protocol::redaction::diagnostic_tail(&String::from_utf8_lossy(&output.stderr), 2048)
+    )
 }
 
-fn worktree_at(source: &Project, path: &Path, commit: &str) -> Result<PathBuf> {
+pub(crate) fn worktree_at(source: &Project, path: &Path, commit: &str) -> Result<PathBuf> {
     let name = path
         .file_name()
         .context("expected a new worktree directory name")?;
@@ -799,6 +814,10 @@ fn check_candidate(
     ensure!(
         git(&path, &["rev-parse", "--verify", "HEAD^{commit}"])? == candidate.commit,
         "candidate HEAD changed"
+    );
+    ensure!(
+        !admin(&path)?.join("MERGE_HEAD").try_exists()?,
+        "candidate worktree has an unfinished merge"
     );
     let status = inspect_worktree_status(&path)?;
     ensure!(
@@ -1409,6 +1428,30 @@ pub fn integrate_cancellable_with_options(
     cancel: &dyn Fn() -> Result<bool>,
     record: &RecordCheck<'_>,
 ) -> Result<Change> {
+    integrate_with_worktree(
+        source,
+        || {
+            let path = worktree(source, path)?;
+            created(&path)?;
+            Ok(path)
+        },
+        changes,
+        check,
+        options,
+        cancel,
+        record,
+    )
+}
+
+pub(crate) fn integrate_with_worktree(
+    source: &Project,
+    prepare: impl FnOnce() -> Result<PathBuf>,
+    changes: &[Change],
+    check: &[String],
+    options: IntegrateOptions<'_>,
+    cancel: &dyn Fn() -> Result<bool>,
+    record: &RecordCheck<'_>,
+) -> Result<Change> {
     check_cancel(cancel)?;
     ensure!(!changes.is_empty(), "no worker candidates to integrate");
     ensure!(
@@ -1420,8 +1463,7 @@ pub fn integrate_cancellable_with_options(
         check_candidate(source, candidate, false)?;
     }
     check_cancel(cancel)?;
-    let path = worktree(source, path)?;
-    created(&path)?;
+    let path = prepare()?;
     for candidate in changes {
         check_cancel(cancel)?;
         merge_commit(&path, &candidate.commit)
@@ -1435,6 +1477,7 @@ pub fn integrate_cancellable_with_options(
         "Combined worker changes passed the operator check",
         Some(log.clone()),
     )?;
+    ensure_included(source, &candidate.commit, changes)?;
     let mut output = StepLog::create(&log)?;
     let setup = options.setup.cloned().unwrap_or_default();
     let mapped = configured_cache_env(&setup, source, &path, options.build_cache_dir)?;

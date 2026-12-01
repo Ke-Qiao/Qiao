@@ -61,11 +61,18 @@ impl Inbox {
         observation: &Observation,
     ) -> Result<bool> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let resolver = if has_table(&tx, "qiao_conflict_resolutions")? {
+            "OR (t.agent='integrator' AND EXISTS(SELECT 1 FROM qiao_conflict_resolutions r
+                WHERE r.task_id=t.id AND r.attempt=1+(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id)
+                AND json_extract(r.resolution,'$.mode')='agent'))"
+        } else {
+            ""
+        };
         let attempt: u32 = tx.query_row(
-            "SELECT 1+(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id) FROM inbox_tasks t
+            &format!("SELECT 1+(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id) FROM inbox_tasks t
              JOIN qiao_run_services s ON s.service_id=t.agent
              WHERE t.id=?1 AND t.token=?2 AND t.status='claimed'
-               AND json_extract(s.adapter_json,'$.transport')='native_cli'",
+               AND (json_extract(s.adapter_json,'$.transport')='native_cli' {resolver})"),
             params![task,receipt], |r| r.get(0),
         ).optional()?.context("task no longer owns this native attempt")?;
         // Optional v4 metadata. Read-only clients can inspect older runs without migrating them.
@@ -215,6 +222,7 @@ impl Inbox {
             ""
         };
         let mut agents = BTreeMap::new();
+        let resolutions = has_table(&tx, "qiao_conflict_resolutions")?;
         {
             let native = if has_table(&tx, "qiao_run_services")? {
                 "agent IN (SELECT service_id FROM qiao_run_services
@@ -222,8 +230,15 @@ impl Inbox {
             } else {
                 "agent IN ('claude','codex')"
             };
+            let resolver_attempts = if resolutions {
+                "UNION ALL SELECT json_extract(resolution,'$.agent'), COUNT(*) FROM qiao_conflict_resolutions
+                 WHERE json_extract(resolution,'$.mode')='agent' GROUP BY json_extract(resolution,'$.agent')"
+            } else {
+                ""
+            };
             let mut stmt = tx.prepare(&format!(
-                "SELECT agent,COUNT(*){history} FROM inbox_tasks t WHERE {native} GROUP BY agent"
+                "SELECT agent,SUM(n) FROM (SELECT agent,COUNT(*){history} AS n FROM inbox_tasks t
+                 WHERE {native} GROUP BY agent {resolver_attempts}) GROUP BY agent"
             ))?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -241,9 +256,17 @@ impl Inbox {
             }
         }
         if has_table(&tx, "qiao_token_usage")? {
-            let mut stmt = tx.prepare(
-                "SELECT t.agent,u.usage FROM qiao_token_usage u JOIN inbox_tasks t ON t.id=u.task_id"
-            )?;
+            let (agent, join) = if resolutions {
+                (
+                    "COALESCE(json_extract(r.resolution,'$.agent'),t.agent)",
+                    "LEFT JOIN qiao_conflict_resolutions r ON r.task_id=u.task_id AND r.attempt=u.attempt",
+                )
+            } else {
+                ("t.agent", "")
+            };
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {agent},u.usage FROM qiao_token_usage u JOIN inbox_tasks t ON t.id=u.task_id {join}"
+            ))?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let agent: String = row.get(0)?;

@@ -203,6 +203,24 @@ enum Action {
     Guidance { task: i64, text: String },
     /// Stop this claimed task and leave it available for retry.
     CancelTask { task: i64 },
+    /// Resolve a failed integration merge with a native coding agent and run its checks.
+    ResolveConflict {
+        task: i64,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        expected_attempt: Option<u32>,
+    },
+    /// Verify the merge committed in the retained worktree and run its integration checks.
+    ContinueIntegration {
+        task: i64,
+        #[arg(long)]
+        expected_attempt: Option<u32>,
+    },
     /// Rotate a lost external coding receipt and retain its existing worktree.
     Reclaim {
         task: i64,
@@ -736,6 +754,31 @@ fn main() -> Result<ExitCode> {
             print_json(&backend::existing(&db)?.operator_guidance(task, &text)?)
         }
         Action::CancelTask { task } => print_json(&backend::cancel_task(&db, task)?),
+        Action::ResolveConflict {
+            task,
+            agent,
+            model,
+            effort,
+            expected_attempt,
+        } => print_json(&backend::resolve_conflict(
+            &db,
+            task,
+            expected_attempt,
+            Some(qiao_core::pipeline::ConflictResolver {
+                agent,
+                model,
+                reasoning_effort: effort,
+            }),
+        )?),
+        Action::ContinueIntegration {
+            task,
+            expected_attempt,
+        } => print_json(&backend::resolve_conflict(
+            &db,
+            task,
+            expected_attempt,
+            None,
+        )?),
         Action::Reclaim {
             task,
             keep_worktree,
@@ -908,7 +951,7 @@ fn main() -> Result<ExitCode> {
         Action::Cancel => {
             print_json(&serde_json::json!({"changed": backend::existing(&db)?.cancel_run()?}))
         }
-        Action::Review { task } => print_json(&backend::review(&db, task)?),
+        Action::Review { task } => print_json(&backend::review_json(&db, task)?),
         Action::ExportPatch { task_id, task } => {
             let task = task
                 .or(task_id)

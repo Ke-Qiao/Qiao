@@ -36,6 +36,7 @@
 | `run_config` | 无 | 已保存的启动参数，含绝对路径 `project`、`work_dir` 和原样的 `check`，以及生效的可选并发、超时、`checks` 和 `worktree_setup`。未启动过返回 `null`。 |
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
+| `status` | 可选 `task` | 指定编号返回单个任务，省略时返回任务数组。合并失败的任务附带 `conflict`。 |
 | `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval` 和 `can_enqueue`。边为 `{"from":1,"to":2}`。存在有效审查候选时，`active_review_task_id` 和 `active_review_revision` 给出同一候选的集成任务编号和版本。合入前仍需读取该任务的 `review` |
 | `readiness` | 无 | 返回运行的 `status` 和各任务的 `id`、`agent`、`status`、`waiting_on`（未完成的直接依赖编号）、`awaiting_model`、`requested_model`、`model_selected`、可选 `requested_reasoning_effort` / `reasoning_effort_selected`、`next_for_role`。最后一项表示该任务在当前依赖、模型选择、退避时间与可用并发名额下是否可被调度 |
 | `dispatch_plan` | `task`（规划任务编号） | 规划发布后返回 `summary` 和 `tasks`。每项含 `agent`、`instruction`、可选的 `role`、`model`、`reasoning_effort`、名称 `id`、依赖名称 `needs`、从 1 开始的 `stage` 和实际任务编号 `task_id`。旧运行缺少绑定时编号为 `null`。任务尚未发布拆分方案时整个结果为 `null` |
@@ -49,6 +50,8 @@
 | `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`reasoning_effort`、`default_effort`、`abandon_claim`、`feedback` | 重排一个失败任务。反馈与重排同时保存，只传给新的一次尝试。换模型/推理深度或显式改回默认值时须提供失败尝试的编号。省略对应字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
 | `guidance` | `task`、`text` | 追加持续有效的指导，返回投递结果。支持在线指导的服务可通过心跳接收，原生 CLI 在下次领取时读取。 |
 | `cancel_task` | `task` | 停止指定的已领取任务。本机执行器清理其子进程，MCP 执行器的领取凭据失效。任务记为 `failed`，可调用 `retry`。原生执行器已丢失且无法确认原进程退出时，保留领取状态并返回原因。 |
+| `resolve_conflict` | 集成任务的 `task`、`agent`，可选 `model`、`reasoning_effort`、`expected_attempt` | 让选定的原生编码代理处理这次合并，随后执行原集成检查，返回任务。 |
+| `continue_integration` | 集成任务的 `task`，可选 `expected_attempt` | 校验保留工作树中手动完成的合并提交，随后执行原集成检查，返回任务。 |
 | `reclaim` | `task`、`keep_worktree:true`，可选 `expected_attempt` | 回收外部 MCP 编码凭据。返回与 `claim_code` 相同的 `task` 和 `worktree`，新尝试复用暂存区和全部本地编辑。以新 `task.attempt` 和 `task.token` 调用 `finish_code`。 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。同时返回 `review_revision`：可批准的集成候选为正整数，普通开发任务或尚未发布的集成结果为 `null`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` / `default_model:true`、`reasoning_effort` / `default_effort:true` | 重新排队该开发节点及受影响的后继。新工作树沿用运行基线和上一次开发提交。主仓可切换分支、提交热修复、保留暂存和未暂存的编辑。省略选模或推理深度时继承上次设置 |
@@ -135,6 +138,56 @@ SCCACHE_DIR = "sccache"
 - 字符串命令经 `/bin/sh -c` 解释。数组按原样传给程序，可保留空格和空参数。运行级 `check` 或 `-- <程序> <参数>` 最高优先。否则先用该 `integrator` 节点的 `checks`，再用运行配置的 `checks`。例如 `{"id":"test","agent":"integrator","needs":["code"],"instruction":"verify","checks":[{"name":"lint","command":["make","lint"]}]}`。每组 1–64 步，按顺序执行，首个失败即停止。每一步的名称、命令和退出结果写入同一份 `qiao-check.log`。
 - 每步可以单独指定空闲和总时限，单位为秒，范围 1–86400。启动时的显式超时覆盖步骤，未指定的维度继承节点、适配器及内置默认值。环境覆盖见后文。后台保存生效的检查和设置钩子，`resume` 沿用上次启动参数。
 - 新建的编码或集成工作树会在工作树中运行 `worktree_setup.command`。集成钩子在合并后、第一项检查前执行，失败会留下日志并终止本次尝试。配置文件可以用 `worktree_setup = "命令"` 简写。项目中的命令以启动者权限执行。缓存映射为新目录命名，例如 `SCCACHE_DIR = "sccache"` 会指向项目专用缓存下的子目录。目录位于源码和工作树之外，映射拒绝绝对路径及 `..`。已有外层环境值（包括 `CARGO_TARGET_DIR`）优先。禁用构建缓存时跳过映射。
+
+## 合并冲突与继续集成
+
+本地编码任务合并上游输入或集成任务合并开发提交时，Git 的未合并索引会留在该次尝试的工作树中。`status`、`snapshot.tasks[]`、`attempts[]` 和失败任务的 `review` 返回同一个 `conflict` 对象。任务的 `result` 仍提供可读的错误文字。历史尝试保留诊断，旧库和普通失败可以省略此字段。
+
+恢复尝试的 `attempts[].resolution` 给出 `source_attempt` 和 `mode`。`agent` 模式另含代理名 `agent` 及已指定的 `model`、`reasoning_effort`，`manual` 模式的 `commit` 是操作者提交的合并。成功后的 `review.resolution` 还附带原始 `conflict` 供追溯。批准使用顶层的受测 `review.commit`。
+
+| `conflict` 字段 | 含义 |
+| --- | --- |
+| `conflicted_files: string[]` | Git 未合并索引中的完整相对路径列表，保留空格等文件名字符。 |
+| `worktree: string` | 发生冲突的独立工作树绝对路径。手动处理时在此目录操作。 |
+| `parent_commits: [string, string]` | 第一项是合并当时的 HEAD，第二项是 MERGE_HEAD，均为完整提交号。多个开发分支合并时，第一项可能已包含更早的合并。 |
+| `merge_bases: string[]` | 这两个父提交的全部 Git 合并基点。项目起始提交另见 `snapshot.project.base`。 |
+| `summary: string` | 未合并路径数和可用的 Git 冲突块行号。摘要从至多 16 KiB 的组合差异中选取前八个范围，过滤凭据，省略文件正文。二进制或删除冲突可能只有计数。 |
+
+例如集成任务 4 第一次发生冲突时，`review` 可返回以下内容。示例提交号已缩写，实际接口返回完整 SHA。
+
+```json
+{"task_id":4,"attempt":1,"status":"failed","result":"integration could not complete: git merge conflict in 1 path(s); worktree retained at /work/4-integration-1","commit":null,"review_revision":null,"conflict":{"worktree":"/work/4-integration-1","conflicted_files":["src/lib.rs"],"parent_commits":["a1…","b2…"],"merge_bases":["c3…"],"summary":"1 unmerged path(s)\n@@@ -8,1 -8,1 +8,5 @@@"}}
+```
+
+**交给代理。** 两个恢复命令都接受失败集成任务的编号。请把刚读到的 `attempt` 作为 `--expected-attempt`，以免操作另一轮。Qiao 在新工作树用记录的两个父提交重现冲突，核对基点和路径后调用代理。可选 `codex`、`claude` 或 `agy-cli`。代理可直接暂存或提交。对于仅能编辑文件的代理，Qiao 可以暂存已消除 Git 冲突标记的文本文件并创建合并提交。二进制及结构性冲突需要明确暂存。原工作树可用于查看或保留人工编辑。
+
+```sh
+qiao --db "$DB" resolve-conflict 4 --agent codex --model "$MODEL" --effort high --expected-attempt 1
+```
+
+```json
+{"op":"resolve_conflict","task":4,"agent":"codex","reasoning_effort":"high","expected_attempt":1}
+```
+
+在提交的管线顶层加入 `"on_conflict":{"agent":"codex","model":"...","reasoning_effort":"high"}` 可让执行器自动开始下一次化解尝试。`model` 和 `reasoning_effort` 均可省略。Qiao 为 Claude 和 AGY CLI 化解任务接受 `low`、`medium`、`high`、`xhigh`、`max`，可用档位取决于所选模型。代理执行失败、仍有未解决路径或检查失败时，该次尝试保留现场，等待操作者处理。继续合并剩余父提交时遇到新的冲突，会生成对应的新诊断。[Claude CLI 参数](https://code.claude.com/docs/en/cli-reference)
+
+**手动处理。** 在 `conflict.worktree` 修改列出的文件，暂存并提交合并，然后提交继续请求。
+
+```sh
+git -C "$WORKTREE" status
+# 编辑冲突文件后，按实际路径暂存
+git -C "$WORKTREE" add -- src/lib.rs
+git -C "$WORKTREE" commit --no-edit
+qiao --db "$DB" continue-integration 4 --expected-attempt 1
+```
+
+```json
+{"op":"continue_integration","task":4,"expected_attempt":1}
+```
+
+服务器核对工作树归属、未合并索引和 MERGE_HEAD，要求已跟踪文件及暂存区干净，HEAD 是包含两个记录父提交的合并提交。未完成合并、陈旧编号或脏工作树会在建立新尝试前被拒绝。检查从已核实的提交在新的工作树中开始，操作者的未跟踪文件留在原目录。
+
+两条路径都在新的集成尝试中纳入其余开发提交，执行冲突发生时生效的设置命令、单条 `check` 或有序的多步 `checks` 及超时。`check_log` 按新尝试编号读取。当名额可用时，恢复调用等待集成检查完成。名额已满时返回 `queued`，执行器随后可领取已保存的恢复请求。后台运行在恢复后可以继续派发下游报告任务。使用前台 `drive` 的运行可再次执行原启动命令完成下游任务。图中任务全部完成后，从同一次 `review` 取 `commit` 和正整数 `review_revision` 进行批准，交付分支在批准时更新。
 
 ## 运行清理
 

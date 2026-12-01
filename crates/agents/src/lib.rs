@@ -227,7 +227,17 @@ async fn execute(
             )
             .await?
         }
-        "claude" => claude::command(binary, edit, options.model, options.claude_tools_profile)?,
+        "claude" => {
+            let mut cmd =
+                claude::command(binary, edit, options.model, options.claude_tools_profile)?;
+            // Older run templates accepted Codex-only effort values for Claude.
+            if let Some(effort) = options.reasoning_effort
+                && qiao_protocol::CLAUDE_REASONING_EFFORTS.contains(&effort)
+            {
+                cmd.args(["--effort", effort]);
+            }
+            cmd
+        }
         "agy-cli" => {
             agy::command(
                 binary,

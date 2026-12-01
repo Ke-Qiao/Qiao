@@ -28,6 +28,17 @@ const MAX_MANIFEST: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_MERGE_FILE: usize = 8 * 1024 * 1024;
 
+#[derive(Debug)]
+struct SnapshotMergeConflict;
+
+impl std::fmt::Display for SnapshotMergeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot merge conflict")
+    }
+}
+
+impl std::error::Error for SnapshotMergeConflict {}
+
 pub(crate) fn valid_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64)
         && s.bytes()
@@ -306,8 +317,17 @@ impl Drop for Scratch {
 
 fn merge_trees(root: &Path, ours: &str, theirs: &str) -> Result<String> {
     // Multiple merge bases need a recursive merge. Don't pick an arbitrary one.
-    let base = oid_cmd(root, &["merge-base", "--all", ours, theirs], &[])
-        .context("snapshot requires a unique merge base")?;
+    let bases = run(
+        root,
+        &["merge-base", "--all", ours, theirs],
+        &[],
+        MAX_MANIFEST,
+    )?;
+    let bases = std::str::from_utf8(&bases)?.trim_end();
+    if bases.lines().count() > 1 {
+        return Err(SnapshotMergeConflict.into());
+    }
+    ensure!(valid_oid(bases), "snapshot requires a merge base");
     let tmp = Scratch::create(root)?;
     let idx = tmp.0.join("index");
     let index_command = |args: &[&str], input: &[u8], cap| -> Result<(ExitStatus, Vec<u8>)> {
@@ -320,7 +340,7 @@ fn merge_trees(root: &Path, ours: &str, theirs: &str) -> Result<String> {
             "--no-sparse-checkout",
             "-m",
             "--aggressive",
-            &base,
+            bases,
             ours,
             theirs,
         ],
@@ -342,7 +362,7 @@ fn merge_trees(root: &Path, ours: &str, theirs: &str) -> Result<String> {
             .map(|e| (e.path.clone(), e))
             .collect())
     };
-    let (old, left, right) = (map(&base)?, map(ours)?, map(theirs)?);
+    let (old, left, right) = (map(bases)?, map(ours)?, map(theirs)?);
     let mut updates = Vec::new();
     for (path, b) in &old {
         let (Some(l), Some(r)) = (left.get(path), right.get(path)) else {
@@ -370,7 +390,14 @@ fn merge_trees(root: &Path, ours: &str, theirs: &str) -> Result<String> {
             r.oid.clone()
         } else {
             for (name, e) in [("left", l), ("base", b), ("right", r)] {
-                fs::write(tmp.0.join(name), blob(root, e, MAX_MERGE_FILE)?)?;
+                if e.size > MAX_MERGE_FILE {
+                    return Err(SnapshotMergeConflict.into());
+                }
+                let bytes = blob(root, e, MAX_MERGE_FILE)?;
+                if bytes.contains(&0) {
+                    return Err(SnapshotMergeConflict.into());
+                }
+                fs::write(tmp.0.join(name), bytes)?;
             }
             let (s, bytes) = execute(
                 command(root, &["merge-file", "--stdout", "--quiet"])
@@ -380,7 +407,10 @@ fn merge_trees(root: &Path, ours: &str, theirs: &str) -> Result<String> {
                 &[],
                 3 * MAX_MERGE_FILE,
             )?;
-            ensure!(s.success(), "snapshot merge conflict");
+            if s.code().is_some_and(|n| (1..=127).contains(&n)) {
+                return Err(SnapshotMergeConflict.into());
+            }
+            ensure!(s.success(), "cannot merge frozen file");
             oid_cmd(
                 root,
                 &["hash-object", "-w", "--no-filters", "--stdin"],
@@ -391,7 +421,7 @@ fn merge_trees(root: &Path, ours: &str, theirs: &str) -> Result<String> {
         updates.extend_from_slice(
             format!(
                 "0 {}\t{path}\0{mode} {oid}\t{path}\0",
-                "0".repeat(base.len())
+                "0".repeat(bases.len())
             )
             .as_bytes(),
         );
@@ -405,7 +435,15 @@ fn merge_trees(root: &Path, ours: &str, theirs: &str) -> Result<String> {
         );
     }
     let (s, data) = index_command(&["write-tree"], &[], 80)?;
-    ensure!(s.success(), "snapshot merge conflict");
+    if !s.success() {
+        let (status, unmerged) =
+            index_command(&["ls-files", "--unmerged", "-z"], &[], MAX_MANIFEST)?;
+        ensure!(
+            status.success() && !unmerged.is_empty(),
+            "cannot write frozen input tree"
+        );
+        return Err(SnapshotMergeConflict.into());
+    }
     let tree = std::str::from_utf8(&data)?.trim_end();
     ensure!(valid_oid(tree), "invalid merge tree");
     Ok(tree.into())

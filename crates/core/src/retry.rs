@@ -7,6 +7,129 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Facts from the unmerged Git index, before anyone edits the retained worktree.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MergeConflict {
+    pub worktree: PathBuf,
+    pub conflicted_files: Vec<String>,
+    pub parent_commits: [String; 2],
+    pub merge_bases: Vec<String>,
+    pub summary: String,
+}
+
+impl std::fmt::Display for MergeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "git merge conflict in {} path(s); worktree retained at {}",
+            self.conflicted_files.len(),
+            self.worktree.display()
+        )
+    }
+}
+
+impl std::error::Error for MergeConflict {}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ConflictResolution {
+    Agent(crate::pipeline::ConflictResolver),
+    Manual { commit: String },
+}
+
+#[derive(Serialize)]
+pub struct ResolutionRecord {
+    pub source_attempt: u32,
+    #[serde(flatten)]
+    pub action: ConflictResolution,
+}
+
+#[derive(Serialize)]
+pub struct PendingResolution {
+    pub conflict: MergeConflict,
+    #[serde(skip)]
+    pub checks: String,
+    #[serde(flatten)]
+    pub record: ResolutionRecord,
+}
+
+pub struct FailedConflict {
+    pub attempt: u32,
+    pub conflict: MergeConflict,
+    pub result: String,
+}
+
+/// A downstream worker must see the tested merge before it sees the original
+/// conflicting parents. Only the current completed resolution is authoritative.
+pub(crate) fn resolved_ancestors(conn: &rusqlite::Connection, id: i64) -> Result<Vec<Task>> {
+    if !crate::inbox::has_table(conn, "qiao_conflict_resolutions")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("WITH RECURSIVE upstream(id) AS (
+        SELECT parent_id FROM qiao_deps WHERE child_id=?1
+        UNION SELECT d.parent_id FROM qiao_deps d JOIN upstream u ON d.child_id=u.id)
+        SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result FROM upstream u
+        JOIN inbox_tasks t ON t.id=u.id JOIN qiao_conflict_resolutions r ON r.task_id=t.id
+        WHERE t.status='completed' AND r.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id)
+        ORDER BY t.id DESC")?;
+    Ok(stmt
+        .query_map([id], crate::inbox::task_from_row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn record_conflict(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    attempt: u32,
+    conflict: &MergeConflict,
+    checks: Option<&str>,
+) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qiao_merge_conflicts (
+        task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL,
+        diagnostic TEXT NOT NULL, checks TEXT, PRIMARY KEY(task_id,attempt)
+    ) WITHOUT ROWID",
+    )?;
+    ensure!(
+        tx.execute(
+            "INSERT INTO qiao_merge_conflicts VALUES(?1,?2,?3,?4)
+        ON CONFLICT(task_id,attempt) DO UPDATE SET diagnostic=excluded.diagnostic
+        WHERE diagnostic=excluded.diagnostic AND checks IS excluded.checks",
+            params![id, attempt, serde_json::to_string(conflict)?, checks]
+        )? == 1,
+        "conflict evidence already differs"
+    );
+    Ok(())
+}
+
+pub(crate) fn schedule_resolution(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    attempt: u32,
+    resolution: &ConflictResolution,
+) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qiao_conflict_resolutions (
+        task_id INTEGER NOT NULL, attempt INTEGER NOT NULL, source_attempt INTEGER NOT NULL,
+        resolution TEXT NOT NULL, PRIMARY KEY(task_id,attempt),
+        FOREIGN KEY(task_id,source_attempt) REFERENCES qiao_merge_conflicts(task_id,attempt)
+    ) WITHOUT ROWID",
+    )?;
+    requeue(
+        tx,
+        id,
+        attempt,
+        "failed",
+        ModelChoice::Inherit,
+        ReasoningEffortChoice::Inherit,
+    )?;
+    tx.execute(
+        "INSERT INTO qiao_conflict_resolutions VALUES(?1,?2,?3,?4)",
+        params![id, attempt + 1, attempt, serde_json::to_string(resolution)?],
+    )?;
+    Ok(())
+}
+
 pub struct CheckLogAttempt {
     pub status: String,
     pub log: Option<CheckLogIdentity>,
@@ -39,6 +162,10 @@ pub struct Attempt {
     pub ended_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<MergeConflict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<ResolutionRecord>,
     pub result: Option<String>,
     pub requested_model: Option<String>,
     pub model_selected: bool,
@@ -123,6 +250,79 @@ impl ReasoningEffortChoice<'_> {
 }
 
 impl Inbox {
+    pub fn failed_conflict(&self, id: i64) -> Result<Option<FailedConflict>> {
+        if !crate::inbox::has_table(&self.conn, "qiao_merge_conflicts")? {
+            return Ok(None);
+        }
+        let row: Option<(u32,String,String)> = self.conn.query_row(
+            "SELECT c.attempt,c.diagnostic,t.result FROM qiao_merge_conflicts c JOIN inbox_tasks t ON t.id=c.task_id
+             WHERE t.id=?1 AND t.status='failed' AND c.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)",
+            [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        row.map(|(attempt, json, result)| {
+            Ok(FailedConflict {
+                attempt,
+                conflict: serde_json::from_str(&json)?,
+                result,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn queue_conflict_resolution(
+        &mut self,
+        id: i64,
+        attempt: u32,
+        resolution: &ConflictResolution,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            !crate::state_machine::has_approval_or_applying(&tx)?
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM qiao_events WHERE kind='run_cancelled')",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?,
+            "run is cancelled or entering approval"
+        );
+        ensure!(crate::inbox::has_table(&tx, "qiao_merge_conflicts")? && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_tasks t JOIN qiao_merge_conflicts c ON c.task_id=t.id
+             WHERE t.id=?1 AND t.agent='integrator' AND t.status='failed' AND c.checks IS NOT NULL
+             AND c.attempt=?2 AND ?2=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1))",
+            params![id,attempt], |r| r.get::<_,bool>(0))?, "stale attempt or no failed integration conflict");
+        schedule_resolution(&tx, id, attempt, resolution)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_resolution(&self, id: i64, attempt: u32) -> Result<Option<PendingResolution>> {
+        if !crate::inbox::has_table(&self.conn, "qiao_conflict_resolutions")? {
+            return Ok(None);
+        }
+        let row: Option<(String, String, u32, String)> = self
+            .conn
+            .query_row(
+                "SELECT c.diagnostic,c.checks,r.source_attempt,r.resolution FROM qiao_conflict_resolutions r
+             JOIN qiao_merge_conflicts c ON c.task_id=r.task_id AND c.attempt=r.source_attempt
+             WHERE r.task_id=?1 AND r.attempt=?2",
+                params![id, attempt],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        row.map(|(diagnostic, checks, source_attempt, action)| {
+            Ok(PendingResolution {
+                conflict: serde_json::from_str(&diagnostic)?,
+                checks,
+                record: ResolutionRecord {
+                    source_attempt,
+                    action: serde_json::from_str(&action)?,
+                },
+            })
+        })
+        .transpose()
+    }
+
     /// Record a local command's launch facts. PIDs are historical observations.
     pub fn record_native_process(
         &self,
@@ -186,9 +386,27 @@ impl Inbox {
         )?;
         // Consecutive integration steps share one bound log. Only the supervising
         // worker may replace the reaped step's lineage before releasing the next gate.
-        if let (Some(log), Some(lineage)) = (log, &lineage)
-            && crate::inbox::has_table(&tx, "qiao_check_logs")?
-        {
+        if let Some(log) = log {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS qiao_check_logs (
+                task_id INTEGER NOT NULL, attempt INTEGER NOT NULL, identity TEXT NOT NULL,
+                PRIMARY KEY(task_id,attempt),
+                FOREIGN KEY(task_id,attempt) REFERENCES qiao_native_processes(task_id,attempt)
+            )",
+            )?;
+            // The resolver has exited. Bind the first check's log while the same worker
+            // still owns this receipt, directory and resolution attempt.
+            if crate::inbox::has_table(&tx, "qiao_conflict_resolutions")? {
+                tx.execute("INSERT OR IGNORE INTO qiao_check_logs
+                    SELECT p.task_id,p.attempt,?5 FROM qiao_native_processes p
+                    JOIN qiao_conflict_resolutions r USING(task_id,attempt) JOIN inbox_tasks t ON t.id=p.task_id
+                    WHERE t.id=?1 AND t.token=?2 AND t.status='claimed' AND t.agent='integrator'
+                    AND p.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)
+                    AND p.cwd=?3 AND p.worker_pid=?4 AND json_extract(r.resolution,'$.mode')='agent'",
+                    params![id,token,cwd.to_str(),std::process::id(),serde_json::to_string(log)?])?;
+            }
+        }
+        if let (Some(log), Some(lineage)) = (log, &lineage) {
             let changed = tx.execute(
                 "UPDATE qiao_native_processes AS p SET native_pid=?4
                  WHERE task_id=?1 AND worker_pid=?5 AND cwd=?3
@@ -215,13 +433,6 @@ impl Inbox {
         )?;
         ensure!(recorded == 1, "task no longer owns this native attempt");
         if let Some(log) = log {
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS qiao_check_logs (
-                    task_id INTEGER NOT NULL, attempt INTEGER NOT NULL, identity TEXT NOT NULL,
-                    PRIMARY KEY(task_id,attempt),
-                    FOREIGN KEY(task_id,attempt) REFERENCES qiao_native_processes(task_id,attempt)
-                 )",
-            )?;
             tx.execute(
                 "INSERT INTO qiao_check_logs(task_id,attempt,identity)
                  VALUES(?1,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?2)",
@@ -363,6 +574,31 @@ impl Inbox {
         } else {
             format!("SELECT h.*,NULL,NULL,NULL FROM ({query}) h ORDER BY h.number")
         };
+        let mut conflicts = std::collections::BTreeMap::new();
+        if crate::inbox::has_table(&tx, "qiao_merge_conflicts")? {
+            let mut stmt =
+                tx.prepare("SELECT attempt,diagnostic FROM qiao_merge_conflicts WHERE task_id=?1")?;
+            for row in
+                stmt.query_map([id], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (n, json) = row?;
+                conflicts.insert(n, serde_json::from_str(&json)?);
+            }
+        }
+        let mut resolutions = std::collections::BTreeMap::new();
+        if crate::inbox::has_table(&tx, "qiao_conflict_resolutions")? {
+            let mut stmt = tx.prepare("SELECT attempt,source_attempt,resolution FROM qiao_conflict_resolutions WHERE task_id=?1")?;
+            let mut rows = stmt.query([id])?;
+            while let Some(r) = rows.next()? {
+                resolutions.insert(
+                    r.get::<_, u32>(0)?,
+                    ResolutionRecord {
+                        source_attempt: r.get(1)?,
+                        action: serde_json::from_str(&r.get::<_, String>(2)?)?,
+                    },
+                );
+            }
+        }
         let mut usage = crate::activity::task_usage(&tx, id)?;
         let attempts = tx
             .prepare(&query)?
@@ -370,6 +606,8 @@ impl Inbox {
                 let number = r.get(0)?;
                 Ok(Attempt {
                     number,
+                    conflict: conflicts.remove(&number),
+                    resolution: resolutions.remove(&number),
                     started_at_ms: r.get(10)?,
                     ended_at_ms: r.get(11)?,
                     worktree: r.get::<_, Option<String>>(12)?.map(PathBuf::from),
@@ -704,6 +942,47 @@ pub(crate) fn refresh_blocked(tx: &rusqlite::Transaction<'_>, id: i64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_history_is_optional_on_v5_and_survives_requeue() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("run.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let id = db.enqueue("codex", "edit")?.id;
+        let view = Inbox::open_read_only(&path)?;
+        assert!(!crate::inbox::has_table(
+            &view.conn,
+            "qiao_merge_conflicts"
+        )?);
+        assert!(view.get(id)?.conflict.is_none() && view.attempts(id)?[0].conflict.is_none());
+        let task = db.claim("codex")?.unwrap();
+        let token = task.token.unwrap();
+        let conflict = MergeConflict {
+            worktree: temp.path().join("tree"),
+            parent_commits: ["1".repeat(40), "2".repeat(40)],
+            merge_bases: vec!["0".repeat(40)],
+            conflicted_files: vec!["file".into()],
+            summary: "1 unmerged path".into(),
+        };
+        for _ in 0..2 {
+            db.fail_merge_conflict(id, &token, "cannot merge", &conflict, None, None)?;
+        }
+        assert_eq!(view.get(id)?.conflict, Some(conflict.clone()));
+        db.retry(id, false)?;
+        assert!(view.get(id)?.conflict.is_none());
+        assert_eq!(view.attempts(id)?[0].conflict, Some(conflict));
+        assert_eq!(
+            view.conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))?,
+            5
+        );
+        assert_eq!(
+            view.conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
+            "ok"
+        );
+        Ok(())
+    }
 
     #[test]
     fn retry_budget_and_due_time_survive_reopen_and_exclude_unmatched_errors() -> Result<()> {

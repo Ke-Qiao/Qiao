@@ -19,6 +19,8 @@ use std::path::PathBuf;
 #[serde(deny_unknown_fields)]
 pub struct Pipeline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_conflict: Option<ConflictResolver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
@@ -32,6 +34,37 @@ pub struct Pipeline {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PipelineAttachment>,
     pub nodes: Vec<Node>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictResolver {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+impl ConflictResolver {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            crate::contracts::NATIVE_AGENT_IDS.contains(&self.agent.as_str()),
+            "conflict resolution requires a native coding agent"
+        );
+        if let Some(model) = &self.model {
+            crate::models::validate_model_id(model)?;
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            qiao_protocol::validate_agent_reasoning_effort(&self.agent, effort)?;
+            ensure!(
+                self.agent != "claude"
+                    || qiao_protocol::CLAUDE_REASONING_EFFORTS.contains(&effort.as_str()),
+                "unsupported Claude conflict resolver effort {effort}"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -322,6 +355,27 @@ impl Pipeline {
             let svc = load_effective(service_id)?;
             let grant = svc.default_grant.clone();
             resolved_services.insert(service_id.clone(), (svc, grant));
+        }
+
+        if let Some(resolver) = &self.on_conflict {
+            resolver.validate()?;
+            let svc = load_effective(&resolver.agent)?;
+            ensure!(
+                svc.adapter.transport == TransportKind::NativeCli
+                    && svc
+                        .capability
+                        .satisfies(TaskRole::Code, RequiredOutput::GitCandidate),
+                "resolver must be a local coding service"
+            );
+            validate_worker_choices(
+                &svc,
+                resolver.model.as_deref(),
+                resolver.reasoning_effort.as_deref(),
+            )?;
+            resolved_services.entry(svc.id.clone()).or_insert_with(|| {
+                let grant = svc.default_grant.clone();
+                (svc, grant)
+            });
         }
 
         let mut seen_attachments = HashSet::new();
@@ -810,6 +864,14 @@ impl Inbox {
         Ok(stmt
             .query_map([id], crate::inbox::task_from_row)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn worktree_inputs(&self, id: i64) -> Result<Vec<Task>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut inputs = crate::retry::resolved_ancestors(&tx, id)?;
+        inputs.extend(self.coding_ancestors(id)?);
+        tx.commit()?;
+        Ok(inputs)
     }
 }
 
