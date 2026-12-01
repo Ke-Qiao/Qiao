@@ -71,14 +71,14 @@ struct SplitPaneHeader: View {
             Spacer(minLength: 8)
 
             Picker("视图", selection: $ui.mode) {
-                ForEach(FlowMode.allCases) { mode in
+                ForEach(FlowMode.available(in: store)) { mode in
                     Text(mode.rawValue).tag(mode)
                 }
             }
             .pickerStyle(.segmented)
             .controlSize(.small)
             .labelsHidden()
-            .frame(width: 108)
+            .frame(width: 150)
             .onChange(of: ui.mode) { _, _ in onActivate() }
 
             Button {

@@ -19,7 +19,23 @@ struct InspectorChangesSection: View {
         return stream
     }
 
+    private var resolution: ConflictInfoWire? {
+        store.taskReviews[task.id]?.conflictResolution ?? store.failedConflictResolutions[task.id]
+    }
+
     var body: some View {
+        if task.isIntegrator, let resolution {
+            ConflictResolutionCard(resolution: resolution)
+        }
+        if task.isIntegrator, let runID = store.selectedRunID, let review = store.taskReviews[task.id] {
+            let attempt = PreviewAttempt(runID: runID, task: task.id, attempt: review.attempt, commit: review.commit)
+            VisualChangesTabs(store: store, attempt: attempt) { changes }.id(attempt)
+        } else {
+            changes
+        }
+    }
+
+    @ViewBuilder private var changes: some View {
         if let review = store.taskReviews[task.id] {
             diffPreview(.committedReview(review))
 
@@ -80,7 +96,7 @@ struct InspectorChangesSection: View {
                     showsOutcome: task.status != "claimed"
                 )
             }
-        } else {
+        } else if resolution == nil {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("正在读取差异与测试记录…")

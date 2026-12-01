@@ -368,6 +368,9 @@ public enum PipelineDraftAnalyzer {
 
     /// Fast client-side structural check mirroring core invariants; returns the topological stage count on success.
     public static func validateStructure(_ pipeline: PipelineWire) -> Result<Int, QiaoAPIError> {
+        if let policy = pipeline.autoHeal, policy.maxRevisions > 5 {
+            return .failure(QiaoAPIError(code: "invalid_auto_heal", message: "自动返工轮数上限为 5。"))
+        }
         guard !pipeline.nodes.isEmpty else {
             return .failure(QiaoAPIError(code: "empty_pipeline", message: "管线至少需要包含 1 个节点。"))
         }
@@ -401,6 +404,9 @@ public enum PipelineDraftAnalyzer {
             }
             if node.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return .failure(QiaoAPIError(code: "empty_instruction", message: "节点「\(id)」的角色指令不能为空。"))
+            }
+            if let message = node.runsOn?.validationMessage {
+                return .failure(QiaoAPIError(code: "invalid_placement", message: "节点「\(id)」的" + message))
             }
             nodeByID[id] = node
         }

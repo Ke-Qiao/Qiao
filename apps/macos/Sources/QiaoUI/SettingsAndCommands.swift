@@ -73,6 +73,7 @@ extension View {
 public enum QiaoSettingsCategory: String, CaseIterable, Identifiable, Sendable {
     case general = "常规"
     case agents = "代理与服务"
+    case workers = "算力节点"
     case models = "模型"
     case discovery = "会话发现"
     case notifications = "通知与数据"
@@ -82,10 +83,13 @@ public enum QiaoSettingsCategory: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum SettingsSearchTopic: CaseIterable {
+    case workers, menuBar
     case appearance, launch, topology, motion, backend, adapters, mcp, models, discovery, notifications, storage, templates, about
 
     private var keywords: String {
         switch self {
+        case .workers: "算力节点 配对 工作机 平台 槽位 标签 worker hub pairing QR"
+        case .menuBar: "常规 菜单栏 常驻 微控 menu bar companion"
         case .appearance: "常规 外观 浅色 深色 跟随系统 appearance theme light dark"
         case .launch: "常规 启动时打开 默认页 主页 上次运行 launch destination last run home"
         case .topology: "常规 管线 拓扑 方向 横向 左到右 DAG pipeline"
@@ -118,6 +122,7 @@ public struct QiaoSettingsView: View {
     @AppStorage(QiaoAppearanceMode.storageKey) private var appearanceRaw = QiaoAppearanceMode.system.rawValue
     @AppStorage(WorkbenchStore.launchDestinationKey) private var launchDestination = "home"
     @AppStorage("io.qiao.reduceFlowMotion") private var reduceFlowMotion = false
+    @AppStorage("io.qiao.showMenuBarCompanion") private var showMenuBarCompanion = true
     @AppStorage(BackendLocator.userDefaultsKey) private var customExecutablePath = ""
     @AppStorage(WorkbenchStore.externalDiscoveryEnabledKey) private var externalDiscoveryEnabled = true
     @AppStorage(RunAttentionNotifier.notificationsEnabledKey) private var notificationsEnabled = true
@@ -170,6 +175,8 @@ public struct QiaoSettingsView: View {
                             generalSections
                         case .agents:
                             agentsSections
+                        case .workers:
+                            WorkerNodesView(store: store)
                         case .models:
                             modelsSections
                         case .discovery:
@@ -294,6 +301,7 @@ public struct QiaoSettingsView: View {
         } else {
             generalSections
             agentsSections
+            if matches(.workers) { WorkerNodesView(store: store) }
             modelsSections
             discoverySections
             notificationsSections
@@ -305,7 +313,7 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var generalSections: some View {
-        let showInterface = [SettingsSearchTopic.appearance, .launch, .topology, .motion].contains(where: matches)
+        let showInterface = [SettingsSearchTopic.appearance, .launch, .topology, .motion, .menuBar].contains(where: matches)
         let showBackend = matches(.backend)
 
         if showInterface {
@@ -343,6 +351,11 @@ public struct QiaoSettingsView: View {
                 if matches(.motion) {
                     SettingsRow(title: "减弱动态效果") {
                         SettingsBooleanPill(isOn: $reduceFlowMotion)
+                    }
+                }
+                if matches(.menuBar) {
+                    SettingsRow(title: "菜单栏微控", subtitle: "从菜单栏查看运行、处理待办和打开配方") {
+                        SettingsBooleanPill(isOn: $showMenuBarCompanion)
                     }
                 }
             }
@@ -1011,7 +1024,7 @@ private struct TemplateManagementSection: View {
     }
 }
 
-private struct SettingsSectionGroup<Content: View>: View {
+struct SettingsSectionGroup<Content: View>: View {
     var title: String? = nil
     @ViewBuilder var content: () -> Content
 
@@ -1053,7 +1066,7 @@ private struct SettingsCardLayout: _VariadicView_MultiViewRoot {
     }
 }
 
-private struct SettingsRow<Leading: View, Trailing: View>: View {
+struct SettingsRow<Leading: View, Trailing: View>: View {
     let title: String
     var actionLinkTitle: String? = nil
     var onActionLink: (() -> Void)? = nil
@@ -1136,9 +1149,9 @@ private struct SettingsRow<Leading: View, Trailing: View>: View {
     }
 }
 
-private struct SettingsSegmentedPill: View {
-    let options: [(value: String, label: String)]
-    @Binding var selection: String
+struct SettingsSegmentedPill<Value: Hashable>: View {
+    let options: [(value: Value, label: String)]
+    @Binding var selection: Value
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -1169,6 +1182,7 @@ private struct SettingsSegmentedPill: View {
                         .contentShape(itemShape)
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(2.5)
@@ -1320,6 +1334,10 @@ public extension View {
     func qiaoCommandContext(store: WorkbenchStore, ui: UIState, hasSidebar: Bool) -> some View {
         focusedSceneValue(\.qiaoCommandContext, QiaoCommandContext(store: store, ui: ui, hasSidebar: hasSidebar))
     }
+
+    internal func readOnlyReplayCommands() -> some View {
+        focusedSceneValue(\.qiaoCommandContext, nil)
+    }
 }
 
 public struct QiaoCommands: Commands {
@@ -1370,6 +1388,10 @@ public struct QiaoCommands: Commands {
                     .keyboardShortcut("1")
                 Button("活动") { active.ui.mode = .activity }
                     .keyboardShortcut("2")
+                if active.store.backendCapabilities.contains(.timeline) {
+                    Button("黑匣子") { active.ui.mode = .flight }
+                        .keyboardShortcut("3")
+                }
                 Divider()
                 Button(active.ui.isShowingInspector ? "隐藏详情面板" : "显示详情面板") {
                     if active.ui.isShowingInspector {

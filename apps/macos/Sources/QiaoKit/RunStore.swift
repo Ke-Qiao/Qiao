@@ -5,11 +5,13 @@ import Observation
 
 public struct RunSidebarStatus: Codable, Sendable, Equatable, Hashable {
     public var completed: UInt64?
+    public var claimed: UInt64?
     public var total: UInt64?
     public var driverState: String?
     public var awaitingModel: Bool?
     public var waitingMCP: Bool?
     public var awaitingApproval: Bool?
+    public var attentionTasks: [MenuBarAttentionItem]?
 
     public init() {}
 }
@@ -29,6 +31,8 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var workDirPath: String
     public var projectPath: String?
     public var checkCommand: [String]
+    public var previewOptions: PreviewGateOptions
+    public var pullRequestURL: URL?
     public var originalRequest: String?
     public var createdAt: Date
     public var lastViewedAt: Date?
@@ -47,6 +51,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         workDirPath: String,
         projectPath: String?,
         checkCommand: [String],
+        previewOptions: PreviewGateOptions = .init(),
         originalRequest: String? = nil,
         createdAt: Date = Date(),
         lastKnownStatus: String = "pending",
@@ -62,6 +67,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.workDirPath = workDirPath
         self.projectPath = projectPath
         self.checkCommand = checkCommand
+        self.previewOptions = previewOptions
         self.originalRequest = originalRequest
         self.createdAt = createdAt
         self.lastKnownStatus = lastKnownStatus
@@ -75,7 +81,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, title, databasePath, workDirPath, projectPath, checkCommand, originalRequest, createdAt
         case lastKnownStatus, isApproved, isPinned, isUnread, isArchived, isImported
-        case sidebarStatus, lastViewedAt
+        case sidebarStatus, lastViewedAt, previewOptions, pullRequestURL
     }
 
     public init(from decoder: any Decoder) throws {
@@ -86,6 +92,8 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         workDirPath = try c.decode(String.self, forKey: .workDirPath)
         projectPath = try c.decodeIfPresent(String.self, forKey: .projectPath)
         checkCommand = try c.decodeIfPresent([String].self, forKey: .checkCommand) ?? []
+        previewOptions = try c.decodeIfPresent(PreviewGateOptions.self, forKey: .previewOptions) ?? .init()
+        pullRequestURL = try c.decodeIfPresent(URL.self, forKey: .pullRequestURL)
         originalRequest = try c.decodeIfPresent(String.self, forKey: .originalRequest)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         lastViewedAt = try c.decodeIfPresent(Date.self, forKey: .lastViewedAt)
@@ -111,14 +119,17 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
 
     public var needsAttention: Bool { !isArchived && !attentionReasons.isEmpty }
 
-    mutating func updateStatus(snapshot: SnapshotWire, driver: DriverStatusWire?, models: ModelPolicyWire?, sessions: [MCPSessionWire]?) {
+    mutating func updateStatus(snapshot: SnapshotWire, driver: DriverStatusWire?, models: ModelPolicyWire?, sessions: [MCPSessionWire]?, events: [RunEventWire] = []) {
         lastKnownStatus = snapshot.status
         isApproved = snapshot.approval != nil
         projectPath = projectPath ?? snapshot.project?.root
         sidebarStatus.total = UInt64(snapshot.tasks.count)
+        sidebarStatus.attentionTasks = MenuBarAttentionItem.items(snapshot: snapshot, policy: models, events: events,
+                                                                 previous: sidebarStatus.attentionTasks ?? [])
         sidebarStatus.completed = UInt64(snapshot.tasks.filter { $0.status == "completed" }.count)
+        sidebarStatus.claimed = UInt64(snapshot.tasks.count { $0.status == "claimed" })
         sidebarStatus.awaitingApproval = snapshot.status == "completed"
-            ? snapshot.activeReviewRevision != nil && snapshot.approval == nil : nil
+            ? snapshot.reviewGatePassed != false && snapshot.activeReviewRevision != nil && snapshot.approval == nil : nil
         if let driver { sidebarStatus.driverState = driver.state }
         if let models { sidebarStatus.awaitingModel = !models.awaiting.isEmpty }
         else if !snapshot.tasks.contains(where: { $0.isNative && $0.status == "queued" }) {
@@ -152,6 +163,7 @@ public struct DerivedSnapshot: Sendable, Equatable {
     public let taskCount: Int
     public let edgeCount: Int
     public let layout: DAGLayoutResult
+    let hasParallelCodingTasks: Bool
     public let parsedInstructions: [Int64: ParsedTaskInstruction]
     public let userRequest: String?
 
@@ -172,6 +184,7 @@ public struct DerivedSnapshot: Sendable, Equatable {
             taskCount: snapshot.tasks.count,
             edgeCount: snapshot.edges.count,
             layout: layout,
+            hasParallelCodingTasks: layout.hasParallelCodingTasks(edges: snapshot.edges),
             parsedInstructions: parsedMap,
             userRequest: firstRequest
         )
@@ -440,7 +453,18 @@ public final class WorkbenchStore {
 
     // v2 Capabilities, Usage, Activity & Streaming Check Logs
     public var backendCapabilities: Set<BackendCapability> = Set(BackendCapability.allCases)
+    public internal(set) var collisionReport: CollisionReportWire?
+    @ObservationIgnored var nextCollisionCheck: ContinuousClock.Instant?
+    public internal(set) var taskGuidance: [Int64: [GuidanceEntryWire]] = [:]
+    public internal(set) var workerNodes: [HubNodeWire]?
+    public internal(set) var workerNodesError: String?
+    public internal(set) var hubConfigurationID = UUID()
+    @ObservationIgnored var hubClient: QiaoIPCClient?
+    @ObservationIgnored var refreshingWorkerNodes: UUID?
     public var runUsage: RunUsageWire?
+    public internal(set) var reviewVerdicts: [ReviewVerdictWire] = []
+    public internal(set) var healStatus: HealStatusWire?
+    @ObservationIgnored var reviewVerdictsCursor: Int64?
     public var cachedRunUsages: [UUID: RunUsageWire] = [:]
     public var taskActivityStreams: [Int64: TaskActivityStreamState] = [:]
     public var taskCheckLogStreams: [Int64: CheckLogStreamState] = [:]
@@ -466,6 +490,10 @@ public final class WorkbenchStore {
     }
     public var taskAttempts: [Int64: [AttemptWire]] = [:]
     public var taskReviews: [Int64: ReviewWire] = [:]
+    public internal(set) var conflictInfoByTask: [Int64: ConflictInfoWire] = [:]
+    public internal(set) var failedConflictResolutions: [Int64: ConflictInfoWire] = [:]
+    public internal(set) var contractLocks: ContractLocksWire?
+    public internal(set) var inlineComments: [ReviewCandidate: [InlineDiffCommentWire]] = [:]
     public internal(set) var reclaimedWorktrees: [Int64: ReclaimedWorktreeWire] = [:]
     public internal(set) var queuedTaskReadiness: TaskReadinessWire?
     public internal(set) var dispatchPlans: [Int64: DispatchPlanRecord] = [:]
@@ -534,6 +562,7 @@ public final class WorkbenchStore {
     }
 
     public func detach() async {
+        resetHubClient()
         pollTask?.cancel()
         pollTask = nil
         monitorTask?.cancel()
@@ -564,6 +593,16 @@ public final class WorkbenchStore {
         return snapshot.tasks.first { $0.id == selectedTaskID }
     }
 
+    public func currentVerdict(for task: TaskWire) -> ReviewVerdictWire? {
+        guard task.role == "review", task.status == "completed" else { return nil }
+        let currentAttempt = taskAttempts[task.id]?.last?.number
+        // Rust records a verdict and completes its attempt in the same transaction.
+        // Unselected nodes may not have a local attempt history.
+        guard let latest = reviewVerdicts.last(where: { $0.taskID == task.id }),
+              currentAttempt == nil || latest.attempt == currentAttempt else { return nil }
+        return latest
+    }
+
     public var effectiveRunUsage: RunUsageWire? {
         if let runUsage { return runUsage }
         guard let id = selectedRunID else { return nil }
@@ -580,6 +619,8 @@ public final class WorkbenchStore {
     public func refreshExecutableLocation() {
         let located = BackendLocator.resolve(customPath: preferences.string(forKey: BackendLocator.userDefaultsKey))
         if located != resolvedExecutableURL {
+            backendCapabilities = Set(BackendCapability.allCases)
+            resetHubClient()
             backendVersion = nil
             environmentInventory = nil
             discoveredTools = []

@@ -104,7 +104,7 @@ struct TaskControlTests {
         let project = root.appendingPathComponent("project")
         let db = root.appendingPathComponent("run.sqlite")
         let work = root.appendingPathComponent("work")
-        try initializeProject(project)
+        try CodingTaskFixture.initializeProject(project)
 
         let client = QiaoIPCClient(executableURL: binary, databaseURL: db)
         defer { Task { await client.close() } }
@@ -116,7 +116,7 @@ struct TaskControlTests {
         let other = try #require(ids["other"])
         let receipt = try await client.guidance(task: id, text: "keep the existing edits")
         #expect(receipt.outcome == "queued_for_next_attempt")
-        try claimCodingTask(binary: binary, db: db, work: work, task: id)
+        try CodingTaskFixture.claimCodingTask(binary: binary, db: db, work: work, task: id)
         let attempt = try #require(try await client.attempts(task: id).last)
         let path = try #require(attempt.worktree)
         let edit = URL(fileURLWithPath: path).appendingPathComponent("partial.txt")
@@ -137,7 +137,7 @@ struct TaskControlTests {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let project = root.appendingPathComponent("repo")
-        try initializeProject(project)
+        try CodingTaskFixture.initializeProject(project)
         let store = WorkbenchStore(customStorageRoot: root.appendingPathComponent("library"))
         let paths = try store.allocateManagedRunPaths()
         let db = URL(fileURLWithPath: paths.dbPath), work = URL(fileURLWithPath: paths.workDirPath)
@@ -147,7 +147,7 @@ struct TaskControlTests {
         let ids = try await client.submit(pipeline: .init(nodes: [.init(id: "code", agent: "agy", instruction: "code", role: "code")]),
                                           request: "fixture", projectPath: project.path)
         let id = try #require(ids["code"])
-        try claimCodingTask(binary: binary, db: db, work: work, task: id)
+        try CodingTaskFixture.claimCodingTask(binary: binary, db: db, work: work, task: id)
         let active = try await client.cleanup(dryRun: true)
         #expect(active.skippedActiveRuns == [ProjectRunsScanner.canonicalPath(db.path)] && active.plannedWorktrees.isEmpty)
         let path = try #require(try await client.attempts(task: id).last?.worktree)
@@ -163,8 +163,10 @@ struct TaskControlTests {
         #expect(FileManager.default.fileExists(atPath: project.appendingPathComponent(".git").path))
         #expect(try await client.snapshot().status == "cancelled")
     }
+}
 
-    private func initializeProject(_ project: URL) throws {
+enum CodingTaskFixture {
+    static func initializeProject(_ project: URL) throws {
         for args in [["init", "-q", project.path],
                      ["-C", project.path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
                       "-c", "commit.gpgsign=false", "commit", "-qm", "base", "--allow-empty"]] {
@@ -177,7 +179,14 @@ struct TaskControlTests {
         }
     }
 
-    private func claimCodingTask(binary: URL, db: URL, work: URL, task: Int64) throws {
+    @discardableResult
+    static func claimCodingTask(binary: URL, db: URL, work: URL, task: Int64) throws -> String {
+        let result = try call(binary: binary, db: db, work: work, tool: "claim_code", arguments: ["id": task, "attempt": 1])
+        let claim = try #require(result["task"] as? [String: Any])
+        return try #require(claim["token"] as? String)
+    }
+
+    static func call(binary: URL, db: URL, work: URL, tool: String, arguments: [String: Any]) throws -> [String: Any] {
         let process = Process(), input = Pipe(), output = Pipe()
         process.executableURL = binary
         process.arguments = ["--db", db.path, "mcp", "--agent", "agy", "--coding-work-dir", work.path]
@@ -204,7 +213,9 @@ struct TaskControlTests {
         _ = try response()
         try send(["jsonrpc":"2.0", "method":"notifications/initialized"])
         try send(["jsonrpc":"2.0", "id":2, "method":"tools/call", "params":[
-            "name":"claim_code", "arguments":["id":task, "attempt":1]]])
-        try #require(try response()["isError"] as? Bool != true)
+            "name":tool, "arguments":arguments]])
+        let reply = try response()
+        try #require(reply["isError"] as? Bool != true)
+        return try #require(reply["structuredContent"] as? [String: Any])
     }
 }

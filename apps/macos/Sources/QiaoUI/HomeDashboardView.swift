@@ -14,7 +14,7 @@ struct HomeLaunchDraft {
         checkCommand = suggestion.command
     }
 
-    private var project: String? { projectPath.flatMap { $0.isEmpty ? nil : $0 } }
+    fileprivate var project: String? { projectPath.flatMap { $0.isEmpty ? nil : $0 } }
     private var arguments: [String] { project == nil ? [] : PipelinePresets.tokenizeCommand(checkCommand) }
     var canLaunch: Bool {
         guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
@@ -46,6 +46,7 @@ struct HomeDashboardView: View {
     @State private var launchError: String?
     @State private var agentFilter: String = "all"
     @State private var expandedProjects: Set<String> = []
+    @State private var showROI = false
 
     private var availableProjectPaths: [String] {
         var seen = Set<String>()
@@ -99,6 +100,9 @@ struct HomeDashboardView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Palette.canvas)
+        .sheet(isPresented: $showROI) {
+            if let project = draft.project { ROIDashboardView(store: store, project: project) }
+        }
         .onAppear {
             if draft.projectPath == nil, let first = availableProjectPaths.first {
                 draft.selectProject(first, in: store)
@@ -338,6 +342,11 @@ struct HomeDashboardView: View {
                 .controlSize(.small)
                 .fixedSize()
 
+                if draft.project != nil, store.backendCapabilities.contains(.analytics) {
+                    Button { showROI = true } label: { Label("项目 ROI", systemImage: "chart.bar.xaxis") }
+                        .buttonBorderShape(.capsule).controlSize(.small)
+                }
+
                 Button("打开数据库…") {
                     Platform.openDatabase(into: store)
                 }
@@ -562,6 +571,7 @@ struct HomeDashboardView: View {
                         session: session,
                         referenceNow: referenceNow,
                         onOpen: { Task { await Platform.openExternalSession(session, in: store, ui: ui) } },
+                        onDistill: { ui.openHandoff(from: session, in: store) },
                         onCreateRun: {
                             ui.openComposer(
                                 forProjectPath: session.projectPath,
@@ -606,20 +616,29 @@ private struct ExternalSessionRow: View {
     let session: ExternalAgentSession
     let referenceNow: Date
     let onOpen: () -> Void
+    let onDistill: () -> Void
     let onCreateRun: () -> Void
 
     @State private var hovering = false
 
     var body: some View {
-        Button(action: onOpen) {
-            rowLabel
+        HStack(spacing: 0) {
+            Button(action: onOpen) { rowLabel }
+                .buttonStyle(.plain)
+                .help(session.openActionHelp)
+                .accessibilityHint(session.openActionHelp)
+            Button(action: onDistill) {
+                Label("提炼上下文，交给团队开工", systemImage: "shippingbox")
+                    .labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .help("提炼上下文，交给团队开工")
+            .padding(.trailing, 14)
         }
-        .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(session.openActionHelp)
-        .accessibilityHint(session.openActionHelp)
         .contextMenu {
             Button(session.openActionTitle, action: onOpen)
+            Button("提炼上下文，交给团队开工", action: onDistill)
             Button("以标题新建 Qiao 运行…", action: onCreateRun)
             Divider()
             Button("复制会话标题") { Platform.copy(session.title) }

@@ -14,6 +14,11 @@ public struct QiaoAPIError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         message
     }
+
+    var isUnsupportedOperation: Bool {
+        code == "invalid_request" && (message.localizedStandardContains("unknown variant")
+            || message.localizedStandardContains("unrecognized"))
+    }
 }
 
 // MARK: - Pipeline Definition Wire Models (deny_unknown_fields compliant)
@@ -25,10 +30,10 @@ private struct PipelineField: CodingKey {
     init?(stringValue: String) { self.stringValue = stringValue }
 }
 
-private extension Decoder {
-    func pipelineFields<Key: CodingKey>(_ keys: Key.Type) throws -> KeyedDecodingContainer<Key> {
+extension Decoder {
+    func pipelineFields<Key: CodingKey>(_ keys: Key.Type, aliases: Set<String> = []) throws -> KeyedDecodingContainer<Key> {
         let fields = try container(keyedBy: PipelineField.self)
-        if let unknown = fields.allKeys.first(where: { Key(stringValue: $0.stringValue) == nil }) {
+        if let unknown = fields.allKeys.first(where: { Key(stringValue: $0.stringValue) == nil && !aliases.contains($0.stringValue) }) {
             throw DecodingError.dataCorruptedError(forKey: unknown, in: fields,
                 debugDescription: "管线包含未知字段 \(unknown.stringValue)")
         }
@@ -70,6 +75,12 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
     public var model: String?
     public var reasoningEffort: String?
     public var allowTakeover: Bool?
+    public var onConflict: OnConflictWire?
+    public var contractLockPaths: [String]?
+    public var lockCreatedPaths: Bool?
+    public var verifyRedCheck: [String]?
+    public var runsOn: PlacementWire?
+    public var redispatchPolicy: RedispatchPolicyWire?
     private var checks: [PipelineSetting]?
     private var retryPolicy: PipelineSetting?
     private var idleTimeoutSecs: UInt64?
@@ -82,6 +93,12 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         case id, agent, instruction, needs, dispatch, role, model, checks
         case reasoningEffort = "reasoning_effort"
         case allowTakeover = "allow_takeover"
+        case onConflict = "on_conflict"
+        case contractLockPaths = "contract_lock_paths"
+        case lockCreatedPaths = "lock_created_paths"
+        case verifyRedCheck = "verify_red_check"
+        case runsOn = "runs_on"
+        case redispatchPolicy = "redispatch_policy"
         case retryPolicy = "retry_policy"
         case idleTimeoutSecs = "idle_timeout_secs"
         case maxWallTimeSecs = "max_wall_time_secs"
@@ -96,7 +113,13 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         role: String? = nil,
         model: String? = nil,
         reasoningEffort: String? = nil,
-        allowTakeover: Bool? = nil
+        allowTakeover: Bool? = nil,
+        onConflict: OnConflictWire? = nil,
+        contractLockPaths: [String]? = nil,
+        lockCreatedPaths: Bool? = nil,
+        verifyRedCheck: [String]? = nil,
+        runsOn: PlacementWire? = nil,
+        redispatchPolicy: RedispatchPolicyWire? = nil
     ) {
         self.id = id
         self.agent = agent
@@ -107,6 +130,12 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         self.model = model
         self.reasoningEffort = reasoningEffort
         self.allowTakeover = allowTakeover
+        self.onConflict = onConflict
+        self.contractLockPaths = contractLockPaths
+        self.lockCreatedPaths = lockCreatedPaths
+        self.verifyRedCheck = verifyRedCheck
+        self.runsOn = runsOn
+        self.redispatchPolicy = redispatchPolicy
     }
 
     public init(from decoder: any Decoder) throws {
@@ -124,9 +153,15 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         idleTimeoutSecs = try c.decodeIfPresent(UInt64.self, forKey: .idleTimeoutSecs)
         maxWallTimeSecs = try c.decodeIfPresent(UInt64.self, forKey: .maxWallTimeSecs)
         allowTakeover = c.contains(.allowTakeover) ? try c.decode(Bool.self, forKey: .allowTakeover) : nil
+        onConflict = try c.decodeIfPresent(OnConflictWire.self, forKey: .onConflict)
+        contractLockPaths = c.contains(.contractLockPaths) ? try c.decode([String].self, forKey: .contractLockPaths) : nil
+        lockCreatedPaths = c.contains(.lockCreatedPaths) ? try c.decode(Bool.self, forKey: .lockCreatedPaths) : nil
+        verifyRedCheck = try c.decodeIfPresent([String].self, forKey: .verifyRedCheck)
+        runsOn = try c.decodeIfPresent(PlacementWire.self, forKey: .runsOn)
+        redispatchPolicy = try c.decodeIfPresent(RedispatchPolicyWire.self, forKey: .redispatchPolicy)
     }
 
-    var isCodingRole: Bool {
+    public var isCodingRole: Bool {
         role.map { $0 == "code" } ?? (dispatch == nil && TaskWire.nativeAgents.contains(agent))
     }
 }
@@ -161,16 +196,22 @@ private enum PipelineSetting: Codable, Hashable, Sendable {
 
 public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
     public var nodes: [PipelineNodeWire]
+    public var autoHeal: AutoHealPolicyWire?
+    public var contextCapsule: ContextCapsuleWire?
+    public var disablePlaybook: Bool?
+    public var workerPool: WorkerPoolPolicyWire?
     private var services: [String: [String: PipelineSetting]]?
     private var attachments: [[String: PipelineSetting]]?
     private var exportPolicyTOML: String?
     public private(set) var defaultModel: String?
     public private(set) var defaultEffort: String?
     private var retryPolicy: PipelineSetting?
-    private var onConflict: PipelineSetting?
+    public var onConflict: OnConflictWire?
 
     enum CodingKeys: String, CodingKey {
-        case nodes, services, attachments
+        case nodes, services, attachments, contextCapsule = "context_capsule", disablePlaybook = "disable_playbook"
+        case autoHeal = "auto_heal"
+        case workerPool = "worker_pool"
         case exportPolicyTOML = "export_policy_toml"
         case defaultModel = "default_model"
         case defaultEffort = "default_effort"
@@ -178,20 +219,36 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
         case onConflict = "on_conflict"
     }
 
-    public init(nodes: [PipelineNodeWire]) {
+    private enum Alias: String, CodingKey { case healBudget = "heal_budget" }
+
+    public init(nodes: [PipelineNodeWire], autoHeal: AutoHealPolicyWire? = nil, workerPool: WorkerPoolPolicyWire? = nil) {
         self.nodes = nodes
+        self.autoHeal = autoHeal
+        self.workerPool = workerPool
     }
 
     public init(from decoder: any Decoder) throws {
-        let c = try decoder.pipelineFields(CodingKeys.self)
+        let c = try decoder.pipelineFields(CodingKeys.self, aliases: [Alias.healBudget.rawValue])
+        let alias = try decoder.container(keyedBy: Alias.self)
+        if alias.contains(.healBudget) {
+            guard !c.contains(.autoHeal) else {
+                throw DecodingError.dataCorruptedError(forKey: .autoHeal, in: c, debugDescription: "重复定义自愈策略")
+            }
+            autoHeal = try alias.decodeIfPresent(AutoHealPolicyWire.self, forKey: .healBudget)
+        } else {
+            autoHeal = try c.decodeIfPresent(AutoHealPolicyWire.self, forKey: .autoHeal)
+        }
         nodes = try c.decode([PipelineNodeWire].self, forKey: .nodes)
+        contextCapsule = try c.decodeIfPresent(ContextCapsuleWire.self, forKey: .contextCapsule)
+        disablePlaybook = try c.decodeIfPresent(Bool.self, forKey: .disablePlaybook)
+        workerPool = try c.decodeIfPresent(WorkerPoolPolicyWire.self, forKey: .workerPool)
         services = c.contains(.services) ? try c.decode([String: [String: PipelineSetting]].self, forKey: .services) : nil
         attachments = c.contains(.attachments) ? try c.decode([[String: PipelineSetting]].self, forKey: .attachments) : nil
         exportPolicyTOML = try c.decodeIfPresent(String.self, forKey: .exportPolicyTOML)
         defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
         defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
         retryPolicy = try c.decodeIfPresent(PipelineSetting.self, forKey: .retryPolicy)
-        onConflict = try c.decodeIfPresent(PipelineSetting.self, forKey: .onConflict)
+        onConflict = try c.decodeIfPresent(OnConflictWire.self, forKey: .onConflict)
     }
 
     /// Mirrors `Pipeline::requires_project` in `crates/core/src/pipeline.rs`.
@@ -356,6 +413,7 @@ public struct EdgeWire: Codable, Sendable, Equatable, Hashable {
 public struct ApprovalWire: Codable, Sendable, Equatable, Hashable {
     public let taskID: Int64
     public let commit: String
+    public var reviewRevision: Int64? = nil
     public var mode: String?
     public var targetBranch: String?
     public var deliveredCommit: String?
@@ -363,6 +421,7 @@ public struct ApprovalWire: Codable, Sendable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey {
         case taskID = "task_id"
         case commit
+        case reviewRevision = "review_revision"
         case mode
         case targetBranch = "target_branch"
         case deliveredCommit = "delivered_commit"
@@ -382,17 +441,19 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
     public let approval: ApprovalWire?
     public var activeReviewRevision: Int64? = nil
     public var activeReviewTaskID: Int64? = nil
+    public var reviewGatePassed: Bool? = nil
     public var canEnqueue: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case project, tasks, edges, status, cursor, approval
         case activeReviewRevision = "active_review_revision"
         case activeReviewTaskID = "active_review_task_id"
+        case reviewGatePassed = "review_gate_passed"
         case canEnqueue = "can_enqueue"
     }
 
     public func approvalTask(events: [RunEventWire]) -> TaskWire? {
-        guard approval == nil, status == "completed", let revision = activeReviewRevision else { return nil }
+        guard approval == nil, status == "completed", reviewGatePassed != false, let revision = activeReviewRevision else { return nil }
         let taskID = activeReviewTaskID ?? events.last { $0.kind == "review_ready" && $0.status == "r\(revision)" }?.taskID
         let integrators = tasks.filter { $0.isIntegrator && $0.status == "completed" }
         if let taskID { return integrators.first { $0.id == taskID } }
@@ -578,11 +639,20 @@ public struct RunConfigWire: Codable, Sendable, Equatable {
     public let project: String?
     public let workDir: String
     public let check: [String]
+    public var snapshotCommand: [String]? = nil
+    public var snapshotDir: String? = nil
+    public var previewCommand: [String]? = nil
+    public var concurrency: UInt32? = nil
+
+    public var previewOptions: PreviewGateOptions {
+        .init(snapshotCommand: snapshotCommand, snapshotDir: snapshotDir, previewCommand: previewCommand)
+    }
 
     enum CodingKeys: String, CodingKey {
         case project
         case workDir = "work_dir"
-        case check
+        case check, concurrency
+        case snapshotCommand = "snapshot_command", snapshotDir = "snapshot_dir", previewCommand = "preview_command"
     }
 }
 
@@ -595,6 +665,8 @@ public struct ReviewWire: Codable, Sendable, Equatable {
     public let diffTruncated: Bool
     public let checkLog: String?
     public let logTruncated: Bool
+    public internal(set) var conflictResolution: ConflictInfoWire?
+    public var reviewGatePassed: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case taskID = "task_id"
@@ -605,6 +677,8 @@ public struct ReviewWire: Codable, Sendable, Equatable {
         case diffTruncated = "diff_truncated"
         case checkLog = "check_log"
         case logTruncated = "log_truncated"
+        case conflictResolution = "conflict_resolution"
+        case reviewGatePassed = "review_gate_passed"
     }
 
     public var shortCommit: String {
@@ -704,7 +778,7 @@ public struct CancelResponseWire: Codable, Sendable, Equatable {
     public let changed: Bool
 }
 
-public struct GuidanceReceiptWire: Decodable, Sendable {
+public struct GuidanceReceiptWire: Codable, Equatable, Sendable {
     public let outcome: String
     public let guidanceID: Int64
     public let taskID: Int64
@@ -737,12 +811,30 @@ public struct ApproveResponseWire: Codable, Sendable, Equatable {
 // MARK: - v2 Activity, Token Usage, Check Log & Project Runs Wire Models
 
 public enum BackendCapability: String, CaseIterable, Sendable, Hashable {
+    case hubNodes = "hub_nodes"
+    case hubEnroll = "hub_enroll"
+    case recipes
     case readiness
     case dispatchPlan
     case activity
     case usage
     case checkLog
     case projectRuns
+    case collisions, steer, guidance, takeover
+    case humanPatch = "human_patch"
+    case persistentGuidance
+    case conflictInfo
+    case resolveConflict
+    case contractLocks
+    case reviewVerdicts = "review_verdicts"
+    case healStatus = "heal_status"
+    case diffAttribution, reviseComments, previewArtifacts, deliveryStatus, rebaseVerify, prDraft, createPR
+    case contextCapsule = "context_capsule"
+    case playbookRead = "playbook_read"
+    case playbookDistill = "playbook_distill"
+    case timeline, analytics
+    case exportBundle = "export_bundle"
+    case inspectBundle = "inspect_bundle"
 }
 
 public struct TokenUsageWire: Codable, Sendable, Equatable, Hashable {

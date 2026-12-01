@@ -248,13 +248,18 @@ struct FlowView: View {
     private func nodeView(_ node: DAGLayoutNode, affected: Set<Int64>, tileWidth: CGFloat) -> some View {
         switch node.kind {
         case .task(let task):
+            let verdict = store.currentVerdict(for: task)
             TaskTile(
                 task: task,
+                conflict: store.conflictPresentation(for: task)?.phase,
+                contract: store.contractPresentation(for: task),
+                verdict: verdict,
                 parsedInstruction: store.parsedInstruction(for: task),
-                attempt: store.attemptCount(for: task.id),
+                attempt: verdict.map { Int($0.attempt) } ?? store.attemptCount(for: task.id),
                 isSelected: store.selectedTaskID == task.id && ui.isShowingInspector,
                 isKeyboardFocused: store.selectedTaskID == task.id && !ui.isShowingInspector,
                 isAffected: affected.contains(task.id),
+                overlapCount: store.collisionReport?.overlaps(for: task.id).count ?? 0,
                 lastChange: store.lastChange(for: task.id),
                 referenceNow: store.isPreview ? (store.events.last.flatMap { TimeFormat.date($0.timestamp) } ?? Date()) : Date(),
                 mcpOnline: store.sessions.contains { $0.agent == task.agent },
@@ -296,7 +301,12 @@ struct FlowView: View {
     private var gatePhase: GateCard.Phase {
         if let approval = snapshot.approval { return .merged(approval) }
         if snapshot.approvalTask(events: store.events) != nil { return .ready }
-        if !snapshot.tasks.contains(where: \.isIntegrator) { return .unconfigured }
+        let integrators = snapshot.tasks.filter(\.isIntegrator)
+        guard !integrators.isEmpty else { return .unconfigured }
+        if snapshot.reviewGatePassed == false,
+           snapshot.activeReviewRevision != nil || integrators.allSatisfy({ $0.status == "completed" }) {
+            return .awaitingReview
+        }
         return .waiting
     }
 
@@ -328,6 +338,7 @@ struct FlowView: View {
             specs.append(EdgeSpec(id: edge.id, from: edge.fromNodeID, to: edge.toNodeID, tone: tone))
         }
 
+        specs += store.collisionReport?.siblingConnectors(in: layout) ?? []
         guard snapshot.project != nil else { return specs }
 
         for node in layout.columns.first ?? [] {
@@ -353,6 +364,10 @@ struct FlowView: View {
             guard let a = anchors[spec.from], let b = anchors[spec.to] else { return nil }
             let from = geometry[a]
             let to = geometry[b]
+            if spec.tone == .collision {
+                return EdgeSegment(id: spec.id, start: CGPoint(x: from.maxX, y: from.maxY - 14),
+                                   end: CGPoint(x: to.maxX, y: to.minY + 14), tone: .collision)
+            }
             return EdgeSegment(
                 id: spec.id,
                 start: CGPoint(x: from.maxX + 1, y: from.midY),
@@ -364,7 +379,7 @@ struct FlowView: View {
 }
 
 struct EdgeSpec: Identifiable {
-    enum Tone { case done, active, pending, affected, success }
+    enum Tone { case done, active, pending, affected, success, collision }
     let id: String
     let from: String
     let to: String
@@ -390,12 +405,20 @@ private struct EdgeLayer: View {
                     let dx = max(20, (segment.end.x - segment.start.x) * 0.54)
                     var path = Path()
                     path.move(to: segment.start)
+                    let (color, style) = appearance(segment.tone, phase: phase)
+                    if segment.tone == .collision {
+                        let gutter = max(segment.start.x, segment.end.x) + 7
+                        path.addLine(to: CGPoint(x: gutter, y: segment.start.y))
+                        path.addLine(to: CGPoint(x: gutter, y: segment.end.y))
+                        path.addLine(to: segment.end)
+                        context.stroke(path, with: .color(color), style: style)
+                        continue
+                    }
                     path.addCurve(
                         to: segment.end,
                         control1: CGPoint(x: segment.start.x + dx, y: segment.start.y),
                         control2: CGPoint(x: segment.end.x - dx, y: segment.end.y)
                     )
-                    let (color, style) = appearance(segment.tone, phase: phase)
                     context.stroke(path, with: .color(color), style: style)
 
                     let cap = CGRect(x: segment.end.x - 2.5, y: segment.end.y - 2.5, width: 5, height: 5)
@@ -418,6 +441,8 @@ private struct EdgeLayer: View {
             return (Color.secondary.opacity(0.3), StrokeStyle(lineWidth: 1, lineCap: .round, dash: [2, 4]))
         case .affected:
             return (Color.orange, StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [5, 4], dashPhase: phase))
+        case .collision:
+            return (Color.orange.opacity(0.75), StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round, dash: [3, 3]))
         }
     }
 }
@@ -426,11 +451,15 @@ private struct EdgeLayer: View {
 
 private struct TaskTile: View {
     let task: TaskWire
+    let conflict: ConflictPhase?
+    let contract: ContractPresentation
+    let verdict: ReviewVerdictWire?
     let parsedInstruction: ParsedTaskInstruction
     let attempt: Int
     let isSelected: Bool
     var isKeyboardFocused: Bool = false
     let isAffected: Bool
+    let overlapCount: Int
     let lastChange: Date?
     var referenceNow: Date = Date()
     let mcpOnline: Bool
@@ -457,14 +486,26 @@ private struct TaskTile: View {
                 StatusGlyph(status: task.status, size: 15)
             }
 
-            Text(NodeNaming.detail(for: task, cached: parsedInstruction))
+            Text(verdict?.summary ?? NodeNaming.detail(for: task, cached: parsedInstruction))
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .lineLimit(2, reservesSpace: true)
                 .lineSpacing(1.5)
 
-            footer
-                .frame(height: 18)
+            if overlapCount > 0 || conflict != nil || contract.lock != nil || contract.hasPathViolation || contract.redUnexpectedlyPassed {
+                FlowLayout(spacing: 4) {
+                    if overlapCount > 0 { CollisionBadge(count: overlapCount) }
+                    if let conflict {
+                        EvidenceCapsule(title: conflict.title, symbol: "arrow.triangle.merge", tint: conflict.tint)
+                    }
+                    ContractBadges(evidence: contract)
+                }
+            }
+            Group {
+                if let verdict { ReviewVerdictPill(record: verdict) }
+                else { footer }
+            }
+            .frame(height: 18)
         }
         .padding(12)
         .frame(width: width, alignment: .leading)
@@ -646,6 +687,7 @@ private struct PierCard: View {
 private struct GateCard: View {
     enum Phase: Equatable {
         case waiting
+        case awaitingReview
         case unconfigured
         case ready
         case merged(ApprovalWire)
@@ -697,7 +739,7 @@ private struct GateCard: View {
         switch phase {
         case .merged: return .green
         case .ready: return .accentColor
-        case .waiting, .unconfigured: return .secondary
+        case .waiting, .awaitingReview, .unconfigured: return .secondary
         }
     }
 
@@ -705,7 +747,7 @@ private struct GateCard: View {
         switch phase {
         case .merged(let receipt): return "已交付 \(receipt.targetBranch ?? project.displayBranch)"
         case .ready: return "待合入 \(project.displayBranch)"
-        case .waiting, .unconfigured: return project.displayBranch
+        case .waiting, .awaitingReview, .unconfigured: return project.displayBranch
         }
     }
 
@@ -713,6 +755,7 @@ private struct GateCard: View {
         switch phase {
         case .merged(let receipt): return String((receipt.deliveredCommit ?? receipt.commit).prefix(7))
         case .ready: return "测试已通过"
+        case .awaitingReview: return "等待审查通过"
         case .waiting: return "等待集成校验"
         case .unconfigured: return "此流程未配置集成测试"
         }
@@ -722,7 +765,7 @@ private struct GateCard: View {
         switch phase {
         case .merged: return Color.green.opacity(0.12)
         case .ready: return Color.accentColor.opacity(0.08)
-        case .waiting, .unconfigured: return Palette.well
+        case .waiting, .awaitingReview, .unconfigured: return Palette.well
         }
     }
 }

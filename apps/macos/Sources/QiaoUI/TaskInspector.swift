@@ -29,6 +29,7 @@ struct TaskInspector: View {
     }
 
     private var hasAnyDiffOrLog: Bool {
+        if store.failedConflictResolutions[task.id] != nil { return true }
         if task.isReviewableGitTask { return true }
         if checkLogStream != nil { return true }
         if let liveWork {
@@ -71,19 +72,21 @@ struct TaskInspector: View {
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    switch tab {
-                    case .overview:
-                        overview
-                    case .changes:
-                        InspectorChangesSection(store: store, ui: ui, task: task)
-                    case .history:
-                        InspectorHistorySection(store: store, task: task)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        switch tab {
+                        case .overview:
+                            overview(scroll: scroll)
+                        case .changes:
+                            InspectorChangesSection(store: store, ui: ui, task: task)
+                        case .history:
+                            InspectorHistorySection(store: store, task: task)
+                        }
                     }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(18)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .task(id: task.id) {
@@ -149,9 +152,21 @@ struct TaskInspector: View {
     // MARK: Overview
 
     @ViewBuilder
-    private var overview: some View {
+    private func overview(scroll: ScrollViewProxy) -> some View {
+        CollisionRadarView(store: store, ui: ui, taskID: task.id)
+        SteeringTakeoverView(store: store, ui: ui, task: task, snapshot: snapshot, attempt: activeAttempt) {
+            scroll.scrollTo(SteeringTakeoverView.guidanceAnchor, anchor: .top)
+        }
+        ContractLockView(evidence: store.contractPresentation(for: task))
         decisionBanner
-        workProgressSection
+        if let verdict = store.currentVerdict(for: task) {
+            ReviewVerdictView(record: verdict)
+        } else {
+            workProgressSection
+        }
+        if let status = store.healStatus, status.isVisible {
+            AutoHealStatusView(status: status, tasks: snapshot.tasks)
+        }
         codingActivitySection
         PromptInspectorCard(
             ui: ui,
@@ -174,19 +189,16 @@ struct TaskInspector: View {
         }
     }
 
-    private var integrationConflict: MergeConflictWire? {
-        guard task.status == "failed", task.isIntegrator else { return nil }
-        return task.conflict ?? activeAttempt?.conflict
+    private var integrationConflict: ConflictPresentation? {
+        task.status == "failed" ? store.conflictPresentation(for: task) : nil
     }
 
     @ViewBuilder
     private var decisionBanner: some View {
         if let conflict = integrationConflict, let runID = store.selectedRunID {
-            let attempt = activeAttempt.flatMap { $0.conflict == nil || $0.conflict == conflict ? $0.number : nil }
-            ConflictResolutionView(store: store, ui: ui, runID: runID, taskID: task.id, attempt: attempt,
-                                   conflict: conflict, canResolve: runIsLive)
-                .id(attempt)
-            if runIsLive { guidanceEditor }
+            ConflictResolverView(store: store, ui: ui, runID: runID, task: task, conflict: conflict, canResolve: runIsLive)
+                .id(conflict.expectedAttempt)
+            if runIsLive && store.backendCapabilities.contains(.persistentGuidance) { guidanceEditor }
         } else if task.status == "failed" && runIsLive {
             VStack(alignment: .leading, spacing: 12) {
                 Callout(tint: .red, symbol: "exclamationmark.triangle.fill") {
@@ -252,8 +264,12 @@ struct TaskInspector: View {
                 }
             }
         }
-        if runIsLive && (task.status == "queued" || task.status == "claimed") {
-            guidanceEditor
+        if task.canSteer(in: snapshot), store.backendCapabilities.contains(.persistentGuidance) {
+            if store.backendCapabilities.contains(.steer) {
+                DisclosureGroup("持续指导") { guidanceEditor }.font(.callout)
+            } else {
+                guidanceEditor
+            }
         }
     }
 
@@ -267,25 +283,31 @@ struct TaskInspector: View {
                       text: $guidance, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...5)
-            Button("发送持续指导") {
-                guard let runID = store.selectedRunID else { return }
-                let submitted = guidanceText
-                Task {
-                    guard store.selectedRunID == runID, store.selectedTaskID == task.id,
-                          let receipt = await store.sendGuidance(taskID: task.id, text: submitted),
-                          store.selectedRunID == runID else { return }
-                    if guidanceText == submitted { guidance = "" }
-                    switch receipt.outcome {
-                    case "queued_for_next_attempt": ui.toast = .init(message: "已保存指导，代理下次领取时读取")
-                    case "delivered_in_flight": ui.toast = .init(message: "已将指导发往当前尝试")
-                    case "requires_revise_or_retry": ui.toast = .init(message: "已保存指导，重试或返工时生效")
-                    default: ui.toast = .init(message: "已保存任务指导")
-                    }
+            if store.backendCapabilities.contains(.persistentGuidance) {
+                persistentGuidanceButton
+            }
+        }
+    }
+
+    private var persistentGuidanceButton: some View {
+        Button("发送持续指导") {
+            guard let runID = store.selectedRunID else { return }
+            let submitted = guidanceText
+            Task {
+                guard store.selectedRunID == runID, store.selectedTaskID == task.id,
+                      let receipt = await store.sendGuidance(taskID: task.id, text: submitted),
+                      store.selectedRunID == runID else { return }
+                if guidanceText == submitted { guidance = "" }
+                switch receipt.outcome {
+                case "queued_for_next_attempt": ui.toast = .init(message: "已保存指导，代理下次领取时读取")
+                case "delivered_in_flight": ui.toast = .init(message: "已将指导发往当前尝试")
+                case "requires_revise_or_retry": ui.toast = .init(message: "已保存指导，重试或返工时生效")
+                default: ui.toast = .init(message: "已保存任务指导")
                 }
             }
-            .buttonStyle(.link)
-            .disabled(guidanceText.isEmpty || store.isPerformingAction)
         }
+        .buttonStyle(.link)
+        .disabled(guidanceText.isEmpty || store.isPerformingAction)
     }
 
     // MARK: Work Progress / Output
@@ -824,87 +846,6 @@ struct TaskInspector: View {
 }
 
 // MARK: - Supporting Subviews
-
-private struct ConflictResolutionView: View {
-    let store: WorkbenchStore
-    let ui: UIState
-    let runID: UUID
-    let taskID: Int64
-    let attempt: UInt32?
-    let conflict: MergeConflictWire
-    let canResolve: Bool
-
-    @State private var agent = "codex"
-    @State private var model = ""
-    @State private var effort = ""
-
-    private var efforts: [String] {
-        RoleModelPreference.efforts(for: agent)
-    }
-
-    var body: some View {
-        Callout(tint: .orange, symbol: "arrow.triangle.branch") {
-            Text("集成遇到合并冲突").font(.headline)
-            Text(conflict.summary).font(.caption).textSelection(.enabled)
-            ForEach(conflict.conflictedFiles, id: \.self) { path in
-                Text(verbatim: path).font(.callout.monospaced()).textSelection(.enabled)
-            }
-            Text(verbatim: conflict.worktree).font(.caption.monospaced()).textSelection(.enabled)
-            HStack {
-                Button("在访达中显示") { Platform.reveal(conflict.worktree) }
-                Button("复制工作树路径") { ui.copy(conflict.worktree, feedback: "已复制冲突工作树路径") }
-            }
-            .buttonStyle(.link)
-            if canResolve { resolutionActions }
-        }
-        .textFieldStyle(.roundedBorder)
-        .onChange(of: agent) { _, _ in model = ""; effort = "" }
-        .task(id: agent) {
-            if canResolve, store.modelCatalogs[agent] == nil { await store.refreshModelCatalog(for: agent) }
-        }
-    }
-
-    @ViewBuilder private var resolutionActions: some View {
-        Divider()
-        Picker("化解代理", selection: $agent) {
-            ForEach(TaskWire.nativeAgents, id: \.self) { Text(RoleStyle.name($0)).tag($0) }
-        }
-        HStack {
-            TextField("模型 ID（留空使用默认）", text: $model)
-            if let models = store.modelCatalogs[agent]?.models, !models.isEmpty {
-                Menu("模型目录") {
-                    ForEach(models, id: \.self) { name in Button(name) { model = name } }
-                }
-                .fixedSize()
-            }
-        }
-        Picker("推理深度", selection: $effort) {
-            Text("CLI 默认").tag("")
-            ForEach(efforts, id: \.self) { Text($0).tag($0) }
-        }
-        Button("指派代理化解冲突") {
-            guard let attempt else { return }
-            let modelID = model.trimmingCharacters(in: .whitespacesAndNewlines)
-            Task {
-                guard store.selectedRunID == runID, store.selectedTaskID == taskID else { return }
-                await store.resolveConflict(taskID: taskID, expectedAttempt: attempt, agent: agent,
-                                            model: modelID.isEmpty ? nil : modelID,
-                                            reasoningEffort: effort.isEmpty ? nil : effort)
-            }
-        }
-        .disabled(attempt == nil || store.isPerformingAction)
-        Divider()
-        Text("手动处理时，在上面的工作树中解决冲突并提交合并，再继续集成检查。").font(.caption)
-        Button("继续集成") {
-            guard let attempt else { return }
-            Task {
-                guard store.selectedRunID == runID, store.selectedTaskID == taskID else { return }
-                await store.continueIntegration(taskID: taskID, expectedAttempt: attempt)
-            }
-        }
-        .disabled(attempt == nil || store.isPerformingAction)
-    }
-}
 
 struct ClaimRecoveryView: View {
     @Bindable var store: WorkbenchStore

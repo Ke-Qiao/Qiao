@@ -29,6 +29,7 @@ struct RunInspector: View {
     @Environment(\.openWindow) private var openWindow
 
     @State private var copied: String?
+    @State private var evidence: ReviewCandidate?
     @State private var isDriverLogExpanded = false
     @State private var didAutoExpandLog = false
 
@@ -104,8 +105,14 @@ struct RunInspector: View {
                 HStack(spacing: 8) {
                     Button("显示数据库") { Platform.reveal(run.databasePath) }
                     Button("显示工作目录") { Platform.reveal(run.workDirPath) }
+                    if let url = run.pullRequestURL { Link("查看草稿 PR", destination: url) }
+                    if let candidate = ReviewCandidate(approvedBranchIn: store), store.backendCapabilities.contains(.prDraft) {
+                        Button("证据链 PR 预览…") { evidence = candidate }
+                    }
                 }
                 .controlSize(.small)
+
+                CollisionRadarView(store: store, ui: ui)
 
                 if let driver = store.driverStatus, !driver.log.isEmpty {
                     driverLogSection(driver: driver)
@@ -209,6 +216,9 @@ struct RunInspector: View {
             }
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .sheet(item: $evidence) {
+            EvidencePRSheet(store: store, candidate: $0, initialBranch: store.snapshot?.approval?.targetBranch ?? "")
         }
         .onAppear {
             autoExpandDriverLogIfNeeded()

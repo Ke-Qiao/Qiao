@@ -14,7 +14,8 @@ struct InspectorHistorySection: View {
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(attempts.reversed().enumerated()), id: \.element.number) { index, attempt in
-                    AttemptRow(task: task, attempt: attempt, isLast: index == attempts.count - 1)
+                    let verdict = task.role == "review" ? store.reviewVerdicts.first { $0.taskID == task.id && $0.attempt == attempt.number } : nil
+                    AttemptRow(task: task, attempt: attempt, isLast: index == attempts.count - 1, verdict: verdict)
                 }
             }
         }
@@ -25,6 +26,7 @@ struct AttemptRow: View {
     let task: TaskWire
     let attempt: AttemptWire
     let isLast: Bool
+    var verdict: ReviewVerdictWire? = nil
 
     var body: some View {
         let style = StatusStyle.of(attempt.status)
@@ -66,7 +68,9 @@ struct AttemptRow: View {
                         .labelStyle(CompactLabelStyle())
                         .help(UsageFormatter.cacheBreakdownTooltip(usage))
                 }
-                if case .gitChange(let change) = parsed {
+                if let verdict {
+                    ReviewVerdictView(record: verdict)
+                } else if case .gitChange(let change) = parsed {
                     CommitChip(commit: change.commit)
                 } else if let brief = parsed.briefSummary {
                     Text(NodeNaming.humanize(brief))

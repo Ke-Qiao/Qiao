@@ -62,12 +62,15 @@ public struct StandaloneRunWindowView: View {
 struct RunContainerView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
+    @State private var archive: QiaoRunBundleWire?
+    @State private var inspectingArchive = false
 
     var body: some View {
         content
             .navigationTitle(ui.activeWorkspace(primaryStore: store).store.selectedRun?.title ?? "Qiao")
             .toolbar(removing: .title)
             .toolbar { toolbarContent }
+            .sheet(item: $archive) { ArchiveReplaySheet(bundle: $0) }
     }
 
     @ViewBuilder
@@ -171,13 +174,13 @@ struct RunContainerView: View {
             } else {
                 ToolbarItem(placement: .principal) {
                     Picker("视图", selection: $ui.mode) {
-                        ForEach(FlowMode.allCases) { mode in
+                        ForEach(FlowMode.available(in: store)) { mode in
                             Text(mode.rawValue).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(width: 150)
+                    .frame(width: 196)
                 }
             }
 
@@ -211,6 +214,12 @@ struct RunContainerView: View {
                             .disabled(target.store.isPerformingAction)
                     }
                     Divider()
+                    if target.store.backendCapabilities.contains(.exportBundle) {
+                        Button("导出黑匣子 (.qiaorun)…") { ArchivePanels.export(run, in: target.store, ui: target.ui) }
+                    }
+                    if target.store.backendCapabilities.contains(.inspectBundle) {
+                        openArchiveButton(in: target.store)
+                    }
                     Button("复制 MCP 连接命令") {
                         target.ui.copy(target.store.mcpCommandString(for: run), feedback: "已复制 MCP 连接命令")
                     }
@@ -238,7 +247,23 @@ struct RunContainerView: View {
                     .help("显示或隐藏详情面板 (⌥⌘I)")
                 }
             }
+        } else if store.backendCapabilities.contains(.inspectBundle) {
+            ToolbarItem(placement: .primaryAction) {
+                openArchiveButton(in: store)
+            }
         }
+    }
+
+    private func openArchiveButton(in source: WorkbenchStore) -> some View {
+        Button(inspectingArchive ? "正在校验档案…" : "打开黑匣子档案…") {
+            inspectingArchive = true
+            Task {
+                defer { inspectingArchive = false }
+                do { archive = try await ArchivePanels.inspect(in: source) }
+                catch { source.bannerErrorMessage = error.localizedDescription }
+            }
+        }
+        .disabled(inspectingArchive)
     }
 
     private struct DriverAction {

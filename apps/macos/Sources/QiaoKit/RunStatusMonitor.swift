@@ -257,6 +257,7 @@ public final class RunStatusMonitor {
         var mutableRuns = runs
         var didMutateRuns = false
         var fineInspectionTargets: [RunRecord] = []
+        var pendingSignatures: [UUID: (path: String, signature: RunCoarseSignature)] = [:]
         var discoveredByProjectKey: [String: [DiscoveredProjectRun]] = [:]
 
         // --- Tier 1: Coarse scan per project via `qiao project-runs` ---
@@ -323,6 +324,7 @@ public final class RunStatusMonitor {
                             updated.lastKnownStatus = sampled.status
                             updated.isApproved = sampled.approved ?? updated.isApproved
                             updated.sidebarStatus.completed = sampled.taskCounts["completed"] ?? 0
+                            updated.sidebarStatus.claimed = sampled.taskCounts["claimed"] ?? 0
                             updated.sidebarStatus.total = sampled.taskCounts.values.reduce(0, +)
                             if let driver = sampled.driverState { updated.sidebarStatus.driverState = driver }
                             if updated != mutableRuns[idx] {
@@ -335,7 +337,7 @@ public final class RunStatusMonitor {
                         // tasks periodically. This also advances the notification grace timer.
                         let recheckQueued = hasQueuedTasks && runFallbackThisTick
                         if prevSig != mergedSig || recheckQueued {
-                            signaturesByCanonicalDB[cdb] = mergedSig
+                            pendingSignatures[run.id] = (cdb, mergedSig)
                             fineInspectionTargets.append(run)
                         }
                     }
@@ -370,6 +372,10 @@ public final class RunStatusMonitor {
 
         for (run, fine) in inspectedResults {
             guard let idx = mutableRuns.firstIndex(where: { $0.id == run.id }) else { continue }
+            // Keep retrying a changed run until its per-task attention targets are available.
+            if let pending = pendingSignatures[run.id] {
+                signaturesByCanonicalDB[pending.path] = pending.signature
+            }
             let snap = fine.snapshot
             let previous = mutableRuns[idx]
             mutableRuns[idx].updateStatus(snapshot: snap, driver: fine.driverStatus, models: fine.modelPolicy, sessions: fine.sessions)

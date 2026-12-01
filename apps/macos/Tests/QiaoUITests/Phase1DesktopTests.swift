@@ -167,7 +167,8 @@ struct Phase1DesktopTests {
     }
 
     @Test func settingsSearchMatchesControlsAndToolDetailsStayConcise() throws {
-        #expect(QiaoSettingsCategory.allCases.count == 6)
+        #expect(QiaoSettingsCategory.allCases == [.general, .agents, .workers, .models, .discovery, .notifications, .about])
+        #expect(SettingsSearchTopic.workers.matches("配对") && SettingsSearchTopic.menuBar.matches("菜单栏"))
         #expect(SettingsSearchTopic.launch.matches("last run"))
         #expect(SettingsSearchTopic.about.matches("后端版本"))
         #expect(SettingsSearchTopic.mcp.matches("MCP setup"))

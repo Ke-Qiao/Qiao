@@ -6,6 +6,26 @@ private struct SimpleOpPayload: Encodable, Sendable {
     let op: String
 }
 
+private struct HubRequest: Encodable, Sendable {
+    let op: String
+    let stateDir: String?
+    var host: String?
+    var port: UInt16?
+    var ttlSecs: UInt32?
+
+    enum CodingKeys: String, CodingKey {
+        case op, host, port, stateDir = "state_dir", ttlSecs = "ttl_secs"
+    }
+}
+
+private struct RecipesRequest: Encodable, Sendable {
+    let op = "recipes"
+    let project: String?
+}
+
+private struct HubNodesResult: Decodable { let nodes: [HubNodeWire] }
+private struct RecipesResult: Decodable { let recipes: [RecipeWire] }
+
 private struct ModelsOpPayload: Encodable, Sendable {
     let op = "models"
     let agent: String
@@ -60,16 +80,23 @@ private struct ValidateOpPayload: Encodable, Sendable {
 }
 
 private struct SubmitOpPayload: Encodable, Sendable {
-    let op = "submit"
-    let pipeline: PipelineWire
-    let request: String
+    let op: String
+    var pipeline: PipelineWire?
+    var request: String
     let project: String?
+    var contextCapsule: ContextCapsuleWire?
+    var disablePlaybook: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case op, pipeline, request, project, contextCapsule = "context_capsule", disablePlaybook = "disable_playbook"
+    }
 }
 
-private struct SubmitAutoOpPayload: Encodable, Sendable {
-    let op = "submit_auto"
-    let request: String
-    let project: String?
+private struct PlaybookDistillRequest: Encodable, Sendable {
+    let op = "playbook_distill"
+    let project: String
+    let library: String
+    let write: Bool
 }
 
 private struct EnqueueOpPayload: Encodable, Sendable {
@@ -89,12 +116,16 @@ private struct StartOpPayload: Encodable, Sendable {
     let project: String?
     let workDir: String
     let check: [String]
+    let snapshotCommand: [String]?
+    let snapshotDir: String?
+    let previewCommand: [String]?
 
     enum CodingKeys: String, CodingKey {
         case op
         case project
         case workDir = "work_dir"
         case check
+        case snapshotCommand = "snapshot_command", snapshotDir = "snapshot_dir", previewCommand = "preview_command"
     }
 }
 
@@ -278,7 +309,9 @@ public actor QiaoIPCClient {
     private var nextRequestID: UInt64 = 1
     private var pendingContinuations: [UInt64: CheckedContinuation<Data, any Error>] = [:]
     private var pendingOrder: [UInt64] = []
+    private var unsupportedOperations: [BackendCapability: QiaoAPIError] = [:]
     private var stderrTail: String = ""
+    var unsupportedCapabilities: Set<BackendCapability> { Set(unsupportedOperations.keys) }
 
     public init(
         executableURL: URL, databaseURL: URL,
@@ -307,6 +340,24 @@ public actor QiaoIPCClient {
 
     public func inventory() async throws -> InventoryWire {
         try await call(SimpleOpPayload(op: "inventory"))
+    }
+
+    /// A nil result identifies a helper predating the operation. An empty list is a successful reply.
+    public func hubNodes(stateDir: URL? = nil) async throws -> [HubNodeWire]? {
+        let result: HubNodesResult? = try await supportedCall(.hubNodes,
+            HubRequest(op: "hub_nodes", stateDir: stateDir?.path))
+        return result?.nodes
+    }
+
+    public func hubEnroll(host: String? = nil, port: UInt16? = nil, ttlSecs: UInt32? = nil,
+                          stateDir: URL? = nil) async throws -> HubEnrollWire? {
+        try await supportedCall(.hubEnroll, HubRequest(op: "hub_enroll", stateDir: stateDir?.path,
+                                                       host: host, port: port, ttlSecs: ttlSecs))
+    }
+
+    public func recipes(project: String? = nil) async throws -> [RecipeWire]? {
+        let result: RecipesResult? = try await supportedCall(.recipes, RecipesRequest(project: project))
+        return result?.recipes
     }
 
     public func cleanup(dryRun: Bool, library: URL? = nil, keepLatestAttempt: Bool = false) async throws -> CleanupReport {
@@ -358,23 +409,96 @@ public actor QiaoIPCClient {
 
     @discardableResult
     public func validate(pipeline: PipelineWire) async throws -> Bool {
-        let res: ValidateResponseWire = try await call(ValidateOpPayload(pipeline: pipeline))
+        let res: ValidateResponseWire
+        do { res = try await call(ValidateOpPayload(pipeline: pipeline)) }
+        catch let error as QiaoAPIError where error.code == "invalid_request" && Self.isLegacyHandoffField(error.message) {
+            var legacy = pipeline
+            legacy.contextCapsule = nil
+            legacy.disablePlaybook = nil
+            res = try await call(ValidateOpPayload(pipeline: legacy))
+        }
         return res.valid
     }
 
     public func submit(
         pipeline: PipelineWire,
         request: String,
-        projectPath: String?
+        projectPath: String?, contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false
     ) async throws -> [String: Int64] {
-        try await call(SubmitOpPayload(pipeline: pipeline, request: request, project: projectPath))
+        try await submit(SubmitOpPayload(op: "submit", pipeline: pipeline, request: request, project: projectPath,
+                                         contextCapsule: contextCapsule, disablePlaybook: disablePlaybook ? true : nil))
     }
 
     public func submitAuto(
         request: String,
-        projectPath: String?
+        projectPath: String?, contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false
     ) async throws -> [String: Int64] {
-        try await call(SubmitAutoOpPayload(request: request, project: projectPath))
+        try await submit(SubmitOpPayload(op: "submit_auto", request: request, project: projectPath,
+                                         contextCapsule: contextCapsule, disablePlaybook: disablePlaybook ? true : nil))
+    }
+
+    // Rust rejects unknown fields before dispatch. Only this rejection is safe to retry.
+    private func submit(_ payload: SubmitOpPayload) async throws -> [String: Int64] {
+        do { return try await call(payload) }
+        catch let error as QiaoAPIError where error.code == "invalid_request" && Self.isLegacyHandoffField(error.message) {
+            var legacy = payload
+            if let capsule = payload.contextCapsule ?? payload.pipeline?.contextCapsule {
+                legacy.request += "\n\n" + capsule.legacyPrompt
+            }
+            legacy.contextCapsule = nil
+            legacy.disablePlaybook = nil
+            legacy.pipeline?.contextCapsule = nil
+            legacy.pipeline?.disablePlaybook = nil
+            return try await call(legacy)
+        }
+    }
+
+    private static func isLegacyHandoffField(_ message: String) -> Bool {
+        message.hasPrefix("unknown field `context_capsule`") || message.hasPrefix("unknown field `disable_playbook`")
+    }
+
+    public func supports(_ capability: BackendCapability) -> Bool { unsupportedOperations[capability] == nil }
+
+    /// Some reads (for example, context_capsule) legitimately return null on a capable backend.
+    private func supportedCall<P: Encodable & Sendable, R: Decodable & Sendable>(
+        _ capability: BackendCapability, _ payload: P, allowsNull: Bool = false
+    ) async throws -> R? {
+        guard supports(capability) else { return nil }
+        do {
+            if allowsNull { return try await callOptional(payload, capability: capability) }
+            let result: R = try await call(payload, capability: capability)
+            return result
+        } catch let error as QiaoAPIError where unsupportedOperations[capability] == error {
+            return nil
+        }
+    }
+
+    public func contextCapsule() async throws -> ContextCapsuleWire? {
+        try await supportedCall(.contextCapsule, SimpleOpPayload(op: "context_capsule"), allowsNull: true)
+    }
+
+    public func playbookRead(project: String) async throws -> PlaybookReadWire? {
+        try await supportedCall(.playbookRead, ["op": "playbook_read", "project": project], allowsNull: true)
+    }
+
+    public func playbookDistill(project: String, library: String, write: Bool = false) async throws -> PlaybookDistillWire? {
+        try await supportedCall(.playbookDistill, PlaybookDistillRequest(project: project, library: library, write: write), allowsNull: true)
+    }
+
+    public func timeline() async throws -> TimelineWire? {
+        try await supportedCall(.timeline, SimpleOpPayload(op: "timeline"), allowsNull: true)
+    }
+
+    public func analytics(project: String, library: String) async throws -> ROIAnalyticsWire? {
+        try await supportedCall(.analytics, ["op": "analytics", "project": project, "library": library], allowsNull: true)
+    }
+
+    public func exportBundle(out: URL) async throws -> QiaoRunExportWire? {
+        try await supportedCall(.exportBundle, ["op": "export_bundle", "out": out.path], allowsNull: true)
+    }
+
+    public func inspectBundle(file: URL) async throws -> QiaoRunBundleWire? {
+        try await supportedCall(.inspectBundle, ["op": "inspect_bundle", "file": file.path], allowsNull: true)
     }
 
     public func enqueue(agent: String, instruction: String) async throws -> TaskWire {
@@ -406,8 +530,11 @@ public actor QiaoIPCClient {
         try await call(SimpleOpPayload(op: "driver"))
     }
 
-    public func start(projectPath: String?, workDirPath: String, check: [String]) async throws -> DriverStatusWire {
-        try await call(StartOpPayload(project: projectPath, workDir: workDirPath, check: check))
+    public func start(projectPath: String?, workDirPath: String, check: [String],
+                      previewOptions: PreviewGateOptions = .init()) async throws -> DriverStatusWire {
+        try await call(StartOpPayload(project: projectPath, workDir: workDirPath, check: check,
+                                      snapshotCommand: previewOptions.snapshotCommand, snapshotDir: previewOptions.snapshotDir,
+                                      previewCommand: previewOptions.previewCommand))
     }
 
     public func runConfig() async throws -> RunConfigWire? {
@@ -431,10 +558,23 @@ public actor QiaoIPCClient {
         try await call(TaskOpPayload(op: "status", task: task))
     }
 
+    public func conflictInfo(task: Int64) async throws -> ConflictInfoWire? {
+        try await callOptional(TaskOpPayload(op: "conflict_info", task: task), capability: .conflictInfo)
+    }
+
+    public func contractLocks() async throws -> ContractLocksWire {
+        try await call(SimpleOpPayload(op: "contract_locks"), capability: .contractLocks)
+    }
+
+    func failedConflictReview(task: Int64) async throws -> FailedConflictReviewWire {
+        try await call(TaskOpPayload(op: "review", task: task))
+    }
+
     public func resolveConflict(task: Int64, expectedAttempt: UInt32, agent: String,
                                 model: String? = nil, reasoningEffort: String? = nil) async throws -> TaskWire {
         try await call(IntegrationRecoveryPayload(op: "resolve_conflict", task: task, expectedAttempt: expectedAttempt,
-                                                  agent: agent, model: model, reasoningEffort: reasoningEffort))
+                                                  agent: agent, model: model, reasoningEffort: reasoningEffort),
+                       capability: .resolveConflict)
     }
 
     public func continueIntegration(task: Int64, expectedAttempt: UInt32) async throws -> TaskWire {
@@ -447,6 +587,32 @@ public actor QiaoIPCClient {
 
     public func guidance(task: Int64, text: String) async throws -> GuidanceReceiptWire {
         try await call(GuidancePayload(task: task, text: text))
+    }
+
+    public func collisions() async throws -> CollisionReportWire? {
+        try await supportedCall(.collisions, SimpleOpPayload(op: "collisions"))
+    }
+
+    public func guidance(task: Int64) async throws -> [GuidanceEntryWire]? {
+        try await supportedCall(.guidance, TaskOpPayload(op: "guidance", task: task))
+    }
+
+    public func steer(task: Int64, message: String, expectedAttempt: UInt32? = nil,
+                      mode: SteeringMode = .nextTurn, invalidateInFlight: Bool = false) async throws -> GuidanceReceiptWire? {
+        try await supportedCall(.steer, SteerPayload(task: task, expectedAttempt: expectedAttempt, message: message,
+                                                      mode: mode, invalidateInFlight: invalidateInFlight))
+    }
+
+    public func takeover(task: Int64, to: String, expectedAttempt: UInt32, model: String? = nil,
+                         effort: String? = nil, reason: String? = nil, preserveWorktree: Bool = false,
+                         forceStop: Bool = false) async throws -> TakeoverReceiptWire? {
+        try await supportedCall(.takeover, TakeoverPayload(task: task, expectedAttempt: expectedAttempt, to: to,
+                                                             model: model, effort: effort, reason: reason,
+                                                             preserveWorktree: preserveWorktree, forceStop: forceStop))
+    }
+
+    public func humanPatch(task: Int64, expectedAttempt: UInt32, summary: String? = nil) async throws -> HumanPatchReceiptWire? {
+        try await supportedCall(.humanPatch, HumanPatchPayload(task: task, expectedAttempt: expectedAttempt, summary: summary))
     }
 
     public func reclaim(task: Int64, expectedAttempt: UInt32) async throws -> ReclaimedWorktreeWire {
@@ -475,6 +641,59 @@ public actor QiaoIPCClient {
 
     public func review(task: Int64) async throws -> ReviewWire {
         try await call(TaskOpPayload(op: "review", task: task))
+    }
+
+    public func reviewVerdicts() async throws -> [ReviewVerdictWire] {
+        try await supportedCall(.reviewVerdicts, SimpleOpPayload(op: "review_verdicts")) ?? []
+    }
+
+    public func healStatus() async throws -> HealStatusWire? {
+        try await supportedCall(.healStatus, SimpleOpPayload(op: "heal_status"))
+    }
+
+    public func diffAttribution(task: Int64) async throws -> DiffAttributionWire? {
+        try await supportedCall(.diffAttribution, TaskOpPayload(op: "diff_attribution", task: task))
+    }
+
+    public func reviseComments(integrationTask: Int64, comments: [InlineDiffCommentWire],
+                               model: String? = nil, reasoningEffort: String? = nil) async throws -> ReviseCommentsWire? {
+        try await supportedCall(.reviseComments, ReviseCommentsRequest(integrationTask: integrationTask, comments: comments,
+                                                                       model: model, reasoningEffort: reasoningEffort))
+    }
+
+    public func previewArtifacts(task: Int64, attempt: UInt32? = nil) async throws -> PreviewArtifactsWire? {
+        try await supportedCall(.previewArtifacts, PreviewArtifactsRequest(task: task, attempt: attempt))
+    }
+
+    /// The diagnostics connection has no database. Recognized reads may fail on the missing task.
+    /// Only an unknown operation changes the capability set, and these probes cannot modify a run.
+    func unavailableReviewReads() async -> Set<BackendCapability> {
+        _ = try? await diffAttribution(task: 0)
+        _ = try? await previewArtifacts(task: 0)
+        _ = try? await deliveryStatus(project: ".", task: 0)
+        _ = try? await prDraft(project: ".", task: 0)
+        return unsupportedCapabilities
+    }
+
+    public func deliveryStatus(project: String, task: Int64) async throws -> DeliveryStatusWire? {
+        try await supportedCall(.deliveryStatus, ReviewDeliveryRequest(op: "delivery_status", project: project, task: task))
+    }
+
+    public func rebaseVerify(project: String, task: Int64, expect: String, reviewRevision: Int64,
+                             onto: String? = nil) async throws -> RebaseVerifyWire? {
+        try await supportedCall(.rebaseVerify, ReviewDeliveryRequest(op: "rebase_verify", project: project, task: task,
+                                expect: expect, reviewRevision: reviewRevision, onto: onto))
+    }
+
+    public func prDraft(project: String, task: Int64, title: String? = nil) async throws -> PRDraftWire? {
+        try await supportedCall(.prDraft, ReviewDeliveryRequest(op: "pr_draft", project: project, task: task, title: title))
+    }
+
+    public func createPR(project: String, task: Int64, expect: String, reviewRevision: Int64, targetBranch: String,
+                         baseBranch: String? = nil, push: Bool = false, dryRun: Bool = true) async throws -> CreatePRWire? {
+        try await supportedCall(.createPR, ReviewDeliveryRequest(op: "create_pr", project: project, task: task,
+                                expect: expect, reviewRevision: reviewRevision, targetBranch: targetBranch,
+                                baseBranch: baseBranch, push: push, dryRun: dryRun))
     }
 
     public func revise(
@@ -546,17 +765,18 @@ public actor QiaoIPCClient {
     // MARK: - Connection & Framing Mechanics
 
     private func call<Payload: Encodable & Sendable, ResultValue: Decodable & Sendable>(
-        _ payload: Payload
+        _ payload: Payload, capability: BackendCapability? = nil
     ) async throws -> ResultValue {
-        guard let value: ResultValue = try await callOptional(payload) else {
+        guard let value: ResultValue = try await callOptional(payload, capability: capability) else {
             throw QiaoAPIError(code: "empty_result", message: "后端回复未包含有效数据")
         }
         return value
     }
 
     private func callOptional<Payload: Encodable & Sendable, ResultValue: Decodable & Sendable>(
-        _ payload: Payload
+        _ payload: Payload, capability: BackendCapability? = nil
     ) async throws -> ResultValue? {
+        if let capability, let error = unsupportedOperations[capability] { throw error }
         try ensureRunningProcess()
 
         let requestID = nextRequestID
@@ -587,9 +807,31 @@ public actor QiaoIPCClient {
 
         let decoded = try JSONDecoder().decode(WireReplyEnvelope<ResultValue>.self, from: responseLineData)
         if let err = decoded.error {
-            throw QiaoAPIError(code: err.code, message: err.message)
+            let error = QiaoAPIError(code: err.code, message: err.message)
+            if let capability { recordUnsupported(error, for: capability) }
+            throw error
         }
         return decoded.result
+    }
+
+    private func recordUnsupported(_ error: QiaoAPIError, for capability: BackendCapability) {
+        let writeOnlyGuidance = capability == .guidance && error.code == "invalid_request"
+            && error.message.contains("missing field `text`")
+        guard writeOnlyGuidance || error.isUnsupportedOperation else { return }
+        unsupportedOperations[capability] = error
+        guard capability == .guidance else { return }
+
+        if writeOnlyGuidance {
+            // The original guidance operation accepts text, but predates these steering actions.
+            for action in [BackendCapability.steer, .takeover, .humanPatch] { unsupportedOperations[action] = error }
+        } else {
+            unsupportedOperations[.persistentGuidance] = error
+            if let list = error.message.range(of: "expected one of ") {
+                let advertised = error.message[list.upperBound...]
+                let actions: [BackendCapability] = [.collisions, .steer, .takeover, .humanPatch]
+                for action in actions where !advertised.contains("`\(action.rawValue)`") { unsupportedOperations[action] = error }
+            }
+        }
     }
 
     private func ensureRunningProcess() throws {
@@ -641,12 +883,15 @@ public actor QiaoIPCClient {
             while true {
                 let chunk = stdoutReadHandle.availableData
                 if chunk.isEmpty { break }
-                buffer.append(chunk)
-                while let newline = buffer.firstIndex(of: 0x0A) {
-                    let line = Data(buffer[..<newline])
-                    buffer.removeSubrange(...newline)
-                    if !line.isEmpty { writer.yield(line) }
+                // An inspected archive can be 64 MiB. Search each incoming byte only once.
+                var remainder = chunk[...]
+                while let newline = remainder.firstIndex(of: 0x0A) {
+                    buffer.append(contentsOf: remainder[..<newline])
+                    if !buffer.isEmpty { writer.yield(buffer) }
+                    buffer = Data()
+                    remainder = remainder[remainder.index(after: newline)...]
                 }
+                buffer.append(contentsOf: remainder)
             }
             writer.finish()
         }

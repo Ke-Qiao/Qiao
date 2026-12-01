@@ -3,11 +3,8 @@ import Foundation
 extension WorkbenchStore {
     // MARK: - Capability Detection Helper (N1.1)
 
-    public static func isUnsupportedOperationError(_ error: any Error) -> Bool {
-        guard let apiError = error as? QiaoAPIError else { return false }
-        return apiError.code == "invalid_request"
-            && (apiError.message.localizedStandardContains("unknown variant")
-                || apiError.message.localizedStandardContains("unrecognized"))
+    nonisolated public static func isUnsupportedOperationError(_ error: any Error) -> Bool {
+        (error as? QiaoAPIError)?.isUnsupportedOperation == true
     }
 
     /// Invokes a capability-gated operation; if the backend binary is older and reports an unknown variant,
@@ -18,10 +15,11 @@ extension WorkbenchStore {
         _ work: () async throws -> T
     ) async -> T? {
         guard backendCapabilities.contains(capability) else { return nil }
+        let client = activeClient
         do {
             return try await work()
         } catch {
-            if Self.isUnsupportedOperationError(error) {
+            if activeClient === client, Self.isUnsupportedOperationError(error) {
                 backendCapabilities.remove(capability)
             }
             return nil
@@ -50,11 +48,20 @@ extension WorkbenchStore {
         hasSessionSample = false
         events = []
         runUsage = nil
+        collisionReport = nil
+        nextCollisionCheck = nil
+        taskGuidance = [:]
+        reviewVerdicts = []
+        reviewVerdictsCursor = nil
+        healStatus = nil
         taskActivityStreams = [:]
         taskCheckLogStreams = [:]
         selectedTaskID = nil
         taskAttempts = [:]
         taskReviews = [:]
+        conflictInfoByTask = [:]
+        failedConflictResolutions = [:]
+        contractLocks = nil
         reclaimedWorktrees = [:]
         queuedTaskReadiness = nil
         dispatchPlans = [:]
@@ -110,6 +117,7 @@ extension WorkbenchStore {
 
     public func reloadBackendConfiguration() async {
         backendCapabilities = Set(BackendCapability.allCases)
+        resetHubClient()
         statusMonitor.reset()
         resetAttachment()
         refreshExecutableLocation()
@@ -119,7 +127,7 @@ extension WorkbenchStore {
 
     /// Loads review evidence for one task without changing the selection.
     public func loadReview(taskID: Int64) async {
-        guard !isPreview, let activeClient,
+        guard let activeClient,
               let task = snapshot?.tasks.first(where: { $0.id == taskID }), task.isReviewableGitTask else { return }
         let revision = task.isIntegrator ? snapshot?.activeReviewRevision : nil
         if let cached = taskReviews[taskID], cached.reviewRevision == revision { return }
@@ -168,12 +176,32 @@ extension WorkbenchStore {
             let (driver, models, tools, sessions) = await (try? drv, try? policy, try? inv, try? hosts)
             guard activeClient === client, snap.cursor >= (snapshot?.cursor ?? 0) else { return }
 
+            let readVerdicts = backendCapabilities.contains(.reviewVerdicts) && (full || reviewVerdictsCursor != snap.cursor)
+            // Token reports can arrive between run events while a worker is active.
+            let meterIsLive = healStatus?.isVisible == true && snap.status == "running"
+            let readHeal = backendCapabilities.contains(.healStatus) && (full || !received.isEmpty || healStatus == nil || meterIsLive)
+            if readVerdicts || readHeal {
+                async let verdicts = readVerdicts ? try? client.reviewVerdicts() : nil
+                async let healing = readHeal ? try? client.healStatus() : nil
+                let (records, status) = await (verdicts, healing)
+                let unsupported = await client.unsupportedCapabilities
+                guard activeClient === client, snap.cursor >= (snapshot?.cursor ?? 0) else { return }
+                backendCapabilities.subtract(unsupported)
+                if readVerdicts {
+                    reviewVerdicts = records ?? []
+                    reviewVerdictsCursor = records == nil ? nil : snap.cursor
+                }
+                if readHeal { healStatus = status }
+            }
+
             let lastSeen = events.last?.seq ?? 0
             let fresh = received.filter { $0.seq > lastSeen }
             events.append(contentsOf: fresh)
             for event in fresh {
                 if let id = event.taskID {
                     taskReviews.removeValue(forKey: id)
+                    conflictInfoByTask.removeValue(forKey: id)
+                    failedConflictResolutions.removeValue(forKey: id)
                     taskAttempts.removeValue(forKey: id)
                     dispatchPlans.removeValue(forKey: id)
                 }
@@ -185,8 +213,11 @@ extension WorkbenchStore {
             self.sessions = sessions ?? []
             hasSessionSample = sessions != nil
 
-            // N1.3: Probe / refresh run-level token usage when full or when events arrived
+            // Refresh run-wide evidence on attachment and when the event journal advances.
             if full || !fresh.isEmpty {
+                await refreshConflictAndContractEvidence(using: client, snapshot: snap,
+                    changedTasks: full ? nil : Set(fresh.compactMap(\.taskID)))
+                guard activeClient === client else { return }
                 if let usage = await performCapabilityCall(.usage, { try await client.usage() }) {
                     guard activeClient === client else { return }
                     runUsage = usage
@@ -209,10 +240,14 @@ extension WorkbenchStore {
             if config != savedRunConfig {
                 savedRunConfig = config
                 if let config {
-                    updateSelectedRunExecutionSettings(workDirPath: config.workDir, checkCommand: config.check)
+                    updateSelectedRunExecutionSettings(workDirPath: config.workDir, checkCommand: config.check,
+                                                       previewOptions: config.previewOptions)
                 }
             }
             syncRunRecordMetadata(from: snap, sessions: sessions)
+
+            await refreshCollisions(using: client, snapshot: snap, full: full, hasEvents: !fresh.isEmpty)
+            guard activeClient === client, snapshot?.cursor == snap.cursor else { return }
 
             if !isPreview, let currentRun = selectedRun {
                 let attemptsMap = taskAttempts.compactMapValues { $0.last?.number }
@@ -250,6 +285,45 @@ extension WorkbenchStore {
         await refreshTaskDetails(taskID: selectedTaskID, using: activeClient, reloadCatalog: false)
     }
 
+    private func refreshCollisions(using client: QiaoIPCClient, snapshot snap: SnapshotWire, full: Bool, hasEvents: Bool) async {
+        guard backendCapabilities.contains(.collisions), derived?.hasParallelCodingTasks == true else {
+            collisionReport = nil
+            nextCollisionCheck = nil
+            return
+        }
+        let active = snap.status == "running" || snap.status == "pending"
+            || (snap.status == "failed" && snap.tasks.contains { $0.status == "claimed" })
+        let now = ContinuousClock.now
+        // Git edits have their own cadence. A burst of journal events can share one scan.
+        guard full || (active ? now >= (nextCollisionCheck ?? now) : hasEvents) else { return }
+        let next = now.advanced(by: .seconds(3))
+        nextCollisionCheck = next
+        do {
+            let report = try await client.collisions()
+            guard activeClient === client, snapshot?.cursor == snap.cursor, nextCollisionCheck == next else { return }
+            collisionReport = report
+            if report == nil { backendCapabilities.remove(.collisions) }
+        } catch {
+            if activeClient === client, nextCollisionCheck == next { collisionReport = nil }
+        }
+    }
+
+    private func refreshGuidance(taskID: Int64, using client: QiaoIPCClient) async {
+        guard backendCapabilities.contains(.guidance), activeClient === client, selectedTaskID == taskID else { return }
+        let cursor = snapshot?.cursor
+        do {
+            let entries = try await client.guidance(task: taskID)
+            let unsupported = entries == nil ? await client.unsupportedCapabilities : []
+            guard activeClient === client, selectedTaskID == taskID, snapshot?.cursor == cursor else { return }
+            taskGuidance[taskID] = entries
+            if !unsupported.isEmpty { backendCapabilities.subtract(unsupported) }
+        } catch {
+            if activeClient === client, selectedTaskID == taskID, snapshot?.cursor == cursor {
+                taskGuidance.removeValue(forKey: taskID)
+            }
+        }
+    }
+
     public func refreshModelCatalog(for agent: String) async {
         guard let client = activeClient else { return }
         do {
@@ -270,6 +344,8 @@ extension WorkbenchStore {
         func stillSelected() -> Bool {
             activeClient === client && selectedTaskID == taskID && snapshot?.cursor == cursor
         }
+        await refreshGuidance(taskID: taskID, using: client)
+        guard stillSelected() else { return }
         do {
             let attempts = try await client.attempts(task: taskID)
             guard stillSelected() else { return }
@@ -325,6 +401,11 @@ extension WorkbenchStore {
 
     private func refreshClaimedTaskStreams(for task: TaskWire, using client: QiaoIPCClient) async {
         let attempt = taskAttempts[task.id]?.last?.number ?? 1
+        // Recording a delivery or ACK does not necessarily advance the run event cursor.
+        if taskGuidance[task.id]?.allSatisfy({ $0.status == .acked }) != true {
+            await refreshGuidance(taskID: task.id, using: client)
+            guard activeClient === client, selectedTask == task else { return }
+        }
         if task.isNative {
             await refreshTaskActivity(for: task, attempt: attempt, using: client)
         }
@@ -413,7 +494,7 @@ extension WorkbenchStore {
             attempt: attempt?.number ?? 1,
             workDir: workDir,
             baseCommit: snapshot?.project?.base,
-            recordedCWD: task.conflict?.worktree ?? attempt?.nativeProcess?.cwd ?? attempt?.worktree,
+            recordedCWD: task.conflict?.worktree ?? attempt?.interventionWorktreePath,
             includeCheckLogFromDisk: readDiskCheckLog
         )
         guard activeClient === client, selectedTaskID == task.id,
@@ -439,7 +520,7 @@ extension WorkbenchStore {
 
     // MARK: - Background RunStatusMonitor Loop (N2.1)
 
-    func startBackgroundMonitorIfNeeded() {
+    public func startBackgroundMonitorIfNeeded() {
         guard !isPreview, persistsIndex, monitorTask == nil else { return }
         monitorTask = Task { [weak self] in
             // Perform one initial sweep shortly after startup so sidebar & unregistered runs populate promptly

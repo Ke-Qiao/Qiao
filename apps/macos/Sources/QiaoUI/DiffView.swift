@@ -60,6 +60,7 @@ private struct DiffFileHeader: View {
     let collapsed: Bool
     var match: Range<String.Index>?
     var quote: (() -> Void)?
+    var agents: [String] = []
     let toggle: () -> Void
 
     var body: some View {
@@ -76,6 +77,7 @@ private struct DiffFileHeader: View {
                         .fontWeight(.semibold)
                     if file.isNew { Text("新文件").foregroundStyle(.green) }
                     if file.isDeleted { Text("已删除").foregroundStyle(.red) }
+                    InlineAttributionPills(agents: agents)
                     Spacer(minLength: 4)
                     DiffStatLabel(insertions: file.added, deletions: file.removed)
                 }
@@ -116,6 +118,7 @@ private struct DiffLineRow: View {
     let line: DiffLine
     var columns: Gutter = .compact
     var match: Range<String.Index>?
+    var commentLabel: String?
     var quote: ((_ number: Int, _ oldSide: Bool) -> Void)?
 
     var body: some View {
@@ -168,7 +171,7 @@ private struct DiffLineRow: View {
         if let number, let quote {
             Button { quote(number, oldSide) } label: { label.contentShape(Rectangle()) }
                 .buttonStyle(.plain)
-                .help("引用第 \(number) 行")
+                .help(commentLabel ?? "引用第 \(number) 行")
         } else {
             label
         }
@@ -384,6 +387,8 @@ private struct DiffReviewContent: View {
     @State private var jump: DiffAnchor?
     @State private var quoteFeedback: UIState.Toast?
     @State private var approval: ApprovalTarget?
+    @State private var inlineIndex: InlineDiffIndex?
+    @State private var commentLocation: InlineCommentLocation?
     @State private var error: String?
 
     private var layout: DiffLayout { DiffLayout(sideBySide: sideBySide, collapsed: collapsed) }
@@ -394,6 +399,10 @@ private struct DiffReviewContent: View {
     private var delivery: ApprovalTarget? {
         if case .committedReview(let review) = source { return ApprovalTarget(store: store, review: review) }
         return nil
+    }
+
+    private var currentIndex: InlineDiffIndex? {
+        inlineIndex?.candidate == delivery ? inlineIndex : nil
     }
 
     var body: some View {
@@ -454,7 +463,27 @@ private struct DiffReviewContent: View {
                 }
             }
             Divider()
+            if let index = currentIndex, store.backendCapabilities.contains(.reviseComments)
+                || store.inlineComments[index.candidate]?.isEmpty == false {
+                InlineDiffCommentsView(store: store, candidate: index.candidate) { receipt in
+                    guard store.selectedRunID == runID else { return }
+                    ui.toast = .init(message: "已将评论发给 \(receipt.revisedTasks.count) 个编码任务")
+                    dismiss()
+                }
+            }
             decisionBar
+        }
+        .task(id: delivery) {
+            inlineIndex = nil
+            guard let delivery else { return }
+            do {
+                if let attribution = try await store.diffAttribution(for: delivery) {
+                    let index = await Task.detached(priority: .userInitiated) { [document] in
+                        InlineDiffIndex(document: document, attribution: attribution, candidate: delivery)
+                    }.value
+                    if !Task.isCancelled { inlineIndex = index }
+                }
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
         .task(id: query) {
             let result = await document.matches(for: query)
@@ -466,6 +495,7 @@ private struct DiffReviewContent: View {
         .onChange(of: ui.diffSearchFocusToken) { _, _ in focusFind() }
         .onChange(of: draftKey) { _, _ in feedbackSelection = nil }
         .sheet(item: $approval) { ApprovalDeliverySheet(store: store, target: $0) }
+        .sheet(item: $commentLocation) { InlineCommentEditor(location: $0, targets: targets, store: store) }
     }
 
     private struct ScrollRequest: Equatable {
@@ -546,7 +576,8 @@ private struct DiffReviewContent: View {
         switch row.content {
         case .header:
             DiffFileHeader(file: file, collapsed: collapsed.contains(file.id),
-                           match: hit?.anchor == row.id ? hit?.range : nil, quote: { quote(file.path, nil) }) {
+                           match: hit?.anchor == row.id ? hit?.range : nil, quote: { quote(file.path, nil) },
+                           agents: currentIndex?.fileAgents[file.id] ?? []) {
                 if !collapsed.insert(file.id).inserted { collapsed.remove(file.id) }
             }
             .padding(.top, 5)
@@ -573,9 +604,31 @@ private struct DiffReviewContent: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func lineView(_ line: DiffLine, file: DiffFile, columns: DiffLineRow.Gutter) -> some View {
-        DiffLineRow(line: line, columns: columns, match: hit?.anchor == .line(line.id) ? hit?.range : nil) { number, oldSide in
-            quote(oldSide ? file.oldPath ?? file.path : file.path, number)
+    @ViewBuilder private func lineView(_ line: DiffLine, file: DiffFile, columns: DiffLineRow.Gutter) -> some View {
+        let location = currentIndex?.locations[line.id]
+        let canComment = store.backendCapabilities.contains(.reviseComments)
+        let match = hit?.anchor == .line(line.id) ? hit?.range : nil
+        if line.kind == .hunk, let location {
+            Button { commentLocation = location } label: {
+                HStack(spacing: 6) {
+                    DiffLineRow(line: line, columns: columns, match: match)
+                    InlineAttributionPills(agents: location.agents, ambiguous: location.automaticTask == nil)
+                    if canComment { Image(systemName: "text.bubble").font(.caption) }
+                }
+                .padding(.trailing, 8).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(!canComment).help("为这个差异块添加评论")
+        } else {
+            HStack(spacing: 3) {
+                DiffLineRow(line: line, columns: columns, match: match,
+                            commentLabel: canComment ? location.map { "为 \($0.lineLabel) 添加行内评论" } : nil) { number, oldSide in
+                    if let location, canComment { commentLocation = location }
+                    else { quote(oldSide ? file.oldPath ?? file.path : file.path, number) }
+                }
+                if let location, currentIndex?.attributedStarts.contains(line.id) == true {
+                    InlineAttributionPills(agents: location.agents, ambiguous: location.automaticTask == nil)
+                }
+            }
         }
     }
 
@@ -645,7 +698,8 @@ private struct DiffReviewContent: View {
                               || store.isPerformingAction)
                 }
             }
-            TextField("点击文件名或行号引用到反馈", text: draft, selection: $feedbackSelection, axis: .vertical)
+            TextField(currentIndex == nil ? "点击文件名或行号引用到反馈" : "填写返工反馈，可引用文件名或上下文行",
+                      text: draft, selection: $feedbackSelection, axis: .vertical)
                 .lineLimit(1...5).textFieldStyle(.roundedBorder)
                 .focused($focus, equals: .feedback)
             if let error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }

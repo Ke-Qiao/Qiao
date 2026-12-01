@@ -6,8 +6,13 @@ import SwiftUI
 public enum FlowMode: String, CaseIterable, Identifiable, Sendable {
     case flow = "流程"
     case activity = "活动"
+    case flight = "黑匣子"
 
     public var id: String { rawValue }
+
+    @MainActor static func available(in store: WorkbenchStore) -> [FlowMode] {
+        allCases.filter { $0 != .flight || store.backendCapabilities.contains(.timeline) }
+    }
 }
 
 public enum InspectorTab: String, CaseIterable, Identifiable, Sendable {
@@ -161,7 +166,8 @@ public final class SplitPane: Identifiable {
                         status: status,
                         isApproved: approved,
                         projectPath: proj,
-                        sidebarStatus: secondaryStore?.selectedRun?.sidebarStatus
+                        sidebarStatus: secondaryStore?.selectedRun?.sidebarStatus,
+                        pullRequestURL: secondaryStore?.runs.first { $0.id == runID }?.pullRequestURL
                     )
                 }
             }
@@ -177,12 +183,16 @@ public final class SplitPane: Identifiable {
 @MainActor
 public final class UIState {
     public var isPresentingComposer = false
+    var isComposerSuspended = false
     var requestedSettingsCategory: QiaoSettingsCategory?
     public var prefilledProjectPath: String?
     public var prefilledRequest: String = ""
     public var prefilledOrchestrationMode: String?
     var prefilledCheck: [String]?
+    var prefilledPreviewOptions: PreviewGateOptions?
     var prefilledPipeline: PipelineWire?
+    var prefilledCapsule: ContextCapsuleWire?
+    var pendingComposerRecipe: RecipeWire?
     private var composerRequestID = UUID()
     public var startingRun: RunRecord?
     public var appendingTo: RunRecord?
@@ -208,6 +218,7 @@ public final class UIState {
     public var mode: FlowMode = .flow
     public var activityFilter: ActivityEventFilter = .all
     public var inspectorTab: InspectorTab = .overview
+    var steeringFocus: SteeringFocus?
     public var revisePreviewTaskID: Int64?
     public var diffSheet: DiffSheetItem?
     var diffSearchFocusToken = 0
@@ -232,6 +243,7 @@ public final class UIState {
             return
         }
         pendingNotificationTarget = target
+        isComposerSuspended = isPresentingComposer
         if visibleSplit(in: primaryStore)?.id == target.runID {
             activePane = .split
         } else {
@@ -315,6 +327,7 @@ public final class UIState {
     public func dismissInspector(in store: WorkbenchStore) {
         guard isShowingInspector || store.selectedTaskID != nil else { return }
         store.selectedTaskID = nil
+        steeringFocus = nil
         revisePreviewTaskID = nil
         isShowingInspector = false
     }
@@ -324,15 +337,36 @@ public final class UIState {
         initialRequest: String = "",
         initialMode: String? = nil,
         initialCheck: [String]? = nil,
-        initialPipeline: PipelineWire? = nil
+        previewOptions: PreviewGateOptions? = nil,
+        initialPipeline: PipelineWire? = nil,
+        contextCapsule: ContextCapsuleWire? = nil
     ) {
         composerRequestID = UUID()
+        if isPresentingComposer && isComposerSuspended {
+            isComposerSuspended = false
+            return
+        }
+        isComposerSuspended = false
+        pendingComposerRecipe = nil
         prefilledProjectPath = path
         prefilledRequest = initialRequest
         prefilledOrchestrationMode = initialMode
         prefilledCheck = initialCheck
+        prefilledPreviewOptions = previewOptions
         prefilledPipeline = initialPipeline
+        prefilledCapsule = contextCapsule
         isPresentingComposer = true
+    }
+
+    func openHandoff(from session: ExternalAgentSession, in store: WorkbenchStore) {
+        let requestID = UUID()
+        composerRequestID = requestID
+        Task {
+            let capsule = await SessionDistiller.distill(session)
+            guard requestID == composerRequestID, store.selectedRunID == nil else { return }
+            openComposer(forProjectPath: session.projectPath, initialRequest: capsule.sourceTitle,
+                         initialMode: "auto", contextCapsule: capsule)
+        }
     }
 
     public func openRerun(_ run: RunRecord, in store: WorkbenchStore) {
@@ -343,7 +377,7 @@ public final class UIState {
                 let draft = try await store.draftForRerun(run)
                 guard requestID == composerRequestID else { return }
                 openComposer(forProjectPath: draft.projectPath, initialRequest: draft.request, initialMode: "custom",
-                             initialCheck: draft.checkCommand, initialPipeline: draft.pipeline)
+                             initialCheck: draft.checkCommand, previewOptions: draft.previewOptions, initialPipeline: draft.pipeline)
             } catch {
                 if requestID == composerRequestID { store.bannerErrorMessage = error.localizedDescription }
             }

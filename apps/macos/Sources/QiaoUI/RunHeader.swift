@@ -28,9 +28,14 @@ struct RunView: View {
                 FlowView(store: store, ui: ui, snapshot: snapshot, onActivatePane: onActivatePane)
             case .activity:
                 ActivityView(store: store, ui: ui, snapshot: snapshot, events: store.events, onActivatePane: onActivatePane)
+            case .flight:
+                FlightRecorderView(store: store, run: run).id(run.id)
             }
         }
         .background(Palette.canvas)
+        .onChange(of: store.backendCapabilities.contains(.timeline)) { _, available in
+            if !available && ui.mode == .flight { ui.mode = .flow }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let integrator = readyIntegrator {
                 ApprovalBar(store: store, ui: ui, integrator: integrator, project: snapshot.project)
@@ -66,6 +71,7 @@ struct RunHeader: View {
 
     @State private var showsAllAlerts = false
     @State private var showsBatchModels = false
+    @State private var showsHealLedger = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -87,14 +93,24 @@ struct RunHeader: View {
                 }
             }
 
-            HStack(spacing: 12) {
+            FlowLayout(spacing: 12) {
                 ProgressStrip(tasks: snapshot.tasks)
                     .frame(width: min(CGFloat(snapshot.tasks.count) * 26, 200))
                 Text(progressText)
                     .font(.callout)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
+                if let status = store.healStatus, status.isVisible {
+                    Button { showsHealLedger = true } label: { AutoHealCapsule(status: status) }
+                        .buttonStyle(.plain)
+                        .help("查看自愈记录")
+                        .popover(isPresented: $showsHealLedger) {
+                            ScrollView { AutoHealStatusView(status: status, tasks: snapshot.tasks) }
+                                .frame(width: 350)
+                                .frame(maxHeight: 420)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                }
             }
 
             let waiting = store.modelPolicy?.awaiting ?? []
@@ -167,7 +183,8 @@ struct RunHeader: View {
 
     private var progressText: String {
         let done = snapshot.tasks.filter { $0.status == "completed" }.count
-        let status = RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label
+        let status = snapshot.status == "completed" && snapshot.reviewGatePassed == false
+            ? "审查未通过" : RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label
         return "\(done)/\(snapshot.tasks.count) 完成 · \(status)"
     }
 

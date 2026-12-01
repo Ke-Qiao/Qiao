@@ -30,14 +30,25 @@ public struct QiaoRootView: View {
         } detail: {
             RunContainerView(store: store, ui: ui)
         }
-        .composerSheet(isPresented: ui.isPresentingComposer, onDismiss: { ui.isPresentingComposer = false }) {
+        .toolbar {
+            if ui.isComposerSuspended {
+                Button("继续草稿", systemImage: "square.and.pencil") { ui.isComposerSuspended = false }
+            }
+        }
+        .composerSheet(isPresented: ui.isPresentingComposer, isSuspended: ui.isComposerSuspended, onDismiss: {
+            ui.isPresentingComposer = false
+            ui.isComposerSuspended = false
+        }) {
             ComposerSheet(
                 store: store,
                 initialProjectPath: ui.prefilledProjectPath,
                 initialRequest: ui.prefilledRequest,
                 initialMode: ui.prefilledOrchestrationMode,
                 initialCheck: ui.prefilledCheck,
-                initialPipeline: ui.prefilledPipeline
+                initialPreviewOptions: ui.prefilledPreviewOptions,
+                initialPipeline: ui.prefilledPipeline,
+                initialCapsule: ui.prefilledCapsule,
+                ui: ui
             )
         }
         .confirmationDialog(

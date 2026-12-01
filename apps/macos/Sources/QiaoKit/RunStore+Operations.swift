@@ -3,6 +3,7 @@ import Foundation
 public struct RerunDraft: Equatable, Sendable {
     public let projectPath: String?
     public let checkCommand: [String]
+    public var previewOptions = PreviewGateOptions()
     public let pipeline: PipelineWire
     public let request: String
 }
@@ -18,12 +19,15 @@ extension WorkbenchStore {
         async let version = BackendLocator.diagnosticOutput(from: bin, arguments: ["--version"])
         async let library = BackendLocator.diagnosticOutput(from: bin, arguments: ["inventory", "--library", managedRunsRootURL.path])
         async let doctor = client.doctor()
+        async let missingReviewReads = client.unavailableReviewReads()
         let (versionData, libraryData, agents) = await (version, library, try? doctor)
         let libraryInventory = libraryData.flatMap { try? JSONDecoder().decode(InventoryWire.self, from: $0) }
         let probedInventory: InventoryWire?
         if let libraryInventory { probedInventory = libraryInventory }
         else { probedInventory = try? await client.inventory() }
+        let unavailable = await missingReviewReads
         guard bin == resolvedExecutableURL else { return }
+        backendCapabilities.subtract(unavailable)
         backendVersion = versionData.flatMap { data in
             let version = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             return version.isEmpty ? nil : version
@@ -256,7 +260,8 @@ extension WorkbenchStore {
         let request = run.originalRequest ?? instructions.lazy.compactMap(\.userRequest).first
             ?? instructions.first?.coreInstruction ?? ""
         return RerunDraft(projectPath: snap.project?.root ?? config?.project ?? run.projectPath,
-                          checkCommand: config?.check ?? run.checkCommand, pipeline: pipeline, request: request)
+                          checkCommand: config?.check ?? run.checkCommand, previewOptions: config?.previewOptions ?? run.previewOptions,
+                          pipeline: pipeline, request: request)
     }
 
     private func pipelineWithModelPreferences(_ pipeline: PipelineWire) -> PipelineWire {
@@ -280,7 +285,9 @@ extension WorkbenchStore {
         request: String,
         projectPath: String?,
         checkCommand: [String],
+        previewOptions: PreviewGateOptions = .init(),
         requireModelChoice: Bool = false,
+        contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false,
         autoStartDriver: Bool
     ) async throws {
         let bin = try requireExecutable()
@@ -291,7 +298,8 @@ extension WorkbenchStore {
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: dbPath))
         defer { Task { await client.close() } }
         let submitted = requireModelChoice ? pipeline : pipelineWithModelPreferences(pipeline)
-        _ = try await client.submit(pipeline: submitted, request: request, projectPath: projectPath)
+        _ = try await client.submit(pipeline: submitted, request: request, projectPath: projectPath,
+                                    contextCapsule: contextCapsule, disablePlaybook: disablePlaybook)
         if pipeline.hasIntegrator { rememberCheck(checkCommand, forProjectPath: projectPath) }
         let record = RunRecord(
             title: runTitle(title, request: request),
@@ -299,6 +307,7 @@ extension WorkbenchStore {
             workDirPath: workDirPath,
             projectPath: projectPath,
             checkCommand: checkCommand,
+            previewOptions: previewOptions,
             originalRequest: request,
             lastKnownStatus: "pending"
         )
@@ -314,7 +323,8 @@ extension WorkbenchStore {
                 _ = try await client.setModelPolicy(requireChoice: true)
             }
             if autoStartDriver && pipeline.needsDriver {
-                _ = try await client.start(projectPath: projectPath, workDirPath: workDirPath, check: checkCommand)
+                _ = try await client.start(projectPath: projectPath, workDirPath: workDirPath, check: checkCommand,
+                                           previewOptions: previewOptions)
             }
         } catch {
             if selectedRunID == record.id {
@@ -329,7 +339,9 @@ extension WorkbenchStore {
         request: String,
         projectPath: String?,
         checkCommand: [String],
+        previewOptions: PreviewGateOptions = .init(),
         requireModelChoice: Bool = false,
+        contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false,
         autoStartDriver: Bool
     ) async throws {
         let bin = try requireExecutable()
@@ -345,11 +357,13 @@ extension WorkbenchStore {
         defer { Task { await client.close() } }
 
         do {
-            _ = try await client.submitAuto(request: request, projectPath: normalizedProject)
+            _ = try await client.submitAuto(request: request, projectPath: normalizedProject,
+                                            contextCapsule: contextCapsule, disablePlaybook: disablePlaybook)
         } catch {
             if Self.isUnsupportedOperationError(error) {
                 let fallback = PipelinePresets.autoDesignFallbackPipeline(hasProject: normalizedProject != nil)
-                _ = try await client.submit(pipeline: fallback, request: request, projectPath: normalizedProject)
+                _ = try await client.submit(pipeline: fallback, request: request, projectPath: normalizedProject,
+                                            contextCapsule: contextCapsule, disablePlaybook: disablePlaybook)
             } else {
                 throw error
             }
@@ -361,6 +375,7 @@ extension WorkbenchStore {
             workDirPath: workDirPath,
             projectPath: normalizedProject,
             checkCommand: checkCommand,
+            previewOptions: previewOptions,
             originalRequest: request,
             lastKnownStatus: "pending"
         )
@@ -383,7 +398,8 @@ extension WorkbenchStore {
                     try await client.snapshot().tasks.contains(where: \.isNative)
                 } else { true }
                 if needsDriver {
-                    _ = try await client.start(projectPath: normalizedProject, workDirPath: workDirPath, check: checkCommand)
+                    _ = try await client.start(projectPath: normalizedProject, workDirPath: workDirPath, check: checkCommand,
+                                               previewOptions: previewOptions)
                 }
             }
         } catch {
@@ -414,14 +430,15 @@ extension WorkbenchStore {
     public func createStandaloneTaskRun(
         agent: String,
         instruction: String,
-        title: String = ""
+        title: String = "",
+        contextCapsule: ContextCapsuleWire? = nil
     ) async throws {
         if TaskWire.nativeAgents.contains(agent) {
             let pipeline = PipelineWire(nodes: [
                 PipelineNodeWire(id: "task", agent: agent, instruction: "根据用户需求交付文本结果。", role: "plan")
             ])
             try await createPipelineRun(title: title, pipeline: pipeline, request: instruction,
-                                        projectPath: nil, checkCommand: [], autoStartDriver: true)
+                                        projectPath: nil, checkCommand: [], contextCapsule: contextCapsule, autoStartDriver: true)
             return
         }
         let bin = try requireExecutable()
@@ -431,7 +448,9 @@ extension WorkbenchStore {
         let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "inbox")
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: dbPath))
         do {
-            _ = try await client.enqueue(agent: agent, instruction: instruction)
+            // Standalone MCP inboxes accept one text instruction.
+            let handoff = contextCapsule.map { "\n\n" + $0.legacyPrompt } ?? ""
+            _ = try await client.enqueue(agent: agent, instruction: instruction + handoff)
             await client.close()
         } catch {
             await client.close()
@@ -517,12 +536,14 @@ extension WorkbenchStore {
 
     // MARK: - Run & Task Operations
 
-    public func startDriver(overrideWorkDir: String? = nil, overrideCheck: [String]? = nil) async {
+    public func startDriver(overrideWorkDir: String? = nil, overrideCheck: [String]? = nil,
+                            overridePreviewOptions: PreviewGateOptions? = nil) async {
         guard let activeClient, let run = selectedRun else { return }
         let projectPath = snapshot?.project?.root ?? run.projectPath
 
         let workDir = overrideWorkDir ?? run.workDirPath
         let check = overrideCheck ?? run.checkCommand
+        let previewOptions = overridePreviewOptions ?? savedRunConfig?.previewOptions ?? run.previewOptions
 
         actionsInFlight += 1
         defer { finishAction() }
@@ -532,7 +553,7 @@ extension WorkbenchStore {
             _ = try await activeClient.start(
                 projectPath: projectPath,
                 workDirPath: workDir,
-                check: check
+                check: check, previewOptions: previewOptions
             )
             rememberCheck(check, forProjectPath: projectPath)
             await refreshRun(using: activeClient, full: true)
@@ -634,14 +655,15 @@ extension WorkbenchStore {
 
     public func resolveConflict(taskID: Int64, expectedAttempt: UInt32, agent: String,
                                 model: String?, reasoningEffort: String?) async {
-        _ = await performTaskAction(resumeDriver: true) { client in
+        guard !isPerformingAction else { return }
+        _ = await performTaskAction(resume: .ifConfigured, capability: .resolveConflict) { client in
             try await client.resolveConflict(task: taskID, expectedAttempt: expectedAttempt,
                                              agent: agent, model: model, reasoningEffort: reasoningEffort)
         }
     }
 
     public func continueIntegration(taskID: Int64, expectedAttempt: UInt32) async {
-        _ = await performTaskAction(resumeDriver: true) { client in
+        _ = await performTaskAction(resume: .ifConfigured) { client in
             try await client.continueIntegration(task: taskID, expectedAttempt: expectedAttempt)
         }
     }
@@ -651,7 +673,30 @@ extension WorkbenchStore {
     }
 
     public func sendGuidance(taskID: Int64, text: String) async -> GuidanceReceiptWire? {
-        await performTaskAction { try await $0.guidance(task: taskID, text: text) }
+        await performTaskAction(capability: .persistentGuidance) { try await $0.guidance(task: taskID, text: text) }
+    }
+
+    public func sendGuidance(taskID: Int64, expectedAttempt: UInt32, message: String,
+                             mode: SteeringMode, invalidateInFlight: Bool = false) async -> GuidanceReceiptWire? {
+        await performTaskAction(capability: .steer) {
+            try await $0.steer(task: taskID, message: message, expectedAttempt: expectedAttempt,
+                               mode: mode, invalidateInFlight: invalidateInFlight)
+        }
+    }
+
+    public func takeoverTask(taskID: Int64, expectedAttempt: UInt32, to: String, model: String? = nil,
+                             effort: String? = nil, reason: String? = nil, preserveWorktree: Bool = false,
+                             forceStop: Bool = false) async -> TakeoverReceiptWire? {
+        await performTaskAction(resume: .after("任务已转交"), capability: .takeover) {
+            try await $0.takeover(task: taskID, to: to, expectedAttempt: expectedAttempt, model: model,
+                                  effort: effort, reason: reason, preserveWorktree: preserveWorktree, forceStop: forceStop)
+        }
+    }
+
+    public func submitHumanPatch(taskID: Int64, expectedAttempt: UInt32, summary: String? = nil) async -> HumanPatchReceiptWire? {
+        await performTaskAction(resume: .after("人工修改已提交"), capability: .humanPatch) {
+            try await $0.humanPatch(task: taskID, expectedAttempt: expectedAttempt, summary: summary)
+        }
     }
 
     public func reclaimKeepingWorktree(taskID: Int64, expectedAttempt: UInt32) async {
@@ -669,29 +714,44 @@ extension WorkbenchStore {
         choice: ModelSelectionChoice = .inherit,
         feedback: String? = nil
     ) async -> Bool {
-        await performTaskAction(resumeDriver: true) { client in
+        await performTaskAction(resume: .ifConfigured) { client in
             try await client.retry(task: taskID, abandonClaim: abandonClaim, expectedAttempt: expectedAttempt,
                                    choice: choice, feedback: feedback)
         } != nil
     }
 
-    private func performTaskAction<T: Sendable>(resumeDriver: Bool = false,
-                                                _ operation: (QiaoIPCClient) async throws -> T) async -> T? {
-        guard let activeClient else { return nil }
+    private enum DriverResume {
+        case ifConfigured
+        case after(String)
+    }
+
+    private func performTaskAction<T: Sendable>(resume: DriverResume? = nil, capability: BackendCapability? = nil,
+                                                _ operation: (QiaoIPCClient) async throws -> T?) async -> T? {
+        guard let activeClient, capability.map(backendCapabilities.contains) != false else { return nil }
         actionsInFlight += 1
         defer { finishAction() }
         bannerErrorMessage = nil
 
         do {
-            let result = try await operation(activeClient)
-            if resumeDriver {
-                await refreshAfterRequeue(client: activeClient)
+            guard let result = try await operation(activeClient) else {
+                if self.activeClient === activeClient, let capability { backendCapabilities.remove(capability) }
+                return nil
+            }
+            if let resume {
+                await refreshAfterRequeue(client: activeClient, resume: resume)
             } else {
                 await refreshRun(using: activeClient, full: true)
             }
             return self.activeClient === activeClient ? result : nil
         } catch {
-            if self.activeClient === activeClient { bannerErrorMessage = error.localizedDescription }
+            guard self.activeClient === activeClient else { return nil }
+            if let capability, Self.isUnsupportedOperationError(error) {
+                backendCapabilities.remove(capability)
+            } else {
+                // A rejected resolution may already have recorded a new failed attempt.
+                if capability == .resolveConflict { await refreshRun(using: activeClient, full: true) }
+                if self.activeClient === activeClient { bannerErrorMessage = error.localizedDescription }
+            }
             return nil
         }
     }
@@ -715,10 +775,15 @@ extension WorkbenchStore {
         await refreshAfterRequeue(client: activeClient)
     }
 
-    private func refreshAfterRequeue(client: QiaoIPCClient) async {
+    private func refreshAfterRequeue(client: QiaoIPCClient, resume: DriverResume = .ifConfigured) async {
         var wakeError: String?
+        var applied = "任务已重新排队"
         do {
-            if try await client.runConfig() != nil {
+            switch resume {
+            case .ifConfigured:
+                if try await client.runConfig() != nil { _ = try await client.resume() }
+            case .after(let message):
+                applied = message
                 _ = try await client.resume()
             }
         } catch {
@@ -726,7 +791,9 @@ extension WorkbenchStore {
         }
         await refreshRun(using: client, full: true)
         if activeClient === client, let wakeError {
-            bannerErrorMessage = "任务已重新排队。恢复后台失败，可直接重试恢复。\n" + wakeError
+            if case .after = resume, snapshot?.status == "completed" { return }
+            let recovery = savedRunConfig == nil ? "请在运行顶部点「启动」配置执行器。" : "可直接重试恢复。"
+            bannerErrorMessage = applied + "。恢复后台失败，" + recovery + "\n" + wakeError
         }
     }
 

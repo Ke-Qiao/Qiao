@@ -203,7 +203,7 @@ struct ActivityView: View {
             if let task {
                 RoleGlyph(agent: task.agent, size: 18)
             }
-            Text("\(Text(subject(task)).foregroundStyle(.primary).fontWeight(.medium))  \(verb(event))")
+            Text("\(Text(subject(task)).foregroundStyle(.primary).fontWeight(.medium))  \(Self.verb(event))")
                 .foregroundStyle(.secondary)
         }
     }
@@ -224,8 +224,9 @@ struct ActivityView: View {
         return "原始事件类型：\(event.kind)（状态：\(event.status)）"
     }
 
-    private func verb(_ event: RunEventWire) -> String {
+    static func verb(_ event: RunEventWire) -> String {
         switch event.kind {
+        case "task_created": return "已创建任务"
         case "snapshot": return "记录为\(StatusStyle.of(event.status).label)"
         case "task_status":
             switch event.status {

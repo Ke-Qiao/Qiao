@@ -1,31 +1,7 @@
 import QiaoKit
 import SwiftUI
 
-struct ApprovalTarget: Identifiable {
-    let id = UUID()
-    let runID: UUID
-    let taskID: Int64
-    let commit: String
-    let reviewRevision: Int64
-    let branch: String
-
-    @MainActor init?(store: WorkbenchStore, review: ReviewWire?) {
-        guard let review, let runID = store.selectedRunID, let snapshot = store.snapshot,
-              snapshot.approvalTask(events: store.events)?.id == review.taskID,
-              let revision = review.reviewRevision, revision > 0,
-              revision == snapshot.activeReviewRevision, !review.commit.isEmpty else { return nil }
-        self.runID = runID
-        taskID = review.taskID
-        commit = review.commit
-        reviewRevision = revision
-        branch = snapshot.project?.displayBranch ?? "目标分支"
-    }
-
-    @MainActor func isCurrent(in store: WorkbenchStore) -> Bool {
-        guard let current = ApprovalTarget(store: store, review: store.taskReviews[taskID]) else { return false }
-        return current.runID == runID && current.commit == commit && current.reviewRevision == reviewRevision
-    }
-}
+typealias ApprovalTarget = ReviewCandidate
 
 struct ApprovalBar: View {
     @Bindable var store: WorkbenchStore
@@ -93,6 +69,12 @@ struct ApprovalBar: View {
 struct ApprovalDeliverySheet: View {
     let store: WorkbenchStore
     let target: ApprovalTarget
+    @State private var reverified: ApprovalTarget?
+    @State private var status: DeliveryStatusWire?
+    @State private var readingStatus = true
+    @State private var rebasing = false
+    @State private var evidence: ApprovalTarget?
+    private var candidate: ApprovalTarget { reverified ?? target }
     @Environment(\.dismiss) private var dismiss
     @State private var mode: DeliveryMode = .ffOnly
     @State private var branch = ""
@@ -102,7 +84,7 @@ struct ApprovalDeliverySheet: View {
 
     private var delivery: ApprovalDelivery { .init(mode: mode, targetBranch: branch, message: message) }
     private var reviewIsCurrent: Bool {
-        target.isCurrent(in: store)
+        candidate.isCurrent(in: store)
     }
 
     private var summary: String {
@@ -116,24 +98,58 @@ struct ApprovalDeliverySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("交付集成结果").font(.headline)
-            Text("受测提交 \(target.commit.prefix(12)) · 审阅版本 \(target.reviewRevision)")
-                .font(.callout.monospacedDigit()).textSelection(.enabled)
+            HStack {
+                Text("受测提交 \(candidate.commit.prefix(12)) · 审阅版本 \(candidate.reviewRevision)")
+                    .font(.callout.monospacedDigit()).textSelection(.enabled)
+                Spacer()
+                if store.backendCapabilities.contains(.deliveryStatus) {
+                    Button { Task { await loadStatus() } } label: { Label("刷新交付状态", systemImage: "arrow.clockwise") }
+                        .buttonStyle(.borderless).labelStyle(.iconOnly).disabled(readingStatus || !reviewIsCurrent)
+                }
+            }
             Picker("交付方式", selection: $mode) {
                 ForEach(DeliveryMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
+            if mode == .ffOnly, let status {
+                if status.headDiverged {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(status.behindCommits > 0 ? "主分支已前进 \(status.behindCommits) 个提交" : "主分支已偏离运行基线",
+                              systemImage: "arrow.triangle.branch")
+                            .font(.callout.weight(.medium)).help(status.currentHead)
+                        if store.backendCapabilities.contains(.rebaseVerify) {
+                            Button("变基到最新主线并复测") { Task { await rebase() } }
+                                .disabled(!reviewIsCurrent || store.isPerformingAction)
+                            if rebasing { ProgressView("正在复跑检查…").controlSize(.small) }
+                        }
+                    }
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Palette.well, in: RoundedRectangle(cornerRadius: 8))
+                }
+                if !status.worktreeClean {
+                    Text("请先处理主仓中的未提交改动。").font(.caption).foregroundStyle(.secondary)
+                } else if !status.headDiverged && !status.canFastForward {
+                    Text("当前分支无法快进到受测提交。").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if mode != .ffOnly {
                 TextField(mode == .branch ? "目标分支（留空自动命名）" : "目标分支（留空使用原分支）", text: $branch)
             }
             if mode == .squash { TextField("提交说明（可选）", text: $message, axis: .vertical).lineLimit(1...4) }
             Text(summary).font(.callout).foregroundStyle(.secondary)
+            if reverified != nil, reviewIsCurrent { Label("变基复测已通过", systemImage: "checkmark.seal").font(.callout) }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             if !reviewIsCurrent { Text("审阅版本已更新，请关闭后重新查看候选。").foregroundStyle(.orange) }
             HStack {
+                if store.backendCapabilities.contains(.prDraft) {
+                    Button("证据链 PR 预览…") { evidence = candidate }
+                        .disabled(!reviewIsCurrent || store.isPerformingAction)
+                }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }
                 Button("确认交付") {
                     let choice = delivery
+                    let target = candidate
                     guard reviewIsCurrent, !submitting else { return }
                     submitting = true
                     Task {
@@ -147,7 +163,8 @@ struct ApprovalDeliverySheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!reviewIsCurrent || store.isPerformingAction)
+                .disabled(!reviewIsCurrent || store.isPerformingAction || (mode == .ffOnly && (readingStatus
+                    || status?.worktreeClean == false || status?.canFastForward == false)))
             }
         }
         .textFieldStyle(.roundedBorder)
@@ -155,5 +172,40 @@ struct ApprovalDeliverySheet: View {
         .frame(width: 440)
         .disabled(submitting)
         .interactiveDismissDisabled(submitting)
+        .task(id: candidate) { await loadStatus() }
+        .sheet(item: $evidence) { EvidencePRSheet(store: store, candidate: $0, initialBranch: branch) }
+    }
+
+    private func loadStatus() async {
+        let pin = candidate
+        readingStatus = true
+        error = nil
+        status = nil
+        do {
+            let current = try await store.deliveryStatus(for: pin)
+            if !Task.isCancelled, candidate == pin { status = current }
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        if !Task.isCancelled { readingStatus = false }
+    }
+
+    private func rebase() async {
+        let pin = candidate
+        guard reviewIsCurrent, !submitting else { return }
+        submitting = true
+        rebasing = true
+        error = nil
+        defer { submitting = false; rebasing = false }
+        do {
+            guard let receipt = try await store.rebaseVerify(pin) else { return }
+            guard let next = ApprovalTarget(store: store, review: store.taskReviews[pin.taskID]),
+                  next.runID == pin.runID, next.taskID == receipt.taskID, next.commit == receipt.commit,
+                  next.reviewRevision == receipt.reviewRevision else {
+                error = "复测已完成，请重新打开审阅查看新候选。"
+                return
+            }
+            status = nil
+            readingStatus = true
+            reverified = next
+        } catch { self.error = error.localizedDescription }
     }
 }

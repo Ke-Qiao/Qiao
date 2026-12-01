@@ -46,12 +46,17 @@ struct ComposerSheet: View {
     var initialRequest: String = ""
     var initialMode: String? = nil
     var initialCheck: [String]? = nil
+    var initialPreviewOptions: PreviewGateOptions? = nil
     var initialPipeline: PipelineWire? = nil
+    var initialCapsule: ContextCapsuleWire? = nil
+    var ui: UIState?
     var appendingTo: RunRecord? = nil
     var closeSheet: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     @State private var request = ""
+    @State private var capsule: ContextCapsuleWire?
+    @State private var usePlaybook = true
     @State private var title = ""
     @State private var projectPath = ""
     @State private var mode: ComposerOrchestrationMode = .customPipeline
@@ -61,6 +66,7 @@ struct ComposerSheet: View {
     @State private var selectedNodeIndex = 0
     @State private var validationState: PipelineValidationState = .valid(stages: 4)
     @State private var activeBuiltinPreset: BuiltinPresetKind? = .team
+    @State private var activeRecipe: RecipeWire?
     @State private var selectedSavedTemplateID: UUID?
     @State private var importedFileName: String?
 
@@ -71,6 +77,7 @@ struct ComposerSheet: View {
     @State private var presetSaveNotice: String?
 
     @State private var checkOverride: String?
+    @State private var previewCommands = PreviewCommandDraft()
     @State private var checkSuggestion = RepositoryCheckSuggestion()
     @State private var showsAdvanced = false
     @State private var startImmediately = true
@@ -96,12 +103,19 @@ struct ComposerSheet: View {
                     requestEditor
 
                     if appendingTo == nil {
+                        if let draft = Binding($capsule) {
+                            ContextCapsuleCard(capsule: draft, remove: { capsule = nil })
+                        }
                         field("运行标题（可选）") {
                             TextField("默认使用任务目标", text: $title).textFieldStyle(.roundedBorder)
                         }
                         if showsProjectField {
                             field(mode == .autoDesign ? "目标仓库（可选）" : "仓库") {
                                 projectPicker
+                            }
+                            if !projectPath.isEmpty {
+                                ProjectPlaybookControls(store: store, project: projectPath, enabled: $usePlaybook)
+                                    .id(projectPath)
                             }
                         }
 
@@ -149,6 +163,7 @@ struct ComposerSheet: View {
         .onAppear {
             guard !didInitialize else { return }
             didInitialize = true
+            capsule = initialCapsule
             if appendingTo != nil { singleAgent = "agy" }
             store.templateStore.reload()
 
@@ -165,12 +180,20 @@ struct ComposerSheet: View {
                 setProject(URL(fileURLWithPath: initialProjectPath))
             }
             if let initialPipeline {
-                editorModel = PipelineEditorModel(pipeline: initialPipeline)
+                loadPipeline(initialPipeline)
                 activeBuiltinPreset = nil
             }
             if let initialCheck { checkOverride = PipelinePresets.displayCommand(initialCheck) }
+            if let initialPreviewOptions { previewCommands = PreviewCommandDraft(initialPreviewOptions) }
             requestFocused = request.isEmpty
         }
+        .onChange(of: ui?.pendingComposerRecipe, initial: true) { _, recipe in
+            if let recipe {
+                loadRecipe(recipe)
+                ui?.pendingComposerRecipe = nil
+            }
+        }
+        .onChange(of: projectPath) { _, path in ui?.prefilledProjectPath = path.isEmpty ? nil : path }
         .onChange(of: editorModel) { _, newValue in
             // If user edits nodes after picking a preset, clear strict preset highlight if diverged
             let wire = newValue.toPipelineWire()
@@ -378,6 +401,8 @@ struct ComposerSheet: View {
             // Quick preset bar directly above the inline horizontal canvas
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    RecipeGalleryView(store: store, project: projectPath.isEmpty ? nil : projectPath,
+                                      selected: activeRecipe?.pipeline == currentCustomPipeline ? activeRecipe : nil, load: loadRecipe)
                     Text("快速基底：")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -405,10 +430,11 @@ struct ComposerSheet: View {
                             template: saved,
                             isSelected: selectedSavedTemplateID == saved.id,
                             onSelect: {
+                                activeRecipe = nil
                                 activeBuiltinPreset = nil
                                 importedFileName = nil
                                 selectedSavedTemplateID = saved.id
-                                editorModel = PipelineEditorModel(pipeline: saved.pipeline)
+                                loadPipeline(saved.pipeline)
                                 selectedNodeIndex = 0
                             },
                             onReveal: {
@@ -647,6 +673,9 @@ struct ComposerSheet: View {
 
     private var advancedOptions: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if showsCheckField, store.backendCapabilities.contains(.previewArtifacts) {
+                PreviewCommandFields(draft: $previewCommands)
+            }
             Toggle("提交后立即启动后台执行器", isOn: $startImmediately)
                 .disabled(mode == .customPipeline && !currentCustomPipeline.needsDriver)
             Toggle("执行前由我确认各代理所用模型", isOn: $requireModelChoice)
@@ -741,7 +770,16 @@ struct ComposerSheet: View {
     }
 
     private var checkCommand: String {
-        checkOverride ?? (configuredCheckLabel == nil ? checkSuggestion.command : "")
+        if let checkOverride { return checkOverride }
+        if configuredCheckLabel != nil { return "" }
+        if mode == .customPipeline, let recommended = activeRecipe?.recommendedCheck {
+            return PipelinePresets.displayCommand(recommended)
+        }
+        return checkSuggestion.command
+    }
+
+    private var previewOptions: PreviewGateOptions {
+        showsCheckField && store.backendCapabilities.contains(.previewArtifacts) ? previewCommands.options : .init()
     }
 
     private var showsProjectField: Bool {
@@ -786,15 +824,27 @@ struct ComposerSheet: View {
         return nil
     }
 
+    private func loadRecipe(_ recipe: RecipeWire) {
+        mode = .customPipeline
+        activeRecipe = recipe
+        activeBuiltinPreset = nil
+        selectedSavedTemplateID = nil
+        importedFileName = nil
+        checkOverride = nil
+        selectedNodeIndex = 0
+        loadPipeline(recipe.pipeline)
+    }
+
     private func loadBuiltinPreset(_ kind: BuiltinPresetKind) {
+        activeRecipe = nil
         activeBuiltinPreset = kind
         selectedSavedTemplateID = nil
         importedFileName = nil
         switch kind {
         case .team:
-            editorModel = PipelineEditorModel(pipeline: PipelinePresets.teamPipeline)
+            loadPipeline(PipelinePresets.teamPipeline)
         case .dispatch:
-            editorModel = PipelineEditorModel(pipeline: PipelinePresets.dynamicDispatchPipeline())
+            loadPipeline(PipelinePresets.dynamicDispatchPipeline())
         }
         selectedNodeIndex = 0
     }
@@ -811,15 +861,22 @@ struct ComposerSheet: View {
         guard let url = Platform.chooseFile(title: "导入管线 JSON") else { return }
         do {
             let imported = try PipelineTemplateStore.importPipeline(from: url)
+            activeRecipe = nil
             activeBuiltinPreset = nil
             selectedSavedTemplateID = nil
             importedFileName = url.deletingPathExtension().lastPathComponent
-            editorModel = PipelineEditorModel(pipeline: imported)
+            loadPipeline(imported)
             selectedNodeIndex = 0
             error = nil
         } catch {
             self.error = "无法读取管线文件：\(error.localizedDescription)"
         }
+    }
+
+    private func loadPipeline(_ pipeline: PipelineWire) {
+        if initialCapsule == nil { capsule = pipeline.contextCapsule }
+        if let disabled = pipeline.disablePlaybook { usePlaybook = !disabled }
+        editorModel = PipelineEditorModel(pipeline: pipeline)
     }
 
     private func submit() async {
@@ -835,7 +892,7 @@ struct ComposerSheet: View {
             } else {
                 switch mode {
                 case .singleTask:
-                    try await store.createStandaloneTaskRun(agent: singleAgent, instruction: request, title: title)
+                    try await store.createStandaloneTaskRun(agent: singleAgent, instruction: request, title: title, contextCapsule: capsule)
 
                 case .autoDesign:
                     try await store.createAutoOrchestratedRun(
@@ -843,12 +900,17 @@ struct ComposerSheet: View {
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
                         checkCommand: projectPath.isEmpty ? [] : PipelinePresets.tokenizeCommand(checkCommand),
+                        previewOptions: previewOptions,
                         requireModelChoice: requireModelChoice,
+                        contextCapsule: capsule, disablePlaybook: !usePlaybook,
                         autoStartDriver: startImmediately
                     )
 
                 case .customPipeline:
-                    let pipe = currentCustomPipeline
+                    var pipe = currentCustomPipeline
+                    // The editable card and switch take precedence over the imported handoff.
+                    pipe.contextCapsule = nil
+                    pipe.disablePlaybook = nil
                     try await store.validatePipeline(pipe)
                     try await store.createPipelineRun(
                         title: title,
@@ -856,7 +918,9 @@ struct ComposerSheet: View {
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
                         checkCommand: showsCheckField ? PipelinePresets.tokenizeCommand(checkCommand) : [],
+                        previewOptions: previewOptions,
                         requireModelChoice: requireModelChoice,
+                        contextCapsule: capsule, disablePlaybook: !usePlaybook,
                         autoStartDriver: startImmediately
                     )
                 }
@@ -869,9 +933,9 @@ struct ComposerSheet: View {
 }
 
 extension View {
-    func composerSheet(isPresented: Bool, onDismiss: @escaping () -> Void,
+    func composerSheet(isPresented: Bool, isSuspended: Bool = false, onDismiss: @escaping () -> Void,
                        content: @escaping () -> ComposerSheet?) -> some View {
-        background(ComposerSheetPresenter(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        background(ComposerSheetPresenter(isPresented: isPresented, isSuspended: isSuspended, onDismiss: onDismiss, content: content)
             .frame(width: 0, height: 0))
     }
 }
@@ -879,6 +943,7 @@ extension View {
 // AppKit owns the sheet's resize limits. The SwiftUI form keeps the same draft as the user drags an edge.
 private struct ComposerSheetPresenter: NSViewRepresentable {
     let isPresented: Bool
+    let isSuspended: Bool
     let onDismiss: () -> Void
     let content: () -> ComposerSheet?
 
@@ -902,8 +967,21 @@ private struct ComposerSheetPresenter: NSViewRepresentable {
         }
 
         func synchronize() {
-            guard presentation?.isPresented == true else { endSheet(); return }
-            guard sheet == nil, let parent = window, let presentation, var composer = presentation.content() else { return }
+            guard let presentation, presentation.isPresented else { endSheet(); return }
+            guard let parent = window else { return }
+            if presentation.isSuspended {
+                // Keep the hosting view and its unsent draft while the operator inspects a run.
+                if let sheet, let owner = sheet.sheetParent {
+                    owner.endSheet(sheet)
+                    sheet.orderOut(nil)
+                }
+                return
+            }
+            if let sheet {
+                if sheet.sheetParent == nil { parent.beginSheet(sheet) }
+                return
+            }
+            guard var composer = presentation.content() else { return }
             let minimum = composer.minimumSize, ideal = composer.initialSize
             let size = parent.screen.map { screen in
                 CGSize(width: max(minimum.width, min(ideal.width, screen.visibleFrame.width - 32)),
@@ -1086,6 +1164,7 @@ struct StartDriverSheet: View {
 
     @State private var workDir = ""
     @State private var checkCommand = ""
+    @State private var previewCommands = PreviewCommandDraft()
     @State private var configuredCheckLabel: String?
 
     var body: some View {
@@ -1117,6 +1196,10 @@ struct StartDriverSheet: View {
                 .background(Palette.well, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
+            if store.backendCapabilities.contains(.previewArtifacts), store.snapshot?.tasks.contains(where: \.isIntegrator) == true {
+                PreviewCommandFields(draft: $previewCommands)
+            }
+
             if requiresCheck || !checkCommand.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel("集成测试命令")
@@ -1139,7 +1222,9 @@ struct StartDriverSheet: View {
                     let args = PipelinePresets.tokenizeCommand(checkCommand)
                     Task {
                         guard store.selectedRunID == run.id else { dismiss(); return }
-                        await store.startDriver(overrideWorkDir: workDir, overrideCheck: args)
+                        await store.startDriver(overrideWorkDir: workDir, overrideCheck: args,
+                                                overridePreviewOptions: store.backendCapabilities.contains(.previewArtifacts)
+                                                    ? previewCommands.options : .init())
                         dismiss()
                     }
                 }
@@ -1155,6 +1240,7 @@ struct StartDriverSheet: View {
             if store.selectedRunID == run.id {
                 workDir = store.savedRunConfig?.workDir ?? run.workDirPath
                 checkCommand = PipelinePresets.displayCommand(store.savedRunConfig?.check ?? run.checkCommand)
+                previewCommands = PreviewCommandDraft(store.savedRunConfig?.previewOptions ?? run.previewOptions)
                 if let path = store.snapshot?.project?.root ?? run.projectPath {
                     configuredCheckLabel = store.checkSuggestion(forProjectPath: path).configurationFile.map { "使用 \($0) 的检查步骤" }
                 }

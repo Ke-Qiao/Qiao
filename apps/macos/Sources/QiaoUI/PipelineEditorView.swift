@@ -25,11 +25,17 @@ struct EditorPipelineNode: Identifiable, Equatable, Sendable {
 
 struct PipelineEditorModel: Equatable, Sendable {
     var nodes: [EditorPipelineNode]
-    private let sourcePipeline: PipelineWire
+    var autoHeal: AutoHealPolicyWire?
+    private var lastEnabledPolicy: AutoHealPolicyWire?
+    private(set) var invalidTokenLimit: String?
+    var workerPool: WorkerPoolPolicyWire?
+    private var sourcePipeline: PipelineWire
     private let originalUIDs: [String: UUID]
 
     init(pipeline: PipelineWire) {
+        autoHeal = pipeline.autoHeal
         sourcePipeline = pipeline
+        workerPool = pipeline.workerPool
         let sourceNodes = pipeline.nodes
         var uidBySlug: [String: UUID] = [:]
         var initial: [EditorPipelineNode] = []
@@ -57,7 +63,9 @@ struct PipelineEditorModel: Equatable, Sendable {
             return definition
         }
         var draft = sourcePipeline
+        draft.workerPool = workerPool
         draft.nodes = wireNodes
+        draft.autoHeal = autoHeal
         let currentIDs = originalUIDs.compactMapValues { slugByUID[$0] }
         draft.updateAttachmentTargets(renamed: currentIDs.filter { $0.key != $0.value },
                                       removed: Set(originalUIDs.keys).subtracting(currentIDs.keys))
@@ -72,19 +80,77 @@ struct PipelineEditorModel: Equatable, Sendable {
             nodes[index].dispatch = nil
             nodes[index].role = nil
         } else if TaskWire.nativeAgents.contains(agent) {
-            nodes[index].role = nodes[index].dispatch != nil ? "plan" : (previousRole == "code" ? nil : previousRole)
+            nodes[index].role = nodes[index].dispatch != nil ? "plan" : (["code", "integrate"].contains(previousRole) ? nil : previousRole)
         } else {
-            nodes[index].role = nil
+            nodes[index].role = previousRole == "review" ? "review" : nil
         }
         nodes[index].model = nil
         nodes[index].reasoningEffort = nil
-        if agent != "integrator" { nodes[index].definition.clearChecks() }
+        if agent != "integrator" {
+            nodes[index].definition.clearChecks()
+            nodes[index].onConflict = nil
+        }
+        clearContractIfIneligible(at: index)
     }
 
     mutating func setAGYCoding(at index: Int, enabled: Bool) {
         guard nodes[index].agent == "agy" else { return }
-        nodes[index].role = enabled ? "code" : nil
-        if enabled { nodes[index].dispatch = nil }
+        setRole(at: index, to: enabled ? "code" : nil)
+    }
+
+    mutating func setRole(at index: Int, to role: String?) {
+        nodes[index].role = role
+        if let role, role != "plan" { nodes[index].dispatch = nil }
+        clearContractIfIneligible(at: index)
+    }
+
+    mutating func setAutoHealEnabled(_ enabled: Bool) {
+        if enabled {
+            var policy = autoHeal ?? lastEnabledPolicy ?? .init(onCheckFailure: true, onReviewReject: true)
+            policy.maxRevisions = max(1, policy.maxRevisions)
+            autoHeal = policy
+        } else if autoHeal != nil {
+            lastEnabledPolicy = autoHeal
+            autoHeal = nil
+            invalidTokenLimit = nil
+        }
+    }
+
+    var tokenLimitText: String {
+        get { invalidTokenLimit ?? autoHeal?.maxTokens.map(String.init) ?? "" }
+        set {
+            let value = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let limit = UInt64(value)
+            guard value.isEmpty || limit != nil else {
+                invalidTokenLimit = newValue
+                return
+            }
+            invalidTokenLimit = nil
+            autoHeal?.maxTokens = limit
+        }
+    }
+
+    private mutating func clearContractIfIneligible(at index: Int) {
+        guard !nodes[index].definition.isCodingRole else { return }
+        nodes[index].contractLockPaths = nil
+        nodes[index].lockCreatedPaths = nil
+        nodes[index].verifyRedCheck = nil
+    }
+
+    func conflictPolicy(at index: Int) -> OnConflictWire? {
+        nodes[index].onConflict ?? sourcePipeline.onConflict
+    }
+
+    mutating func setConflictPolicy(at index: Int, to policy: OnConflictWire?) {
+        // Rust inherits a pipeline-wide default when a node omits on_conflict.
+        // Turning one node off must keep the effective policy on the other integrators.
+        if policy == nil, let inherited = sourcePipeline.onConflict {
+            for other in nodes.indices where other != index && nodes[other].agent == "integrator" && nodes[other].onConflict == nil {
+                nodes[other].onConflict = inherited
+            }
+            sourcePipeline.onConflict = nil
+        }
+        nodes[index].onConflict = policy
     }
 
     func downstreamAndSelfUIDs(of startUID: UUID) -> Set<UUID> {
@@ -220,11 +286,23 @@ struct HorizontalPipelineEditorWorkspace: View {
         VStack(spacing: 0) {
             canvasToolbar(draftWire: draftWire)
 
+            if store.backendCapabilities.contains(.hubNodes) {
+                Picker("工作机池", selection: Binding(get: { model.workerPool ?? .localOnly }, set: { model.workerPool = $0 })) {
+                    Text("仅本机").tag(WorkerPoolPolicyWire.localOnly)
+                    Text("自动跨机池").tag(WorkerPoolPolicyWire.auto)
+                }
+                .pickerStyle(.segmented).fixedSize().frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .help("池策略适用于未指定约束的节点。带有系统、标签或节点 ID 的阶段按自身约束匹配。")
+            }
             Divider()
 
             horizontalStageCanvas(for: draftWire)
                 .frame(height: canvasHeight)
 
+            Divider()
+
+            AutoHealSettingsStrip(model: $model)
             Divider()
 
             nodeInspectorPane
@@ -235,8 +313,15 @@ struct HorizontalPipelineEditorWorkspace: View {
             shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
         }
         .clipShape(shape)
-        .task(id: draftWire) {
+        .task(id: model) {
+            guard model.invalidTokenLimit == nil else {
+                validationState = .invalid("Token 预算上限格式有误或数值过大。请输入非负整数，留空表示不限。")
+                return
+            }
             await runDebouncedValidation(for: draftWire)
+        }
+        .task(id: store.hubConfigurationID) {
+            if store.workerNodes == nil { await store.refreshWorkerNodes() }
         }
     }
 
@@ -468,6 +553,7 @@ struct HorizontalPipelineEditorWorkspace: View {
         } else {
             let idx = safeSelectedIndex
             let node = model.nodes[idx]
+            let native = TaskWire.nativeAgents.contains(node.agent)
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     SectionLabel("选中节点属性（\(idx + 1) / \(model.nodes.count)）")
@@ -554,20 +640,30 @@ struct HorizontalPipelineEditorWorkspace: View {
                     }
                 }
 
-                if TaskWire.nativeAgents.contains(node.agent) {
-                    Picker("任务职责", selection: Binding(
-                        get: { model.nodes[idx].role ?? (model.nodes[idx].dispatch == nil ? "code" : "plan") },
-                        set: { role in
-                            model.nodes[idx].role = role
-                            if role != "plan" { model.nodes[idx].dispatch = nil }
-                        }
+                if store.backendCapabilities.contains(.hubNodes) {
+                    NodePlacementEditor(placement: $model.nodes[idx].definition.runsOn,
+                                        pool: model.workerPool ?? .localOnly, agent: node.agent, workers: store.workerNodes ?? [])
+                        .id(node.uid)
+                }
+
+                if native || TaskWire.adapterKind(for: node.agent) == "mcp" {
+                    let defaultRole: String? = native ? (node.dispatch == nil ? "code" : "plan") : nil
+                    Picker("任务职责", selection: Binding<String?>(
+                        get: { model.nodes[idx].role ?? defaultRole },
+                        set: { model.setRole(at: idx, to: $0) }
                     )) {
-                        Text("规划").tag("plan")
-                        Text("编码").tag("code")
-                        Text("审查").tag("review")
-                        Text("汇报").tag("report")
+                        if !native { Text("默认").tag(String?.none) }
+                        Text("规划").tag(Optional("plan"))
+                        if native || node.agent == "agy" || node.role == "code" {
+                            Text("编码").tag(Optional("code"))
+                        }
+                        Text("审查").tag(Optional("review"))
+                        Text("汇报").tag(Optional("report"))
                     }
                     .pickerStyle(.segmented)
+                }
+
+                if native {
                     ModelMenu(
                         title: "执行模型", models: catalogs[node.agent]?.models ?? [],
                         selection: Binding(
@@ -608,24 +704,23 @@ struct HorizontalPipelineEditorWorkspace: View {
                     }
                     .fixedSize()
                 } else if node.agent == "agy" {
-                    Picker("AGY 职责", selection: Binding(
-                        get: { model.nodes[idx].role == "code" },
-                        set: { model.setAGYCoding(at: idx, enabled: $0) }
-                    )) {
-                        Text("默认（规划 / 汇报）").tag(false)
-                        Text("编码").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-
                     if node.role == "code" {
                         Text("用节点 ID（如 frontend 前端、backend 后端）和下方指令指定这次改哪一部分。需绑定 Git 仓库，发送后到任务详情复制 AGY 提示。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else if node.dispatch != nil {
-                        Text("切换到编码会关闭此节点的动态派发。")
+                        Text("切换到审查或其他非规划职责会关闭此节点的动态派发。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                if node.agent == "integrator" {
+                    ConflictPolicyEditor(policy: Binding(
+                        get: { model.conflictPolicy(at: idx) }, set: { model.setConflictPolicy(at: idx, to: $0) }
+                    ))
+                } else if node.definition.isCodingRole {
+                    ContractGateEditor(node: $model.nodes[idx].definition).id(node.uid)
                 }
 
                 Toggle("允许服务接管此节点", isOn: Binding(

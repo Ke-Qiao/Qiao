@@ -12,6 +12,8 @@ public struct ExternalAgentSession: Sendable, Equatable, Hashable, Identifiable 
     public let model: String?
     public let isRunning: Bool
     public let updatedAt: Date
+    let transcriptURL: URL?
+    let summaryPreview: String?
 
     public init(
         id: String,
@@ -21,7 +23,9 @@ public struct ExternalAgentSession: Sendable, Equatable, Hashable, Identifiable 
         branch: String? = nil,
         model: String? = nil,
         isRunning: Bool = false,
-        updatedAt: Date
+        updatedAt: Date,
+        transcriptURL: URL? = nil,
+        summaryPreview: String? = nil
     ) {
         self.id = id
         self.agent = agent
@@ -31,6 +35,8 @@ public struct ExternalAgentSession: Sendable, Equatable, Hashable, Identifiable 
         self.model = model
         self.isRunning = isRunning
         self.updatedAt = updatedAt
+        self.transcriptURL = transcriptURL
+        self.summaryPreview = summaryPreview
     }
 
     public var projectName: String {
@@ -141,7 +147,9 @@ public enum ExternalAgentDiscovery {
                     branch: session.branch,
                     model: session.model,
                     isRunning: session.isRunning,
-                    updatedAt: session.updatedAt
+                    updatedAt: session.updatedAt,
+                    transcriptURL: session.transcriptURL,
+                    summaryPreview: session.summaryPreview
                 )
             }
             byProject[key, default: []].append(normalized)
@@ -223,8 +231,8 @@ public enum ExternalAgentDiscovery {
         }
         let parent = column("attached_thread_parent_id")
         let sql = """
-        SELECT id, cwd, title, \(column("name")), \(column("first_user_message")), updated_at,
-               \(column("git_branch")), \(column("model"))
+        SELECT id, cwd, title, \(column("name")), substr(\(column("first_user_message")), 1, 4096), updated_at,
+               \(column("git_branch")), \(column("model")), \(column("rollout_path"))
         FROM threads
         WHERE archived = 0
           AND source NOT LIKE '%"subagent"%'
@@ -266,7 +274,9 @@ public enum ExternalAgentDiscovery {
                     branch: gitBranch,
                     model: model,
                     isRunning: false,
-                    updatedAt: date
+                    updatedAt: date,
+                    transcriptURL: columnOptionalText(stmt, 8).flatMap { SessionDistiller.transcript(at: $0, under: codexDir) },
+                    summaryPreview: firstUserMsg
                 )
             )
         }
@@ -311,7 +321,7 @@ public enum ExternalAgentDiscovery {
         defer { sqlite3_close(db) }
 
         let sql = """
-        SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status
+        SELECT conversation_id, title, substr(preview, 1, 4096), last_modified_time, workspace_uris, status
         FROM conversation_summaries
         WHERE nesting_depth = 0 AND killed = 0
         ORDER BY last_modified_time DESC
@@ -351,7 +361,8 @@ public enum ExternalAgentDiscovery {
                     branch: nil,
                     model: nil,
                     isRunning: running,
-                    updatedAt: updated
+                    updatedAt: updated,
+                    summaryPreview: preview
                 )
             )
         }
@@ -454,7 +465,8 @@ public enum ExternalAgentDiscovery {
             branch: branch,
             model: nil,
             isRunning: false,
-            updatedAt: fallbackDate > (latestTimestamp ?? .distantPast) ? fallbackDate : (latestTimestamp ?? fallbackDate)
+            updatedAt: fallbackDate > (latestTimestamp ?? .distantPast) ? fallbackDate : (latestTimestamp ?? fallbackDate),
+            transcriptURL: SessionDistiller.transcript(at: url.path, under: url.deletingLastPathComponent().deletingLastPathComponent())
         )
     }
 

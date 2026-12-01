@@ -193,11 +193,14 @@ extension WorkbenchStore {
         }
     }
 
-    public func updateSelectedRunExecutionSettings(workDirPath: String, checkCommand: [String]) {
+    public func updateSelectedRunExecutionSettings(workDirPath: String, checkCommand: [String], previewOptions: PreviewGateOptions? = nil) {
+        let options = previewOptions ?? selectedRun?.previewOptions ?? .init()
         guard let idx = runs.firstIndex(where: { $0.id == selectedRunID }),
-              runs[idx].workDirPath != workDirPath || runs[idx].checkCommand != checkCommand else { return }
+              runs[idx].workDirPath != workDirPath || runs[idx].checkCommand != checkCommand
+                || runs[idx].previewOptions != options else { return }
         runs[idx].workDirPath = workDirPath
         runs[idx].checkCommand = checkCommand
+        runs[idx].previewOptions = options
         savePersistedRuns()
     }
 
@@ -207,12 +210,14 @@ extension WorkbenchStore {
         status: String,
         isApproved: Bool,
         projectPath: String?,
-        sidebarStatus: RunSidebarStatus? = nil
+        sidebarStatus: RunSidebarStatus? = nil,
+        pullRequestURL: URL? = nil
     ) {
         guard let idx = runs.firstIndex(where: { $0.id == runID }) else { return }
         var updated = runs[idx]
         updated.lastKnownStatus = status
         updated.isApproved = isApproved
+        if let pullRequestURL { updated.pullRequestURL = pullRequestURL }
         if let sidebarStatus { updated.sidebarStatus = sidebarStatus }
         if updated.projectPath == nil, let projectPath, !projectPath.isEmpty { updated.projectPath = projectPath }
         guard updated != runs[idx] else { return }
@@ -337,7 +342,7 @@ extension WorkbenchStore {
     func syncRunRecordMetadata(from snap: SnapshotWire, sessions: [MCPSessionWire]?) {
         guard let idx = runs.firstIndex(where: { $0.id == selectedRunID }) else { return }
         var updated = runs[idx]
-        updated.updateStatus(snapshot: snap, driver: driverStatus, models: modelPolicy, sessions: sessions)
+        updated.updateStatus(snapshot: snap, driver: driverStatus, models: modelPolicy, sessions: sessions, events: events)
         guard updated != runs[idx] else { return }
         runs[idx] = updated
         savePersistedRuns()
