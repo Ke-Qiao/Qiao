@@ -462,6 +462,7 @@ public final class WorkbenchStore {
     }
     public var taskAttempts: [Int64: [AttemptWire]] = [:]
     public var taskReviews: [Int64: ReviewWire] = [:]
+    public internal(set) var reclaimedWorktrees: [Int64: ReclaimedWorktreeWire] = [:]
     public internal(set) var queuedTaskReadiness: TaskReadinessWire?
     public internal(set) var dispatchPlans: [Int64: DispatchPlanRecord] = [:]
     public var liveTaskWork: [Int64: LiveTaskWorkSnapshot] = [:]

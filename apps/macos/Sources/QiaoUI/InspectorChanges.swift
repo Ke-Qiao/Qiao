@@ -21,34 +21,7 @@ struct InspectorChangesSection: View {
 
     var body: some View {
         if let review = store.taskReviews[task.id] {
-            let files = DiffParser.parse(review.diff)
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Text("\(files.count) 个文件")
-                        .font(.callout.weight(.medium))
-                    DiffStatLabel(
-                        insertions: files.reduce(0) { $0 + $1.added },
-                        deletions: files.reduce(0) { $0 + $1.removed }
-                    )
-                    Spacer()
-                    Button {
-                        if let runID = store.selectedRunID {
-                            ui.diffSheet = DiffSheetItem(id: task.id, runID: runID)
-                        }
-                    } label: {
-                        Label("在窗口中查看", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
-                    .buttonStyle(.borderless)
-                    .labelStyle(.iconOnly)
-                    .help("在窗口中查看完整差异")
-                }
-                DiffFileList(files: files, wraps: true, lineBudget: 500)
-                if review.diffTruncated {
-                    Text("差异超过 256 KiB，只显示前半部分。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            diffPreview(.committedReview(review))
 
             if task.isIntegrator, let stream = checkLogStream {
                 VStack(alignment: .leading, spacing: 10) {
@@ -75,33 +48,7 @@ struct InspectorChangesSection: View {
             }
         } else if let liveWork, (!liveWork.liveDiff.isEmpty || liveWork.checkLog != nil || checkLogStream != nil) {
             if !liveWork.liveDiff.isEmpty {
-                let files = DiffParser.parse(liveWork.liveDiff)
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Text(task.status == "claimed" ? "实时工作树改动 (\(files.count) 个文件)" : "工作树现场差异 (\(files.count) 个文件)")
-                            .font(.callout.weight(.medium))
-                        Spacer()
-                        Button {
-                            Task { await store.refreshSelectedTaskDetails() }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("刷新实时差异")
-
-                        Button {
-                            if let runID = store.selectedRunID {
-                                ui.diffSheet = DiffSheetItem(id: task.id, runID: runID)
-                            }
-                        } label: {
-                            Label("在窗口中查看", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-                        .buttonStyle(.borderless)
-                        .labelStyle(.iconOnly)
-                        .help("在窗口中查看完整差异")
-                    }
-                    DiffFileList(files: files, wraps: true, lineBudget: 500)
-                }
+                diffPreview(.liveWorktree(liveWork, taskStatus: task.status))
             }
 
             if task.isIntegrator, let stream = checkLogStream {
@@ -142,6 +89,35 @@ struct InspectorChangesSection: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.top, 40)
+        }
+    }
+
+    private func diffPreview(_ source: DiffPresentationSource) -> some View {
+        ParsedDiffContent(diff: source.rawDiff) { document in
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text(source.subtitle(fileCount: document.files.count))
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    if source.isLive {
+                        Button { Task { await store.refreshSelectedTaskDetails() } } label: {
+                            Label("刷新实时差异", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    Button {
+                        if let runID = store.selectedRunID { ui.diffSheet = .init(id: task.id, runID: runID) }
+                    } label: {
+                        Label("在窗口中查看完整差异", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                DiffStatLabel(insertions: document.additions, deletions: document.deletions)
+                DiffFileList(document: document)
+                if source.isTruncated {
+                    Text("差异超过 256 KiB，仅显示已读取的部分。").font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }

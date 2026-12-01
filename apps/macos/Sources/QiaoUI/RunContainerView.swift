@@ -377,7 +377,7 @@ struct RunPaneActions: ViewModifier {
             }
             .sheet(item: $ui.diffSheet) { item in
                 if store.selectedRunID == item.runID {
-                    DiffSheet(store: store, taskID: item.id)
+                    DiffSheet(store: store, taskID: item.id, ui: ui)
                 }
             }
             .sheet(item: $ui.templateEditorDraft) { item in

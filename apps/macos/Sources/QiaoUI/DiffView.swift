@@ -1,310 +1,176 @@
 import QiaoKit
 import SwiftUI
 
-// MARK: - Diff Model
-
-struct DiffLine: Identifiable, Equatable {
-    enum Kind { case context, added, removed, hunk, note }
-    let id: Int
-    let kind: Kind
-    let text: String
-    let old: Int?
-    let new: Int?
-}
-
-struct DiffFile: Identifiable, Equatable {
-    let id: Int
-    var path: String
-    var lines: [DiffLine] = []
-    var added = 0
-    var removed = 0
-    var isNew = false
-    var isDeleted = false
-
-    var fileName: String { (path as NSString).lastPathComponent }
-    var directory: String {
-        let dir = (path as NSString).deletingLastPathComponent
-        return dir.isEmpty ? "" : dir + "/"
-    }
-}
-
-enum DiffParser {
-    static func parse(_ diff: String) -> [DiffFile] {
-        var files: [DiffFile] = []
-        var current: DiffFile?
-        var oldLine = 0
-        var newLine = 0
-        var lineID = 0
-
-        func flush() {
-            if let current { files.append(current) }
-        }
-
-        for raw in diff.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(raw)
-            if line.hasPrefix("diff --git ") {
-                flush()
-                let path = line.components(separatedBy: " b/").last ?? line
-                current = DiffFile(id: files.count, path: path)
-                continue
-            }
-            guard current != nil else { continue }
-
-            if line.hasPrefix("new file mode") {
-                current?.isNew = true
-            } else if line.hasPrefix("deleted file mode") {
-                current?.isDeleted = true
-            } else if line.hasPrefix("+++ ") || line.hasPrefix("--- ") || line.hasPrefix("index ")
-                        || line.hasPrefix("similarity ") || line.hasPrefix("rename ") {
-                continue
-            } else if line.hasPrefix("@@") {
-                let numbers = hunkStart(line)
-                oldLine = numbers.old
-                newLine = numbers.new
-                let context = line.components(separatedBy: "@@").dropFirst(2).joined(separator: "@@")
-                    .trimmingCharacters(in: .whitespaces)
-                lineID += 1
-                current?.lines.append(DiffLine(id: lineID, kind: .hunk, text: context, old: nil, new: nil))
-            } else if line.hasPrefix("Binary files") {
-                lineID += 1
-                current?.lines.append(DiffLine(id: lineID, kind: .note, text: "二进制文件", old: nil, new: nil))
-            } else if line.hasPrefix("\\") {
-                continue
-            } else if line.hasPrefix("+") {
-                lineID += 1
-                current?.lines.append(DiffLine(id: lineID, kind: .added, text: String(line.dropFirst()), old: nil, new: newLine))
-                current?.added += 1
-                newLine += 1
-            } else if line.hasPrefix("-") {
-                lineID += 1
-                current?.lines.append(DiffLine(id: lineID, kind: .removed, text: String(line.dropFirst()), old: oldLine, new: nil))
-                current?.removed += 1
-                oldLine += 1
-            } else if line.hasPrefix(" ") {
-                lineID += 1
-                current?.lines.append(DiffLine(id: lineID, kind: .context, text: String(line.dropFirst()), old: oldLine, new: newLine))
-                oldLine += 1
-                newLine += 1
-            }
-        }
-        flush()
-        return files
-    }
-
-    private static func hunkStart(_ header: String) -> (old: Int, new: Int) {
-        // @@ -12,6 +12,10 @@
-        let parts = header.split(separator: " ")
-        func start(_ token: Substring?) -> Int {
-            guard let token else { return 0 }
-            return Int(token.dropFirst().split(separator: ",").first ?? "0") ?? 0
-        }
-        return (start(parts.dropFirst().first), start(parts.dropFirst(2).first))
-    }
-}
-
 // MARK: - Diff Views
 
-struct DiffFileList: View {
-    let files: [DiffFile]
-    var wraps = true
-    var lineBudget = Int.max
-    var collapsedIDs: Binding<Set<Int>>? = nil
+struct ParsedDiffContent<Content: View>: View {
+    let diff: String
+    @ViewBuilder let content: (DiffDocument) -> Content
+    private struct Input: Equatable {
+        let text: String
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.text.utf8.elementsEqual(rhs.text.utf8) }
+    }
+    @State private var loaded: (source: Input, document: DiffDocument)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(visibleFiles) { file in
-                DiffFileBlock(
-                    file: file,
-                    wraps: wraps,
-                    externalCollapsed: collapsedIDs.map { binding in
-                        Binding(
-                            get: { binding.wrappedValue.contains(file.id) },
-                            set: { isCollapsed in
-                                if isCollapsed {
-                                    binding.wrappedValue.insert(file.id)
-                                } else {
-                                    binding.wrappedValue.remove(file.id)
-                                }
-                            }
-                        )
-                    }
-                )
-                .id("diff-file-\(file.id)")
-            }
-            if hiddenLineCount > 0 {
-                Text("还有 \(hiddenLineCount) 行未显示")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        let input = Input(text: diff)
+        return Group {
+            if let loaded, loaded.source == input {
+                content(loaded.document)
+            } else {
+                ProgressView("正在读取差异…").controlSize(.small).padding()
             }
         }
-    }
-
-    private var visibleFiles: [DiffFile] {
-        var remaining = lineBudget
-        return files.compactMap { file in
-            guard remaining > 0 else { return nil }
-            var trimmed = file
-            if file.lines.count > remaining {
-                trimmed.lines = Array(file.lines.prefix(remaining))
-            }
-            remaining -= trimmed.lines.count
-            return trimmed
+        .task(id: input) {
+            let document = await DiffParser.shared.parse(diff)
+            if !Task.isCancelled { loaded = (input, document) }
         }
-    }
-
-    private var hiddenLineCount: Int {
-        files.reduce(0) { $0 + $1.lines.count } - visibleFiles.reduce(0) { $0 + $1.lines.count }
     }
 }
 
-private struct DiffFileBlock: View {
-    let file: DiffFile
-    let wraps: Bool
-    var externalCollapsed: Binding<Bool>? = nil
-    @State private var localCollapsed = false
-
-    private var isCollapsed: Bool {
-        externalCollapsed?.wrappedValue ?? localCollapsed
-    }
-
-    private func toggleCollapsed() {
-        if let externalCollapsed {
-            externalCollapsed.wrappedValue.toggle()
-        } else {
-            localCollapsed.toggle()
-        }
-    }
+struct DiffFileList: View {
+    let document: DiffDocument
+    @State private var collapsed: Set<Int> = []
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.snappy(duration: 0.2)) { toggleCollapsed() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                    Text(file.directory)
-                        .foregroundStyle(.secondary)
-                    + Text(file.fileName)
-                        .foregroundStyle(.primary)
-                        .fontWeight(.semibold)
-                    if file.isNew {
-                        Text("新文件")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.green)
-                    } else if file.isDeleted {
-                        Text("已删除")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.red)
+        LazyVStack(alignment: .leading, spacing: 12) {
+            ForEach(document.previewFiles) { file in
+                VStack(alignment: .leading, spacing: 0) {
+                    DiffFileHeader(file: file, collapsed: collapsed.contains(file.id)) {
+                        if !collapsed.insert(file.id).inserted { collapsed.remove(file.id) }
                     }
-                    Spacer(minLength: 8)
+                    if !collapsed.contains(file.id) {
+                        Divider()
+                        ForEach(file.lines) { line in DiffLineRow(line: line) }
+                            .textSelection(.enabled)
+                    }
+                }
+                .background(Palette.tile, in: RoundedRectangle(cornerRadius: 9))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+            }
+            if document.hiddenPreviewLines > 0 {
+                Text("还有 \(document.hiddenPreviewLines) 行未显示").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct DiffFileHeader: View {
+    let file: DiffFile
+    let collapsed: Bool
+    var match: Range<String.Index>?
+    var quote: (() -> Void)?
+    let toggle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Button(action: toggle) {
+                Image(systemName: "chevron.right")
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .frame(width: 18, height: 18)
+            }
+            .accessibilityLabel(collapsed ? "展开文件" : "折叠文件")
+            Button(action: quote ?? toggle) {
+                HStack {
+                    DiffCodeText(text: file.path, match: match)
+                        .fontWeight(.semibold)
+                    if file.isNew { Text("新文件").foregroundStyle(.green) }
+                    if file.isDeleted { Text("已删除").foregroundStyle(.red) }
+                    Spacer(minLength: 4)
                     DiffStatLabel(insertions: file.added, deletions: file.removed)
                 }
-                .font(.system(size: 11.5, design: .monospaced))
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-
-            if !isCollapsed {
-                Divider().opacity(0.6)
-                if wraps {
-                    lines
-                } else {
-                    ScrollView(.horizontal) {
-                        lines.fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-            }
+            .help(quote == nil ? "展开或折叠文件" : "将文件路径加入返工反馈")
         }
-        .background(Palette.tile, in: shape)
-        .clipShape(shape)
-        .overlay { shape.strokeBorder(Palette.tileStroke, lineWidth: 0.5) }
+        .buttonStyle(.plain)
+        .font(.system(size: 11.5, design: .monospaced))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Palette.tile)
     }
+}
 
-    private var lines: some View {
-        LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(file.lines) { line in
-                DiffLineRow(line: line, wraps: wraps)
-            }
+private struct DiffCodeText: View {
+    let text: String
+    var styled: AttributedString?
+    var match: Range<String.Index>?
+    @Environment(\.colorScheme) private var scheme
+
+    var body: Text {
+        guard match != nil else {
+            if let styled { return Text(styled) }
+            return Text(verbatim: text.isEmpty ? " " : text)
         }
-        .padding(.vertical, 3)
-        .textSelection(.enabled)
+        var value = styled ?? AttributedString(text)
+        if let match, let span = Range(match, in: value) {
+            value[span].backgroundColor = Color.yellow.opacity(scheme == .dark ? 0.37 : 0.55)
+            value[span].foregroundColor = .primary
+        }
+        return Text(value)
     }
 }
 
 private struct DiffLineRow: View {
+    enum Gutter { case compact, unified, old, new }
     let line: DiffLine
-    let wraps: Bool
+    var columns: Gutter = .compact
+    var match: Range<String.Index>?
+    var quote: ((_ number: Int, _ oldSide: Bool) -> Void)?
 
     var body: some View {
         if line.kind == .hunk || line.kind == .note {
-            HStack(spacing: 6) {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 9, weight: .bold))
-                Text(line.text.isEmpty ? " " : line.text)
-                    .lineLimit(1)
-            }
-            .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.secondary)
-            .padding(.leading, 12)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.accentColor.opacity(0.05))
+            DiffCodeText(text: line.text, match: match)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.05))
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
-                if wraps {
-                    gutter(line.new ?? line.old)
-                } else {
-                    gutter(line.old)
-                    gutter(line.new)
+                switch columns {
+                case .compact: gutter(line.new ?? line.old, oldSide: line.new == nil)
+                case .unified:
+                    gutter(line.old, oldSide: true)
+                    gutter(line.new, oldSide: false)
+                case .old: gutter(line.old, oldSide: true)
+                case .new: gutter(line.new, oldSide: false)
                 }
-                Text(marker)
-                    .foregroundStyle(markerColor)
-                    .frame(width: 16)
-                Text(line.text.isEmpty ? " " : line.text)
-                    .foregroundStyle(.primary)
-                    .lineLimit(wraps ? nil : 1)
-                    .fixedSize(horizontal: !wraps, vertical: wraps)
-                    .padding(.trailing, 10)
-                Spacer(minLength: 0)
+                Text(line.kind == .added ? "+" : line.kind == .removed ? "−" : " ")
+                    .foregroundStyle(line.kind == .added ? Color.green : .red)
+                    .frame(width: 15)
+                let code = DiffCodeText(text: line.text, styled: line.styled, match: match)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let quote {
+                    code.textSelection(.enabled).contentShape(Rectangle()).onTapGesture {
+                        let oldSide = columns == .old || line.new == nil
+                        if let number = oldSide ? line.old : line.new { quote(number, oldSide) }
+                    }
+                } else {
+                    code
+                }
+                if line.noTrailingNewline {
+                    Image(systemName: "return").foregroundStyle(.secondary)
+                        .help("文件末尾没有换行").accessibilityLabel("文件末尾没有换行")
+                }
             }
             .font(.system(size: 11.5, design: .monospaced))
-            .padding(.vertical, 1)
-            .background(background)
+            .padding(.trailing, 6).padding(.vertical, 1)
+            .background(line.kind == .added ? Palette.added : line.kind == .removed ? Palette.removed : .clear)
         }
     }
 
-    private func gutter(_ number: Int?) -> some View {
-        Text(number.map(String.init) ?? "")
-            .foregroundStyle(.tertiary)
-            .font(.system(size: 10.5, design: .monospaced))
-            .frame(width: 32, alignment: .trailing)
-            .padding(.trailing, 4)
-    }
-
-    private var marker: String {
-        switch line.kind {
-        case .added: return "+"
-        case .removed: return "−"
-        default: return ""
-        }
-    }
-
-    private var markerColor: Color {
-        line.kind == .added ? .green : .red
-    }
-
-    private var background: Color {
-        switch line.kind {
-        case .added: return Palette.added
-        case .removed: return Palette.removed
-        default: return .clear
+    @ViewBuilder private func gutter(_ number: Int?, oldSide: Bool) -> some View {
+        let label = Text(number.map(String.init) ?? "")
+            .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
+            .frame(minWidth: 32, alignment: .trailing).padding(.trailing, 4)
+        if let number, let quote {
+            Button { quote(number, oldSide) } label: { label.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .help("引用第 \(number) 行")
+        } else {
+            label
         }
     }
 }
@@ -451,20 +317,20 @@ enum DiffPresentationSource {
 public struct DiffSheet: View {
     let store: WorkbenchStore
     let taskID: Int64
+    let ui: UIState
+    @State private var query = ""
+    @State private var sideBySide = false
+    @State private var recipientID: Int64?
     @Environment(\.dismiss) private var dismiss
 
-    @State private var collapsedFileIDs: Set<Int> = []
-    @State private var selectedFileID: Int?
-
-    public init(store: WorkbenchStore, taskID: Int64) {
+    public init(store: WorkbenchStore, taskID: Int64, ui: UIState = UIState()) {
         self.store = store
         self.taskID = taskID
+        self.ui = ui
     }
 
     private var source: DiffPresentationSource? {
-        if let review = store.taskReviews[taskID] {
-            return .committedReview(review)
-        }
+        if let review = store.taskReviews[taskID] { return .committedReview(review) }
         if let live = store.liveTaskWork[taskID] {
             let status = store.snapshot?.tasks.first { $0.id == taskID }?.status ?? "claimed"
             return .liveWorktree(live, taskStatus: status)
@@ -473,111 +339,321 @@ public struct DiffSheet: View {
     }
 
     public var body: some View {
-        let task = store.snapshot?.tasks.first { $0.id == taskID }
-        let resolvedSource = source
-        let files = resolvedSource.map { DiffParser.parse($0.rawDiff) } ?? []
-        let allCollapsed = !files.isEmpty && collapsedFileIDs.count == files.count
-
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                if let task {
-                    RoleGlyph(agent: task.agent, size: 28)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(NodeNaming.title(for: task))
-                            .font(.headline)
-                        if let resolvedSource {
-                            Text(resolvedSource.subtitle(fileCount: files.count))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+        Group {
+            if let source, let task = store.snapshot?.tasks.first(where: { $0.id == taskID }),
+               let runID = store.selectedRunID {
+                ParsedDiffContent(diff: source.rawDiff) { document in
+                    DiffReviewContent(store: store, ui: ui, task: task, runID: runID, source: source, document: document,
+                                      query: $query, sideBySide: $sideBySide, recipientID: $recipientID)
+                        .id(ObjectIdentifier(document))
                 }
-                Spacer()
-
-                if !files.isEmpty {
-                    Button(allCollapsed ? "全部展开" : "全部折叠") {
-                        withAnimation(.snappy(duration: 0.18)) {
-                            if allCollapsed {
-                                collapsedFileIDs.removeAll()
-                            } else {
-                                collapsedFileIDs = Set(files.map(\.id))
-                            }
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            } else {
+                VStack {
+                    ContentUnavailableView("暂无可审查的差异", systemImage: "doc.text.magnifyingglass")
+                    Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
                 }
-
-                if resolvedSource?.isLive == true, let task {
-                    Button {
-                        Task { await store.refreshLiveWorkSnapshot(for: task) }
-                    } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderless)
-                    .labelStyle(.iconOnly)
-                    .help("刷新工作树实时差异")
-                }
-
-                DiffStatLabel(
-                    insertions: files.reduce(0) { $0 + $1.added },
-                    deletions: files.reduce(0) { $0 + $1.removed }
-                )
-
-                Button("完成") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(16)
-
-            Divider()
-
-            ScrollViewReader { scrollProxy in
-                HStack(spacing: 0) {
-                    if files.count >= 3 {
-                        DiffFileJumpSidebar(
-                            files: files,
-                            selectedFileID: selectedFileID ?? files.first?.id,
-                            onSelect: { file in
-                                selectedFileID = file.id
-                                collapsedFileIDs.remove(file.id)
-                                withAnimation(.snappy(duration: 0.2)) {
-                                    scrollProxy.scrollTo("diff-file-\(file.id)", anchor: .top)
-                                }
-                            }
-                        )
-                        .frame(width: 220)
-
-                        Rectangle()
-                            .fill(Palette.hairline)
-                            .frame(width: 1)
-                    }
-
-                    ScrollView {
-                        if files.isEmpty {
-                            ContentUnavailableView(
-                                "暂无可显示的差异",
-                                systemImage: "doc.text.magnifyingglass",
-                                description: Text(resolvedSource?.isLive == true ? "工作树当前尚无未提交文件改动。" : "未找到差异补丁。")
-                            )
-                            .padding(.top, 80)
-                        } else {
-                            DiffFileList(files: files, wraps: false, collapsedIDs: $collapsedFileIDs)
-                                .padding(20)
-                            if resolvedSource?.isTruncated == true {
-                                Text("差异超过 256 KiB，只显示前半部分。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.bottom, 20)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Palette.canvas)
-                }
+                .padding()
             }
         }
         .frame(minWidth: 860, idealWidth: 1080, minHeight: 600, idealHeight: 760)
+        .focusedSceneValue(\.diffFindUI, ui)
+    }
+}
+
+private struct DiffReviewContent: View {
+    let store: WorkbenchStore
+    let ui: UIState
+    let task: TaskWire
+    let runID: UUID
+    let source: DiffPresentationSource
+    let document: DiffDocument
+    @Binding var query: String
+    @Binding var sideBySide: Bool
+    @Binding var recipientID: Int64?
+
+    @Environment(\.dismiss) private var dismiss
+    private enum Field { case find, feedback }
+    @FocusState private var focus: Field?
+    @State private var findSelection: TextSelection?
+    @State private var feedbackSelection: TextSelection?
+    @State private var collapsed: Set<Int> = []
+    @State private var selectedFileID: Int?
+    @State private var search = DiffSearchResults(hits: [])
+    @State private var rows: [DiffDisplayRow] = []
+    @State private var renderedLayout: DiffLayout?
+    @State private var jump: DiffAnchor?
+    @State private var quoteFeedback: UIState.Toast?
+    @State private var approval: ApprovalTarget?
+    @State private var error: String?
+
+    private var layout: DiffLayout { DiffLayout(sideBySide: sideBySide, collapsed: collapsed) }
+    private var hit: DiffSearchHit? { search.selected }
+    private var targets: [TaskWire] { store.snapshot?.feedbackRecipients(for: task) ?? [] }
+    private var recipient: TaskWire? { targets.first { $0.id == recipientID } ?? targets.first }
+    private var draftKey: DiffSheetItem { .init(id: recipient?.id ?? task.id, runID: runID) }
+    private var delivery: ApprovalTarget? {
+        if case .committedReview(let review) = source { return ApprovalTarget(store: store, review: review) }
+        return nil
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Divider()
+            ScrollViewReader { proxy in
+                HStack(spacing: 0) {
+                    if document.files.count >= 3 {
+                        DiffFileJumpSidebar(files: document.files, selectedFileID: selectedFileID ?? document.files.first?.id) { file in
+                            reveal(.file(file.id), file: file.id)
+                        }
+                        .frame(width: 190)
+                        Divider()
+                    }
+                    if document.files.isEmpty {
+                        ContentUnavailableView("暂无可显示的差异", systemImage: "doc.text.magnifyingglass",
+                                               description: Text(source.isLive ? "工作树当前没有未提交改动。" : "未找到差异补丁。"))
+                    } else {
+                        VStack(spacing: 0) {
+                            if sideBySide {
+                                HStack(spacing: 0) {
+                                    Text("修改前").frame(maxWidth: .infinity)
+                                    Text("修改后").frame(maxWidth: .infinity)
+                                }
+                                .font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
+                                Divider()
+                            }
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 0) {
+                                    ForEach(rows) { row in
+                                        rowView(row, file: document.files[row.fileID])
+                                            .id(row.id)
+                                    }
+                                    if source.isTruncated {
+                                        Text("差异超过 256 KiB，仅显示已读取的部分。").font(.caption).padding()
+                                    }
+                                }
+                            }
+                        }
+                        .background(Palette.canvas)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .task(id: layout) {
+                    let requested = layout
+                    let updated = await document.rows(for: requested)
+                    guard !Task.isCancelled else { return }
+                    rows = updated
+                    renderedLayout = requested
+                }
+                .task(id: ScrollRequest(anchor: jump, ready: renderedLayout == layout)) {
+                    guard let jump, renderedLayout == layout else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(jump, anchor: .center)
+                    self.jump = nil
+                }
+            }
+            Divider()
+            decisionBar
+        }
+        .task(id: query) {
+            let result = await document.matches(for: query)
+            guard !Task.isCancelled else { return }
+            search = DiffSearchResults(hits: result)
+            revealHit()
+        }
+        .onChange(of: sideBySide) { _, _ in revealHit() }
+        .onChange(of: ui.diffSearchFocusToken) { _, _ in focusFind() }
+        .onChange(of: draftKey) { _, _ in feedbackSelection = nil }
+        .sheet(item: $approval) { ApprovalDeliverySheet(store: store, target: $0) }
+    }
+
+    private struct ScrollRequest: Equatable {
+        let anchor: DiffAnchor?
+        let ready: Bool
+    }
+
+    private var toolbar: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                RoleGlyph(agent: task.agent, size: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.nodeTitle(for: task)).font(.headline)
+                    Text(source.subtitle(fileCount: document.files.count)).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                DiffStatLabel(insertions: document.additions, deletions: document.deletions)
+                if source.isLive {
+                    Button { Task { await store.refreshLiveWorkSnapshot(for: task) } } label: {
+                        Label("刷新工作树", systemImage: "arrow.clockwise")
+                    }.labelStyle(.iconOnly)
+                }
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            HStack(spacing: 8) {
+                Button(action: focusFind) { Label("在差异中查找", systemImage: "magnifyingglass") }
+                    .buttonStyle(.plain).keyboardShortcut("f").help("在差异中查找 (⌘F)")
+                TextField("查找文件或代码", text: $query, selection: $findSelection)
+                    .textFieldStyle(.roundedBorder).focused($focus, equals: .find)
+                    .onSubmit { navigate(1) }
+                    .accessibilityLabel("在差异中查找")
+                if !query.isEmpty {
+                    Text("\(hit == nil ? 0 : search.index + 1) / \(search.hits.count)").monospacedDigit().font(.caption)
+                }
+                Button { navigate(-1) } label: { Label("上一个匹配", systemImage: "chevron.up") }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    .disabled(hit == nil)
+                Button { navigate(1) } label: { Label("下一个匹配", systemImage: "chevron.down") }
+                    .keyboardShortcut("g")
+                    .disabled(hit == nil)
+                Picker("差异布局", selection: $sideBySide) {
+                    Text("统一").tag(false)
+                    Text("并排").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                let allCollapsed = !document.files.isEmpty && collapsed.count == document.files.count
+                Button(allCollapsed ? "全部展开" : "全部折叠") {
+                    collapsed = allCollapsed ? [] : Set(document.files.map(\.id))
+                }
+                .disabled(document.files.isEmpty)
+            }
+            .labelStyle(.iconOnly)
+        }
+        .padding(12)
+    }
+
+    private func navigate(_ offset: Int) {
+        search.move(by: offset)
+        revealHit()
+    }
+
+    private func focusFind() {
+        focus = .find
+        findSelection = TextSelection(range: query.startIndex..<query.endIndex)
+    }
+
+    private func revealHit() {
+        if let hit { reveal(sideBySide ? hit.pairedAnchor : hit.anchor, file: hit.fileID) }
+    }
+
+    private func reveal(_ anchor: DiffAnchor, file: Int) {
+        selectedFileID = file
+        collapsed.remove(file)
+        jump = anchor
+    }
+
+    @ViewBuilder private func rowView(_ row: DiffDisplayRow, file: DiffFile) -> some View {
+        switch row.content {
+        case .header:
+            DiffFileHeader(file: file, collapsed: collapsed.contains(file.id),
+                           match: hit?.anchor == row.id ? hit?.range : nil, quote: { quote(file.path, nil) }) {
+                if !collapsed.insert(file.id).inserted { collapsed.remove(file.id) }
+            }
+            .padding(.top, 5)
+        case .unified(let line):
+            lineView(line, file: file, columns: .unified)
+        case .pair(let pair):
+            if let line = pair.left, line.kind == .hunk || line.kind == .note {
+                lineView(line, file: file, columns: .unified)
+            } else {
+                HStack(alignment: .top, spacing: 0) {
+                    column(pair.left, file: file, side: .old)
+                    Divider()
+                    column(pair.right, file: file, side: .new)
+                }
+            }
+        }
+    }
+
+    private func column(_ line: DiffLine?, file: DiffFile, side: DiffLineRow.Gutter) -> some View {
+        Group {
+            if let line { lineView(line, file: file, columns: side) }
+            else { Color.clear.frame(height: 1) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func lineView(_ line: DiffLine, file: DiffFile, columns: DiffLineRow.Gutter) -> some View {
+        DiffLineRow(line: line, columns: columns, match: hit?.anchor == .line(line.id) ? hit?.range : nil) { number, oldSide in
+            quote(oldSide ? file.oldPath ?? file.path : file.path, number)
+        }
+    }
+
+    private func quote(_ path: String, _ number: Int?) {
+        let key = draftKey
+        ui.quote(path: path, line: number, into: key)
+        focus = .feedback
+        quoteFeedback = .init(message: "已加入引用")
+    }
+
+    private var decisionBar: some View {
+        let targets = targets
+        let target = recipient
+        let key = draftKey
+        let draft = ui.reviseDraft(for: key)
+        let approvalTarget = delivery
+        let canSend = !source.isLive && (!task.isIntegrator || approvalTarget != nil)
+            && target.map { store.snapshot?.canRevise($0) == true } == true
+        let expected = target.flatMap { store.taskReviews[$0.id]?.attempt }
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("返工反馈").font(.callout.weight(.semibold))
+                if targets.count > 1, let target {
+                    Picker("交给", selection: Binding(get: { target.id }, set: { recipientID = $0 })) {
+                        ForEach(targets) { Text("#\($0.id) \(store.nodeTitle(for: $0))").tag($0.id) }
+                    }.fixedSize()
+                } else if let target, target.id != task.id {
+                    Text("交给 #\(target.id) \(store.nodeTitle(for: target))").font(.caption)
+                }
+                if let quoteFeedback {
+                    Label(quoteFeedback.message, systemImage: "checkmark").font(.caption).foregroundStyle(.secondary)
+                        .task(id: quoteFeedback.id) {
+                            // AppKit initially selects the whole field when the line-number click moves focus.
+                            await Task.yield()
+                            if !Task.isCancelled, focus == .feedback {
+                                feedbackSelection = TextSelection(insertionPoint: draft.wrappedValue.endIndex)
+                            }
+                            try? await Task.sleep(for: .seconds(1.5))
+                            if !Task.isCancelled { self.quoteFeedback = nil }
+                        }
+                }
+                Spacer()
+                if let approvalTarget {
+                    Button("批准并交付…") { approval = approvalTarget }
+                        .buttonStyle(.borderedProminent).disabled(store.isPerformingAction)
+                }
+                if canSend, let target {
+                    Button("发送返工反馈") {
+                        guard let expected else { return }
+                        let submitted = draft.wrappedValue
+                        Task {
+                            guard store.selectedRunID == runID,
+                                  approvalTarget?.isCurrent(in: store) != false,
+                                  store.taskReviews[target.id]?.attempt == expected else { return }
+                            do {
+                                try await store.reviseCodingTask(taskID: target.id, expectedAttempt: expected, feedback: submitted)
+                                if draft.wrappedValue == submitted { draft.wrappedValue = "" }
+                                if store.selectedRunID == runID {
+                                    ui.revisePreviewTaskID = nil
+                                    ui.toast = .init(message: "已将反馈发给任务 #\(target.id)")
+                                    dismiss()
+                                }
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    }
+                    .disabled(expected == nil || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || store.isPerformingAction)
+                }
+            }
+            TextField("点击文件名或行号引用到反馈", text: draft, selection: $feedbackSelection, axis: .vertical)
+                .lineLimit(1...5).textFieldStyle(.roundedBorder)
+                .focused($focus, equals: .feedback)
+            if let error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
+        }
+        .padding(12)
+        .task(id: canSend && expected == nil ? target?.id : nil) {
+            if canSend, expected == nil, let target { await store.loadReview(taskID: target.id) }
+        }
     }
 }
 

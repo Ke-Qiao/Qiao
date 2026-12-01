@@ -13,7 +13,10 @@ public struct HighlightedText: View {
     }
 
     nonisolated public static func matchRanges(in text: String, query: String) -> [Range<String.Index>] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        matchRanges(in: text, needle: query.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    nonisolated static func matchRanges(in text: String, needle: String) -> [Range<String.Index>] {
         guard !needle.isEmpty, !text.isEmpty else { return [] }
 
         var ranges: [Range<String.Index>] = []

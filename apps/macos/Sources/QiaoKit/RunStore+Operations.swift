@@ -454,27 +454,67 @@ extension WorkbenchStore {
         }
     }
 
+    public func resolveConflict(taskID: Int64, expectedAttempt: UInt32, agent: String,
+                                model: String?, reasoningEffort: String?) async {
+        _ = await performTaskAction(resumeDriver: true) { client in
+            try await client.resolveConflict(task: taskID, expectedAttempt: expectedAttempt,
+                                             agent: agent, model: model, reasoningEffort: reasoningEffort)
+        }
+    }
+
+    public func continueIntegration(taskID: Int64, expectedAttempt: UInt32) async {
+        _ = await performTaskAction(resumeDriver: true) { client in
+            try await client.continueIntegration(task: taskID, expectedAttempt: expectedAttempt)
+        }
+    }
+
+    public func cancelTask(_ taskID: Int64) async {
+        _ = await performTaskAction { try await $0.cancelTask(task: taskID) }
+    }
+
+    public func sendGuidance(taskID: Int64, text: String) async -> GuidanceReceiptWire? {
+        await performTaskAction { try await $0.guidance(task: taskID, text: text) }
+    }
+
+    public func reclaimKeepingWorktree(taskID: Int64, expectedAttempt: UInt32) async {
+        guard let original = activeClient, let claim = await performTaskAction({ client in
+            try await client.reclaim(task: taskID, expectedAttempt: expectedAttempt)
+        }), activeClient === original else { return }
+        reclaimedWorktrees[taskID] = claim
+    }
+
+    @discardableResult
     public func retryTask(
         _ taskID: Int64,
         abandonClaim: Bool = false,
         expectedAttempt: UInt32? = nil,
-        choice: ModelSelectionChoice = .inherit
-    ) async {
-        guard let activeClient else { return }
+        choice: ModelSelectionChoice = .inherit,
+        feedback: String? = nil
+    ) async -> Bool {
+        await performTaskAction(resumeDriver: true) { client in
+            try await client.retry(task: taskID, abandonClaim: abandonClaim, expectedAttempt: expectedAttempt,
+                                   choice: choice, feedback: feedback)
+        } != nil
+    }
+
+    private func performTaskAction<T: Sendable>(resumeDriver: Bool = false,
+                                                _ operation: (QiaoIPCClient) async throws -> T) async -> T? {
+        guard let activeClient else { return nil }
         actionsInFlight += 1
         defer { finishAction() }
         bannerErrorMessage = nil
 
         do {
-            _ = try await activeClient.retry(
-                task: taskID,
-                abandonClaim: abandonClaim,
-                expectedAttempt: expectedAttempt,
-                choice: choice
-            )
-            await refreshAfterRequeue(client: activeClient)
+            let result = try await operation(activeClient)
+            if resumeDriver {
+                await refreshAfterRequeue(client: activeClient)
+            } else {
+                await refreshRun(using: activeClient, full: true)
+            }
+            return self.activeClient === activeClient ? result : nil
         } catch {
             if self.activeClient === activeClient { bannerErrorMessage = error.localizedDescription }
+            return nil
         }
     }
 

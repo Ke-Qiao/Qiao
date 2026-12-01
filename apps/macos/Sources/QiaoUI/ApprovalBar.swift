@@ -1,25 +1,42 @@
 import QiaoKit
 import SwiftUI
 
+struct ApprovalTarget: Identifiable {
+    let id = UUID()
+    let runID: UUID
+    let taskID: Int64
+    let commit: String
+    let reviewRevision: Int64
+    let branch: String
+
+    @MainActor init?(store: WorkbenchStore, review: ReviewWire?) {
+        guard let review, let runID = store.selectedRunID, let snapshot = store.snapshot,
+              snapshot.approvalTask(events: store.events)?.id == review.taskID,
+              let revision = review.reviewRevision, revision > 0,
+              revision == snapshot.activeReviewRevision, !review.commit.isEmpty else { return nil }
+        self.runID = runID
+        taskID = review.taskID
+        commit = review.commit
+        reviewRevision = revision
+        branch = snapshot.project?.displayBranch ?? "目标分支"
+    }
+
+    @MainActor func isCurrent(in store: WorkbenchStore) -> Bool {
+        guard let current = ApprovalTarget(store: store, review: store.taskReviews[taskID]) else { return false }
+        return current.runID == runID && current.commit == commit && current.reviewRevision == reviewRevision
+    }
+}
+
 struct ApprovalBar: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
     let integrator: TaskWire
     let project: ProjectWire?
-
-    fileprivate struct ApprovalTarget: Identifiable {
-        let id = UUID()
-        let runID: UUID
-        let taskID: Int64
-        let commit: String
-        let reviewRevision: Int64
-        let branch: String
-    }
     @State private var approval: ApprovalTarget?
 
     var body: some View {
         let review = store.taskReviews[integrator.id]
-        let branch = project?.displayBranch ?? "目标分支"
+        let target = ApprovalTarget(store: store, review: review)
 
         HStack(spacing: 14) {
             Image(systemName: "arrow.triangle.merge")
@@ -53,14 +70,11 @@ struct ApprovalBar: View {
             .controlSize(.large)
 
             Button("交付…") {
-                if let runID = store.selectedRunID, let review, let revision = review.reviewRevision {
-                    approval = ApprovalTarget(runID: runID, taskID: integrator.id, commit: review.commit,
-                                              reviewRevision: revision, branch: branch)
-                }
+                approval = target
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(review?.reviewRevision == nil || review?.reviewRevision != store.snapshot?.activeReviewRevision || store.isPerformingAction)
+            .disabled(target == nil || store.isPerformingAction)
         }
         .padding(.leading, 14)
         .padding(.trailing, 12)
@@ -76,9 +90,9 @@ struct ApprovalBar: View {
     }
 }
 
-private struct ApprovalDeliverySheet: View {
+struct ApprovalDeliverySheet: View {
     let store: WorkbenchStore
-    let target: ApprovalBar.ApprovalTarget
+    let target: ApprovalTarget
     @Environment(\.dismiss) private var dismiss
     @State private var mode: DeliveryMode = .ffOnly
     @State private var branch = ""
@@ -88,9 +102,7 @@ private struct ApprovalDeliverySheet: View {
 
     private var delivery: ApprovalDelivery { .init(mode: mode, targetBranch: branch, message: message) }
     private var reviewIsCurrent: Bool {
-        store.selectedRunID == target.runID && store.snapshot?.activeReviewRevision == target.reviewRevision
-            && store.taskReviews[target.taskID]?.commit == target.commit
-            && store.taskReviews[target.taskID]?.reviewRevision == target.reviewRevision
+        target.isCurrent(in: store)
     }
 
     private var summary: String {

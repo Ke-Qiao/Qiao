@@ -229,6 +229,21 @@ public struct ProjectWire: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public struct MergeConflictWire: Codable, Sendable, Hashable {
+    public let conflictedFiles: [String]
+    public let worktree: String
+    public let summary: String
+    public let parentCommits: [String]?
+    public let mergeBases: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case worktree, summary
+        case conflictedFiles = "conflicted_files"
+        case parentCommits = "parent_commits"
+        case mergeBases = "merge_bases"
+    }
+}
+
 public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let id: Int64
     public let agent: String
@@ -238,13 +253,14 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let result: String?
     public let role: String?
     public let nodeKey: String?
+    public let conflict: MergeConflictWire?
 
     enum CodingKeys: String, CodingKey {
-        case id, agent, instruction, status, token, result, role
+        case id, agent, instruction, status, token, result, role, conflict
         case nodeKey = "node_key"
     }
 
-    init(id: Int64, agent: String, instruction: String, status: String, token: String?, result: String?, role: String? = nil, nodeKey: String? = nil) {
+    init(id: Int64, agent: String, instruction: String, status: String, token: String?, result: String?, role: String? = nil, nodeKey: String? = nil, conflict: MergeConflictWire? = nil) {
         self.id = id
         self.agent = agent
         self.instruction = instruction
@@ -253,6 +269,7 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.result = result
         self.role = role
         self.nodeKey = nodeKey
+        self.conflict = conflict
     }
 
     public static let nativeAgents = ["codex", "claude", "agy-cli"]
@@ -428,6 +445,8 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
     public let usage: TokenUsageWire?
     public let startedAtMs: Int64?
     public let endedAtMs: Int64?
+    public let worktree: String?
+    public let conflict: MergeConflictWire?
 
     public var duration: Duration? {
         guard let start = startedAtMs, let end = endedAtMs, start >= 0, end >= start else { return nil }
@@ -445,7 +464,9 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         nativeProcess: NativeProcessWire? = nil,
         usage: TokenUsageWire? = nil,
         startedAtMs: Int64? = nil,
-        endedAtMs: Int64? = nil
+        endedAtMs: Int64? = nil,
+        worktree: String? = nil,
+        conflict: MergeConflictWire? = nil
     ) {
         self.number = number
         self.status = status
@@ -456,6 +477,8 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         self.usage = usage
         self.startedAtMs = startedAtMs
         self.endedAtMs = endedAtMs
+        self.worktree = worktree
+        self.conflict = conflict
     }
 
     enum CodingKeys: String, CodingKey {
@@ -467,7 +490,7 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         case nativeProcess = "native_process"
         case startedAtMs = "started_at_ms"
         case endedAtMs = "ended_at_ms"
-        case usage
+        case usage, worktree, conflict
     }
 }
 
@@ -635,6 +658,32 @@ public struct ValidateResponseWire: Codable, Sendable, Equatable {
 
 public struct CancelResponseWire: Codable, Sendable, Equatable {
     public let changed: Bool
+}
+
+public struct GuidanceReceiptWire: Decodable, Sendable {
+    public let outcome: String
+    public let guidanceID: Int64
+    public let taskID: Int64
+    public let inputVersion: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case outcome
+        case guidanceID = "guidance_id"
+        case taskID = "task_id"
+        case inputVersion = "input_version"
+    }
+}
+
+public struct ReclaimedWorktreeWire: Codable, Sendable {
+    public struct Claim: Codable, Sendable {
+        public let id: Int64
+        public let attempt: UInt32
+        public let token: String
+        public let instruction: String?
+        public let key: String?
+    }
+    public let task: Claim
+    public let worktree: String
 }
 
 public struct ApproveResponseWire: Codable, Sendable, Equatable {

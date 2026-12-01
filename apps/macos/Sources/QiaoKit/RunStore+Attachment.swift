@@ -55,6 +55,7 @@ extension WorkbenchStore {
         selectedTaskID = nil
         taskAttempts = [:]
         taskReviews = [:]
+        reclaimedWorktrees = [:]
         queuedTaskReadiness = nil
         dispatchPlans = [:]
         liveTaskWork = [:]
@@ -412,7 +413,7 @@ extension WorkbenchStore {
             attempt: attempt?.number ?? 1,
             workDir: workDir,
             baseCommit: snapshot?.project?.base,
-            recordedCWD: attempt?.nativeProcess?.cwd,
+            recordedCWD: task.conflict?.worktree ?? attempt?.nativeProcess?.cwd ?? attempt?.worktree,
             includeCheckLogFromDisk: readDiskCheckLog
         )
         guard activeClient === client, selectedTaskID == task.id,

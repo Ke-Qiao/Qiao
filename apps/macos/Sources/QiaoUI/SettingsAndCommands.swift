@@ -1087,6 +1087,17 @@ private extension FocusedValues {
     }
 }
 
+private struct DiffFindKey: FocusedValueKey {
+    typealias Value = UIState
+}
+
+extension FocusedValues {
+    var diffFindUI: UIState? {
+        get { self[DiffFindKey.self] }
+        set { self[DiffFindKey.self] = newValue }
+    }
+}
+
 public extension View {
     func qiaoCommandContext(store: WorkbenchStore, ui: UIState, hasSidebar: Bool) -> some View {
         focusedSceneValue(\.qiaoCommandContext, QiaoCommandContext(store: store, ui: ui, hasSidebar: hasSidebar))
@@ -1095,6 +1106,7 @@ public extension View {
 
 public struct QiaoCommands: Commands {
     @FocusedValue(\.qiaoCommandContext) private var context
+    @FocusedValue(\.diffFindUI) private var diffUI
 
     public init() {}
 
@@ -1119,6 +1131,13 @@ public struct QiaoCommands: Commands {
         }
 
         CommandGroup(after: .sidebar) {
+            let sheet = diffUI ?? context?.ui.presentedDiffUI
+            Button(sheet == nil ? "搜索运行…" : "在差异中查找…") {
+                if let context { context.ui.focusFind(in: diffUI) }
+                else { diffUI?.diffSearchFocusToken += 1 }
+            }
+            .keyboardShortcut("f")
+            .disabled(context?.hasSidebar != true && sheet == nil)
             if let context {
                 let active = context.ui.activeWorkspace(primaryStore: context.store)
                 Button("回到主页") {
@@ -1128,11 +1147,6 @@ public struct QiaoCommands: Commands {
                 .keyboardShortcut("h", modifiers: [.command, .shift])
                 .disabled(!context.hasSidebar)
 
-                Button("搜索运行…") {
-                    context.ui.focusSidebarSearch()
-                }
-                .keyboardShortcut("f")
-                .disabled(!context.hasSidebar)
                 Divider()
                 Button("流程") { active.ui.mode = .flow }
                     .keyboardShortcut("1")

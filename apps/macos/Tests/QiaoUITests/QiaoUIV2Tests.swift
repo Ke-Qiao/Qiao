@@ -272,7 +272,7 @@ struct FilterAndHighlightTests {
     }
 
     @Test("SidebarRunFilter, ActivityEventFilter, and DiffParser multi-file parsing behave deterministically (G4)")
-    func filterPredicates() {
+    func filterPredicates() async {
         let running = RunRecord(title: "R", databasePath: "/d1", workDirPath: "/w1", projectPath: nil, checkCommand: [], lastKnownStatus: "running")
         let pendingMerge = RunRecord(title: "M", databasePath: "/d2", workDirPath: "/w2", projectPath: nil, checkCommand: [], lastKnownStatus: "completed", isApproved: false)
         let approved = RunRecord(title: "A", databasePath: "/d3", workDirPath: "/w3", projectPath: nil, checkCommand: [], lastKnownStatus: "completed", isApproved: true)
@@ -309,7 +309,7 @@ struct FilterAndHighlightTests {
         @@ -0,0 +1 @@
         +added
         """
-        let parsedFiles = DiffParser.parse(multiDiff)
+        let parsedFiles = await DiffParser.shared.parse(multiDiff).files
         #expect(parsedFiles.count == 2)
         #expect(parsedFiles[0].path == "src/a.rs")
         #expect(parsedFiles[1].isNew == true)

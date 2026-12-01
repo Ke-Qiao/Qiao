@@ -41,13 +41,36 @@ public enum ActivityEventFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct DiffSheetItem: Identifiable, Sendable {
+public struct DiffSheetItem: Identifiable, Hashable, Sendable {
     public let id: Int64
     public let runID: UUID
 
     public init(id: Int64, runID: UUID) {
         self.id = id
         self.runID = runID
+    }
+}
+
+extension SnapshotWire {
+    /// Keep live annotations attached to their coding task as the integrator moves from claimed to reviewable.
+    func feedbackRecipients(for reviewed: TaskWire) -> [TaskWire] {
+        guard reviewed.isIntegrator else { return reviewed.isCodingRole ? [reviewed] : [] }
+        let parents = Dictionary(grouping: edges, by: \.to)
+        var ancestors: Set<Int64> = []
+        var pending = [reviewed.id]
+        while let id = pending.popLast() {
+            for edge in parents[id] ?? [] where ancestors.insert(edge.from).inserted {
+                pending.append(edge.from)
+            }
+        }
+        return tasks.filter { $0.isCodingRole && ancestors.contains($0.id) }
+    }
+
+    func canRevise(_ task: TaskWire) -> Bool {
+        guard approval == nil, status != "cancelled", task.isCodingRole, task.status == "completed" else { return false }
+        let affected = DAGLayoutEngine.affectedDescendants(of: task.id, edges: edges)
+        let downstream = tasks.lazy.filter { affected.contains($0.id) }
+        return downstream.contains(where: \.isIntegrator) && !downstream.contains { $0.status == "claimed" }
     }
 }
 
@@ -184,6 +207,8 @@ public final class UIState {
     public var inspectorTab: InspectorTab = .overview
     public var revisePreviewTaskID: Int64?
     public var diffSheet: DiffSheetItem?
+    var diffSearchFocusToken = 0
+    private var reviseDrafts: [DiffSheetItem: String] = [:]
     public var templateEditorDraft: PipelineTemplateDraftItem?
 
     // Sidebar conversation management, search/filter & split workspace state
@@ -234,6 +259,31 @@ public final class UIState {
 
     public func focusSidebarSearch() {
         sidebarSearchFocusToken += 1
+    }
+
+    var presentedDiffUI: UIState? {
+        if diffSheet != nil { return self }
+        if let other = splitPane?.ui, other.diffSheet != nil { return other }
+        return nil
+    }
+
+    func focusFind(in focusedSheet: UIState? = nil) {
+        if let sheet = focusedSheet ?? presentedDiffUI { sheet.diffSearchFocusToken += 1 }
+        else { focusSidebarSearch() }
+    }
+
+    func reviseDraft(for key: DiffSheetItem) -> Binding<String> {
+        Binding(get: { self.reviseDrafts[key] ?? "" }, set: { value in
+            self.reviseDrafts[key] = value.isEmpty ? nil : value
+        })
+    }
+
+    func quote(path: String, line: Int?, into key: DiffSheetItem) {
+        var draft = reviseDrafts[key] ?? ""
+        if !draft.isEmpty && !draft.hasSuffix("\n") { draft += "\n" }
+        let reference = path.rangeOfCharacter(from: .controlCharacters) == nil ? path : path.debugDescription
+        draft += reference + (line.map { ":\($0)" } ?? "") + ": "
+        reviseDrafts[key] = draft
     }
 
     public func activeWorkspace(primaryStore: WorkbenchStore) -> (store: WorkbenchStore, ui: UIState) {

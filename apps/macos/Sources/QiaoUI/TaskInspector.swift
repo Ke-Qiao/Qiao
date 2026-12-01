@@ -7,7 +7,7 @@ struct TaskInspector: View {
     let task: TaskWire
     let snapshot: SnapshotWire
 
-    @State private var feedback = ""
+    @State private var guidance = ""
     @State private var reviseChoice: ModelSelectionChoice = .inherit
     @State private var retryChoice: ModelSelectionChoice = .inherit
     @State private var queuedChoice: ModelSelectionChoice = .nativeDefault
@@ -171,9 +171,20 @@ struct TaskInspector: View {
         }
     }
 
+    private var integrationConflict: MergeConflictWire? {
+        guard task.status == "failed", task.isIntegrator else { return nil }
+        return task.conflict ?? activeAttempt?.conflict
+    }
+
     @ViewBuilder
     private var decisionBanner: some View {
-        if task.status == "failed" && runIsLive {
+        if let conflict = integrationConflict, let runID = store.selectedRunID {
+            let attempt = activeAttempt.flatMap { $0.conflict == nil || $0.conflict == conflict ? $0.number : nil }
+            ConflictResolutionView(store: store, ui: ui, runID: runID, taskID: task.id, attempt: attempt,
+                                   conflict: conflict, canResolve: runIsLive)
+                .id(attempt)
+            if runIsLive { guidanceEditor }
+        } else if task.status == "failed" && runIsLive {
             VStack(alignment: .leading, spacing: 12) {
                 Callout(tint: .red, symbol: "exclamationmark.triangle.fill") {
                     Text("执行失败")
@@ -184,21 +195,25 @@ struct TaskInspector: View {
                         .textSelection(.enabled)
                         .lineLimit(10)
                 }
+                guidanceEditor
                 if task.isNative { modelCatalogStatus }
                 HStack {
                     if task.isNative {
                         ModelMenu(title: "模型", models: models, selection: $retryChoice, allowInherit: true)
                     }
                     Spacer()
-                    Button("重试") {
+                    Button(guidanceText.isEmpty ? "重试" : "带反馈重试") {
                         guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
+                        let submitted = guidanceText
                         Task {
                             guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
-                            await store.retryTask(
+                            let accepted = await store.retryTask(
                                 task.id,
                                 expectedAttempt: number,
-                                choice: task.isNative ? retryChoice : .inherit
+                                choice: task.isNative ? retryChoice : .inherit,
+                                feedback: submitted.isEmpty ? nil : submitted
                             )
+                            if accepted, guidanceText == submitted { guidance = "" }
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -231,6 +246,40 @@ struct TaskInspector: View {
                     .disabled(activeAttempt == nil || store.isPerformingAction || !queuedModelAvailable)
                 }
             }
+        }
+        if runIsLive && (task.status == "queued" || task.status == "claimed") {
+            guidanceEditor
+        }
+    }
+
+    private var guidanceText: String {
+        guidance.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var guidanceEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(task.status == "failed" && integrationConflict == nil ? "指导或本次重试反馈（可选）" : "补充任务指导（可选）",
+                      text: $guidance, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(1...5)
+            Button("发送持续指导") {
+                guard let runID = store.selectedRunID else { return }
+                let submitted = guidanceText
+                Task {
+                    guard store.selectedRunID == runID, store.selectedTaskID == task.id,
+                          let receipt = await store.sendGuidance(taskID: task.id, text: submitted),
+                          store.selectedRunID == runID else { return }
+                    if guidanceText == submitted { guidance = "" }
+                    switch receipt.outcome {
+                    case "queued_for_next_attempt": ui.toast = .init(message: "已保存指导，代理下次领取时读取")
+                    case "delivered_in_flight": ui.toast = .init(message: "已将指导发往当前尝试")
+                    case "requires_revise_or_retry": ui.toast = .init(message: "已保存指导，重试或返工时生效")
+                    default: ui.toast = .init(message: "已保存任务指导")
+                    }
+                }
+            }
+            .buttonStyle(.link)
+            .disabled(guidanceText.isEmpty || store.isPerformingAction)
         }
     }
 
@@ -355,10 +404,30 @@ struct TaskInspector: View {
             .padding(12)
             .tileSurface(cornerRadius: 11)
 
-            if runIsLive, let runID = store.selectedRunID, let attempt = activeAttempt {
-                ClaimRecoveryView(store: store, runID: runID, task: task, attempt: attempt)
-                    .id(attempt.number)
-                    .id(runID)
+            if runIsLive, let runID = store.selectedRunID {
+                Button("停止此任务", role: .destructive) {
+                    let number = activeAttempt?.number
+                    Task {
+                        guard store.selectedRunID == runID, store.selectedTaskID == task.id,
+                              store.selectedTask?.status == "claimed",
+                              store.taskAttempts[task.id]?.last?.number == number else { return }
+                        await store.cancelTask(task.id)
+                    }
+                }
+                .disabled(store.isPerformingAction)
+                if let attempt = activeAttempt {
+                    if let claim = store.reclaimedWorktrees[task.id], claim.task.attempt == attempt.number {
+                        Button("复制新领取凭据和工作树") {
+                            if let data = try? JSONEncoder().encode(claim) {
+                                ui.copy(String(decoding: data, as: UTF8.self), feedback: "已复制第 \(attempt.number) 次领取凭据")
+                            }
+                        }
+                        .help("外部编码代理可在保留的工作树继续，使用新凭据调用 finish_code")
+                    }
+                    ClaimRecoveryView(store: store, runID: runID, task: task, attempt: attempt)
+                        .id(attempt.number)
+                        .id(runID)
+                }
             }
         }
     }
@@ -610,16 +679,17 @@ struct TaskInspector: View {
 
     @ViewBuilder
     private var revise: some View {
-        if canRevise, let expected = store.taskReviews[task.id]?.attempt {
+        if let runID = store.selectedRunID, snapshot.canRevise(task), let expected = store.taskReviews[task.id]?.attempt {
+            let feedback = ui.reviseDraft(for: DiffSheetItem(id: task.id, runID: runID))
             let affected = DAGLayoutEngine.affectedDescendants(of: task.id, edges: snapshot.edges)
             let chain = snapshot.tasks.filter { affected.contains($0.id) }
 
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel("请求修改")
-                TextField("哪里需要调整？", text: $feedback, axis: .vertical)
+                TextField("哪里需要调整？", text: feedback, axis: .vertical)
                     .lineLimit(3...8)
                     .textFieldStyle(.roundedBorder)
-                    .onChange(of: feedback) { _, value in
+                    .onChange(of: feedback.wrappedValue, initial: true) { _, value in
                         let active = !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ui.revisePreviewTaskID = active ? task.id : nil
                     }
@@ -641,24 +711,26 @@ struct TaskInspector: View {
                     }
                     Spacer()
                     Button("退回修改") {
-                        guard let runID = store.selectedRunID else { return }
+                        let submitted = feedback.wrappedValue
                         Task {
                             guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
                             do {
                                 try await store.reviseCodingTask(
                                     taskID: task.id,
                                     expectedAttempt: expected,
-                                    feedback: feedback,
+                                    feedback: submitted,
                                     choice: task.isNative ? reviseChoice : .inherit
                                 )
-                                feedback = ""
-                                ui.revisePreviewTaskID = nil
+                                if feedback.wrappedValue == submitted { feedback.wrappedValue = "" }
+                                if store.selectedRunID == runID, ui.revisePreviewTaskID == task.id {
+                                    ui.revisePreviewTaskID = nil
+                                }
                             } catch {
                                 store.bannerErrorMessage = error.localizedDescription
                             }
                         }
                     }
-                    .disabled(feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isPerformingAction)
+                    .disabled(feedback.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isPerformingAction)
                 }
             }
         }
@@ -744,16 +816,91 @@ struct TaskInspector: View {
         }
     }
 
-    private var canRevise: Bool {
-        guard task.isCodingRole, task.status == "completed", runIsLive else { return false }
-        let descendants = DAGLayoutEngine.affectedDescendants(of: task.id, edges: snapshot.edges)
-        let byID = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) })
-        return descendants.contains { byID[$0]?.isIntegrator == true }
-            && descendants.allSatisfy { byID[$0]?.status != "claimed" }
-    }
 }
 
 // MARK: - Supporting Subviews
+
+private struct ConflictResolutionView: View {
+    let store: WorkbenchStore
+    let ui: UIState
+    let runID: UUID
+    let taskID: Int64
+    let attempt: UInt32?
+    let conflict: MergeConflictWire
+    let canResolve: Bool
+
+    @State private var agent = "codex"
+    @State private var model = ""
+    @State private var effort = ""
+
+    private var efforts: [String] {
+        agent == "codex" ? ["none", "low", "medium", "high", "xhigh", "ultra", "max"]
+                         : ["low", "medium", "high", "xhigh", "max"]
+    }
+
+    var body: some View {
+        Callout(tint: .orange, symbol: "arrow.triangle.branch") {
+            Text("集成遇到合并冲突").font(.headline)
+            Text(conflict.summary).font(.caption).textSelection(.enabled)
+            ForEach(conflict.conflictedFiles, id: \.self) { path in
+                Text(verbatim: path).font(.callout.monospaced()).textSelection(.enabled)
+            }
+            Text(verbatim: conflict.worktree).font(.caption.monospaced()).textSelection(.enabled)
+            HStack {
+                Button("在访达中显示") { Platform.reveal(conflict.worktree) }
+                Button("复制工作树路径") { ui.copy(conflict.worktree, feedback: "已复制冲突工作树路径") }
+            }
+            .buttonStyle(.link)
+            if canResolve { resolutionActions }
+        }
+        .textFieldStyle(.roundedBorder)
+        .onChange(of: agent) { _, _ in model = ""; effort = "" }
+        .task(id: agent) {
+            if canResolve, store.modelCatalogs[agent] == nil { await store.refreshModelCatalog(for: agent) }
+        }
+    }
+
+    @ViewBuilder private var resolutionActions: some View {
+        Divider()
+        Picker("化解代理", selection: $agent) {
+            ForEach(TaskWire.nativeAgents, id: \.self) { Text(RoleStyle.name($0)).tag($0) }
+        }
+        HStack {
+            TextField("模型 ID（留空使用默认）", text: $model)
+            if let models = store.modelCatalogs[agent]?.models, !models.isEmpty {
+                Menu("模型目录") {
+                    ForEach(models, id: \.self) { name in Button(name) { model = name } }
+                }
+                .fixedSize()
+            }
+        }
+        Picker("推理深度", selection: $effort) {
+            Text("CLI 默认").tag("")
+            ForEach(efforts, id: \.self) { Text($0).tag($0) }
+        }
+        Button("指派代理化解冲突") {
+            guard let attempt else { return }
+            let modelID = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task {
+                guard store.selectedRunID == runID, store.selectedTaskID == taskID else { return }
+                await store.resolveConflict(taskID: taskID, expectedAttempt: attempt, agent: agent,
+                                            model: modelID.isEmpty ? nil : modelID,
+                                            reasoningEffort: effort.isEmpty ? nil : effort)
+            }
+        }
+        .disabled(attempt == nil || store.isPerformingAction)
+        Divider()
+        Text("手动处理时，在上面的工作树中解决冲突并提交合并，再继续集成检查。").font(.caption)
+        Button("继续集成") {
+            guard let attempt else { return }
+            Task {
+                guard store.selectedRunID == runID, store.selectedTaskID == taskID else { return }
+                await store.continueIntegration(taskID: taskID, expectedAttempt: attempt)
+            }
+        }
+        .disabled(attempt == nil || store.isPerformingAction)
+    }
+}
 
 struct ClaimRecoveryView: View {
     @Bindable var store: WorkbenchStore
@@ -778,7 +925,7 @@ struct ClaimRecoveryView: View {
                 } else {
                     Text(task.isNative
                          ? "提交后，后端会核对原执行者、原生 CLI 与子进程。有进程存活或身份无法确认时，会保留本次领取。"
-                         : "请先核对旧执行者已经停止。回收成功后，旧领取凭据失效，任务重新排队。")
+                         : "请先核对旧执行者已经停止。回收并重试会重新排队。保留工作树时，外部编码代理可凭新凭据继续。")
                     Toggle("我已核对任务 #\(task.id) 的第 \(attempt.number) 次尝试", isOn: $confirmed)
                         .toggleStyle(.checkbox)
                     Button("回收并重试", role: .destructive) {
@@ -789,6 +936,17 @@ struct ClaimRecoveryView: View {
                         }
                     }
                     .disabled(!confirmed || store.isPerformingAction)
+                    if task.adapterKind == "mcp", task.isCodingRole, attempt.worktree != nil {
+                        Button("回收并保留工作树") {
+                            Task {
+                                guard store.selectedRunID == runID, store.selectedTaskID == task.id,
+                                      store.taskAttempts[task.id]?.last == attempt else { return }
+                                await store.reclaimKeepingWorktree(taskID: task.id, expectedAttempt: attempt.number)
+                            }
+                        }
+                        .help("替换领取凭据，保留已暂存和未暂存的改动")
+                        .disabled(!confirmed || store.isPerformingAction)
+                    }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)

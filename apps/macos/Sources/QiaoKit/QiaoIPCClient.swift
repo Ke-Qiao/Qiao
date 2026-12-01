@@ -86,10 +86,45 @@ private struct TaskOpPayload: Encodable, Sendable {
     let task: Int64
 }
 
+private struct IntegrationRecoveryPayload: Encodable, Sendable {
+    let op: String
+    let task: Int64
+    let expectedAttempt: UInt32
+    var agent: String?
+    var model: String?
+    var reasoningEffort: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, task, agent, model
+        case expectedAttempt = "expected_attempt"
+        case reasoningEffort = "reasoning_effort"
+    }
+}
+
+private struct GuidancePayload: Encodable, Sendable {
+    let op = "guidance"
+    let task: Int64
+    let text: String
+}
+
+private struct ReclaimPayload: Encodable, Sendable {
+    let op = "reclaim"
+    let task: Int64
+    let keepWorktree = true
+    let expectedAttempt: UInt32
+
+    enum CodingKeys: String, CodingKey {
+        case op, task
+        case expectedAttempt = "expected_attempt"
+        case keepWorktree = "keep_worktree"
+    }
+}
+
 private struct RetryOpPayload: Encodable, Sendable {
     let op = "retry"
     let task: Int64
     let abandonClaim: Bool
+    let feedback: String?
     let expectedAttempt: UInt32?
     let model: String?
     let defaultModel: Bool
@@ -98,6 +133,7 @@ private struct RetryOpPayload: Encodable, Sendable {
         case op
         case task
         case abandonClaim = "abandon_claim"
+        case feedback
         case expectedAttempt = "expected_attempt"
         case model
         case defaultModel = "default_model"
@@ -361,17 +397,45 @@ public actor QiaoIPCClient {
         try await call(TaskOpPayload(op: "attempts", task: task))
     }
 
+    public func status(task: Int64) async throws -> TaskWire {
+        try await call(TaskOpPayload(op: "status", task: task))
+    }
+
+    public func resolveConflict(task: Int64, expectedAttempt: UInt32, agent: String,
+                                model: String? = nil, reasoningEffort: String? = nil) async throws -> TaskWire {
+        try await call(IntegrationRecoveryPayload(op: "resolve_conflict", task: task, expectedAttempt: expectedAttempt,
+                                                  agent: agent, model: model, reasoningEffort: reasoningEffort))
+    }
+
+    public func continueIntegration(task: Int64, expectedAttempt: UInt32) async throws -> TaskWire {
+        try await call(IntegrationRecoveryPayload(op: "continue_integration", task: task, expectedAttempt: expectedAttempt))
+    }
+
+    public func cancelTask(task: Int64) async throws -> TaskWire {
+        try await call(TaskOpPayload(op: "cancel_task", task: task))
+    }
+
+    public func guidance(task: Int64, text: String) async throws -> GuidanceReceiptWire {
+        try await call(GuidancePayload(task: task, text: text))
+    }
+
+    public func reclaim(task: Int64, expectedAttempt: UInt32) async throws -> ReclaimedWorktreeWire {
+        try await call(ReclaimPayload(task: task, expectedAttempt: expectedAttempt))
+    }
+
     public func retry(
         task: Int64,
         abandonClaim: Bool = false,
         expectedAttempt: UInt32? = nil,
-        choice: ModelSelectionChoice = .inherit
+        choice: ModelSelectionChoice = .inherit,
+        feedback: String? = nil
     ) async throws -> TaskWire {
         let (model, defaultModel) = Self.encodeChoice(choice)
         return try await call(
             RetryOpPayload(
                 task: task,
                 abandonClaim: abandonClaim,
+                feedback: feedback,
                 expectedAttempt: expectedAttempt,
                 model: model,
                 defaultModel: defaultModel
