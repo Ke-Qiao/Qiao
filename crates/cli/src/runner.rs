@@ -7,7 +7,7 @@ use qiao_core::contracts::{
     MIN_TIMEOUT_SECS, NATIVE_AGENT_IDS, RequiredOutput, TaskRole,
 };
 use qiao_core::{Inbox, Task, pipeline::Project};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
@@ -178,7 +178,7 @@ fn execute_claim(
     };
     let outcome = work(inbox, &task);
     let task = resolve_claim(inbox, &task, outcome)?;
-    if task.status != "completed" {
+    if task.status == "failed" {
         return Err(failed_task(&task));
     }
     Ok(Some(task))
@@ -200,6 +200,9 @@ fn resolve_claim(inbox: &mut Inbox, task: &Task, outcome: Result<String>) -> Res
                 bail!("run cancelled");
             }
             let message = format!("{err:#}").chars().take(8192).collect::<String>();
+            if let Some(class) = err.downcast_ref::<qiao_core::pipeline::TransientClass>() {
+                return inbox.fail_transient(task.id, token, &message, *class);
+            }
             inbox.fail(task.id, token, &message)
         }
     }
@@ -255,8 +258,9 @@ pub(super) fn native(
         NATIVE_AGENT_IDS.contains(&agent) && crate::backend::is_local(Some(inbox), agent)?,
         "use an MCP host for role {agent}"
     );
-    if worktree.is_none() && inbox.project()?.is_some()
-        && let Some((id, _)) = inbox.ready_attempt(agent)?
+    if worktree.is_none()
+        && inbox.project()?.is_some()
+        && let Some((id, _)) = inbox.ready_direct_attempt(agent)?
     {
         ensure!(
             inbox.task_contract(id)?.required_output != RequiredOutput::GitCandidate,
@@ -305,6 +309,60 @@ fn record_process(
     )
 }
 
+fn classify_native_error(error: anyhow::Error) -> anyhow::Error {
+    use qiao_core::pipeline::TransientClass;
+    let detail = error.root_cause().to_string().to_ascii_lowercase();
+    let rate_limited = detail
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "429");
+    let contains = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
+    if contains(&[
+        "insufficient_quota",
+        "insufficient credit",
+        "invalid api key",
+        "unauthorized",
+        "authentication failed",
+        "permission denied",
+        "unknown option",
+        "unexpected argument",
+        "invalid timeout",
+    ]) {
+        return error;
+    }
+    let class = if rate_limited
+        || contains(&[
+            "rate limit",
+            "rate-limit",
+            "rate_limit",
+            "too many requests",
+        ]) {
+        TransientClass::RateLimit
+    } else if contains(&["timed out", "timeout", "etimedout", "deadline exceeded"]) {
+        TransientClass::Timeout
+    } else if contains(&[
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "network error",
+        "econnreset",
+        "econnrefused",
+        "eai_again",
+        "temporarily unavailable",
+        "bad gateway",
+        "service unavailable",
+        "http 502",
+        "http 503",
+        "transient_network",
+    ]) {
+        TransientClass::TransientNetwork
+    } else {
+        return error;
+    };
+    error.context(class)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn native_output(
     inbox: &Inbox,
@@ -317,8 +375,8 @@ fn native_output(
     codex_share_build_cache: bool,
 ) -> Result<String> {
     let agent = task.agent.as_str();
-    let cancel = || inbox.is_cancelled();
     let token = task.token.as_deref().context("missing claim receipt")?;
+    let cancel = || inbox.claim_should_stop(task.id, token);
     let model = inbox.claimed_model(task.id, token)?;
     let claimed_effort = inbox.claimed_reasoning_effort(task.id, token)?;
     let reasoning_effort = resolve_reasoning_effort(agent, claimed_effort, fallback_effort)?;
@@ -336,7 +394,8 @@ fn native_output(
         u64::from(DEFAULT_NATIVE_WALL_TIMEOUT_SECS),
     );
     if let Some(id) = &model {
-        qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)?;
+        qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)
+            .map_err(classify_native_error)?;
     }
     let run_native = |cwd: &Path, edit: bool, codex_cargo_target_dir: Option<&Path>| {
         qiao_agents::run_observed_with_options(
@@ -360,6 +419,7 @@ fn native_output(
                 },
             },
         )
+        .map_err(classify_native_error)
     };
     let output = inbox.task_contract(task.id)?.required_output;
     if output != RequiredOutput::GitCandidate {
@@ -548,7 +608,7 @@ fn integration_output(
             build_cache_dir: effective_cache,
             ..Default::default()
         },
-        &|| inbox.is_cancelled(),
+        &|| inbox.claim_should_stop(task.id, token),
         &|cwd, pid, log| record_process(inbox, task.id, token, cwd, pid, Some(log)),
     )?;
     Ok(serde_json::to_string(&change)?)
@@ -741,17 +801,60 @@ fn run_background_attempt(
     Ok(())
 }
 
+// The watchdog runs in its own helper so even a zero-wait foreground driver can exit immediately.
+pub(super) fn external_ready_hook() -> Result<()> {
+    let hook = std::env::var_os("QIAO_ON_EXTERNAL_READY").context("missing external-ready hook")?;
+    let mut cmd = if Path::new(&hook).is_file() {
+        tokio::process::Command::new(Path::new(&hook).canonicalize()?)
+    } else {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(hook);
+        cmd
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(qiao_sys::supervisor::invoke(
+            &mut cmd,
+            Path::new("."),
+            b"",
+            Duration::from_secs(5),
+            &|| Ok(false),
+            None,
+            None,
+        ))?;
+    Ok(())
+}
+
+fn notify_external_ready(db: &Path, agent: &str, id: i64, attempt: u32) -> Result<()> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("__external-ready")
+        .env("QIAO_DB", db.canonicalize()?)
+        .env("QIAO_AGENT", agent)
+        .env("QIAO_TASK_ID", id.to_string())
+        .env("QIAO_ATTEMPT", attempt.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    thread::Builder::new().spawn(move || {
+        let _ = child.wait();
+    })?;
+    Ok(())
+}
+
 pub(super) fn drive(
     db: &Path,
     project: Option<&Project>,
     dir: &Path,
     wait: Option<Duration>,
+    concurrency: Option<u32>,
     check: &[String],
     cli_check_timeouts: TimeoutOverrides,
 ) -> Result<bool> {
     cli_check_timeouts.validate("check")?;
     let database = database_identity(db)?;
-    let reader = Inbox::open(db)?;
+    let mut reader = Inbox::open(db)?;
     ensure!(
         database_identity(db)? == database,
         "run database was replaced during startup"
@@ -771,30 +874,48 @@ pub(super) fn drive(
         build_cache_dir,
         codex_share_build_cache: env_codex_share_build_cache(),
     };
+    let limit = concurrency.unwrap_or(qiao_core::inbox::DEFAULT_CONCURRENCY);
+    reader.set_concurrency(limit)?;
     let roles = local_roles(&reader, check)?;
     thread::scope(|scope| {
-        let mut active = BTreeMap::<&str, ScopedJoinHandle<'_, Result<()>>>::new();
+        let mut active = BTreeMap::<i64, ScopedJoinHandle<'_, Result<()>>>::new();
+        let hook_enabled =
+            std::env::var_os("QIAO_ON_EXTERNAL_READY").is_some_and(|s| !s.is_empty());
+        let mut external_ready = BTreeSet::new();
         let mut other_claims = Vec::new();
         let mut last_seq = None;
+        let mut retry_at = None;
         let mut idle_since = Instant::now();
         loop {
             // Process database events even while another native process is working.
             let seq = reader.latest_event_seq()?;
-            let mut changed = last_seq != Some(seq);
-            for &role in &roles {
-                if active.get(role).is_some_and(|worker| worker.is_finished()) {
-                    active
-                        .remove(role)
-                        .unwrap()
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("{role} worker panicked"))??;
-                    changed = true;
-                    idle_since = Instant::now();
-                }
+            let mut changed = last_seq != Some(seq)
+                || retry_at.is_some_and(|at| qiao_core::state_machine::now_epoch_ms() >= at);
+            let finished: Vec<_> = active
+                .iter()
+                .filter(|(_, w)| w.is_finished())
+                .map(|(&id, _)| id)
+                .collect();
+            for id in finished {
+                active
+                    .remove(&id)
+                    .unwrap()
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("worker for task {id} panicked"))??;
+                changed = true;
+                idle_since = Instant::now();
             }
             if changed {
                 last_seq = Some(seq);
+                retry_at = reader.retry_wakeup_ms()?;
                 ensure!(!reader.is_cancelled()?, "run cancelled");
+                if hook_enabled && let Ok(attempts) = reader.external_ready_attempts() {
+                    let ready: BTreeSet<_> = attempts.into_iter().collect();
+                    for (id, agent, attempt) in ready.difference(&external_ready) {
+                        let _ = notify_external_ready(db, agent, *id, *attempt);
+                    }
+                    external_ready = ready;
+                }
                 let (_, tasks) = reader.inventory_tasks()?;
                 other_claims.clear();
                 other_claims.extend(
@@ -803,7 +924,7 @@ pub(super) fn drive(
                         .filter(|t| {
                             t.status == "claimed"
                                 && (roles.contains(&t.agent.as_str()) || t.agent == "integrator")
-                                && !active.contains_key(t.agent.as_str())
+                                && !active.contains_key(&t.id)
                         })
                         .map(|t| t.id),
                 );
@@ -811,26 +932,30 @@ pub(super) fn drive(
                     return Ok(true);
                 }
                 // Each claim enforces its own dependencies. A failed branch may have a ready sibling.
-                for &role in &roles {
-                    if active.contains_key(role) {
+                for (id, role, attempt) in reader.ready_local_attempts()? {
+                    if active.len() + other_claims.len() >= limit as usize {
+                        break;
+                    }
+                    if active.contains_key(&id) || !roles.contains(&role.as_str()) {
                         continue;
                     }
-                    let Some((id, attempt)) = reader.ready_attempt(role)? else {
-                        continue;
-                    };
                     let settings = &settings;
                     active.insert(
-                        role,
+                        id,
                         scope.spawn(move || {
                             if wait.is_none() {
-                                run_background_attempt(db, role, id, attempt, settings)
+                                run_background_attempt(db, &role, id, attempt, settings)
                             } else {
-                                execute_attempt(db, role, id, attempt, settings)
+                                execute_attempt(db, &role, id, attempt, settings)
                             }
                         }),
                     );
                 }
-                if active.is_empty() && other_claims.is_empty() && reader.latest_event_seq()? == seq
+                if active.is_empty()
+                    && other_claims.is_empty()
+                    && retry_at.is_none()
+                    && !reader.cancelled_branch_has_external_work()?
+                    && reader.latest_event_seq()? == seq
                 {
                     if let Some(failed) = tasks.iter().find(|t| t.status == "failed") {
                         let task = reader.get(failed.id)?;
@@ -857,7 +982,10 @@ pub(super) fn drive(
                     );
                 }
             }
-            if active.is_empty() && wait.is_some_and(|limit| idle_since.elapsed() >= limit) {
+            if active.is_empty()
+                && retry_at.is_none()
+                && wait.is_some_and(|limit| idle_since.elapsed() >= limit)
+            {
                 return Ok(false);
             }
             thread::sleep(Duration::from_millis(100));
@@ -868,6 +996,27 @@ pub(super) fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_transient_native_diagnostics_are_classified() {
+        use qiao_core::pipeline::TransientClass::*;
+        for (detail, want) in [
+            ("HTTP 429: Too many requests", Some(RateLimit)),
+            ("agent CLI timed out after 1.0s (idle limit)", Some(Timeout)),
+            ("upstream connection reset by peer", Some(TransientNetwork)),
+            ("invalid API key", None),
+            ("insufficient credit", None),
+            ("invalid dispatch result", None),
+        ] {
+            let error = classify_native_error(anyhow::anyhow!(detail));
+            assert_eq!(
+                error
+                    .downcast_ref::<qiao_core::pipeline::TransientClass>()
+                    .copied(),
+                want
+            );
+        }
+    }
 
     #[test]
     fn delayed_worker_cannot_claim_from_a_replacement_database() -> Result<()> {

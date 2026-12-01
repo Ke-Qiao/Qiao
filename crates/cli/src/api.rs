@@ -105,8 +105,25 @@ pub(super) enum Operation {
         offset: u64,
         limit: Option<usize>,
     },
+    Guidance {
+        task: i64,
+        #[serde(alias = "content")]
+        text: String,
+    },
+    CancelTask {
+        task: i64,
+    },
+    Reclaim {
+        task: i64,
+        #[serde(default)]
+        keep_worktree: bool,
+        #[serde(default)]
+        expected_attempt: Option<u32>,
+    },
     Retry {
         task: i64,
+        #[serde(default)]
+        feedback: Option<String>,
         #[serde(default)]
         abandon_claim: bool,
         expected_attempt: Option<u32>,
@@ -256,8 +273,18 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             offset,
             limit.unwrap_or(4096),
         )?)?,
+        Operation::Guidance { task, text } => {
+            to_value(backend::existing(db)?.operator_guidance(task, &text)?)?
+        }
+        Operation::CancelTask { task } => to_value(backend::cancel_task(db, task)?)?,
+        Operation::Reclaim {
+            task,
+            keep_worktree,
+            expected_attempt,
+        } => crate::coding_host::reclaim(db, task, keep_worktree, expected_attempt)?,
         Operation::Retry {
             task,
+            feedback,
             abandon_claim,
             expected_attempt,
             model,
@@ -273,6 +300,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             default_model,
             reasoning_effort.as_deref(),
             default_effort,
+            feedback.as_deref(),
         )?)?,
         Operation::Review { task } => to_value(backend::review(db, task)?)?,
         Operation::ExportPatch { task } => {

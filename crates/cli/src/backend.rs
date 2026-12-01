@@ -88,6 +88,7 @@ pub fn retry(
     default_model: bool,
     effort: Option<&str>,
     default_effort: bool,
+    feedback: Option<&str>,
 ) -> Result<Task> {
     let mut inbox = existing(db)?;
     let choice = model_choice(&inbox, task, model, default_model)?;
@@ -118,14 +119,42 @@ pub fn retry(
     } else {
         None
     };
-    inbox.retry_with_choices_and_process_check(
+    inbox.retry_with_feedback(
         task,
         abandon_claim,
         expected_attempt,
         choice,
         effort,
+        feedback,
         check_native_processes,
     )
+}
+
+pub fn cancel_task(db: &Path, id: i64) -> Result<Task> {
+    use std::time::{Duration, Instant};
+    let mut inbox = existing(db)?;
+    let attempt = inbox.attempt_number(id)?;
+    let local = is_local(Some(&inbox), &inbox.get(id)?.agent)?;
+    inbox.request_task_cancellation(id, attempt)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(_guard) = background::try_task_guard(db, id)? {
+            if local && inbox.get(id)?.status == "claimed" {
+                let lineage = inbox.native_lineage(id, attempt)?.context(
+                    "native claim has no supervisor or recorded process identity to confirm that it stopped",
+                )?;
+                if let Some(reason) = check_native_processes(&lineage)?.refusal {
+                    anyhow::bail!("cannot confirm process cleanup: {reason}");
+                }
+            }
+            return inbox.complete_task_cancellation(id, attempt);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "cancellation requested; the task supervisor is still cleaning up"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn check_native_processes(lineage: &NativeLineage) -> Result<ProcessCheck> {
@@ -224,6 +253,8 @@ fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background:
     let snapshot = inbox.snapshot()?;
     if snapshot.status == "failed" {
         if !runner::has_ready_work(&inbox, &options.check)?
+            && !inbox.cancelled_branch_has_external_work()?
+            && inbox.retry_wakeup_ms()?.is_none()
             && !has_claimed_worker(db, &inbox, &snapshot.tasks)?
         {
             if let Some(task) = snapshot.tasks.iter().find(|t| t.status == "failed") {
@@ -237,6 +268,10 @@ fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background:
             "run is not ready to start; inspect its status"
         );
     }
+    ensure!(
+        options.concurrency != Some(0),
+        "concurrency must be positive"
+    );
     options.check_timeouts().validate("check")?;
     let dir = runner::prepare(&inbox, project.as_ref(), &options.work_dir, &options.check)?;
     background::start(
@@ -246,6 +281,7 @@ fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background:
         &options.check,
         options.check_idle_timeout_secs,
         options.check_wall_timeout_secs,
+        options.concurrency,
         resuming,
     )
 }

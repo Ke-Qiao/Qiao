@@ -500,7 +500,7 @@ impl ManagedTree {
         })
     }
 
-    fn checked_path(&self, source: &Project) -> Result<PathBuf> {
+    pub(crate) fn checked_path(&self, source: &Project) -> Result<PathBuf> {
         ensure!(
             self.path.canonicalize()? == self.path
                 && directory_identity(&self.path)? == self.root_identity

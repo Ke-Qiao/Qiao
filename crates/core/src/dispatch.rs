@@ -1,5 +1,6 @@
 use crate::{
     Inbox,
+    contracts::{RequiredOutput, TaskRole, TransportKind, infer_role_and_output},
     inbox::{validate_agent, validate_text},
     pipeline::{InputTooLarge, append_inputs},
 };
@@ -27,6 +28,12 @@ pub struct DispatchPlan {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TaskRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub id: Option<String>,
     pub agent: String,
     pub instruction: String,
@@ -139,7 +146,7 @@ impl Dispatch {
         format!(
             "\n\nDispatch result contract\nReturn one JSON object as the result string: \
              {{\"summary\":\"shared context\",\"tasks\":[{{\"agent\":\"<role>\",\"instruction\":\"specific assignment\"}}]}}. \
-             Return 1–{} tasks. Choose each role from [{}]. Give a task an optional unique id and add needs:[\"id\"] to any task that depends on it. \
+             Return 1–{} tasks. Choose each agent from [{}]. Optional role, model and reasoning_effort must be supported by that agent. Use role code for MCP coding; workers feeding an integrator must produce Git candidates. Give a task an optional unique id and add needs:[\"id\"] to any task that depends on it. \
              References can point forward or backward in this plan. Independent tasks can run concurrently. \
              Workers receive the summary, the user request, their own assignment and the results of their direct dependencies.",
             self.max_tasks,
@@ -203,13 +210,62 @@ impl Planner {
         .transpose()
     }
 
-    fn prepare(&self, id: i64, result: &str) -> Result<DispatchPlan> {
+    fn prepare(&self, tx: &Transaction, id: i64, result: &str) -> Result<DispatchPlan> {
         let plan = DispatchPlan::parse(result, &self.config)?;
         // Future worker results are size-checked at claim time. The planner's
         // known handoff, including JSON escaping, must already fit at publication.
         let handoff = serde_json::json!({"task_id":id,"agent":self.agent,"result":plan.summary});
         let added_bytes = append_inputs("", [Ok(handoff)])?.len();
+        let contracts = crate::inbox::has_task_contracts(tx)?;
+        let feeds_integrator: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM qiao_deps d JOIN inbox_tasks t ON t.id=d.child_id
+                WHERE d.parent_id=?1 AND t.agent='integrator')",
+            [id],
+            |r| r.get(0),
+        )?;
         for task in &plan.tasks {
+            if contracts {
+                // Migrated planners may predate registration of their future workers.
+                let registered: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM qiao_run_services WHERE service_id=?1)",
+                    [&task.agent],
+                    |r| r.get(0),
+                )?;
+                let svc = if registered {
+                    crate::state_machine::load_registered_service_and_latest_grant(tx, &task.agent)?
+                        .0
+                } else {
+                    crate::contracts::resolve_service_or_external_default(
+                        &task.agent,
+                        &crate::contracts::builtin_services(),
+                    )?
+                };
+                let (role, output) = infer_role_and_output(&svc, task.role, false)?;
+                ensure!(
+                    svc.default_grant.allowed_stage_roles.contains(&role),
+                    "role {role:?} is not authorized for {}",
+                    svc.id
+                );
+                ensure!(
+                    !feeds_integrator || output == RequiredOutput::GitCandidate,
+                    "integrator requires coding workers"
+                );
+                if output == RequiredOutput::GitCandidate
+                    && svc.adapter.transport == TransportKind::McpStdio
+                {
+                    ensure!(
+                        crate::state_machine::load_task_contract(tx, id)?
+                            .origin_base_commit_oid
+                            .is_some(),
+                        "MCP coding requires a pinned Git project"
+                    );
+                }
+                crate::pipeline::validate_worker_choices(
+                    &svc,
+                    task.model.as_deref(),
+                    task.reasoning_effort.as_deref(),
+                )?;
+            }
             let instruction = task.worker_prompt(&self.request);
             validate_text(&instruction, "combined dispatched instruction")?;
             if instruction.len() + added_bytes > 1024 * 1024 {
@@ -233,7 +289,7 @@ impl Inbox {
         let planner = Planner::live(&tx, task, token)?
             .filter(|p| p.agent == agent)
             .context("no active dispatch claim matches the task, role and receipt")?;
-        let plan = planner.prepare(task, result)?;
+        let plan = planner.prepare(&tx, task, result)?;
         tx.commit()?;
         Ok(plan)
     }
@@ -292,7 +348,7 @@ pub(crate) fn expand(tx: &Transaction<'_>, id: i64, token: &str, result: &str) -
     let Some(planner) = Planner::live(tx, id, token)? else {
         return Ok(());
     };
-    let plan = planner.prepare(id, result)?;
+    let plan = planner.prepare(tx, id, result)?;
     // Capture original successors before adding edges back to the planner.
     let successors = tx
         .prepare("SELECT child_id FROM qiao_deps WHERE parent_id=?1")?
@@ -340,11 +396,23 @@ pub(crate) fn expand(tx: &Transaction<'_>, id: i64, token: &str, result: &str) -
                 worker,
                 task.id.as_deref(),
                 &task.agent,
-                None,
+                task.role,
                 false,
                 planner.config.worker_allow_takeover,
                 origin_base.as_deref(),
             )?;
+            let (svc, _, _) =
+                crate::state_machine::load_registered_service_and_latest_grant(tx, &task.agent)?;
+            if let Some(model) = task
+                .model
+                .as_deref()
+                .or_else(|| svc.adapter.default_requested_model())
+            {
+                crate::models::write_choice(tx, worker, 1, Some(model))?;
+            }
+            if let Some(effort) = task.reasoning_effort.as_deref() {
+                crate::models::write_reasoning_effort(tx, worker, 1, Some(effort))?;
+            }
         }
         workers.push(worker);
         if let Some(name) = &task.id {
@@ -432,6 +500,8 @@ mod tests {
         flow["nodes"][0]["dispatch"]["agents"] = json!(["codex", "writer"]);
         assert!(serde_json::from_value::<Pipeline>(flow.clone())?.requires_project());
         flow["nodes"][1]["agent"] = json!("integrator");
+        valid(flow.clone())?; // The MCP writer can be assigned an explicit code role.
+        flow["nodes"][0]["dispatch"]["agents"] = json!(["codex", "chatgpt-web"]);
         assert!(valid(flow.clone()).is_err());
         flow["nodes"][0]["dispatch"]["agents"] = json!(["codex", "claude"]);
         valid(flow)

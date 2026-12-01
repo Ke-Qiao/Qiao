@@ -200,3 +200,421 @@ echo '{"type":"result","is_error":false,"subtype":"success","result":"peer done"
     assert_eq!(inbox.get(3)?.status, "completed");
     Ok(())
 }
+
+#[test]
+fn same_role_workers_overlap_with_a_global_limit_and_cancel_only_one_tree() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let db = root.join("run.sqlite");
+    let work = root.join("trees");
+    let ids = control::request(
+        &db,
+        json!({"op":"submit","request":"parallel branches","pipeline":{"nodes":[
+            {"id":"stop","agent":"codex","role":"report","instruction":"CANCEL_ME"},
+            {"id":"keep","agent":"codex","role":"report","instruction":"KEEP_ME"},
+            {"id":"third","agent":"codex","role":"report","instruction":"THIRD"}
+        ]}}),
+    )?;
+    let id = |key: &str| ids[key].as_i64().unwrap();
+    script(
+        &root.join("worker"),
+        r#"#!/bin/sh
+set -eu
+if test "$1" = mcp; then echo '[]'; exit 0; fi
+dir=$(dirname "$0")
+input=$(cat)
+case "$input" in
+  *CANCEL_ME*)
+    case "$input" in
+      *SECOND_TRY*) printf '%s' "$input" > "$dir/retried";;
+      *) sleep 60 & echo $! > "$dir/child"; wait;;
+    esac;;
+  *KEEP_ME*) touch "$dir/keep"; while ! test -f "$dir/finish"; do sleep 0.05; done;;
+  *THIRD*) touch "$dir/third";;
+esac
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+echo '{"type":"turn.completed"}'
+"#,
+    )?;
+    let cli = |action| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_qiao"));
+        cmd.arg("--db")
+            .arg(&db)
+            .arg(action)
+            .env("QIAO_CODEX_BIN", root.join("worker"));
+        cmd
+    };
+    struct Cleanup(Inbox);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.cancel_run();
+        }
+    }
+    let cleanup = Cleanup(Inbox::open(&db)?);
+    let guidance = cli("guidance")
+        .args([&id("stop").to_string(), "preserve this advice"])
+        .output()?;
+    ensure!(
+        guidance.status.success(),
+        "{}",
+        String::from_utf8_lossy(&guidance.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&guidance.stdout)?["outcome"],
+        "queued_for_next_attempt"
+    );
+    control::request(&db, json!({"op":"start","work_dir":work,"concurrency":2}))?;
+    wait_for(|| Ok(root.join("child").is_file() && root.join("keep").is_file()))?;
+    assert_eq!(cleanup.0.get(id("third"))?.status, "queued");
+    assert!(!root.join("third").exists());
+    let config = control::request(&db, json!({"op":"run_config"}))?;
+    assert_eq!(config["concurrency"], 2);
+    let pid = fs::read_to_string(root.join("child"))?
+        .trim()
+        .parse::<i32>()?;
+    let cancelled = cli("cancel-task").arg(id("stop").to_string()).output()?;
+    ensure!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    assert_eq!(cleanup.0.get(id("stop"))?.status, "failed");
+    wait_for(|| {
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()?;
+        let state = String::from_utf8_lossy(&state.stdout);
+        Ok(state.trim().is_empty() || state.trim_start().starts_with('Z'))
+    })?;
+    assert!(!cleanup.0.is_cancelled()?);
+    assert_eq!(cleanup.0.get(id("keep"))?.status, "claimed");
+    wait_for(|| Ok(cleanup.0.get(id("third"))?.status == "completed"))?;
+    let bad = cli("retry")
+        .args([&id("stop").to_string(), "--feedback", " "])
+        .output()?;
+    assert!(!bad.status.success());
+    assert_eq!(cleanup.0.attempt_number(id("stop"))?, 1);
+    let retry = cli("retry")
+        .args([&id("stop").to_string(), "--feedback", "SECOND_TRY"])
+        .output()?;
+    ensure!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    wait_for(|| Ok(cleanup.0.get(id("stop"))?.status == "completed"))?;
+    assert!(fs::read_to_string(root.join("retried"))?.contains("preserve this advice"));
+    fs::write(root.join("finish"), "")?;
+    wait_for(|| Ok(control::request(&db, json!({"op":"driver"}))?["state"] == "completed"))?;
+    assert_eq!(cleanup.0.attempts(id("stop"))?.len(), 2);
+    assert_eq!(cleanup.0.attempts(id("third"))?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn transient_retry_backs_off_without_holding_a_slot_and_uses_the_next_model() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let db = root.join("run.sqlite");
+    let ids = control::request(
+        &db,
+        json!({"op":"submit","request":"two reports","pipeline":{
+        "retry_policy":{"max_retries":1,"backoff_secs":60,"retry_on":["timeout"]},
+        "nodes":[
+            {"id":"flaky","agent":"claude","role":"report","instruction":"FLAKY","model":"primary",
+             "retry_policy":{"max_retries":1,"backoff_secs":1,"retry_on":["rate_limit"],"fallback_models":["fallback"]}},
+            {"id":"sibling","agent":"claude","role":"report","instruction":"SIBLING"}
+        ]}}),
+    )?;
+    script(
+        &root.join("worker"),
+        r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+input=$(cat)
+case "$input" in
+  *FLAKY*) case " $* " in
+      *' --model primary '*) echo primary >> "$dir/order"; echo 'HTTP 429: rate limit' >&2; exit 1;;
+      *' --model fallback '*) echo fallback >> "$dir/order";;
+      *) exit 3;;
+    esac;;
+  *SIBLING*) echo sibling >> "$dir/order";;
+esac
+echo '{"type":"result","is_error":false,"subtype":"success","result":"done"}'
+"#,
+    )?;
+    let catalog = root.join("catalog");
+    fs::write(&catalog, r#"{"claude":["primary","fallback"]}"#)?;
+    let drive = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .args(["drive", "--concurrency", "1", "--work-dir"])
+        .arg(root.join("trees"))
+        .env("QIAO_MODEL_CATALOG", &catalog)
+        .env_remove("QIAO_MAGPIE_BIN")
+        .env("QIAO_CLAUDE_BIN", root.join("worker"))
+        .output()?;
+    ensure!(
+        drive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drive.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("order"))?,
+        "primary\nsibling\nfallback\n"
+    );
+    let inbox = Inbox::open_read_only(&db)?;
+    let history = inbox.attempts(ids["flaky"].as_i64().unwrap())?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].status, "failed");
+    assert!(history[0].result.as_deref().unwrap().contains("429"));
+    assert_eq!(history[1].requested_model.as_deref(), Some("fallback"));
+    assert_eq!(history[1].status, "completed");
+    assert!(history[1].started_at_ms.unwrap() - history[0].ended_at_ms.unwrap() >= 990);
+    assert_eq!(inbox.attempts(ids["sibling"].as_i64().unwrap())?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn external_ready_hook_is_bounded_and_never_blocks_claims_or_driver_completion() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let db = root.join("run.sqlite");
+    let ids = control::request(
+        &db,
+        json!({"op":"submit","request":"host notifications","pipeline":{"nodes":[
+            {"id":"first","agent":"agy","instruction":"first"},
+            {"id":"second","agent":"agy","instruction":"second","needs":["first"]}
+        ]}}),
+    )?;
+    let first = ids["first"].as_i64().unwrap();
+    let second = ids["second"].as_i64().unwrap();
+    let hook = root.join("hook with spaces");
+    script(
+        &hook,
+        r#"#!/bin/sh
+set -eu
+test -f "$QIAO_DB"
+cd "$(dirname "$QIAO_DB")"
+printf '%s %s %s\n' "$QIAO_AGENT" "$QIAO_TASK_ID" "$QIAO_ATTEMPT" >> notifications
+if test "$QIAO_TASK_ID" = 1; then
+    sleep 40 &
+    echo $! > hook-child
+    wait
+fi
+exit 7
+"#,
+    )?;
+    let launch = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .args(["start", "--work-dir"])
+        .arg(root.join("work"))
+        .env("QIAO_ON_EXTERNAL_READY", &hook)
+        .output()?;
+    ensure!(
+        launch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&launch.stderr)
+    );
+    let mut inbox = Inbox::open(&db)?;
+    wait_for(|| Ok(root.join("hook-child").is_file()))?;
+    assert_eq!(
+        fs::read_to_string(root.join("notifications"))?,
+        format!("agy {first} 1\n")
+    );
+    let a = inbox.claim("agy")?.unwrap();
+    inbox.finish(first, a.token.as_deref().unwrap(), "first done")?;
+    wait_for(|| {
+        Ok(fs::read_to_string(root.join("notifications"))?
+            .lines()
+            .count()
+            == 2)
+    })?;
+    let b = inbox.claim("agy")?.unwrap();
+    let cancel = control::request(&db, json!({"op":"cancel_task","task":second}))?;
+    assert_eq!(cancel["status"], "failed");
+    assert!(
+        inbox
+            .finish(second, b.token.as_deref().unwrap(), "stale")
+            .is_err()
+    );
+    control::request(
+        &db,
+        json!({"op":"retry","task":second,"expected_attempt":1,"feedback":"new attempt only"}),
+    )?;
+    let resumed = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .arg("resume")
+        .env("QIAO_ON_EXTERNAL_READY", &hook)
+        .output()?;
+    ensure!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    wait_for(|| {
+        Ok(fs::read_to_string(root.join("notifications"))?
+            .lines()
+            .count()
+            >= 3)
+    })?;
+    let b = inbox.claim("agy")?.unwrap();
+    assert!(b.instruction.contains("new attempt only"));
+    inbox.finish(second, b.token.as_deref().unwrap(), "done")?;
+    wait_for(|| Ok(control::request(&db, json!({"op":"driver"}))?["state"] == "completed"))?;
+    assert_eq!(
+        fs::read_to_string(root.join("notifications"))?,
+        format!("agy {first} 1\nagy {second} 1\nagy {second} 2\n")
+    );
+    let pid = fs::read_to_string(root.join("hook-child"))?;
+    wait_for(|| {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()?;
+        let state = String::from_utf8_lossy(&ps.stdout);
+        Ok(state.trim().is_empty() || state.trim_start().starts_with('Z'))
+    })?;
+    Ok(())
+}
+
+#[test]
+fn each_native_agent_can_edit_two_independent_worktrees_at_the_same_time() -> Result<()> {
+    for agent in qiao_core::contracts::NATIVE_AGENT_IDS {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let db = root.join("run.sqlite");
+        let repo = control::project(root)?;
+        let ids = control::request(
+            &db,
+            json!({"op":"submit","request":"implement both parts","project":repo,
+            "pipeline":{"nodes":[
+                {"id":"left","agent":agent,"instruction":"BRANCH_LEFT"},
+                {"id":"right","agent":agent,"instruction":"BRANCH_RIGHT"}
+            ]}}),
+        )?;
+        let worker = root.join("native-fixture");
+        script(
+            &worker,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+    mcp) echo '[]'; exit 0;;
+    --version) echo '1.5.18'; exit 0;;
+esac
+dir=$(dirname "$0")
+case "$(cat)" in
+    *BRANCH_LEFT*) side=left; other=right;;
+    *BRANCH_RIGHT*) side=right; other=left;;
+    *) exit 3;;
+esac
+echo "$PWD" > "$dir/$side.entered"
+for i in $(seq 1 250); do test -f "$dir/$other.entered" && break; sleep 0.04; done
+test -f "$dir/$other.entered"
+echo "$side" > "$side.txt"
+case "$1" in
+    exec) echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+          echo '{"type":"turn.completed"}';;
+    -p) echo '{"type":"result","is_error":false,"subtype":"success","result":"done"}';;
+    --input-format) echo '{"event":"result","result":{"status":"SUCCESS","response":"done"}}';;
+    *) exit 4;;
+esac
+"#,
+        )?;
+        let run = Command::new(env!("CARGO_BIN_EXE_qiao"))
+            .arg("--db")
+            .arg(&db)
+            .args(["drive", "--work-dir"])
+            .arg(root.join("trees"))
+            .env("QIAO_CODEX_BIN", &worker)
+            .env("QIAO_CLAUDE_BIN", &worker)
+            .env("QIAO_AGY_BIN", &worker)
+            .output()?;
+        ensure!(
+            run.status.success(),
+            "{agent}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let inbox = Inbox::open_read_only(&db)?;
+        for side in ["left", "right"] {
+            let attempt = inbox.attempts(ids[side].as_i64().unwrap())?.pop().unwrap();
+            assert_eq!(attempt.status, "completed");
+            let worktree = std::path::PathBuf::from(attempt.native_process.unwrap().cwd);
+            assert_eq!(
+                fs::read_to_string(worktree.join(format!("{side}.txt")))?.trim(),
+                side
+            );
+            assert_eq!(
+                Path::new(fs::read_to_string(root.join(format!("{side}.entered")))?.trim()),
+                worktree
+            );
+            assert!(!repo.join(format!("{side}.txt")).exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_wait_drive_can_exit_before_an_external_ready_shell_command_finishes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("run");
+    let inbox = Inbox::open(&db)?;
+    let task = inbox.enqueue("agy", "notify the host")?;
+    // The foreground command must return before the hook can possibly finish.
+    let hook = r#"cd "$(dirname "$QIAO_DB")" && while ! test -f release; do sleep 0.05; done && echo "$QIAO_TASK_ID" > notified"#;
+    let drive = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .args(["drive", "--work-dir"])
+        .arg(tmp.path().join("work"))
+        .env("QIAO_ON_EXTERNAL_READY", hook)
+        .output()?;
+    assert_eq!(drive.status.code(), Some(2));
+    fs::write(tmp.path().join("release"), "")?;
+    wait_for(|| Ok(tmp.path().join("notified").is_file()))?;
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("notified"))?.trim(),
+        task.id.to_string()
+    );
+    assert_eq!(inbox.get(task.id)?.status, "queued");
+    Ok(())
+}
+
+#[test]
+fn cancelled_branch_allows_an_independent_mcp_branch_to_release_a_local_worker() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("run");
+    let ids = control::request(
+        &db,
+        json!({"op":"submit","request":"separate branches","pipeline":{"nodes":[
+            {"id":"stop","agent":"agy","instruction":"cancel this"},
+            {"id":"continue","agent":"agy","instruction":"keep this"},
+            {"id":"tail","agent":"claude","role":"report","instruction":"use independent result","needs":["continue"]}
+        ]}}),
+    )?;
+    script(
+        &tmp.path().join("worker"),
+        r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"result","is_error":false,"subtype":"success","result":"done"}'
+"#,
+    )?;
+    let mut inbox = Inbox::open(&db)?;
+    let victim = inbox.claim("agy")?.unwrap();
+    control::request(&db, json!({"op":"cancel_task","task":victim.id}))?;
+    control::request(
+        &db,
+        json!({"op":"start","work_dir":tmp.path().join("work")}),
+    )?;
+    let sibling = inbox.claim("agy")?.unwrap();
+    assert_eq!(sibling.id, ids["continue"]);
+    inbox.finish(sibling.id, sibling.token.as_deref().unwrap(), "delivered")?;
+    wait_for(|| Ok(control::request(&db, json!({"op":"driver"}))?["state"] == "failed"))?;
+    assert_eq!(
+        inbox.get(ids["tail"].as_i64().unwrap())?.status,
+        "completed"
+    );
+    assert!(!inbox.is_cancelled()?);
+    Ok(())
+}

@@ -1148,3 +1148,160 @@ fn coding_status_keeps_failed_verification_separate_and_omits_unrelated_nodes() 
     host.close();
     Ok(())
 }
+
+#[test]
+fn hybrid_dispatch_reclaims_the_same_dirty_tree_with_a_fresh_receipt() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let repo = project(root)?;
+    let db = root.join("run.sqlite");
+    let ids = request(
+        &db,
+        json!({"op":"submit","project":repo,"request":"build","pipeline":{"nodes":[
+            {"id":"plan","agent":"agy","instruction":"choose workers","dispatch":{"agents":["agy","agy-cli","codex","claude"],"max_tasks":4}},
+            {"id":"verify","agent":"integrator","needs":["plan"],"instruction":"run checks"}
+        ]}}),
+    )?;
+    let host = || {
+        let mut h = Host::spawn(
+            Command::new(env!("CARGO_BIN_EXE_qiao"))
+                .arg("--db")
+                .arg(&db)
+                .args(["mcp", "--agent", "agy", "--coding-work-dir"])
+                .arg(root.join("trees")),
+        );
+        h.initialize("reconnect");
+        h
+    };
+    let mut planner = Host::start(&db);
+    planner.initialize("planner");
+    let claim = planner.call("claim_task", json!({}))?["task"].clone();
+    let payload =
+        |plan: &Value| json!({"id":claim["id"],"token":claim["token"],"result":plan.to_string()});
+    let plan = json!({"summary":"split implementation","tasks":[
+        {"agent":"agy","role":"code","instruction":"edit offline"},
+        {"agent":"codex","role":"code","model":"codex-model","reasoning_effort":"high","instruction":"implement"},
+        {"agent":"claude","role":"code","model":"claude-model","instruction":"implement"},
+        {"agent":"agy-cli","role":"code","model":"gemini-model","reasoning_effort":"medium","instruction":"implement"}
+    ]});
+    for (field, value) in [("role", "report"), ("model", "host-cannot-choose")] {
+        let mut invalid = plan.clone();
+        invalid["tasks"][0][field] = json!(value);
+        rejected(&mut planner, "preview_plan", payload(&invalid));
+    }
+    let mut invalid = plan.clone();
+    invalid["tasks"][3]["reasoning_effort"] = json!("ultra");
+    rejected(&mut planner, "complete_task", payload(&invalid));
+    assert_eq!(Inbox::open_read_only(&db)?.list()?.len(), 2);
+    planner.call("preview_plan", payload(&plan))?;
+    planner.call("complete_task", payload(&plan))?;
+    planner.close();
+    let published = request(&db, json!({"op":"dispatch_plan","task":ids["plan"]}))?;
+    let workers = published["tasks"].as_array().unwrap();
+    let id = workers[0]["task_id"].as_i64().unwrap();
+    let inbox = Inbox::open_read_only(&db)?;
+    for (i, worker) in workers.iter().enumerate() {
+        let task_id = worker["task_id"].as_i64().unwrap();
+        assert_eq!(inbox.task_contract(task_id)?.required_role.as_str(), "code");
+        let attempts = request(&db, json!({"op":"attempts","task":task_id}))?;
+        assert_eq!(attempts[0]["requested_model"], plan["tasks"][i]["model"]);
+        assert_eq!(
+            attempts[0]["requested_reasoning_effort"],
+            plan["tasks"][i]["reasoning_effort"]
+        );
+    }
+    let mut old = host();
+    let claimed = old.call("claim_code", json!({"id":id,"attempt":1}))?;
+    let path = Path::new(claimed["worktree"].as_str().unwrap());
+    fs::write(path.join("staged"), "staged work")?;
+    assert!(
+        Command::new("git")
+            .current_dir(path)
+            .args(["add", "staged"])
+            .status()?
+            .success()
+    );
+    fs::write(path.join("staged"), "additional unstaged work")?;
+    fs::write(path.join("untracked"), "local changes")?;
+    old.close();
+    request(
+        &db,
+        json!({"op":"guidance","task":id,"text":"finish this existing work"}),
+    )?;
+    let moved = root.join("disconnected-tree");
+    fs::rename(path, &moved)?;
+    assert!(request(&db, json!({"op":"reclaim","task":id,"keep_worktree":true})).is_err());
+    assert_eq!(inbox.attempt_number(id)?, 1);
+    fs::rename(&moved, path)?;
+    let reclaimed = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .args([
+            "reclaim",
+            &id.to_string(),
+            "--keep-worktree",
+            "--expected-attempt",
+            "1",
+        ])
+        .output()?;
+    ensure!(
+        reclaimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reclaimed.stderr)
+    );
+    let second: Value = serde_json::from_slice(&reclaimed.stdout)?;
+    assert!(
+        request(
+            &db,
+            json!({"op":"reclaim","task":id,"keep_worktree":true,"expected_attempt":1})
+        )
+        .is_err()
+    );
+    let third = request(
+        &db,
+        json!({"op":"reclaim","task":id,"keep_worktree":true,"expected_attempt":2}),
+    )?;
+    assert_eq!(third["task"]["attempt"], 3);
+    assert_ne!(second["task"]["token"], claimed["task"]["token"]);
+    assert_ne!(second["task"]["token"], third["task"]["token"]);
+    assert_eq!(third["task"]["token"].as_str().unwrap().len(), 64);
+    assert_eq!(third["worktree"], claimed["worktree"]);
+    assert!(
+        third["task"]["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("finish this existing work")
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("staged"))?,
+        "additional unstaged work"
+    );
+    assert_eq!(fs::read_to_string(path.join("untracked"))?, "local changes");
+    assert_eq!(
+        Command::new("git")
+            .current_dir(path)
+            .args(["show", ":staged"])
+            .output()?
+            .stdout,
+        b"staged work"
+    );
+    let mut new = host();
+    let finish = |task: &Value| json!({"id":id,"attempt":task["attempt"],"token":task["token"],"summary":"delivered"});
+    rejected(&mut new, "finish_code", finish(&claimed["task"]));
+    rejected(&mut new, "finish_code", finish(&second["task"]));
+    assert_eq!(
+        new.call("finish_code", finish(&third["task"]))?["status"],
+        "completed"
+    );
+    let history = inbox.attempts(id)?;
+    assert_eq!(
+        history
+            .iter()
+            .map(|a| a.status.as_str())
+            .collect::<Vec<_>>(),
+        ["abandoned", "abandoned", "completed"]
+    );
+    assert!(history.iter().all(|a| a.worktree.as_deref() == Some(path)));
+    new.close();
+    Ok(())
+}

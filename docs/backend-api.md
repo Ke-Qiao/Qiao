@@ -32,13 +32,13 @@
 | `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
 | `submit_auto` | `request`（需求文字）、可选的 `project` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，原生 AGY 规划节点按目标发布分工和依赖。启动本地执行器需要集成测试命令。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
-| `start` | `work_dir`，可选 `project`、`check`、`check_idle_timeout_secs`、`check_wall_timeout_secs`（1–86400 秒） | 返回已经取得执行锁的后台进程状态。已绑定的仓库可省略 `project`。独立文本任务也可省略。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
+| `start` | `work_dir`，可选正整数 `concurrency`（默认 2），可选 `project`、`check`、`check_idle_timeout_secs`、`check_wall_timeout_secs`（1–86400 秒） | 返回已经取得执行锁的后台进程状态。已绑定的仓库可省略 `project`。独立文本任务也可省略。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
 | `run_config` | 无 | 返回上次后台启动保存的 `{project,work_dir,check}`（若配置了集成检查超时，则一并返回 `check_idle_timeout_secs` / `check_wall_timeout_secs`）。路径均为绝对路径，独立文本运行的 `project` 为 `null`，`check` 为原测试程序及逐个参数。现有运行库尚无配置时返回 `null` |
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
 | `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval` 和 `can_enqueue`。边为 `{"from":1,"to":2}`。存在有效审查候选时，`active_review_task_id` 和 `active_review_revision` 给出同一候选的集成任务编号和版本。合入前仍需读取该任务的 `review` |
-| `readiness` | 无 | 返回运行的 `status` 和各任务的 `id`、`agent`、`status`、`waiting_on`（未完成的直接依赖编号）、`awaiting_model`、`requested_model`、`model_selected`、可选 `requested_reasoning_effort` / `reasoning_effort_selected`、`next_for_role`。最后一项表示按当前队列和模型选择，该任务是否轮到对应角色领取 |
-| `dispatch_plan` | `task`（规划任务编号） | 规划发布后返回 `summary` 和 `tasks`。每项含 `agent`、`instruction`、可选名称 `id`、依赖名称 `needs`、从 1 开始的 `stage` 和实际任务编号 `task_id`。旧运行缺少绑定时编号为 `null`。任务尚未发布拆分方案时整个结果为 `null` |
+| `readiness` | 无 | 返回运行的 `status` 和各任务的 `id`、`agent`、`status`、`waiting_on`（未完成的直接依赖编号）、`awaiting_model`、`requested_model`、`model_selected`、可选 `requested_reasoning_effort` / `reasoning_effort_selected`、`next_for_role`。最后一项表示该任务在当前依赖、模型选择、退避时间与可用并发名额下是否可被调度 |
+| `dispatch_plan` | `task`（规划任务编号） | 规划发布后返回 `summary` 和 `tasks`。每项含 `agent`、`instruction`、可选的 `role`、`model`、`reasoning_effort`、名称 `id`、依赖名称 `needs`、从 1 开始的 `stage` 和实际任务编号 `task_id`。旧运行缺少绑定时编号为 `null`。任务尚未发布拆分方案时整个结果为 `null` |
 | `pipeline_template` | 无 | 返回提交时的管线定义，可重新编辑并保存为模板。运行时派发的子任务不写入模板。旧运行和独立收件箱返回 `null` |
 | `events` | `after`（非负游标）、`limit`（1–1000） | 返回按序递增的事件页及 `next_cursor`。没有新事件时游标保持原值 |
 | `cancel` | 无 | 首次取消返回 `{"changed":true}`，重复取消返回 false。取消整次运行，已完成产物可继续查看 |
@@ -46,7 +46,10 @@
 | `activity` | `task`、`attempt`，可选 `after`（默认 0）、`limit`（默认 100，1–1000） | 这次尝试的原生编码活动，返回 `events`、`next_cursor`、`truncated`、`usage` |
 | `usage` | 无 | 按原生 Agent 返回尝试总数、上报过用量的尝试数和各 token 字段的已知小计 |
 | `check_log` | `task`、`attempt`，可选字节位置 `offset`（默认 0）、`limit`（默认 4096，1–65536） | 分页读取指定集成尝试的测试日志，可在测试进行中轮询 |
-| `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`reasoning_effort`、`default_effort`、`abandon_claim` | 重排一个失败任务。换模型/推理深度或显式改回默认值时须提供失败尝试的编号。省略对应字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
+| `retry` | `task`，可选 `expected_attempt`、`model`、`default_model`、`reasoning_effort`、`default_effort`、`abandon_claim`、`feedback` | 重排一个失败任务。反馈与重排同时保存，只传给新的一次尝试。换模型/推理深度或显式改回默认值时须提供失败尝试的编号。省略对应字段会继承上次选择。仅在确认旧执行者停止后才回收未交回的领取凭据 |
+| `guidance` | `task`、`text` | 追加持续有效的指导，返回投递结果。支持在线指导的服务可通过心跳接收，原生 CLI 在下次领取时读取。 |
+| `cancel_task` | `task` | 停止指定的已领取任务。本机执行器清理其子进程，MCP 执行器的领取凭据失效。任务记为 `failed`，可调用 `retry`。原生执行器已丢失且无法确认原进程退出时，保留领取状态并返回原因。 |
+| `reclaim` | `task`、`keep_worktree:true`，可选 `expected_attempt` | 回收外部 MCP 编码凭据。返回与 `claim_code` 相同的 `task` 和 `worktree`，新尝试复用暂存区和全部本地编辑。以新 `task.attempt` 和 `task.token` 调用 `finish_code`。 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。同时返回 `review_revision`：可批准的集成候选为正整数，普通开发任务或尚未发布的集成结果为 `null`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` / `default_model:true`、`reasoning_effort` / `default_effort:true` | 重新排队该开发节点及受影响的后继。新工作树沿用运行基线和上一次开发提交。主仓可切换分支、提交热修复、保留暂存和未暂存的编辑。省略选模或推理深度时继承上次设置 |
 | `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`，可选 `mode`、`target_branch`、`message` | `expect` 与版本取自同一份 `review`。默认返回 `{"approved":"<受测提交号>","review_revision":N}`。分支和压缩交付另含 `mode`、`target_branch` 和 `delivered_commit` |
@@ -246,11 +249,27 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 {"summary":"沿用现有就绪接口，现有测试必须通过","tasks":[{"agent":"codex","instruction":"修复后端的就绪状态返回值"}]}
 ```
 
-每次运行最多一个派单节点，至少有一个直接后继。任务数从 1 到模板的 `max_tasks`，固定节点与预留名额合计最多 64 个。直接连接集成节点时，允许的角色须全部是原生编码角色。测试命令由启动者指定。生成的工作节点收到原始需求、共享摘要和分给自己的指令。规划结果与整批任务同时保存；工具拒绝格式或角色时，原凭据仍可用于修正提交。断线后用相同凭据重发完全相同的结果，只会生成一批任务。
+每次运行最多一个派单节点，至少有一个直接后继。任务数从 1 到模板的 `max_tasks`，固定节点与预留名额合计最多 64 个。直接连接集成节点时，每个允许的服务都须具备编码能力。发布计划时，每项任务的角色都须能交付 Git 候选。提交时绑定 Git 仓库后，外部 MCP 编码可使用 `{"agent":"agy","role":"code","instruction":"实现功能"}`。测试命令由启动者指定。生成的工作节点收到原始需求、共享摘要和分给自己的指令。规划结果与整批任务同时保存；工具拒绝格式或角色时，原凭据仍可用于修正提交。断线后用相同凭据重发完全相同的结果，只会生成一批任务。
 
 前端收到新的 `task_created` 事件后重新读取 `snapshot`，用其中的 `edges` 更新画布。原来的后继现在同时等待规划节点和所有新任务。批准集成提交、退回单个编码节点和恢复连接沿用现有操作。
 
 本地控制协议仍是 v1，数据库格式为 v5。新版可以只读打开旧数据库，首次写入时会迁移并保留原领取凭据。旧尝试缺失的选模信息按未知处理。使用动态派单、模型选择或新交付模式时应使用新版执行器。
+
+## 并发、自动重试和外部通知
+
+`qiao start --work-dir <dir> --concurrency 3` 和 `qiao drive --work-dir <dir> --concurrency 3` 指定整个运行的本地并发上限，包含集成检查。默认值为 2。每个编码任务使用自己的 worktree，同一个 Agent 可以同时处理多个任务。MCP 领取使用独立名额。后台 `resume` 沿用保存的上限。
+
+可在管线或单个节点设置 `retry_policy`。节点配置覆盖整份管线配置，动态工作节点继承管线配置。以下配置允许一次原生任务自动重试，等待 5 秒后改用指定模型。
+
+```json
+{"retry_policy":{"max_retries":1,"backoff_secs":5,"retry_on":["rate_limit","timeout","transient_network"],"fallback_models":["provider/backup"]}}
+```
+
+`max_retries` 只计算此任务的自动重试次数。等待期间其他就绪任务可以占用名额。每次自动重试按顺序取一个备用模型，列表用完后继承最近选择。未配置策略或错误类别未匹配时，失败的尝试留待操作者处理。涉及 Magpie 的模型查询先读取 `magpie models <agent> --json`，兼容旧版针对该 Agent 的文本目录。成功结果按可执行文件和 Agent 在当前进程缓存 30 秒。
+
+可在启动执行器时设置 `QIAO_ON_EXTERNAL_READY` 为可执行文件路径或 shell 命令。执行器观察到进入就绪状态的 MCP 尝试时传入 `QIAO_DB`（绝对路径）、`QIAO_TASK_ID`、`QIAO_AGENT` 和 `QIAO_ATTEMPT`。通知独立运行，限时 5 秒，退出状态不影响任务。新启动的执行器会通知当时已经就绪的尝试。
+
+命令行对应操作为 `qiao guidance <task> "<text>"`、`qiao cancel-task <task>`、`qiao retry <task> --feedback "<text>"` 和 `qiao reclaim <task> --keep-worktree`。可在回收时加 `--expected-attempt <n>`，防止误替换别的会话刚领到的凭据。
 
 ## 状态与重连
 

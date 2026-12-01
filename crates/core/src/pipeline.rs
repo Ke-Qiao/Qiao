@@ -17,6 +17,8 @@ use std::path::PathBuf;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pipeline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<RetryPolicy>,
     /// Inline source, never a host path. The exact bytes are saved with the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_policy_toml: Option<String>,
@@ -30,6 +32,8 @@ pub struct Pipeline {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<RetryPolicy>,
     pub id: String,
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +53,81 @@ pub struct Node {
     pub needs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<Dispatch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransientClass {
+    RateLimit,
+    Timeout,
+    TransientNetwork,
+}
+
+impl TransientClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+            Self::Timeout => "timeout",
+            Self::TransientNetwork => "transient_network",
+        }
+    }
+}
+
+impl std::fmt::Display for TransientClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub backoff_secs: u32,
+    pub retry_on: Vec<TransientClass>,
+    pub fallback_models: Vec<String>,
+}
+
+impl RetryPolicy {
+    fn validate(&self) -> Result<()> {
+        for model in &self.fallback_models {
+            crate::models::validate_model_id(model)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_worker_choices(
+    svc: &RegisteredService,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<()> {
+    if let Some(model) = model {
+        crate::models::validate_model_id(model)?;
+        ensure!(
+            svc.adapter.supports_model_choice(),
+            "service {} does not accept explicit model choices",
+            svc.id
+        );
+        if let crate::contracts::ModelControl::UiModeSelector { modes, .. } =
+            &svc.adapter.model_control
+        {
+            ensure!(
+                modes.iter().any(|m| m == model),
+                "mode {model} is not in {}'s declared UI modes",
+                svc.id
+            );
+        }
+    }
+    if let Some(effort) = effort {
+        ensure!(
+            svc.adapter.supports_model_choice(),
+            "service {} does not accept reasoning effort overrides",
+            svc.id
+        );
+        qiao_protocol::validate_agent_reasoning_effort(&svc.id, effort)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,8 +171,15 @@ impl Pipeline {
             if let Some(dispatch) = &node.dispatch {
                 for worker_id in &dispatch.agents {
                     let w_svc = resolve_service_or_external_default(worker_id, registry)?;
-                    let (_, w_out) = infer_role_and_output(&w_svc, None, false)?;
-                    if w_out == RequiredOutput::GitCandidate {
+                    // Text-first MCP services can still plan without a project. An explicit
+                    // MCP coding assignment is checked against the pinned base at publication.
+                    let defaults_to_code = w_svc.adapter.transport == TransportKind::NativeCli
+                        || !w_svc.capability.supported_roles.contains(&TaskRole::Plan);
+                    if defaults_to_code
+                        && w_svc
+                            .capability
+                            .satisfies(TaskRole::Code, RequiredOutput::GitCandidate)
+                    {
                         return Ok(true);
                     }
                 }
@@ -110,6 +196,9 @@ impl Pipeline {
         &self,
         registry: &BTreeMap<String, RegisteredService>,
     ) -> Result<ResolvedPipelinePlan> {
+        if let Some(policy) = &self.retry_policy {
+            policy.validate()?;
+        }
         if let Some(body) = &self.export_policy_toml {
             crate::export::ExportPolicy::parse(crate::state_machine::SCRUBBER_VERSION, body)?;
         }
@@ -218,29 +307,13 @@ impl Pipeline {
                 role,
                 output
             );
-            if let Some(model) = &node.model {
-                ensure!(
-                    svc.adapter.supports_model_choice(),
-                    "service {} does not accept explicit model choices",
-                    svc.id
-                );
-                if let crate::contracts::ModelControl::UiModeSelector { modes, .. } =
-                    &svc.adapter.model_control
-                {
-                    ensure!(
-                        modes.contains(model),
-                        "mode {model} is not in {}'s declared UI modes",
-                        svc.id
-                    );
-                }
-            }
-            if let Some(effort) = &node.reasoning_effort {
-                ensure!(
-                    svc.adapter.supports_model_choice(),
-                    "service {} does not accept reasoning effort overrides",
-                    svc.id
-                );
-                qiao_protocol::validate_agent_reasoning_effort(&node.agent, effort)?;
+            validate_worker_choices(
+                &svc,
+                node.model.as_deref(),
+                node.reasoning_effort.as_deref(),
+            )?;
+            if let Some(policy) = &node.retry_policy {
+                policy.validate()?;
             }
             if let Some(idle) = node.idle_timeout_secs {
                 ensure!(
@@ -270,14 +343,21 @@ impl Pipeline {
                 dispatch.validate(64 - self.nodes.len())?;
                 for worker_role in &dispatch.agents {
                     let w_svc = load_effective(worker_role)?;
-                    let (w_task_role, _) = infer_role_and_output(&w_svc, None, false)?;
-                    let w_entry = resolved_services
-                        .entry(worker_role.clone())
-                        .or_insert_with(|| {
-                            let g = w_svc.default_grant.clone();
-                            (w_svc.clone(), g)
-                        });
-                    w_entry.1.allowed_stage_roles.insert(w_task_role);
+
+                    let w_entry =
+                        resolved_services
+                            .entry(worker_role.clone())
+                            .or_insert_with(|| {
+                                let g = w_svc.default_grant.clone();
+                                (w_svc.clone(), g)
+                            });
+                    w_entry.1.allowed_stage_roles.extend(
+                        w_svc
+                            .capability
+                            .supported_roles
+                            .intersection(&w_svc.ceiling.allowed_stage_roles)
+                            .copied(),
+                    );
                     w_entry.1.enforce_ceiling(&w_svc.id, &w_svc.ceiling)?;
                 }
             }
@@ -306,9 +386,11 @@ impl Pipeline {
                     let (_, up_output) = node_contracts[parent];
                     let valid_dispatch = upstream.dispatch.as_ref().is_some_and(|dispatch| {
                         dispatch.agents.iter().all(|role| {
-                            load_effective(role)
-                                .and_then(|s| infer_role_and_output(&s, None, false))
-                                .is_ok_and(|(_, out)| out == RequiredOutput::GitCandidate)
+                            load_effective(role).is_ok_and(|s| {
+                                s.capability
+                                    .satisfies(TaskRole::Code, RequiredOutput::GitCandidate)
+                                    && s.ceiling.allowed_stage_roles.contains(&TaskRole::Code)
+                            })
                         })
                     });
                     ensure!(
@@ -482,35 +564,40 @@ impl Inbox {
         Ok(Some(serde_json::from_str(&body)?))
     }
 
-    /// Return node-level `(idle_timeout_secs, max_wall_time_secs)` from the submitted
-    /// pipeline template for a static node task. Dynamically dispatched tasks return `(None, None)`.
-    pub fn task_node_timeouts(&self, task_id: i64) -> Result<(Option<u64>, Option<u64>)> {
-        let has_dispatch_workers: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_dispatch_workers')",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_dispatch_workers {
-            let is_dispatched: bool = self.conn.query_row(
+    fn task_template_node<'a>(&self, template: &'a Pipeline, id: i64) -> Result<Option<&'a Node>> {
+        if crate::inbox::has_table(&self.conn, "qiao_dispatch_workers")?
+            && self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM qiao_dispatch_workers WHERE worker=?1)",
-                [task_id],
-                |r| r.get(0),
-            )?;
-            if is_dispatched {
-                return Ok((None, None));
-            }
+                [id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(None);
         }
-        let Some(template) = self.pipeline_template()? else {
-            return Ok((None, None));
-        };
-        let contract = self.task_contract(task_id)?;
-        let Some(slug) = contract.node_slug.as_deref() else {
-            return Ok((None, None));
-        };
+        let slug = self.task_contract(id)?.node_slug;
         Ok(template
             .nodes
             .iter()
-            .find(|n| n.id == slug)
+            .find(|n| Some(n.id.as_str()) == slug.as_deref()))
+    }
+
+    pub fn task_retry_policy(&self, id: i64) -> Result<Option<RetryPolicy>> {
+        let Some(template) = self.pipeline_template()? else {
+            return Ok(None);
+        };
+        Ok(self
+            .task_template_node(&template, id)?
+            .and_then(|n| n.retry_policy.as_ref())
+            .or(template.retry_policy.as_ref())
+            .cloned())
+    }
+
+    pub fn task_node_timeouts(&self, id: i64) -> Result<(Option<u64>, Option<u64>)> {
+        let Some(template) = self.pipeline_template()? else {
+            return Ok((None, None));
+        };
+        Ok(self
+            .task_template_node(&template, id)?
             .map_or((None, None), |n| {
                 (n.idle_timeout_secs, n.max_wall_time_secs)
             }))

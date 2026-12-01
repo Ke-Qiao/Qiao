@@ -115,7 +115,7 @@ fn bind(path: &Path, binding: &Binding) -> Result<()> {
     Ok(())
 }
 
-fn read_binding(path: &Path, token: &str) -> Result<Binding> {
+fn read_binding(path: &Path, receipt_hash: &str) -> Result<Binding> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -131,13 +131,53 @@ fn read_binding(path: &Path, token: &str) -> Result<Binding> {
     );
     let binding: Binding = serde_json::from_reader(file.take(65537))?;
     ensure!(
-        constant_time_eq(
-            binding.receipt_hash.as_bytes(),
-            sha256_hex(token.as_bytes()).as_bytes()
-        ),
+        constant_time_eq(binding.receipt_hash.as_bytes(), receipt_hash.as_bytes()),
         "claim receipt does not match the managed coding attempt"
     );
     Ok(binding)
+}
+
+fn attempt_binding(
+    inbox: &Inbox,
+    db: &Path,
+    agent: &str,
+    id: i64,
+    attempt: u32,
+    token: &str,
+) -> Result<Binding> {
+    let (original, hash) = inbox.external_binding_key(id, attempt, token)?;
+    read_binding(&binding_path(db, agent, id, original)?, &hash)
+}
+
+pub(crate) fn reclaim(
+    db: &Path,
+    id: i64,
+    keep_worktree: bool,
+    expected_attempt: Option<u32>,
+) -> Result<Value> {
+    ensure!(keep_worktree, "reclaim requires --keep-worktree");
+    let mut inbox = backend::existing(db)?;
+    let _guard = background::try_task_guard(db, id)?.context("coding attempt is busy")?;
+    let project = inbox
+        .project()?
+        .context("coding requires a pinned project")?;
+    let key = inbox.task_contract(id)?.node_slug;
+    let (task, attempt, path) = inbox.reclaim_external_code(
+        id,
+        expected_attempt,
+        |agent, original, hash, path, base| {
+            let binding = read_binding(&binding_path(db, agent, id, original)?, hash)?;
+            ensure!(
+                binding.tree.base == base && binding.tree.checked_path(&project)? == path,
+                "retained worktree does not match its original binding"
+            );
+            Ok(())
+        },
+    )?;
+    let mut task = serde_json::to_value(task)?;
+    task["attempt"] = json!(attempt);
+    task["key"] = json!(key);
+    Ok(json!({"task":task,"worktree":path}))
 }
 
 fn resolve_working_area(dir: &Path, project: &Path) -> Result<PathBuf> {
@@ -202,10 +242,7 @@ impl LocalCodingHost for Host {
             "coding attempt belongs to another role"
         );
         let base = inbox.claimed_external_code_base(args.id, args.attempt, &args.token)?;
-        let binding = read_binding(
-            &binding_path(&db, agent, args.id, args.attempt)?,
-            &args.token,
-        )?;
+        let binding = attempt_binding(&inbox, &db, agent, args.id, args.attempt, &args.token)?;
         ensure!(
             base == binding.tree.base,
             "worktree and frozen task input differ"
@@ -292,10 +329,7 @@ impl LocalCodingHost for Host {
         let mut inbox = backend::existing(&db)?;
         let _guard = background::try_task_guard(&db, args.id)?
             .context("coding attempt is busy; retry shortly")?;
-        let binding = read_binding(
-            &binding_path(&db, agent, args.id, args.attempt)?,
-            &args.token,
-        )?;
+        let binding = attempt_binding(&inbox, &db, agent, args.id, args.attempt, &args.token)?;
         let task = inbox.get(args.id)?;
         ensure!(
             task.agent == agent && inbox.attempt_number(args.id)? == args.attempt,

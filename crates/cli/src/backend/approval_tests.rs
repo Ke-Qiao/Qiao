@@ -66,7 +66,7 @@ fn agy_code_reaches_integration_and_approval_without_including_its_planner() -> 
     let agy = inbox.claim_external_code(ids["code"], 1)?.unwrap();
     let token = agy.token.unwrap();
     let guard = background::try_task_guard(&db, agy.id)?.unwrap();
-    assert!(retry(&db, agy.id, true, Some(1), None, false, None, false).is_err());
+    assert!(retry(&db, agy.id, true, Some(1), None, false, None, false, None).is_err());
     assert_eq!(inbox.get(agy.id)?.status, "claimed");
     let agy_tree = git::worktree(&project, &tmp.path().join("agy"))?;
     fs::write(agy_tree.join("a"), "from AGY\n")?;

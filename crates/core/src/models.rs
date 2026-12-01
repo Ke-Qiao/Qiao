@@ -99,6 +99,17 @@ fn ensure_reasoning_efforts(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_model_id(model: &str) -> Result<()> {
+    ensure!(
+        !model.is_empty()
+            && model.len() <= 256
+            && !model.starts_with('-')
+            && !model.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "invalid model identifier"
+    );
+    Ok(())
+}
+
 pub(crate) fn write_choice(
     tx: &Transaction<'_>,
     id: i64,
@@ -106,13 +117,7 @@ pub(crate) fn write_choice(
     model: Option<&str>,
 ) -> Result<bool> {
     if let Some(model) = model {
-        ensure!(
-            !model.is_empty()
-                && model.len() <= 256
-                && !model.starts_with('-')
-                && !model.chars().any(|c| c.is_control() || c.is_whitespace()),
-            "invalid model identifier"
-        );
+        validate_model_id(model)?;
     }
     let changed = tx.execute(
         "INSERT INTO qiao_model_choices(task_id,attempt,model) VALUES (?1,?2,?3)

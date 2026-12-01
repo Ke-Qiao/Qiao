@@ -443,6 +443,28 @@ impl Inbox {
         effort: ReasoningEffortChoice<'_>,
         check: impl FnOnce(&NativeLineage) -> Result<ProcessCheck>,
     ) -> Result<Task> {
+        self.retry_with_feedback(
+            id,
+            abandon_claim,
+            expected_attempt,
+            choice,
+            effort,
+            None,
+            check,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn retry_with_feedback(
+        &mut self,
+        id: i64,
+        abandon_claim: bool,
+        expected_attempt: Option<u32>,
+        choice: ModelChoice<'_>,
+        effort: ReasoningEffortChoice<'_>,
+        feedback: Option<&str>,
+        check: impl FnOnce(&NativeLineage) -> Result<ProcessCheck>,
+    ) -> Result<Task> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -524,49 +546,121 @@ impl Inbox {
                 params![id, attempt],
             )?;
         }
-        tx.execute(
-            "INSERT INTO qiao_attempts(task_id,number,status,result)
-             SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?2,result
-             FROM inbox_tasks WHERE id=?1",
-            params![
-                id,
-                if status == "claimed" {
-                    "abandoned"
-                } else {
-                    "failed"
-                }
-            ],
-        )?;
-        let has_v5: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_v5 {
-            tx.execute(
-                "UPDATE qiao_claim_leases SET active=0 WHERE task_id=?1 AND active=1",
-                [id],
-            )?;
-            tx.execute(
-                "UPDATE qiao_task_contracts SET task_rev=task_rev+1 WHERE task_id=?1",
-                [id],
-            )?;
-            crate::state_machine::invalidate_review_candidates_in_tx(&tx, id)?;
+        let archived_status = if status == "claimed" {
+            "abandoned"
+        } else {
+            "failed"
+        };
+        requeue(&tx, id, attempt, archived_status, choice, effort)?;
+        if let Some(text) = feedback {
+            Self::operator_guidance_in_tx(&tx, id, Some(attempt + 1), text)?;
         }
-        tx.execute(
-            "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
-            [id],
-        )?;
-        choice.apply(&tx, id, attempt + 1)?;
-        effort.apply(&tx, id, attempt + 1)?;
-        refresh_blocked(&tx, id)?;
-        let task = tx.query_row(
-            "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",
-            [id],
-            crate::inbox::task_from_row,
-        )?;
+        let task = crate::inbox::read_task(&tx, id)?;
         tx.commit()?;
         Ok(task)
+    }
+}
+
+pub(crate) fn requeue(
+    tx: &rusqlite::Transaction,
+    id: i64,
+    attempt: u32,
+    archived: &str,
+    choice: ModelChoice<'_>,
+    effort: ReasoningEffortChoice<'_>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO qiao_attempts(task_id,number,status,result)
+        SELECT id,?2,?3,result FROM inbox_tasks WHERE id=?1",
+        params![id, attempt, archived],
+    )?;
+    tx.execute(
+        "UPDATE qiao_claim_leases SET active=0 WHERE task_id=?1 AND active=1",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE qiao_task_contracts SET task_rev=task_rev+1 WHERE task_id=?1",
+        [id],
+    )?;
+    crate::state_machine::invalidate_review_candidates_in_tx(tx, id)?;
+    tx.execute(
+        "UPDATE inbox_tasks SET status='queued',token=NULL,result=NULL WHERE id=?1",
+        [id],
+    )?;
+    choice.apply(tx, id, attempt + 1)?;
+    effort.apply(tx, id, attempt + 1)?;
+    refresh_blocked(tx, id)
+}
+
+pub(crate) fn schedule_transient(
+    tx: &rusqlite::Transaction,
+    id: i64,
+    policy: &crate::pipeline::RetryPolicy,
+    class: crate::pipeline::TransientClass,
+) -> Result<bool> {
+    if policy.max_retries == 0 || !policy.retry_on.contains(&class) {
+        return Ok(false);
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS qiao_auto_retries (
+        task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), failed_attempt INTEGER NOT NULL,
+        error_class TEXT NOT NULL, ready_at_ms INTEGER NOT NULL, PRIMARY KEY(task_id,failed_attempt))")?;
+    let used: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM qiao_auto_retries WHERE task_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    if used >= policy.max_retries {
+        return Ok(false);
+    }
+    let attempt = tx.query_row(
+        "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let due = crate::state_machine::now_epoch_ms() + i64::from(policy.backoff_secs) * 1000;
+    tx.execute(
+        "INSERT INTO qiao_auto_retries VALUES(?1,?2,?3,?4)",
+        params![id, attempt, class.as_str(), due],
+    )?;
+    let model = policy
+        .fallback_models
+        .get(used as usize)
+        .map_or(ModelChoice::Inherit, |m| ModelChoice::Set(m));
+    requeue(
+        tx,
+        id,
+        attempt,
+        "failed",
+        model,
+        ReasoningEffortChoice::Inherit,
+    )?;
+    Ok(true)
+}
+
+impl Inbox {
+    pub fn native_lineage(&self, id: i64, attempt: u32) -> Result<Option<NativeLineage>> {
+        if !crate::inbox::has_table(&self.conn, "qiao_native_guards")? {
+            return Ok(None);
+        }
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT lineage FROM qiao_native_guards
+            WHERE task_id=?1 AND attempt=?2",
+                params![id, attempt],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+
+    pub fn retry_wakeup_ms(&self) -> Result<Option<i64>> {
+        if !crate::inbox::has_table(&self.conn, "qiao_auto_retries")? {
+            return Ok(None);
+        }
+        Ok(self.conn.query_row("SELECT MIN(r.ready_at_ms) FROM qiao_auto_retries r JOIN inbox_tasks t ON t.id=r.task_id
+            WHERE t.status='queued' AND r.failed_attempt=(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id)
+            AND r.ready_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER)", [], |r| r.get(0))?)
     }
 }
 
@@ -590,6 +684,74 @@ pub(crate) fn refresh_blocked(tx: &rusqlite::Transaction<'_>, id: i64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_budget_and_due_time_survive_reopen_and_exclude_unmatched_errors() -> Result<()> {
+        use crate::pipeline::TransientClass::{Timeout, TransientNetwork};
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("db");
+        let mut db = Inbox::open(&path)?;
+        let flow = serde_json::from_value(serde_json::json!({
+            "retry_policy":{"max_retries":1,"retry_on":["timeout"],"backoff_secs":60},
+            "nodes":[{"id":"r","agent":"codex","role":"report","instruction":"test"}]
+        }))?;
+        let other_path = tmp.path().join("unmatched");
+        let mut other = Inbox::open(&other_path)?;
+        let other_id = other.submit_pipeline(&flow, "request", None)?["r"];
+        let nonmatching = other.claim("codex")?.unwrap();
+        other.fail_transient(
+            other_id,
+            &nonmatching.token.unwrap(),
+            "connection reset",
+            TransientNetwork,
+        )?;
+        assert_eq!(other.get(other_id)?.status, "failed");
+        assert_eq!(other.attempts(other_id)?.len(), 1);
+        let id = db.submit_pipeline(&flow, "request", None)?["r"];
+        let claim = db.claim("codex")?.unwrap();
+        let token = claim.token.unwrap();
+        assert_eq!(
+            db.fail_transient(id, &token, "timeout", Timeout)?.status,
+            "queued"
+        );
+        drop(db);
+        let mut db = Inbox::open_existing(&path)?;
+        assert!(db.retry_wakeup_ms()?.is_some());
+        assert!(db.claim_attempt("codex", id, 2)?.is_none());
+        assert!(db.claim("codex")?.is_none());
+        assert!(db.fail_transient(id, &token, "old", Timeout).is_err());
+        assert!(db.readiness()?.tasks.iter().all(|t| !t.next_for_role));
+        db.conn
+            .execute("UPDATE qiao_auto_retries SET ready_at_ms=0", [])?;
+        let claim = db.claim_attempt("codex", id, 2)?.unwrap();
+        assert_eq!(
+            db.fail_transient(id, &claim.token.unwrap(), "timeout again", Timeout)?
+                .status,
+            "failed"
+        );
+        assert_eq!(db.attempts(id)?.len(), 2);
+        db.retry_with_feedback(
+            id,
+            false,
+            Some(2),
+            ModelChoice::Inherit,
+            ReasoningEffortChoice::Inherit,
+            Some("only once"),
+            |_| unreachable!(),
+        )?;
+        let third = db.claim("codex")?.unwrap();
+        assert!(third.instruction.contains("only once"));
+        db.fail_transient(id, &third.token.unwrap(), "reset", TransientNetwork)?;
+        db.retry(id, false)?;
+        let fourth = db.claim("codex")?.unwrap();
+        assert!(!fourth.instruction.contains("only once"));
+        assert_eq!(
+            db.conn
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
+            5
+        );
+        Ok(())
+    }
 
     #[test]
     fn existing_v5_attempts_survive_read_only_open_migration_retry_and_cancel() -> Result<()> {

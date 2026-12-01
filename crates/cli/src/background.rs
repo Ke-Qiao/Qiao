@@ -407,6 +407,7 @@ pub fn start(
     check: &[String],
     check_idle_timeout_secs: Option<u64>,
     check_wall_timeout_secs: Option<u64>,
+    concurrency: Option<u32>,
     resuming: bool,
 ) -> Result<DriverStatus> {
     let mut child = Command::new(std::env::current_exe()?);
@@ -424,6 +425,9 @@ pub fn start(
     }
     if let Some(secs) = check_wall_timeout_secs {
         child.arg("--check-wall-timeout-secs").arg(secs.to_string());
+    }
+    if let Some(limit) = concurrency {
+        child.arg("--concurrency").arg(limit.to_string());
     }
     if resuming {
         child.arg("--resume");
@@ -519,6 +523,7 @@ mod tests {
 
     fn options(db: &Path) -> RunOptions {
         RunOptions {
+            concurrency: None,
             project: Some(db.with_file_name("source project")),
             work_dir: db.with_file_name("worker trees"),
             check_idle_timeout_secs: None,

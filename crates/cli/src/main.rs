@@ -149,9 +149,23 @@ enum Action {
         #[arg(long)]
         raw: bool,
     },
+    /// Give this task guidance for its current supported session or its next attempt.
+    Guidance { task: i64, text: String },
+    /// Stop this claimed task and leave it available for retry.
+    CancelTask { task: i64 },
+    /// Rotate a lost external coding receipt and retain its existing worktree.
+    Reclaim {
+        task: i64,
+        #[arg(long, required = true)]
+        keep_worktree: bool,
+        #[arg(long)]
+        expected_attempt: Option<u32>,
+    },
     /// Retry a failed task, retaining prior results and worktrees.
     Retry {
         id: i64,
+        #[arg(long)]
+        feedback: Option<String>,
         /// Reclaim a stranded task after verifying its old worker has stopped.
         #[arg(long)]
         abandon_claim: bool,
@@ -213,6 +227,9 @@ enum Action {
         /// New worktrees are created here and retained for review.
         #[arg(long)]
         work_dir: PathBuf,
+        /// Maximum simultaneous local tasks across all agents (default 2).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        concurrency: Option<u32>,
         /// Seconds to wait for an external worker when no native task is ready.
         #[arg(long, default_value_t = 0)]
         wait: u64,
@@ -289,6 +306,8 @@ enum Action {
         #[command(flatten)]
         options: RunOptions,
     },
+    #[command(name = "__external-ready", hide = true)]
+    ExternalReady,
     #[command(name = "__run-attempt", hide = true)]
     RunAttempt {
         agent: String,
@@ -327,6 +346,10 @@ enum ChoiceMode {
 #[derive(Clone, Debug, PartialEq, Eq, clap::Args, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunOptions {
+    /// Maximum simultaneous local tasks across all agents (default 2).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency: Option<u32>,
     #[arg(long)]
     project: Option<PathBuf>,
     #[arg(long)]
@@ -522,8 +545,23 @@ fn main() -> Result<ExitCode> {
                 print_json(&inbox.list()?)
             }
         }
+        Action::Guidance { task, text } => {
+            print_json(&backend::existing(&db)?.operator_guidance(task, &text)?)
+        }
+        Action::CancelTask { task } => print_json(&backend::cancel_task(&db, task)?),
+        Action::Reclaim {
+            task,
+            keep_worktree,
+            expected_attempt,
+        } => print_json(&coding_host::reclaim(
+            &db,
+            task,
+            keep_worktree,
+            expected_attempt,
+        )?),
         Action::Retry {
             id,
+            feedback,
             abandon_claim,
             expected_attempt,
             model,
@@ -539,6 +577,7 @@ fn main() -> Result<ExitCode> {
             default_model,
             effort.as_deref(),
             default_effort,
+            feedback.as_deref(),
         )?),
         Action::Attempts { id } => print_json(&Inbox::open_read_only(&db)?.attempts(id)?),
         Action::DispatchPlan { task } => {
@@ -606,6 +645,7 @@ fn main() -> Result<ExitCode> {
         Action::Drive {
             project,
             work_dir,
+            concurrency,
             wait,
             check_idle_timeout_secs,
             check_wall_timeout_secs,
@@ -618,6 +658,7 @@ fn main() -> Result<ExitCode> {
                 project.as_ref(),
                 &work_dir,
                 Some(Duration::from_secs(wait)),
+                concurrency,
                 &check,
                 runner::TimeoutOverrides {
                     idle_secs: check_idle_timeout_secs,
@@ -658,11 +699,13 @@ fn main() -> Result<ExitCode> {
                 project.as_ref(),
                 &options.work_dir,
                 None,
+                options.concurrency,
                 &options.check,
                 options.check_timeouts(),
             )
             .map(|_| ())
         }),
+        Action::ExternalReady => runner::external_ready_hook(),
         Action::RunAttempt {
             agent,
             task,

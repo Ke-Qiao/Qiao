@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     env,
-    path::Path,
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
@@ -82,6 +83,97 @@ fn magpie_models(agent: &str, bytes: &[u8]) -> Result<Vec<String>> {
             models.push(id.to_owned());
         }
     }
+    Ok(models)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MagpieEntry {
+    Id(String),
+    Model {
+        #[serde(alias = "model_id")]
+        id: String,
+        #[serde(default)]
+        visible: Option<bool>,
+    },
+}
+
+fn magpie_json(agent: &str, bytes: &[u8]) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Response {
+        Scoped {
+            #[serde(default)]
+            agent: Option<String>,
+            models: Vec<MagpieEntry>,
+        },
+        List(Vec<MagpieEntry>),
+    }
+    let entries = match serde_json::from_slice(bytes)? {
+        Response::Scoped {
+            agent: scope,
+            models,
+        } => {
+            ensure!(
+                scope.as_deref().is_none_or(|s| s == agent),
+                "Magpie catalog belongs to another agent"
+            );
+            models
+        }
+        Response::List(models) => models,
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            MagpieEntry::Id(id)
+            | MagpieEntry::Model {
+                id,
+                visible: None | Some(true),
+            } => Some(validate_model_id(&id).map(|_| id)),
+            MagpieEntry::Model {
+                visible: Some(false),
+                ..
+            } => None,
+        })
+        .collect()
+}
+
+type CatalogCache = BTreeMap<(PathBuf, String), (Instant, Vec<String>)>;
+static MAGPIE_CACHE: LazyLock<Mutex<CatalogCache>> = LazyLock::new(Mutex::default);
+const CATALOG_TTL: Duration = Duration::from_secs(30);
+
+fn cached_magpie(
+    binary: &Path,
+    agent: &str,
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<Vec<String>> {
+    let key = (binary.to_owned(), agent.to_owned());
+    {
+        let mut cache = MAGPIE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, (saved, _)| saved.elapsed() < CATALOG_TTL);
+        if let Some((_, models)) = cache.get(&key) {
+            return Ok(models.clone());
+        }
+    }
+    let query = |args: &[&str]| {
+        let mut cmd = Command::new(binary);
+        cmd.env_remove("NO_COLOR")
+            .env("CLICOLOR_FORCE", "1")
+            .env("TERM", "xterm-256color");
+        cli_output(&mut cmd, args, b"", cancel)
+    };
+    let models = query(&["models", agent, "--json"])
+        .and_then(|bytes| magpie_json(agent, &bytes).or_else(|_| magpie_models(agent, &bytes)))
+        .or_else(|_| {
+            process::check_cancel(cancel)?;
+            magpie_models(agent, &query(&["models", agent])?)
+        })
+        .context("reading the agent's Magpie catalog")?;
+    process::check_cancel(cancel)?;
+    MAGPIE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (Instant::now(), models.clone()));
     Ok(models)
 }
 
@@ -194,13 +286,7 @@ fn catalog_with_cancel(agent: &str, cancel: &dyn Fn() -> Result<bool>) -> Result
                 Path::new(&binary).is_absolute(),
                 "QIAO_MAGPIE_BIN must be an absolute path"
             );
-            let mut cmd = Command::new(binary);
-            cmd.env_remove("NO_COLOR")
-                .env("CLICOLOR_FORCE", "1")
-                .env("TERM", "xterm-256color");
-            let bytes = cli_output(&mut cmd, &["models", agent], b"", cancel)
-                .context("reading the agent's Magpie catalog")?;
-            ("magpie", magpie_models(agent, &bytes)?)
+            ("magpie", cached_magpie(Path::new(&binary), agent, cancel)?)
         } else if let Some(binary) = discovery::executable(agent) {
             let mut cmd = Command::new(binary);
             if agent == "agy-cli" {
@@ -296,6 +382,48 @@ mod tests {
         );
         assert!(magpie_models("claude", scoped).is_err());
         assert!(magpie_models("codex", b"  vendor/model  Global list\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn magpie_prefers_scoped_json_caches_per_agent_and_expires() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let bin = tmp.path().join("fake magpie");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.calls"
+if [ "$2" = claude ]; then
+    [ "$#" = 2 ] || exit 2
+    printf '\033[90m  Provider\033[0m\n  vendor/legacy\n\033[90m  claude is shown only selected models\033[0m\n'
+else
+    [ "$3" = --json ] || exit 2
+    printf '{"agent":"codex","models":[{"id":"vendor/model"},{"id":"hidden","visible":false},"other/model"]}'
+fi
+"#,
+        )?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+        let calls = tmp.path().join("fake magpie.calls");
+        let query = |agent| cached_magpie(&bin, agent, &|| Ok(false));
+        assert_eq!(query("codex")?, ["vendor/model", "other/model"]);
+        assert_eq!(query("codex")?, ["vendor/model", "other/model"]);
+        assert_eq!(query("claude")?, ["vendor/legacy"]);
+        assert_eq!(
+            std::fs::read_to_string(&calls)?,
+            "models codex --json\nmodels claude --json\nmodels claude\n"
+        );
+        MAGPIE_CACHE
+            .lock()
+            .unwrap()
+            .get_mut(&(bin.clone(), "codex".into()))
+            .unwrap()
+            .0 -= CATALOG_TTL;
+        assert_eq!(query("codex")?, ["vendor/model", "other/model"]);
+        assert_eq!(std::fs::read_to_string(calls)?.lines().count(), 4);
+        assert!(magpie_json("claude", br#"{"agent":"codex","models":["unrelated"]}"#).is_err());
+        assert!(magpie_json("codex", br#"["--flag"]"#).is_err());
+        Ok(())
     }
 
     #[test]

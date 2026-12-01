@@ -842,10 +842,14 @@ pub(crate) fn require_direct_transport(tx: &Transaction<'_>, agent: &str) -> Res
 }
 
 pub(crate) fn service_uses_local_worker(conn: &Connection, agent: &str) -> Result<bool> {
+    let legacy = matches!(agent, "claude" | "codex" | "integrator");
+    if !crate::inbox::has_table(conn, "qiao_run_services")? {
+        return Ok(legacy);
+    }
     Ok(conn.query_row(
         "SELECT COALESCE((SELECT json_extract(adapter_json,'$.transport') IN ('native_cli','builtin')
          FROM qiao_run_services WHERE service_id=?1), ?2)",
-        params![agent, matches!(agent, "claude" | "codex" | "integrator")],
+        params![agent, legacy],
         |r| r.get(0),
     )?)
 }
@@ -1154,7 +1158,7 @@ pub(crate) fn has_approval_or_applying(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM qiao_approval)", [], |r| r.get(0))?)
 }
 
-fn load_registered_service_and_latest_grant(
+pub(crate) fn load_registered_service_and_latest_grant(
     conn: &Connection,
     service_id: &str,
 ) -> Result<(RegisteredService, i64, RunAuthorization)> {
@@ -1893,7 +1897,7 @@ impl Inbox {
                     rtx.commit()?;
                     return Ok(Some(view));
                 }
-                let ready = crate::inbox::next_ready(&rtx, &caller.service_id, false)?;
+                let ready = crate::inbox::next_ready(&rtx, &caller.service_id)?;
                 let Some((task_id, attempt)) = ready else {
                     rtx.commit()?;
                     return Ok(None);
@@ -1933,7 +1937,7 @@ impl Inbox {
             );
 
             let Some((ready_id, current_attempt)) =
-                crate::inbox::next_ready(&tx, &caller.service_id, false)?
+                crate::inbox::next_ready(&tx, &caller.service_id)?
             else {
                 tx.commit()?;
                 continue;
@@ -3038,20 +3042,114 @@ impl Inbox {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_ms = clock();
         let caller = authenticate_caller_in_conn(&tx, service_token)?;
-        ensure!(!has_approval_or_applying(&tx)?, "run is approved or applying");
-        let contract = load_task_contract(&tx, task_id)?;
-        let perm = EffectivePermission {
-            service: &caller.service,
-            grant: &caller.grant,
-            credential_active: true,
-        };
-        ensure!(
-            perm.can_inject_context(&contract),
-            "service {} lacks inject_context permission for task {}",
-            caller.service_id,
-            task_id
-        );
+        let receipt = Self::write_guidance(
+            &tx,
+            Some(&caller),
+            task_id,
+            scope,
+            effect_mode,
+            target_attempt,
+            supersedes_id,
+            invalidate_in_flight,
+            content,
+            now_ms,
+        )?;
+        tx.execute(
+            "INSERT INTO qiao_idempotency_keys(
+                actor_service, request_id, op_kind, payload_digest, claim_seq_ref, response_json, created_at_ms
+             ) VALUES (?1, ?2, 'guidance', ?3, NULL, ?4, ?5)",
+            params![
+                caller.service_id,
+                request_id,
+                req_digest,
+                serde_json::to_string(&receipt)?,
+                now_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(receipt)
+    }
 
+    /// Operator IPC is local and bound to this run. Service calls still authenticate and check grants.
+    pub fn operator_guidance(&mut self, task_id: i64, content: &str) -> Result<GuidanceReceipt> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipt = Self::operator_guidance_in_tx(&tx, task_id, None, content)?;
+        tx.commit()?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn operator_guidance_in_tx(
+        tx: &Transaction,
+        task_id: i64,
+        attempt: Option<u32>,
+        content: &str,
+    ) -> Result<GuidanceReceipt> {
+        validate_text(content, "guidance content")?;
+        ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM qiao_events WHERE kind='run_cancelled')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "run cancelled"
+        );
+        let (scope, mode) = if attempt.is_some() {
+            (
+                GuidanceScope::SingleAttempt,
+                GuidanceEffectMode::NextAttempt,
+            )
+        } else {
+            (
+                GuidanceScope::Persistent,
+                GuidanceEffectMode::SupplementInFlight,
+            )
+        };
+        Self::write_guidance(
+            tx,
+            None,
+            task_id,
+            scope,
+            mode,
+            attempt,
+            None,
+            false,
+            content,
+            now_epoch_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_guidance(
+        tx: &Transaction,
+        caller: Option<&AuthenticatedCaller>,
+        task_id: i64,
+        scope: GuidanceScope,
+        effect_mode: GuidanceEffectMode,
+        target_attempt: Option<u32>,
+        supersedes_id: Option<i64>,
+        invalidate_in_flight: bool,
+        content: &str,
+        now_ms: i64,
+    ) -> Result<GuidanceReceipt> {
+        ensure!(
+            !has_approval_or_applying(tx)?,
+            "run is approved or applying"
+        );
+        let contract = load_task_contract(tx, task_id)?;
+        let author = caller.map_or("operator", |c| c.service_id.as_str());
+        let permission = caller.map(|c| EffectivePermission {
+            service: &c.service,
+            grant: &c.grant,
+            credential_active: true,
+        });
+        ensure!(
+            permission
+                .as_ref()
+                .is_none_or(|p| p.can_inject_context(&contract)),
+            "service {author} lacks inject_context permission for task {task_id}"
+        );
         let (status, assigned_agent): (String, String) = tx.query_row(
             "SELECT status, agent FROM inbox_tasks WHERE id=?1",
             [task_id],
@@ -3096,7 +3194,7 @@ impl Inbox {
                              AND (?2='persistent' OR ?3 IS NULL OR attempt=?3)",
                             params![task_id, scope.as_str(), target_attempt], |row| row.get(0),
                         ).optional()?
-                        && compute_lease_currently_active(&tx, seq, now_ms)?
+                        && compute_lease_currently_active(tx, seq, now_ms)?
                     {
                         delivery_claim = Some(seq);
                         GuidanceDeliveryOutcome::DeliveredInFlight
@@ -3106,12 +3204,16 @@ impl Inbox {
                 }
                 GuidanceEffectMode::HardConstraint => {
                     if invalidate_in_flight {
+                        let caller =
+                            caller.context("hard constraint invalidation requires a service")?;
                         ensure!(
-                            perm.can_inject_action(&contract),
+                            permission
+                                .as_ref()
+                                .is_some_and(|p| p.can_inject_action(&contract)),
                             "invalidating an in-flight attempt requires inject_action permission"
                         );
                         enforce_and_check_budget_in_tx(
-                            &tx,
+                            tx,
                             &caller.service_id,
                             "revise",
                             caller.grant.intervention_budget.max_auto_revises,
@@ -3144,7 +3246,7 @@ impl Inbox {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 task_id,
-                caller.service_id,
+                author,
                 scope.as_str(),
                 effect_mode.as_str(),
                 target_attempt,
@@ -3163,26 +3265,12 @@ impl Inbox {
             )?;
         }
 
-        let receipt = GuidanceReceipt {
+        Ok(GuidanceReceipt {
             guidance_id,
             task_id,
             input_version: new_input_version,
             outcome,
-        };
-        tx.execute(
-            "INSERT INTO qiao_idempotency_keys(
-                actor_service, request_id, op_kind, payload_digest, claim_seq_ref, response_json, created_at_ms
-             ) VALUES (?1, ?2, 'guidance', ?3, NULL, ?4, ?5)",
-            params![
-                caller.service_id,
-                request_id,
-                req_digest,
-                serde_json::to_string(&receipt)?,
-                now_ms,
-            ],
-        )?;
-        tx.commit()?;
-        Ok(receipt)
+        })
     }
 
     /// Acknowledge in-flight guidance bound strictly to `(guidance_id, claim_seq)` (F8).

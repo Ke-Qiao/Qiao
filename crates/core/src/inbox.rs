@@ -47,58 +47,120 @@ const DEPENDENCIES_READY: &str = "NOT EXISTS (
     SELECT 1 FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
     WHERE d.child_id=t.id AND p.status<>'completed'
 )";
-const NEXT_READY_TASK: &str =
-    "SELECT t.id,(SELECT COUNT(*)+1 FROM qiao_attempts a WHERE a.task_id=t.id) FROM inbox_tasks t
-     WHERE t.agent=?1 AND t.status='queued'
-     AND (NOT ?2 OR NOT EXISTS (
-         SELECT 1 FROM inbox_tasks current WHERE current.agent=t.agent AND current.status='claimed'
-     ))
-     AND NOT EXISTS (SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)
-     AND (?3 IS NULL OR t.id=?3)";
+pub const DEFAULT_CONCURRENCY: u32 = 2;
+
+fn local_service_predicate(conn: &Connection) -> Result<&'static str> {
+    Ok(if has_task_contracts(conn)? {
+        "COALESCE((SELECT json_extract(adapter_json,'$.transport') IN ('native_cli','builtin')
+                   FROM qiao_run_services WHERE service_id=t.agent), t.agent IN ('codex','claude','integrator'))"
+    } else {
+        "t.agent IN ('codex','claude','integrator')"
+    })
+}
+
+fn available_slots(conn: &Connection, local: &str) -> Result<u32> {
+    let limit = if has_table(conn, "qiao_scheduler")? {
+        conn.query_row(
+            "SELECT concurrency FROM qiao_scheduler WHERE id=1",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        DEFAULT_CONCURRENCY
+    };
+    Ok(limit.saturating_sub(conn.query_row(
+        &format!("SELECT COUNT(*) FROM inbox_tasks t WHERE t.status='claimed' AND {local}"),
+        [],
+        |r| r.get(0),
+    )?))
+}
+
+pub(crate) fn local_offers(conn: &Connection) -> Result<Vec<(i64, String, u32)>> {
+    // A detached helper checks the same ordered window again inside its claim transaction.
+    let local = local_service_predicate(conn)?;
+    let slots = available_slots(conn, local)?;
+    let model_ready = model_ready_predicate(conn)?;
+    let attempt = current_attempt_expr(conn)?;
+    let due = retry_due_predicate(conn)?;
+    Ok(conn
+        .prepare(&format!(
+            "SELECT t.id,t.agent,{attempt} FROM inbox_tasks t WHERE t.status='queued'
+         AND {local} AND {DEPENDENCIES_READY} AND {model_ready} AND {due} ORDER BY t.id LIMIT ?1"
+        ))?
+        .query_map([slots], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn model_ready_predicate(conn: &Connection) -> Result<&'static str> {
+    Ok(if crate::models::has_choices(conn)? {
+        "NOT EXISTS(SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)"
+    } else {
+        "1"
+    })
+}
+
+fn current_attempt_expr(conn: &Connection) -> Result<&'static str> {
+    Ok(if has_table(conn, "qiao_attempts")? {
+        "(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id)"
+    } else {
+        "1"
+    })
+}
+
+fn retry_due_predicate(conn: &Connection) -> Result<&'static str> {
+    Ok(if has_table(conn, "qiao_auto_retries")? {
+        "NOT EXISTS(SELECT 1 FROM qiao_auto_retries r WHERE r.task_id=t.id
+         AND r.failed_attempt=(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id)
+         AND r.ready_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))"
+    } else {
+        "1"
+    })
+}
 pub(crate) const MANAGED_CODE: &str = "EXISTS (
          SELECT 1 FROM qiao_task_contracts c
          JOIN qiao_run_services s ON s.service_id=c.original_agent
-         WHERE c.task_id=t.id AND c.original_agent=t.agent AND c.node_slug IS NOT NULL
+         WHERE c.task_id=t.id AND c.original_agent=t.agent AND (c.node_slug IS NOT NULL OR c.origin_base_commit_oid IS NOT NULL)
              AND json_extract(s.adapter_json, '$.transport')='mcp_stdio'
              AND c.required_role='code' AND c.required_output='git_candidate'
      )";
 
-pub(crate) fn next_ready(
-    conn: &Connection,
-    agent: &str,
-    one_per_role: bool,
-) -> Result<Option<(i64, u32)>> {
-    find_ready(conn, agent, one_per_role, None, None)
+pub(crate) fn next_ready(conn: &Connection, agent: &str) -> Result<Option<(i64, u32)>> {
+    find_ready(conn, agent, None, None)
 }
 
 fn find_ready(
     conn: &Connection,
     agent: &str,
-    one_per_role: bool,
     task_id: Option<i64>,
     managed_code: Option<bool>,
 ) -> Result<Option<(i64, u32)>> {
-    let row = |r: &Row<'_>| Ok((r.get(0)?, r.get(1)?));
-    if let Some(managed_code) = managed_code {
-        if has_task_contracts(conn)? {
-            return Ok(conn
-                .query_row(
-                    &format!("{NEXT_READY_TASK} AND {DEPENDENCIES_READY} AND ?4={MANAGED_CODE} ORDER BY t.id LIMIT 1"),
-                    params![agent, one_per_role, task_id, managed_code],
-                    row,
-                )
-                .optional()?);
-        }
-        if managed_code {
-            return Ok(None);
-        }
+    let due = retry_due_predicate(conn)?;
+    let contracts = has_task_contracts(conn)?;
+    // Unscheduled v5 inbox clients historically claimed directly. Once a driver has
+    // configured this run, manual workers share its limit as well.
+    if contracts
+        && has_table(conn, "qiao_scheduler")?
+        && crate::state_machine::service_uses_local_worker(conn, agent)?
+        && available_slots(conn, local_service_predicate(conn)?)? == 0
+    {
+        return Ok(None);
     }
+    let managed = if contracts { MANAGED_CODE } else { "0" };
+    if !contracts && managed_code == Some(true) {
+        return Ok(None);
+    }
+    let model_ready = model_ready_predicate(conn)?;
+    let attempt = current_attempt_expr(conn)?;
+    let query = format!(
+        "SELECT t.id,{attempt}
+         FROM inbox_tasks t WHERE t.agent=?1 AND t.status='queued' AND (?2 IS NULL OR t.id=?2)
+         AND {model_ready}
+         AND (?3 IS NULL OR ?3=({managed})) AND {DEPENDENCIES_READY} AND {due} ORDER BY t.id LIMIT 1"
+    );
     Ok(conn
-        .query_row(
-            &format!("{NEXT_READY_TASK} AND {DEPENDENCIES_READY} ORDER BY t.id LIMIT 1"),
-            params![agent, one_per_role, task_id],
-            row,
-        )
+        .query_row(&query, params![agent, task_id, managed_code], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()?)
 }
 
@@ -128,20 +190,24 @@ enum DirectClaim {
 impl DirectClaim {
     fn ready(self, conn: &Connection, agent: &str) -> Result<Option<(i64, u32)>> {
         match self {
-            Self::Next => find_ready(conn, agent, false, None, Some(false)),
+            Self::Next => find_ready(conn, agent, None, Some(false)),
             Self::Offered(id, attempt) => {
-                Ok(find_ready(conn, agent, true, None, Some(false))?
-                    .filter(|&p| p == (id, attempt)))
+                if crate::state_machine::service_uses_local_worker(conn, agent)? {
+                    return Ok(local_offers(conn)?
+                        .into_iter()
+                        .find(|(i, a, n)| *i == id && a == agent && *n == attempt)
+                        .map(|(i, _, n)| (i, n)));
+                }
+                Ok(find_ready(conn, agent, None, Some(false))?.filter(|&p| p == (id, attempt)))
             }
             Self::ManagedCode(id, attempt) => {
-                Ok(find_ready(conn, agent, false, Some(id), Some(true))?
-                    .filter(|&p| p == (id, attempt)))
+                Ok(find_ready(conn, agent, Some(id), Some(true))?.filter(|&p| p == (id, attempt)))
             }
         }
     }
 }
 
-fn read_task(conn: &Connection, id: i64) -> Result<Task> {
+pub(crate) fn read_task(conn: &Connection, id: i64) -> Result<Task> {
     conn.query_row(
         "SELECT id,agent,instruction,status,NULL,result FROM inbox_tasks WHERE id=?1",
         [id],
@@ -344,8 +410,13 @@ impl Inbox {
 
     /// Check readiness without claiming a task or changing its attempt.
     pub fn has_ready_task(&self, agent: &str) -> Result<bool> {
+        Ok(self.ready_direct_attempt(agent)?.is_some())
+    }
+
+    /// Manual one-task workers can select a role while sharing the driver's occupied slots.
+    pub fn ready_direct_attempt(&self, agent: &str) -> Result<Option<(i64, u32)>> {
         validate_agent(agent)?;
-        Ok(DirectClaim::Next.ready(&self.conn, agent)?.is_some())
+        DirectClaim::Next.ready(&self.conn, agent)
     }
 
     // Both discovery and unfiltered inbox claims read the same readiness view, including old schemas.
@@ -367,16 +438,8 @@ impl Inbox {
         } else {
             ("NULL", "0")
         };
-        let attempt = if has_table(&self.conn, "qiao_attempts")? {
-            "(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id)"
-        } else {
-            "1"
-        };
-        let model_ready = if has_table(&self.conn, "qiao_awaiting_model")? {
-            "NOT EXISTS (SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)"
-        } else {
-            "1"
-        };
+        let attempt = current_attempt_expr(&self.conn)?;
+        let model_ready = model_ready_predicate(&self.conn)?;
         Ok(Some(format!(
             "SELECT t.id, {key}, {attempt}, t.instruction, {managed} AS managed_code
             FROM inbox_tasks t WHERE t.agent=?1 AND t.status='queued'
@@ -444,13 +507,80 @@ impl Inbox {
         )?)
     }
 
+    /// An independent external branch may still release local work after a sibling fails.
+    pub fn cancelled_branch_has_external_work(&self) -> Result<bool> {
+        if !has_table(&self.conn, "qiao_task_cancellations")? {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT NOT EXISTS(SELECT 1 FROM inbox_tasks f WHERE f.status='failed'
+                AND NOT EXISTS(SELECT 1 FROM qiao_task_cancellations c WHERE c.task_id=f.id
+                    AND c.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=f.id)))
+                AND EXISTS(SELECT 1 FROM inbox_tasks t
+                JOIN qiao_run_services s ON s.service_id=t.agent
+                WHERE json_extract(s.adapter_json,'$.transport') NOT IN ('builtin','native_cli')
+                AND (t.status='claimed' OR (t.status='queued' AND {DEPENDENCIES_READY}
+                AND NOT EXISTS(SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id))))"
+            ),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// All ready MCP attempts, including services that use authenticated leased claims.
+    pub fn external_ready_attempts(&self) -> Result<Vec<(i64, String, u32)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT t.id,t.agent,
+            (SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id) FROM inbox_tasks t
+            JOIN qiao_run_services s ON s.service_id=t.agent
+            WHERE json_extract(s.adapter_json,'$.transport')='mcp_stdio' AND t.status='queued'
+            AND NOT EXISTS(SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)
+            AND {DEPENDENCIES_READY} ORDER BY t.id"
+        ))?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Identifies one dispatchable attempt without passing a prompt or receipt to the scheduler.
     pub fn ready_attempt(&self, agent: &str) -> Result<Option<(i64, u32)>> {
         validate_agent(agent)?;
-        find_ready(&self.conn, agent, true, None, Some(false))
+        if crate::state_machine::service_uses_local_worker(&self.conn, agent)? {
+            return Ok(self
+                .ready_local_attempts()?
+                .into_iter()
+                .find(|(_, a, _)| a == agent)
+                .map(|(id, _, attempt)| (id, attempt)));
+        }
+        find_ready(&self.conn, agent, None, Some(false))
     }
 
-    /// A delayed worker may claim only the offered attempt, with one active local worker per role.
+    pub fn ready_local_attempts(&self) -> Result<Vec<(i64, String, u32)>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let offers = local_offers(&tx)?;
+        tx.commit()?;
+        Ok(offers)
+    }
+
+    pub fn set_concurrency(&mut self, limit: u32) -> Result<()> {
+        ensure!(limit > 0, "concurrency must be positive");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS qiao_scheduler (
+            id INTEGER PRIMARY KEY CHECK(id=1), concurrency INTEGER NOT NULL CHECK(concurrency>0))",
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO qiao_scheduler VALUES(1,?1)",
+            [limit],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A delayed helper may claim only its offered task and attempt while a slot is available.
     pub fn claim_attempt(&mut self, agent: &str, id: i64, attempt: u32) -> Result<Option<Task>> {
         ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
         Ok(self
@@ -469,7 +599,7 @@ impl Inbox {
         if self.is_cancelled()? {
             return Ok(None);
         }
-        Ok(find_ready(&self.conn, agent, false, Some(id), Some(true))?.map(|(_, n)| n))
+        Ok(find_ready(&self.conn, agent, Some(id), Some(true))?.map(|(_, n)| n))
     }
 
     /// The original AGY-only claim API.
@@ -583,19 +713,208 @@ impl Inbox {
         }
     }
 
+    pub fn claim_should_stop(&self, id: i64, token: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let pending = if has_table(&tx, "qiao_task_cancellations")? {
+            "AND NOT EXISTS(SELECT 1 FROM qiao_task_cancellations c WHERE c.task_id=t.id AND
+             c.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id))"
+        } else {
+            ""
+        };
+        let stop = tx.query_row(
+            &format!(
+                "SELECT NOT EXISTS(SELECT 1 FROM inbox_tasks t
+            WHERE t.id=?1 AND t.token=?2 AND t.status='claimed' {pending})"
+            ),
+            params![id, token],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(stop)
+    }
+
+    /// The supervisor keeps its claim until it has stopped its child and reaped the process group.
+    pub fn request_task_cancellation(&mut self, id: i64, attempt: u32) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            !crate::state_machine::has_approval_or_applying(&tx)?,
+            "run is approved or applying"
+        );
+        let claimed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_tasks WHERE id=?1 AND status='claimed'
+            AND ?2=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1))",
+            params![id, attempt],
+            |r| r.get(0),
+        )?;
+        ensure!(claimed, "cancel-task requires the current claimed attempt");
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS qiao_task_cancellations(
+            task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL, PRIMARY KEY(task_id,attempt))")?;
+        tx.execute(
+            "INSERT OR IGNORE INTO qiao_task_cancellations VALUES(?1,?2)",
+            params![id, attempt],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Called by the task guard owner after process cleanup, or for an external receipt.
+    pub fn complete_task_cancellation(&mut self, id: i64, attempt: u32) -> Result<Task> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = tx.query_row(
+            "SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1",
+            [id],
+            |r| r.get::<_, u32>(0),
+        )?;
+        ensure!(current == attempt, "cancellation refers to a stale attempt");
+        ensure!(
+            cancellation_requested(&tx, id)?,
+            "task cancellation was not requested"
+        );
+        let task = cancel_claim(&tx, id)?;
+        tx.commit()?;
+        Ok(task)
+    }
+
     /// A receipt authorizes exactly one result. Identical retries are accepted.
     pub fn finish(&mut self, id: i64, token: &str, result: &str) -> Result<Task> {
-        self.resolve(id, token, "completed", result, None)
+        self.resolve(id, token, "completed", result, None, None)
     }
 
     /// Records a failed attempt, keeping its dependents from becoming runnable.
     pub fn fail(&mut self, id: i64, token: &str, error: &str) -> Result<Task> {
-        self.resolve(id, token, "failed", error, None)
+        self.resolve(id, token, "failed", error, None, None)
     }
 
     /// Reads the exact frozen Git baseline bound to this live MCP worktree receipt.
     pub fn claimed_external_code_base(&self, id: i64, attempt: u32, token: &str) -> Result<String> {
         external_code_base(&self.conn, id, attempt, token, false)
+    }
+
+    /// A reclaimed attempt reuses the original immutable host binding. Its receipt remains distinct.
+    pub fn external_binding_key(
+        &self,
+        id: i64,
+        attempt: u32,
+        token: &str,
+    ) -> Result<(u32, String)> {
+        let hash = crate::crypto::sha256_hex(token.as_bytes());
+        if has_table(&self.conn, "qiao_worktree_reclaims")?
+            && let Some(key) = self
+                .conn
+                .query_row(
+                    "SELECT binding_attempt,binding_hash FROM qiao_worktree_reclaims
+                WHERE task_id=?1 AND attempt=?2 AND receipt_hash=?3",
+                    params![id, attempt, hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+        {
+            return Ok(key);
+        }
+        Ok((attempt, hash))
+    }
+
+    /// Trusted local operator entry. Verify the private Git binding before rotating the receipt.
+    pub fn reclaim_external_code(
+        &mut self,
+        id: i64,
+        expected_attempt: Option<u32>,
+        verify_tree: impl FnOnce(&str, u32, &str, &Path, &str) -> Result<()>,
+    ) -> Result<(Task, u32, PathBuf)> {
+        use crate::frozen_git::{Basis, Prepared};
+        use crate::retry::{ModelChoice, ReasoningEffortChoice};
+        let read = self.conn.transaction()?;
+        let (agent, old_token, attempt, path): (String, String, u32, String) = read.query_row(
+            "SELECT t.agent,t.token,d.attempt,d.worktree FROM inbox_tasks t JOIN qiao_attempt_details d ON d.task_id=t.id
+             WHERE t.id=?1 AND t.status='claimed' AND d.worktree IS NOT NULL
+             AND d.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional()?.context("reclaim requires a claimed external coding worktree")?;
+        ensure!(
+            expected_attempt.is_none_or(|n| n == attempt),
+            "reclaim refers to a stale attempt"
+        );
+        let base = external_code_base(&read, id, attempt, &old_token, false)?;
+        let next = attempt + 1;
+        let basis = Basis::read(&read, id, next, &agent)?;
+        let policy = crate::export::ExportPolicy::load(&read, basis.policy_id)?;
+        read.commit()?;
+        let (binding_attempt, binding_hash) = self.external_binding_key(id, attempt, &old_token)?;
+        verify_tree(
+            &agent,
+            binding_attempt,
+            &binding_hash,
+            Path::new(&path),
+            &base,
+        )?;
+        let prepared = Prepared::build(&self.conn, &basis, &policy, true)?;
+        ensure!(
+            prepared.base.as_ref() == Some(&base),
+            "retained worktree no longer matches the frozen Git baseline"
+        );
+        let _ref_guard = prepared.reserve(&self.conn, &basis)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(
+            !crate::state_machine::has_approval_or_applying(&tx)?
+                && !cancellation_requested(&tx, id)?,
+            "task is being cancelled or approved"
+        );
+        external_code_base(&tx, id, attempt, &old_token, false)?;
+        ensure!(
+            Basis::read(&tx, id, next, &agent)? == basis,
+            "task inputs changed during reclaim"
+        );
+        let token = crate::crypto::new_v5_claim_token()?;
+        crate::retry::requeue(
+            &tx,
+            id,
+            attempt,
+            "abandoned",
+            ModelChoice::Inherit,
+            ReasoningEffortChoice::Inherit,
+        )?;
+        tx.execute(
+            "UPDATE inbox_tasks SET status='claimed',token=?2 WHERE id=?1",
+            params![id, token],
+        )?;
+        crate::state_machine::record_direct_claim_lease_in_tx(
+            &tx,
+            &basis,
+            &prepared,
+            &agent,
+            &token,
+            crate::state_machine::now_epoch_ms(),
+        )?;
+        tx.execute(
+            "UPDATE qiao_attempt_details SET worktree=?3 WHERE task_id=?1 AND attempt=?2",
+            params![id, next, path],
+        )?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS qiao_worktree_reclaims (
+            task_id INTEGER NOT NULL REFERENCES inbox_tasks(id), attempt INTEGER NOT NULL,
+            receipt_hash TEXT NOT NULL, binding_attempt INTEGER NOT NULL, binding_hash TEXT NOT NULL,
+            PRIMARY KEY(task_id,attempt))")?;
+        tx.execute(
+            "INSERT INTO qiao_worktree_reclaims VALUES(?1,?2,?3,?4,?5)",
+            params![
+                id,
+                next,
+                crate::crypto::sha256_hex(token.as_bytes()),
+                binding_attempt,
+                binding_hash
+            ],
+        )?;
+        let mut task = read_task(&tx, id)?;
+        task.token = Some(token);
+        task.instruction = prepared.instruction;
+        tx.commit()?;
+        Ok((task, next, PathBuf::from(path)))
     }
 
     /// Record the managed tree only while the external coding receipt still owns this attempt.
@@ -633,7 +952,31 @@ impl Inbox {
         token: &str,
         result: &str,
     ) -> Result<Task> {
-        self.resolve(id, token, "completed", result, Some(attempt))
+        self.resolve(id, token, "completed", result, Some(attempt), None)
+    }
+
+    pub fn fail_transient(
+        &mut self,
+        id: i64,
+        token: &str,
+        error: &str,
+        class: crate::pipeline::TransientClass,
+    ) -> Result<Task> {
+        let agent = self.get(id)?.agent;
+        ensure!(
+            crate::contracts::NATIVE_AGENT_IDS.contains(&agent.as_str())
+                && crate::state_machine::service_uses_local_worker(&self.conn, &agent)?,
+            "automatic retries require a native agent"
+        );
+        let policy = self.task_retry_policy(id)?;
+        self.resolve(
+            id,
+            token,
+            "failed",
+            error,
+            None,
+            policy.as_ref().map(|p| (p, class)),
+        )
     }
 
     fn resolve(
@@ -643,6 +986,10 @@ impl Inbox {
         status: &str,
         result: &str,
         external_code_attempt: Option<u32>,
+        retry: Option<(
+            &crate::pipeline::RetryPolicy,
+            crate::pipeline::TransientClass,
+        )>,
     ) -> Result<Task> {
         ensure!(id > 0, "task id must be positive");
         ensure!(
@@ -672,6 +1019,13 @@ impl Inbox {
                 !service_issued,
                 "service claim requires an authenticated submission"
             );
+        }
+        if cancellation_requested(&tx,id)? && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_tasks WHERE id=?1 AND status='claimed' AND token=?2)",
+            params![id,token], |r| r.get::<_,bool>(0))? {
+            let task = cancel_claim(&tx,id)?;
+            tx.commit()?;
+            return Ok(task);
         }
         if status == "completed" {
             if let Some(attempt) = external_code_attempt {
@@ -711,6 +1065,13 @@ impl Inbox {
             )?;
         }
         if status == "failed" {
+            if let Some((policy, class)) = retry
+                && crate::retry::schedule_transient(&tx, id, policy, class)?
+            {
+                let queued = read_task(&tx, id)?;
+                tx.commit()?;
+                return Ok(queued);
+            }
             block_descendants(&tx, id)?;
         } else if status == "completed" {
             crate::state_machine::maybe_publish_review_candidate_in_tx(
@@ -794,6 +1155,45 @@ impl Inbox {
     }
 }
 
+fn cancellation_requested(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(has_table(conn, "qiao_task_cancellations")?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM qiao_task_cancellations WHERE task_id=?1 AND
+         attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1))",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
+fn cancel_claim(tx: &rusqlite::Transaction, id: i64) -> Result<Task> {
+    let changed = tx.execute(
+        "UPDATE inbox_tasks SET status='failed',token=NULL,result='task cancelled by operator'
+        WHERE id=?1 AND status='claimed'",
+        [id],
+    )?;
+    if changed > 0 {
+        tx.execute(
+            "UPDATE qiao_claim_leases SET active=0 WHERE task_id=?1 AND active=1",
+            [id],
+        )?;
+        tx.execute(
+            "UPDATE qiao_task_contracts SET task_rev=task_rev+1 WHERE task_id=?1",
+            [id],
+        )?;
+        block_descendants(tx, id)?;
+        tx.execute(
+            "INSERT INTO qiao_events(task_id,kind,status) VALUES(?1,'task_cancelled','failed')",
+            [id],
+        )?;
+    }
+    let task = read_task(tx, id)?;
+    ensure!(
+        task.status == "failed" && task.result.as_deref() == Some("task cancelled by operator"),
+        "attempt already ended"
+    );
+    Ok(task)
+}
+
 pub(crate) fn block_descendants_pub(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
     block_descendants(tx, id)
 }
@@ -868,6 +1268,12 @@ mod tests {
         drop(conn);
         let before = fs::read(&db)?;
         let inbox = Inbox::open_read_only(&db)?;
+        assert_eq!(inbox.ready_attempt("review")?, Some((1, 1)));
+        assert!(
+            inbox
+                .ready_external_code_attempt_for("review", 1)?
+                .is_none()
+        );
         let ready = serde_json::to_value(inbox.ready_mcp_tasks("review")?)?;
         assert_eq!(
             ready,
@@ -1053,12 +1459,55 @@ mod tests {
     }
 
     #[test]
+    fn local_slots_are_shared_and_external_receipts_do_not_consume_them() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("db");
+        let mut db = Inbox::open(&path)?;
+        let ext = db.enqueue("agy", "plan")?.id;
+        let first = db.enqueue("codex", "one")?.id;
+        let second = db.enqueue("codex", "two")?.id;
+        let third = db.enqueue("claude", "three")?.id;
+        db.claim("agy")?.unwrap();
+        let ready = |inbox: &Inbox| -> Result<Vec<i64>> {
+            Ok(inbox
+                .readiness()?
+                .tasks
+                .into_iter()
+                .filter(|t| t.next_for_role)
+                .map(|t| t.id)
+                .collect())
+        };
+        assert_eq!(ready(&db)?, [first, second]);
+        db.set_concurrency(2)?;
+        assert!(db.claim_attempt("claude", third, 1)?.is_none());
+        let two = db.claim_attempt("codex", second, 1)?.unwrap();
+        assert_eq!(ready(&db)?, [first]);
+        assert!(db.claim_attempt("codex", first, 1)?.is_some());
+        assert!(ready(&db)?.is_empty());
+        assert!(db.claim("claude")?.is_none());
+        db.finish(second, two.token.as_deref().unwrap(), "done")?;
+        assert_eq!(ready(&db)?, [third]);
+        db.set_concurrency(1)?;
+        assert!(
+            Inbox::open_read_only(&path)?
+                .ready_local_attempts()?
+                .is_empty()
+        );
+        db.set_concurrency(3)?;
+        assert_eq!(ready(&db)?, [third]);
+        assert_eq!(db.get(ext)?.status, "claimed");
+        assert!(db.set_concurrency(0).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn stale_worker_cannot_take_a_sibling_or_a_later_attempt() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("run.sqlite");
         let mut db = Inbox::open(&path)?;
         let first = db.enqueue("codex", "first")?.id;
         let second = db.enqueue("codex", "second")?.id;
+        db.set_concurrency(1)?;
         let mut delayed = Inbox::open(&path)?;
         assert_eq!(delayed.ready_attempt("codex")?, Some((first, 1)));
         assert!(delayed.claim_attempt("codex", second, 1)?.is_none());

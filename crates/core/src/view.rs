@@ -315,12 +315,10 @@ impl Inbox {
             HashSet::new()
         };
 
-        let claimed_roles: HashSet<String> = rows
-            .iter()
-            .filter(|(_, _, s)| s == "claimed")
-            .map(|(_, a, _)| a.clone())
+        let offers: HashSet<i64> = crate::inbox::local_offers(&tx)?
+            .into_iter()
+            .map(|(id, _, _)| id)
             .collect();
-
         let mut assigned_next: HashSet<String> = HashSet::new();
         let mut tasks = Vec::with_capacity(rows.len());
         for (id, agent, task_status) in rows {
@@ -359,7 +357,7 @@ impl Inbox {
                     (None, false)
                 };
 
-            let blocked_by_active = claimed_roles.contains(&agent) && if has_contracts {
+            let local = if has_contracts {
                 crate::state_machine::service_uses_local_worker(&tx, &agent)?
             } else {
                 matches!(agent.as_str(), "codex" | "claude" | "integrator")
@@ -368,8 +366,11 @@ impl Inbox {
                 && task_status == "queued"
                 && waiting_on.is_empty()
                 && !awaiting_model
-                && !blocked_by_active
-                && assigned_next.insert(agent.clone());
+                && if local {
+                    offers.contains(&id)
+                } else {
+                    assigned_next.insert(agent.clone())
+                };
 
             tasks.push(TaskReadiness {
                 id,
