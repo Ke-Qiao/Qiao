@@ -220,7 +220,7 @@ fn has_claimed_worker(db: &Path, inbox: &Inbox, tasks: &[Task]) -> Result<bool> 
 
 pub fn submit(
     db: &Path,
-    flow: &Pipeline,
+    mut flow: Pipeline,
     request: &str,
     project: Option<&Path>,
 ) -> Result<BTreeMap<String, i64>> {
@@ -229,11 +229,18 @@ pub fn submit(
         "provide a project to pin a Git baseline for coding and integration tasks"
     );
     let pinned = project.map(git::project).transpose()?;
-    Inbox::open(db)?.submit_pipeline(flow, request, pinned.as_ref())
+    crate::config::Config::load(pinned.as_ref().map(|p| p.root.as_path()))?.apply_to(&mut flow);
+    Inbox::open(db)?.submit_pipeline(&flow, request, pinned.as_ref())
 }
 
 pub fn start(db: &Path, options: &RunOptions) -> Result<background::DriverStatus> {
-    launch(db, options, false)
+    let mut opts = options.clone();
+    let project = driver_project(&existing(db)?, opts.project.as_deref())?;
+    opts.apply_config(
+        crate::config::Config::load(project.as_ref().map(|p| p.root.as_path()))?,
+        db,
+    );
+    launch(db, &opts, false)
 }
 
 pub fn resume(db: &Path) -> Result<background::DriverStatus> {
@@ -247,12 +254,19 @@ pub fn resume(db: &Path) -> Result<background::DriverStatus> {
     launch(db, &options, true).or_else(|error| background::wake_active(db)?.ok_or(error))
 }
 
-fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background::DriverStatus> {
+pub(super) fn launch(
+    db: &Path,
+    options: &RunOptions,
+    resuming: bool,
+) -> Result<background::DriverStatus> {
     let inbox = existing(db)?;
     let project = driver_project(&inbox, options.project.as_deref())?;
+    let mut opts = options.clone();
+    opts.project = project.as_ref().map(|p| p.root.clone());
+    opts.validate()?;
     let snapshot = inbox.snapshot()?;
     if snapshot.status == "failed" {
-        if !runner::has_ready_work(&inbox, &options.check)?
+        if !runner::has_ready_work(&inbox)?
             && !inbox.cancelled_branch_has_external_work()?
             && inbox.retry_wakeup_ms()?.is_none()
             && !has_claimed_worker(db, &inbox, &snapshot.tasks)?
@@ -268,22 +282,14 @@ fn launch(db: &Path, options: &RunOptions, resuming: bool) -> Result<background:
             "run is not ready to start; inspect its status"
         );
     }
-    ensure!(
-        options.concurrency != Some(0),
-        "concurrency must be positive"
-    );
-    options.check_timeouts().validate("check")?;
-    let dir = runner::prepare(&inbox, project.as_ref(), &options.work_dir, &options.check)?;
-    background::start(
-        db,
-        project.as_ref().map(|p| p.root.as_path()),
-        &dir,
-        &options.check,
-        options.check_idle_timeout_secs,
-        options.check_wall_timeout_secs,
-        options.concurrency,
-        resuming,
-    )
+    opts.work_dir = Some(runner::prepare(
+        &inbox,
+        project.as_ref(),
+        opts.work_dir()?,
+        &opts.check,
+        opts.checks.as_deref(),
+    )?);
+    background::start(db, &opts, resuming)
 }
 
 #[derive(serde::Serialize)]
@@ -376,6 +382,30 @@ pub struct Approved<'a> {
     review_revision: i64,
     #[serde(flatten)]
     pub delivery: Option<DeliveryReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<crate::gc::Report>,
+}
+
+pub fn approve_and_cleanup<'a>(
+    db: &Path,
+    path: &Path,
+    id: i64,
+    expect: &'a str,
+    review_revision: i64,
+    options: DeliveryOptions,
+    cleanup: Option<bool>,
+) -> Result<Approved<'a>> {
+    let cleanup = match cleanup {
+        Some(flag) => flag,
+        None => crate::config::Config::load(Some(&git::project_root(path)?))?
+            .cleanup_on_approve
+            .unwrap_or(false),
+    };
+    let mut result = approve(db, path, id, expect, review_revision, options)?;
+    if cleanup {
+        result.cleanup = Some(crate::gc::clean(db, &Default::default())?);
+    }
+    Ok(result)
 }
 
 pub fn approve<'a>(
@@ -412,6 +442,7 @@ pub fn approve<'a>(
     )?;
     Ok(Approved {
         approved: expect,
+        cleanup: None,
         review_revision,
         delivery,
     })

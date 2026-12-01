@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | `doctor` | 无 | 返回 Codex、Claude、AGY CLI（`agy-cli`）的 `[{id,executable}]`。完整工具、登录和运行库诊断见下方的 `qiao doctor` 命令 |
 | `inventory` | 无 | 本机工具、运行绑定的 `project`、执行器 `driver` 及逐角色的任务和 MCP 会话。选择尚未创建的数据库时，可先查看本机工具 |
-| `project_runs` | `project`、`library` | 返回该项目在指定运行库中的 `runs`、跳过数量和 `truncated`。排序和字段见「查看同一项目的多个运行」 |
+| `project_runs` | `project`、可选 `library` | 返回该项目在指定运行库中的 `runs`、跳过数量和 `truncated`。排序和字段见「查看同一项目的多个运行」 |
 | `models` | `agent` | 该 Agent 当前可选的模型或路由名，返回 `{agent,source,models}`。可在创建运行前调用 |
 | `model_policy` | 无 | 返回 `require_choice` 和 `awaiting`。后者列出等待选择的任务，每项含 `task_id`、`agent`、`attempt` |
 | `set_model_policy` | 布尔 `require_choice` | 更新本次运行的选模方式并返回当前策略。设为 true 后，未选择的原生任务等待用户决定 |
@@ -30,10 +30,10 @@
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
 | `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填） | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
-| `submit_auto` | `request`（需求文字）、可选的 `project` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，原生 AGY 规划节点按目标发布分工和依赖。启动本地执行器需要集成测试命令。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行。 |
+| `submit_auto` | `request`（需求文字）、可选的 `project` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，原生 AGY 规划节点按目标发布分工和依赖。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
-| `start` | `work_dir`，可选正整数 `concurrency`（默认 2），可选 `project`、`check`、`check_idle_timeout_secs`、`check_wall_timeout_secs`（1–86400 秒） | 返回已经取得执行锁的后台进程状态。已绑定的仓库可省略 `project`。独立文本任务也可省略。工作目录放在项目外。含集成节点时，必须传入测试程序及参数数组，如 `["cargo","test","--offline"]` |
-| `run_config` | 无 | 返回上次后台启动保存的 `{project,work_dir,check}`（若配置了集成检查超时，则一并返回 `check_idle_timeout_secs` / `check_wall_timeout_secs`）。路径均为绝对路径，独立文本运行的 `project` 为 `null`，`check` 为原测试程序及逐个参数。现有运行库尚无配置时返回 `null` |
+| `start` | 可选 `project`、`work_dir`、正整数 `concurrency`、`check` 或 `checks`、`worktree_setup`、`check_idle_timeout_secs`、`check_wall_timeout_secs` | 启动后台驱动并返回取得锁的进程状态。可省略已绑定的项目。集成任务需要一条命令或一组检查。单条命令保持 argv 边界，例如 `["cargo","test","--offline"]`。多步格式见下方项目配置。 |
+| `run_config` | 无 | 已保存的启动参数，含绝对路径 `project`、`work_dir` 和原样的 `check`，以及生效的可选并发、超时、`checks` 和 `worktree_setup`。未启动过返回 `null`。 |
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
 | `snapshot` | 无 | `project`、`tasks`、`edges`、`status`、`cursor`、`approval` 和 `can_enqueue`。边为 `{"from":1,"to":2}`。存在有效审查候选时，`active_review_task_id` 和 `active_review_revision` 给出同一候选的集成任务编号和版本。合入前仍需读取该任务的 `review` |
@@ -52,8 +52,105 @@
 | `reclaim` | `task`、`keep_worktree:true`，可选 `expected_attempt` | 回收外部 MCP 编码凭据。返回与 `claim_code` 相同的 `task` 和 `worktree`，新尝试复用暂存区和全部本地编辑。以新 `task.attempt` 和 `task.token` 调用 `finish_code`。 |
 | `review` | `task` | 已完成开发或集成任务的 `task_id`、`attempt`、`commit`、`diff`、`check_log`。同时返回 `review_revision`：可批准的集成候选为正整数，普通开发任务或尚未发布的集成结果为 `null`。补丁、日志分别最多读取 256 KiB，通过 `diff_truncated`、`log_truncated` 标记截断 |
 | `revise` | `task`、`expected_attempt`、`feedback`，可选 `model` / `default_model:true`、`reasoning_effort` / `default_effort:true` | 重新排队该开发节点及受影响的后继。新工作树沿用运行基线和上一次开发提交。主仓可切换分支、提交热修复、保留暂存和未暂存的编辑。省略选模或推理深度时继承上次设置 |
-| `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`，可选 `mode`、`target_branch`、`message` | `expect` 与版本取自同一份 `review`。默认返回 `{"approved":"<受测提交号>","review_revision":N}`。分支和压缩交付另含 `mode`、`target_branch` 和 `delivered_commit` |
+| `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`，可选 `mode`、`target_branch`、`message`、布尔值 `cleanup` | `expect` 与版本取自同一份 `review`。默认返回 `{"approved":"<受测提交号>","review_revision":N}`。分支和压缩交付另含 `mode`、`target_branch` 和 `delivered_commit`。启用清理时，另含 `cleanup` 报告 |
 | `export_patch` | 集成任务的 `task` | 返回当前受测候选的 `task_id`、`base`、`commit`、`review_revision` 及完整补丁。可在批准前使用 |
+| `templates` | 无 | 模板列表，每项含 `name`、`source`（`builtin` 或 `user`）及 `path`。内置模板的路径为 null。 |
+| `stop` | 无 | 当前驱动状态。接到停止请求后返回 `stopping`，已运行的本地尝试结束后为 `stopped`。重复请求也返回当前状态。 |
+| `cleanup`、`gc` | 可选 `run`（数据库路径）或 `library`，以及非负天数 `older_than`、布尔值 `keep_latest_attempt`、`dry_run` | 默认处理本连接绑定的数据库。结果给出计划、实际回收、跳过原因和逐库错误，见下文。 |
+| `snapshot_tree` | `auth`、`snapshot_id` | 冻结输入的 `base_commit_oid`、`tree_oid`、`entries` 和 `omitted_manifest`。文件项含路径、大小、可读、已脱敏和可写补丁标记。 |
+| `snapshot_read_file` | `auth`、`snapshot_id`、相对 `path`、`start_line`、`end_line` | 在导出文本中按从 1 开始的闭区间取行。返回 `lines`、`total_lines`、`start_line`、`truncated`、`redacted` 和 `patch_writable`。 |
+| `snapshot_search` | `auth`、`snapshot_id`、非空单行 `query`、可选 `path_prefix`、`max_matches`（1–1000） | 在可见文件中搜索字面文本。返回含 `path`、`line` 和 `text` 的 `matches` 以及 `truncated`。 |
+| `snapshot_read_artifact` | `auth`、`snapshot_id`、`target_task_id`、`target_attempt`、`kind`（`diff` 或 `check_log`）、字节 `offset` 和 `limit`（1–65536） | 读取冻结输入关联尝试的脱敏产物。返回字节数组 `data`、`next_offset`、`total_bytes`、`has_more`、`truncated`、`redacted` 和 `omitted_files`。检查日志须已结束。 |
+| `poll_service_events` | `service_token`、可选非负 `after_seq`、`limit`（1–1000） | 返回按订阅和可见范围筛选的 `events`、`acked_seq`、`next_seq`。省略起点时从已确认位置继续。即使事件列表为空，`next_seq` 也可能前进。 |
+| `ack_service_events` | `service_token`、非负 `acked_seq` | 确认已经消费的服务事件，返回单调递增的 `acked_seq`。超出当前日志末端的值会截到末端。 |
+| `post_follow_up` | `service_token`、`request_id`、可选 `task_id`、`severity`（`info`、`warning`、`action_needed`）、`summary`、可选 `external_ref` | 留下脱敏卡片，返回 `id`、`service_id`、内容和 `created_at_ms`。同一服务重发相同请求得到原回执，重用编号更换内容会报错。 |
+| `follow_ups` | 非负 `after_id`、`limit`（1–1000） | 操作者分页查看 `follow_ups`，用 `next_id` 继续。 |
+
+快照读取的 `auth` 可以是观察服务的 `{"service_token":"…"}`，或任务租约的 `{"service_token":"…","task_id":1,"claim_seq":2,"claim_token":"…"}`。服务授权和任务可见范围仍适用。CLI 用连字符拼写这八个操作，例如 `qiao --db "$DB" snapshot-read-file 3 src/lib.rs --start-line 1 --end-line 20 < auth.json`。快照命令从标准输入读取整个 `auth` 对象，服务事件命令读取带 `service_token` 的对象。`post-follow-up` 从标准输入读取凭据及卡片字段。`follow-ups` 使用操作者连接。轮询成功后可将处理完的 `next_seq` 交给 `ack_service_events`。
+
+## 新建运行、查看进度与恢复
+
+```sh
+qiao templates --format table
+qiao run --project "$REPO" --template team --library "$RUNS" --check 'cargo test --locked' --follow "修复登录页面"
+qiao run --project "$REPO" --auto "规划并实现请求"
+qiao run --project "$REPO" --template ./my-pipeline.json "复查接口"
+```
+
+每次 `run` 创建独立的 `<UTC时间>-<需求短名>-<随机后缀>/run.sqlite`，目录权限为 `0700`。普通输出返回 `database`、`run`、`tasks`、`work_dir`、`template`、检查设置和 `driver`。内置名称是 `team`、`dispatch`、`agy-code` 和只读代码审查 `review`，默认使用 `team`。用户模板放在 `~/.config/qiao/templates/<名称>.json`，同名用户模板优先。其后查找内置模板，再查找项目的 `examples/<名称>.json`，也可直接传 JSON 路径。`--auto` 使用内置自动派工。`--model`、`--effort`、`--concurrency` 可为本次运行指定默认值。集成节点未指定任何检查时，快捷命令 `run` 以 `git diff --check <基线> HEAD --` 检查改动的空白问题。项目测试应写入配置或通过 `--check` 传入。
+
+已有数据库可以用 `qiao --db "$DB" submit-auto [--project <仓库>] "<需求>"` 提交自动模板，用 `qiao validate --file <模板.json>` 校验模板，用 `qiao --db "$DB" pipeline-template` 取回保存的模板。这三个入口与 `submit_auto`、`validate`、`pipeline_template` 共用处理函数。对绑定单库的 API 客户端，新建运行的顺序是选择新数据库、`submit` 或 `submit_auto`、`start`。
+
+| CLI | 输出与结束条件 |
+| --- | --- |
+| `run --follow` | 输出逐行 JSON。第一行为 `type=run`，含数据库路径。其后有 `event`、`activity`、`check_log`、`driver_log`，最后一行为 `driver`。驱动成功完成时退出码为 0。 |
+| `events -f [--after N]` | 每行一个运行事件，`seq` 为下次续读游标。 |
+| `activity TASK --attempt N -f [--after K]` | 每行一个活动事件。游标只属于这个任务和尝试。 |
+| `check-log TASK --attempt N -f [--raw] [--offset B]` | 每行一页日志 JSON，也可用 `--raw` 连续写原始字节。使用字节 `next_offset` 续读。 |
+| `driver-log [-n 100] [-f]` | 输出 `driver.log` 的末尾若干行，默认 100 行。`-n 0 -f` 从当前位置看新增输出。 |
+
+跟随命令读完最后一页再退出。中途关闭输出连接，驱动仍继续工作。普通读取沿用原有 JSON 结构。`status`、`project-runs`、`attempts`、`usage`、`templates` 接受 `--format json|table`，默认 JSON。API 客户端可按 `events`、`activity` 和 `check_log` 各自的游标轮询。
+
+`qiao --db "$DB" stop` 请求后台驱动暂停领取新任务，已启动的本地工作会收尾并保存结果。可用 `driver` 查看 `stopping` 到 `stopped` 的转换，再用 `resume` 继续同一数据库中的剩余任务。若在收尾期间调用 `resume`，同一驱动会再次查看队列。`cancel` 是永久取消整次运行的独立操作。
+
+## 项目配置和多步检查
+
+Qiao 先读 `~/.config/qiao/config.toml`（设置了绝对 `XDG_CONFIG_HOME` 时用其下的 `qiao/config.toml`），再读所选仓库根的 `.qiao.toml`。显式的 CLI/API 参数优先。表按字段合并，数组由较高层整组替换。文件中的相对目录和模板路径从该配置文件所在目录解析。各项均可省略。
+
+```toml
+default_template = "dispatch"
+library = "../runs"
+default_work_dir = "../worker-trees"
+default_model = "provider/model"
+default_effort = "medium"
+concurrency = 3
+cleanup_on_approve = false
+
+[retry_policy]
+max_retries = 1
+backoff_secs = 5
+retry_on = ["rate_limit", "timeout", "transient_network"]
+fallback_models = ["provider/backup"]
+
+[[checks]]
+name = "format"
+command = ["cargo", "fmt", "--check"]
+idle_timeout_secs = 60
+wall_timeout_secs = 300
+
+[[checks]]
+name = "tests"
+command = "cargo test --locked"
+wall_timeout_secs = 1800
+
+[worktree_setup]
+command = ["sh", "scripts/setup-worktree.sh"]
+
+[worktree_setup.cache_env]
+SCCACHE_DIR = "sccache"
+```
+
+- `library` 是新数据库的父目录。`default_work_dir` 为 `start`、`drive` 设置工作目录。`run` 在配置的工作目录下按运行名分隔各次尝试，通常位于 `<运行目录>/worktrees`。只设置 `default_work_dir` 时，`run` 也用它存放新数据库。未设置目录时，`run` 使用平台默认运行库。工作树须位于源仓库外。
+- 原生节点及动态派工任务继承 `default_model` 和 `default_effort`，各节点或派工条目可以覆盖。模型和推理档位仍须受目标服务支持。提交时冻结这两个默认值和 `retry_policy`。
+- 字符串命令经 `/bin/sh -c` 解释。数组按原样传给程序，可保留空格和空参数。运行级 `check` 或 `-- <程序> <参数>` 最高优先。否则先用该 `integrator` 节点的 `checks`，再用运行配置的 `checks`。例如 `{"id":"test","agent":"integrator","needs":["code"],"instruction":"verify","checks":[{"name":"lint","command":["make","lint"]}]}`。每组 1–64 步，按顺序执行，首个失败即停止。每一步的名称、命令和退出结果写入同一份 `qiao-check.log`。
+- 每步可以单独指定空闲和总时限，单位为秒，范围 1–86400。启动时的显式超时覆盖步骤，未指定的维度继承节点、适配器及内置默认值。环境覆盖见后文。后台保存生效的检查和设置钩子，`resume` 沿用上次启动参数。
+- 新建的编码或集成工作树会在工作树中运行 `worktree_setup.command`。集成钩子在合并后、第一项检查前执行，失败会留下日志并终止本次尝试。配置文件可以用 `worktree_setup = "命令"` 简写。项目中的命令以启动者权限执行。缓存映射为新目录命名，例如 `SCCACHE_DIR = "sccache"` 会指向项目专用缓存下的子目录。目录位于源码和工作树之外，映射拒绝绝对路径及 `..`。已有外层环境值（包括 `CARGO_TARGET_DIR`）优先。禁用构建缓存时跳过映射。
+
+## 运行清理
+
+```sh
+qiao gc --library "$RUNS" --older-than 30 --keep-latest-attempt --dry-run
+qiao cleanup --run "$DB" --keep-latest-attempt
+qiao --db "$DB" approve --project "$REPO" --task "$TASK" --expect "$COMMIT" --review-revision "$REV" --cleanup
+```
+
+`--run` 选择一个数据库，`--library` 扫描库中私有的命名运行以及库顶层的数据库文件。`--older-than` 按最近运行活动计算整天数。`--keep-latest-attempt` 为每个任务保留最新尝试的工作树、对应快照引用和驱动日志。需要继续审查或批准的候选应使用这个选项。完整清理会移除审查、导出补丁和读取检查日志所需的磁盘产物。
+
+执行删除时，后端持有 SQLite 的写入预留、驱动锁、任务锁、快照锁和批准锁。忙碌的运行、仍持有领取凭据的运行和交付中的运行会跳过。后端核对 Git 工作树所属仓库、基线、登记路径和本次任务的记录，再强制移除匹配的工作树。删除私有引用时同时核对 `refs/qiao/runs/<运行 UUID>/` 前缀和旧对象号。运行数据库、批准回执、原仓库分支与共享构建缓存保留。数据库副本会跳过清理。较早的 v5 项目库使用原驱动记录或带数据库身份的任务锁确认归属，缺少这些凭据时返回 `unverified_legacy_database`。工作树目录已消失时只回收可核实的本运行 Git 登记。
+
+结果中的 `planned_worktrees`、`planned_refs`、`planned_logs` 和 `planned_bytes` 表示本次计划。`removed_worktrees`、`pruned_refs`、`removed_logs` 和 `reclaimed_bytes` 表示实际完成的回收。字节数按删除文件的逻辑长度计算，排除共享硬链接。Git 以后回收对象释放的空间另计。预演时实际回收为零。`skipped_active_runs` 列出锁或活动领取阻止的数据库，`skipped_runs` 给出年龄、状态等跳过原因，`errors` 按数据库给出校验或文件错误。重发清理会继续处理尚存的产物。
+
+`approve` 的 CLI 和 API 都返回同一 JSON 回执。`--cleanup` 或 API 的 `"cleanup":true` 在批准写入后执行清理。省略时读取 `cleanup_on_approve`。`--cleanup=false` 或 API 的 `false` 可覆盖配置。清理的锁冲突或逐库错误记录在回执的 `cleanup` 中，已完成的交付仍有效。
 
 ## 交付受测代码
 
@@ -61,7 +158,7 @@
 
 | `--mode` / `mode` | 目标和结果 |
 | --- | --- |
-| `ff-only`（默认） | 在原仓库、原分支、干净工作区上，将基线快进到受测提交。沿用旧 CLI 输出和 JSON 回执。 |
+| `ff-only`（默认） | 在原仓库、原分支、干净工作区上，将基线快进到受测提交。CLI 与 API 返回相同的 JSON 批准回执。 |
 | `branch` | 在本机创建或快进 `target_branch`，使其指向受测提交。默认名为 `qiao/<运行 UUID 的前 12 个十六进制字符>`。主仓的 HEAD、文件和暂存区都保留，可处于分离 HEAD。需要移动的目标分支须在所有工作树中空闲。 |
 | `squash` | 创建一个提交，唯一父提交为运行的 `base`，文件树与受测候选完全相同。`message` 指定提交说明，默认是 `Apply Qiao candidate <候选短号>`。省略分支时，当前分支须干净且位于基线。指定分支时可创建或快进它。若指定的正是当前分支，也要满足工作区快进条件。 |
 
@@ -160,7 +257,7 @@ MCP 工具 `code_status` 使用领取时的 `run`、`id`、`attempt`、`token`�
 
 ## 在任务执行时选择模型
 
-管线模板只定义角色及依赖。自动模式沿用原生 CLI 的默认模型。希望逐任务选择模型时，在启动执行器前发送 `{"op":"set_model_policy","require_choice":true}`。原生规划任务以及随后发布的原生任务都会出现在 `model_policy.awaiting`。这里也可能列出尚在等待上游结果的任务，选择会保留到它实际可运行时。
+模板可显式指定节点模型和推理深度。自动模式依次使用节点选择、运行默认值和原生 CLI 默认值。希望逐任务选择模型时，在启动执行器前发送 `{"op":"set_model_policy","require_choice":true}`。原生规划任务以及随后发布的原生任务都会出现在 `model_policy.awaiting`。这里也可能列出尚在等待上游结果的任务，选择会保留到它实际可运行时。
 
 前端对每个任务用其 `agent` 查询 `models`，从该回复构建选择器，并提供“使用 Agent 默认模型”。例如，用户为任务 5 选择目录中的一个 ID 后，发送 `{"op":"select_model","task":5,"expected_attempt":1,"model":"<所选 ID>"}`。使用默认项则把 `model` 换为 `"default_model":true`。执行器运行时会接收新选择；已经领取的工作保留本次决定。
 

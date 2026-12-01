@@ -1,0 +1,255 @@
+//! Operator settings. Paths in a settings file are relative to that file's directory.
+use anyhow::{Context, Result, ensure};
+use qiao_core::pipeline::{CheckCommand, CheckStep, Pipeline, RetryPolicy, validate_checks};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorktreeSetup {
+    pub command: Option<CheckCommand>,
+    pub cache_env: BTreeMap<String, PathBuf>,
+}
+
+impl WorktreeSetup {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(cmd) = &self.command {
+            cmd.validate()?;
+        }
+        for (key, path) in &self.cache_env {
+            ensure!(
+                key.starts_with(|c: char| c.is_ascii_uppercase())
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "invalid cache environment variable {key}"
+            );
+            ensure!(
+                !path.as_os_str().is_empty()
+                    && path.components().all(|c| matches!(c, Component::Normal(_))),
+                "cache_env.{key} must name a relative directory under the private project cache"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub default_template: Option<String>,
+    pub default_work_dir: Option<PathBuf>,
+    pub library: Option<PathBuf>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub concurrency: Option<u32>,
+    pub retry_policy: Option<RetryPolicy>,
+    pub checks: Option<Vec<CheckStep>>,
+    pub worktree_setup: Option<WorktreeSetup>,
+    pub cleanup_on_approve: Option<bool>,
+}
+
+pub fn user_dir() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .map(|p| p.join("qiao"))
+}
+
+fn overlay(base: &mut toml::Value, next: toml::Value) {
+    if let (Some(table), toml::Value::Table(items)) = (base.as_table_mut(), &next) {
+        for (k, v) in items {
+            if let Some(old) = table.get_mut(k) {
+                overlay(old, v.clone());
+            } else {
+                table.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *base = next;
+    }
+}
+
+fn read_layer(path: &Path) -> Result<Option<toml::Value>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => {
+            result?;
+        }
+    }
+    let bytes = qiao_sys::fs_private::read_regular_bounded(path, 1024 * 1024)?;
+    let mut layer: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    for field in ["default_work_dir", "library", "default_template"] {
+        if let Some(toml::Value::String(s)) = layer.get_mut(field)
+            && (field != "default_template" || s.contains('/') || s.ends_with(".json"))
+        {
+            ensure!(!s.is_empty(), "{field} cannot be empty");
+            *s = path
+                .parent()
+                .context("config parent")?
+                .join(&*s)
+                .to_str()
+                .context("non-UTF8 config path")?
+                .into();
+        }
+    }
+    if let Some(setup) = layer.get_mut("worktree_setup")
+        && !setup.is_table()
+    {
+        *setup = toml::Value::Table([("command".into(), setup.clone())].into_iter().collect());
+    }
+    Ok(Some(layer.into()))
+}
+
+impl Config {
+    pub fn load(project: Option<&Path>) -> Result<Self> {
+        Self::from_paths(
+            user_dir()
+                .map(|d| d.join("config.toml"))
+                .into_iter()
+                .chain(project.map(|p| p.join(".qiao.toml"))),
+        )
+    }
+
+    fn from_paths(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        let mut merged = toml::Value::Table(toml::Table::new());
+        for path in paths {
+            if let Some(layer) =
+                read_layer(&path).with_context(|| format!("read {}", path.display()))?
+            {
+                overlay(&mut merged, layer);
+                let cfg: Self = merged
+                    .clone()
+                    .try_into()
+                    .with_context(|| format!("invalid {}", path.display()))?;
+                cfg.validate()
+                    .with_context(|| format!("invalid {}", path.display()))?;
+            }
+        }
+        Ok(merged.try_into()?)
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.concurrency != Some(0), "concurrency must be positive");
+        if let Some(id) = &self.default_model {
+            qiao_agents::models::validate_model_id(id)?;
+        }
+        if let Some(effort) = &self.default_effort {
+            qiao_protocol::validate_reasoning_effort(effort)?;
+        }
+        if let Some(policy) = &self.retry_policy {
+            policy.validate()?;
+        }
+        if let Some(steps) = &self.checks {
+            validate_checks(steps)?;
+        }
+        if let Some(setup) = &self.worktree_setup {
+            setup.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn apply_to(&self, flow: &mut Pipeline) {
+        if flow.default_model.is_none() {
+            flow.default_model.clone_from(&self.default_model);
+        }
+        if flow.default_effort.is_none() {
+            flow.default_effort.clone_from(&self.default_effort);
+        }
+        if flow.retry_policy.is_none() {
+            flow.retry_policy.clone_from(&self.retry_policy);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_keep_their_layer_and_arrays_replace_while_tables_merge() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let user = temp.path().join("user/config.toml");
+        let repo = temp.path().join("repo/.qiao.toml");
+        fs::create_dir(user.parent().unwrap())?;
+        fs::create_dir(repo.parent().unwrap())?;
+        fs::write(
+            &user,
+            r#"
+library = "runs"
+default_work_dir = "work"
+default_model = "user-model"
+default_effort = "medium"
+checks = [{name="old",command="false"}]
+[retry_policy]
+max_retries = 2
+backoff_secs = 20
+[worktree_setup.cache_env]
+BUILD_CACHE = "compiler"
+"#,
+        )?;
+        fs::write(
+            &repo,
+            r#"
+default_model = "project-model"
+default_template = "templates/custom.json"
+checks = [{name="new",command=["echo", "two words"]}]
+[retry_policy]
+backoff_secs = 3
+[worktree_setup]
+command = "true"
+"#,
+        )?;
+        let config = Config::from_paths([user.clone(), repo.clone()])?;
+        assert_eq!(config.library, Some(user.with_file_name("runs")));
+        assert_eq!(
+            config.default_template.as_deref(),
+            repo.with_file_name("templates/custom.json").to_str()
+        );
+        assert_eq!(
+            config.checks.as_ref().unwrap()[0].command.argv(),
+            ["echo", "two words"]
+        );
+        let retry = config.retry_policy.as_ref().unwrap();
+        assert_eq!((retry.max_retries, retry.backoff_secs), (2, 3));
+        assert_eq!(
+            config.worktree_setup.as_ref().unwrap().cache_env["BUILD_CACHE"],
+            Path::new("compiler")
+        );
+        let mut flow: Pipeline =
+            serde_json::from_value(serde_json::json!({"default_model":"explicit","nodes":[]}))?;
+        config.apply_to(&mut flow);
+        assert_eq!(flow.default_model.as_deref(), Some("explicit"));
+        assert_eq!(flow.default_effort.as_deref(), Some("medium"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_config_names_the_file_and_rejects_cache_traversal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join(".qiao.toml");
+        for body in [
+            "unknown = true",
+            "concurrency = 0",
+            "checks=[]",
+            "checks=[{name='test',command='',idle_timeout_secs=1}]",
+            "checks=[{name='test',command='true',wall_timeout_secs=86401}]",
+            "[worktree_setup.cache_env]\nCACHE='../outside'",
+            "[worktree_setup.cache_env]\nCACHE='/absolute'",
+            "[worktree_setup.cache_env]\n'BAD-KEY'='subdir'",
+        ] {
+            fs::write(&file, body)?;
+            let error = Config::from_paths([file.clone()])
+                .err()
+                .context("accepted invalid settings")?;
+            assert!(format!("{error:#}").contains(".qiao.toml"));
+        }
+        Ok(())
+    }
+}

@@ -9,12 +9,12 @@ use std::path::Path;
 pub(super) struct Page {
     task: i64,
     attempt: u32,
-    status: String,
+    pub(super) status: String,
     available: bool,
     offset: u64,
-    next_offset: u64,
+    pub(super) next_offset: u64,
     size: u64,
-    has_more: bool,
+    pub(super) has_more: bool,
     pub(super) data: Vec<u8>,
 }
 

@@ -246,6 +246,9 @@ echo '{"type":"turn.completed"}'
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    let receipt: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(receipt["approved"], change["commit"]);
+    assert_eq!(receipt["review_revision"], revision);
     assert_eq!(fs::read_to_string(repo.join("page"))?, "ok\n");
     assert_eq!(fs::read_to_string(repo.join("api"))?, "ok\n");
     assert_eq!(git(&["status", "--porcelain"])?, "");

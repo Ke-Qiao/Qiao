@@ -12,11 +12,16 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pipeline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_policy: Option<RetryPolicy>,
     /// Inline source, never a host path. The exact bytes are saved with the run.
@@ -32,6 +37,8 @@ pub struct Pipeline {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<CheckStep>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_policy: Option<RetryPolicy>,
     pub id: String,
@@ -53,6 +60,63 @@ pub struct Node {
     pub needs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<Dispatch>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum CheckCommand {
+    Shell(String),
+    Argv(Vec<String>),
+}
+
+impl CheckCommand {
+    pub fn argv(&self) -> Vec<String> {
+        match self {
+            Self::Shell(script) => vec!["/bin/sh".into(), "-c".into(), script.clone()],
+            Self::Argv(args) => args.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let valid = match self {
+            Self::Shell(s) => !s.trim().is_empty() && !s.contains('\0'),
+            Self::Argv(a) => {
+                a.first().is_some_and(|s| !s.is_empty()) && a.iter().all(|s| !s.contains('\0'))
+            }
+        };
+        ensure!(valid, "expected a nonempty command without NUL bytes");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckStep {
+    pub name: String,
+    pub command: CheckCommand,
+    pub idle_timeout_secs: Option<u64>,
+    pub wall_timeout_secs: Option<u64>,
+}
+
+pub fn validate_checks(steps: &[CheckStep]) -> Result<()> {
+    ensure!((1..=64).contains(&steps.len()), "expected 1–64 check steps");
+    for step in steps {
+        ensure!(
+            !step.name.trim().is_empty() && !step.name.chars().any(char::is_control),
+            "invalid check step name"
+        );
+        step.command.validate()?;
+        for secs in [step.idle_timeout_secs, step.wall_timeout_secs]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs),
+                "check step timeout must be within {MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +153,7 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         for model in &self.fallback_models {
             crate::models::validate_model_id(model)?;
         }
@@ -153,6 +217,15 @@ struct ResolvedPipelinePlan {
 }
 
 impl Pipeline {
+    fn worker_default<'a>(
+        &self,
+        service: &RegisteredService,
+        default: &'a Option<String>,
+    ) -> Option<&'a str> {
+        default
+            .as_deref()
+            .filter(|_| service.adapter.transport == TransportKind::NativeCli)
+    }
     pub fn requires_project(&self) -> bool {
         self.requires_project_with_registry(&builtin_services())
             .unwrap_or(true)
@@ -196,6 +269,12 @@ impl Pipeline {
         &self,
         registry: &BTreeMap<String, RegisteredService>,
     ) -> Result<ResolvedPipelinePlan> {
+        if let Some(model) = &self.default_model {
+            crate::models::validate_model_id(model)?;
+        }
+        if let Some(effort) = &self.default_effort {
+            qiao_protocol::validate_reasoning_effort(effort)?;
+        }
         if let Some(policy) = &self.retry_policy {
             policy.validate()?;
         }
@@ -282,6 +361,13 @@ impl Pipeline {
         let mut planner = None;
         for node in &self.nodes {
             validate_agent(&node.id).context("node id")?;
+            if let Some(steps) = &node.checks {
+                ensure!(
+                    node.agent == "integrator",
+                    "only integrator nodes accept checks"
+                );
+                validate_checks(steps)?;
+            }
             validate_agent(&node.agent)?;
             validate_text(&node.instruction, "node instruction")?;
             ensure!(
@@ -309,8 +395,12 @@ impl Pipeline {
             );
             validate_worker_choices(
                 &svc,
-                node.model.as_deref(),
-                node.reasoning_effort.as_deref(),
+                node.model
+                    .as_deref()
+                    .or(self.worker_default(&svc, &self.default_model)),
+                node.reasoning_effort
+                    .as_deref()
+                    .or(self.worker_default(&svc, &self.default_effort)),
             )?;
             if let Some(policy) = &node.retry_policy {
                 policy.validate()?;
@@ -420,6 +510,31 @@ impl Pipeline {
 }
 
 impl Inbox {
+    /// Bound at submission. A backup may have the same UUID and different live locks.
+    pub fn owns_run_artifacts(&self) -> Result<Option<bool>> {
+        if !crate::inbox::has_table(&self.conn, "qiao_artifact_owner")? {
+            return Ok(None);
+        }
+        let file = std::fs::metadata(self.database_path()?)?;
+        let owner: String =
+            self.conn
+                .query_row("SELECT identity FROM qiao_artifact_owner", [], |r| r.get(0))?;
+        Ok(Some(owner == format!("{:x}-{:x}", file.dev(), file.ino())))
+    }
+
+    pub fn run_uuid(&self) -> Result<Option<String>> {
+        if !crate::inbox::has_table(&self.conn, "qiao_run_meta")? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT run_uuid FROM qiao_run_meta WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
     /// One database holds one pipeline. Re-submission cannot duplicate work.
     pub fn submit_pipeline(
         &mut self,
@@ -470,6 +585,14 @@ impl Inbox {
         )?;
         let origin_base = if let Some(project) = project {
             let root = project.root.to_str().context("non-UTF8 project path")?;
+            if let Some(path) = tx.path().filter(|p| !p.is_empty()) {
+                let file = std::fs::metadata(path)?;
+                tx.execute_batch("CREATE TABLE qiao_artifact_owner(identity TEXT NOT NULL)")?;
+                tx.execute(
+                    "INSERT INTO qiao_artifact_owner VALUES (?1)",
+                    [format!("{:x}-{:x}", file.dev(), file.ino())],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO qiao_project VALUES (?1,?2,?3)",
                 params![root, project.base, project.branch],
@@ -525,11 +648,16 @@ impl Inbox {
             let initial_model = node
                 .model
                 .as_deref()
+                .or(flow.worker_default(svc, &flow.default_model))
                 .or_else(|| svc.adapter.default_requested_model());
             if let Some(model_id) = initial_model {
                 crate::models::write_choice(&tx, id, 1, Some(model_id))?;
             }
-            if let Some(effort) = node.reasoning_effort.as_deref() {
+            if let Some(effort) = node
+                .reasoning_effort
+                .as_deref()
+                .or(flow.worker_default(svc, &flow.default_effort))
+            {
                 crate::models::write_reasoning_effort(&tx, id, 1, Some(effort))?;
             }
             if let Some(dispatch) = &node.dispatch {
@@ -601,6 +729,15 @@ impl Inbox {
             .map_or((None, None), |n| {
                 (n.idle_timeout_secs, n.max_wall_time_secs)
             }))
+    }
+
+    pub fn task_checks(&self, id: i64) -> Result<Option<Vec<CheckStep>>> {
+        let Some(template) = self.pipeline_template()? else {
+            return Ok(None);
+        };
+        Ok(self
+            .task_template_node(&template, id)?
+            .and_then(|n| n.checks.clone()))
     }
 
     pub(crate) fn has_pipeline(&self) -> Result<bool> {

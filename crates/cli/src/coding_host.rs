@@ -287,6 +287,7 @@ impl LocalCodingHost for Host {
             let path = work_dir.join(format!("{agent}-{id}-{}-{}", args.attempt, random_hex(8)?));
             let tree = git::ManagedTree::create(&project, &path, base)
                 .with_context(|| format!("prepare coding worktree at {}", path.display()))?;
+            git::bind_owner(&inbox, id, &tree.path)?;
             let binding = Binding {
                 receipt_hash: sha256_hex(token.as_bytes()),
                 tree,
@@ -294,6 +295,27 @@ impl LocalCodingHost for Host {
             bind(&binding_path(&db, agent, id, args.attempt)?, &binding)
                 .with_context(|| format!("bind coding worktree at {}", path.display()))?;
             inbox.record_external_worktree(id, args.attempt, token, &binding.tree.path)?;
+            let setup = match background::saved_config(&db)? {
+                Some(saved) => saved.worktree_setup,
+                None => crate::config::Config::load(Some(&project.root))?.worktree_setup,
+            };
+            if let Some(setup) = setup {
+                let cache = git::resolve_project_cache_dir(&project, &work_dir)?;
+                let env = git::configured_cache_env(
+                    &setup,
+                    &project,
+                    &binding.tree.path,
+                    cache.as_deref(),
+                )?;
+                git::setup_worktree(
+                    &setup,
+                    &project,
+                    &binding.tree.path,
+                    cache.as_deref(),
+                    &env,
+                    &|| inbox.claim_should_stop(id, token),
+                )?;
+            }
             Ok(binding.tree)
         };
         let tree = match setup() {

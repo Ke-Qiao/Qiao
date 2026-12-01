@@ -1,0 +1,271 @@
+use crate::{RunOptions, backend, config, git, setup};
+use anyhow::{Context, Result, ensure};
+use qiao_core::pipeline::{CheckCommand, CheckStep, Pipeline};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::ErrorKind,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+};
+
+const BUILTINS: &[(&str, &str)] = &[
+    ("agy-code", include_str!("../../../examples/agy-code.json")),
+    ("dispatch", include_str!("../../../examples/dispatch.json")),
+    ("review", include_str!("../../../examples/review.json")),
+    ("team", include_str!("../../../examples/team.json")),
+];
+
+#[derive(Serialize)]
+pub struct Template {
+    name: String,
+    source: &'static str,
+    path: Option<PathBuf>,
+}
+
+pub fn list() -> Result<Vec<Template>> {
+    let mut entries: Vec<_> = BUILTINS
+        .iter()
+        .map(|(n, _)| Template {
+            name: (*n).into(),
+            source: "builtin",
+            path: None,
+        })
+        .collect();
+    if let Some(dir) = config::user_dir().map(|d| d.join("templates")) {
+        match fs::read_dir(dir) {
+            Ok(files) => {
+                for entry in files {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if entry.file_type()?.is_file()
+                        && path.extension().is_some_and(|ext| ext == "json")
+                        && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+                    {
+                        entries.push(Template {
+                            name: name.into(),
+                            source: "user",
+                            path: Some(path),
+                        });
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    entries.sort_by(|a, b| (&a.name, a.source).cmp(&(&b.name, b.source)));
+    Ok(entries)
+}
+
+pub fn read(path: &Path) -> Result<Pipeline> {
+    let body = qiao_sys::fs_private::read_regular_bounded(path, 1024 * 1024)
+        .with_context(|| format!("read pipeline {}", path.display()))?;
+    serde_json::from_slice(&body).context("parse pipeline JSON")
+}
+
+fn named(name: &str, project: &Path) -> Result<Pipeline> {
+    if name.contains('/') || name.ends_with(".json") {
+        let path = Path::new(name);
+        if path.is_absolute() || path.try_exists()? {
+            return read(path);
+        }
+        return read(&project.join(path));
+    }
+    if let Some(path) = config::user_dir().map(|p| p.join("templates").join(format!("{name}.json")))
+        && path.try_exists()?
+    {
+        return read(&path);
+    }
+    if let Some((_, body)) = BUILTINS.iter().find(|(n, _)| *n == name) {
+        return Ok(serde_json::from_str(body)?);
+    }
+    read(&project.join("examples").join(format!("{name}.json")))
+        .with_context(|| format!("load project template {name}"))
+}
+
+pub fn auto(project: bool) -> Result<Pipeline> {
+    if project {
+        Ok(serde_json::from_str(include_str!(
+            "../../../examples/dispatch.json"
+        ))?)
+    } else {
+        Ok(serde_json::from_value(
+            json!({"nodes":[{"id":"auto","agent":"agy-cli","role":"plan",
+        "instruction":"根据用户描述的目标自主规划步骤并完成文本交付。"}]}),
+        )?)
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Run {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long, conflicts_with = "auto")]
+    template: Option<String>,
+    #[arg(long)]
+    auto: bool,
+    #[arg(long)]
+    library: Option<PathBuf>,
+    #[arg(long)]
+    check: Option<String>,
+    /// Default model for native nodes that do not specify one.
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+    concurrency: Option<u32>,
+    #[arg(long, short = 'f')]
+    pub follow: bool,
+    request: String,
+}
+
+impl Run {
+    pub fn start(self) -> Result<(PathBuf, Value)> {
+        let project = git::project(&self.project)?;
+        let cfg = config::Config::load(Some(&project.root))?;
+        let template = self
+            .template
+            .or(cfg.default_template.clone())
+            .unwrap_or_else(|| "team".into());
+        let mut flow = if self.auto {
+            auto(true)?
+        } else {
+            named(&template, &project.root)?
+        };
+        if self.model.is_some() {
+            flow.default_model = self.model;
+        }
+        if self.effort.is_some() {
+            flow.default_effort = self.effort;
+        }
+        cfg.apply_to(&mut flow);
+        flow.validate()?;
+        ensure!(!self.request.trim().is_empty(), "provide a request");
+        let check = self.check.map(CheckCommand::Shell);
+        if let Some(cmd) = &check {
+            cmd.validate()?;
+        }
+        let library = self
+            .library
+            .or(cfg.library.clone())
+            .or(cfg.default_work_dir.clone())
+            .map_or_else(setup::default_library, Ok)?;
+        let library = git::destination(&library)?;
+        ensure!(
+            !library.starts_with(&project.root),
+            "run library must be outside the source project"
+        );
+        let work_root = cfg
+            .default_work_dir
+            .as_deref()
+            .map(git::destination)
+            .transpose()?;
+        ensure!(
+            work_root
+                .as_ref()
+                .is_none_or(|r| !r.starts_with(&project.root)),
+            "work directory must be outside the source checkout"
+        );
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&library)?;
+        ensure!(
+            fs::symlink_metadata(&library)?.is_dir(),
+            "expected a real run library directory"
+        );
+
+        let slug = self
+            .request
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let slug: String = slug.chars().take(40).flat_map(char::to_lowercase).collect();
+        let name = format!(
+            "{}-{}-{}",
+            chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+            if slug.is_empty() { "run" } else { &slug },
+            qiao_protocol::crypto::random_hex(6)?
+        );
+        let dir = library.join(&name);
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let db = dir.join("run.sqlite");
+        let mut checks = cfg.checks.clone();
+        if check.is_none()
+            && checks.is_none()
+            && flow
+                .nodes
+                .iter()
+                .any(|n| n.agent == "integrator" && n.checks.is_none())
+        {
+            checks = Some(vec![CheckStep {
+                name: "Git whitespace check".into(),
+                command: CheckCommand::Argv(vec![
+                    "git".into(),
+                    "diff".into(),
+                    "--check".into(),
+                    project.base.clone(),
+                    "HEAD".into(),
+                    "--".into(),
+                ]),
+                idle_timeout_secs: None,
+                wall_timeout_secs: None,
+            }]);
+        }
+        let work = if let Some(root) = work_root {
+            let parent = root.join(&name);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&parent)?;
+            parent.join("worktrees")
+        } else {
+            dir.join("worktrees")
+        };
+        let mut opts = RunOptions {
+            project: Some(project.root.clone()),
+            work_dir: Some(work),
+            check: check.map(|c| c.argv()).unwrap_or_default(),
+            checks,
+            worktree_setup: cfg.worktree_setup,
+            concurrency: self.concurrency.or(cfg.concurrency),
+            check_idle_timeout_secs: None,
+            check_wall_timeout_secs: None,
+        };
+        if !opts.check.is_empty() {
+            opts.checks = None;
+        }
+        let tasks =
+            qiao_core::Inbox::open(&db)?.submit_pipeline(&flow, &self.request, Some(&project))?;
+        let driver = backend::launch(&db, &opts, false)
+            .with_context(|| format!("start run at {}", db.display()))?;
+        let started = json!({"run":name,"database":db,"work_dir":opts.work_dir,"tasks":tasks,"driver":driver,"check":opts.check,"checks":opts.checks,
+            "template":if self.auto {"auto"} else {&template}});
+        Ok((db, started))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_project_examples_by_name_and_by_relative_path() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let examples = tmp.path().join("examples");
+        fs::create_dir(&examples)?;
+        let body = r#"{"nodes":[{"id":"report","agent":"external","instruction":"report"}]}"#;
+        let name = format!("project-{}", qiao_protocol::crypto::random_hex(8)?);
+        fs::write(examples.join(format!("{name}.json")), body)?;
+        for spec in [name.clone(), format!("examples/{name}.json")] {
+            let pipeline = named(&spec, tmp.path())?;
+            pipeline.validate()?;
+            assert_eq!(pipeline.nodes[0].id, "report");
+        }
+        Ok(())
+    }
+}

@@ -33,6 +33,7 @@ pub(super) async fn command(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
     cargo_target_dir: Option<&Path>,
+    cache_env: &[(String, std::path::PathBuf)],
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<Command> {
     // External MCP tools run outside the model's shell sandbox. Disable each configured name.
@@ -91,12 +92,25 @@ pub(super) async fn command(
         None
     };
 
+    let mut cache_roots = Vec::new();
+    if edit {
+        for (_, dir) in cache_env {
+            ensure!(dir.is_absolute(), "expected an absolute cache directory");
+            qiao_sys::fs_private::create_private_dir_all(dir)?;
+            cache_roots.push(dir.as_path());
+        }
+        if let Some(dir) = shared_target {
+            cache_roots.push(dir);
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        cache_roots.sort();
+        cache_roots.dedup();
+    }
     #[cfg(unix)]
     {
-        if let Some(target_dir) = shared_target {
-            let roots_cfg = format_writable_roots_config(&[target_dir])?;
-            cmd.env("CARGO_TARGET_DIR", target_dir)
-                .args(["-c", &roots_cfg]);
+        if !cache_roots.is_empty() {
+            let roots_cfg = format_writable_roots_config(&cache_roots)?;
+            cmd.args(["-c", &roots_cfg]);
         } else {
             cmd.args(["-c", "sandbox_workspace_write.writable_roots=[]"]);
         }
@@ -121,12 +135,8 @@ pub(super) async fn command(
                 .unwrap_or("work");
             let scratch_tmp = parent.join(format!(".qiao-codex-tmp-{stem}"));
             qiao_sys::fs_private::create_private_dir_all(&scratch_tmp)?;
-            let mut roots: Vec<&Path> = vec![scratch_tmp.as_path()];
-            if let Some(target_dir) = shared_target {
-                roots.push(target_dir);
-                cmd.env("CARGO_TARGET_DIR", target_dir);
-            }
-            let roots_cfg = format_writable_roots_config(&roots)?;
+            cache_roots.push(scratch_tmp.as_path());
+            let roots_cfg = format_writable_roots_config(&cache_roots)?;
             cmd.env("TEMP", &scratch_tmp)
                 .env("TMP", &scratch_tmp)
                 .args(["-c", &roots_cfg]);

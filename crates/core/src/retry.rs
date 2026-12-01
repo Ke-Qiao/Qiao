@@ -184,6 +184,26 @@ impl Inbox {
                 PRIMARY KEY (task_id, attempt)
              )",
         )?;
+        // Consecutive integration steps share one bound log. Only the supervising
+        // worker may replace the reaped step's lineage before releasing the next gate.
+        if let (Some(log), Some(lineage)) = (log, &lineage)
+            && crate::inbox::has_table(&tx, "qiao_check_logs")?
+        {
+            let changed = tx.execute(
+                "UPDATE qiao_native_processes AS p SET native_pid=?4
+                 WHERE task_id=?1 AND worker_pid=?5 AND cwd=?3
+                 AND attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)
+                 AND EXISTS(SELECT 1 FROM inbox_tasks WHERE id=?1 AND agent='integrator' AND status='claimed' AND token=?2)
+                 AND EXISTS(SELECT 1 FROM qiao_check_logs l WHERE l.task_id=p.task_id AND l.attempt=p.attempt AND l.identity=?6)",
+                params![id,token,cwd.to_str(),native_pid,std::process::id(),serde_json::to_string(log)?],
+            )?;
+            if changed == 1 {
+                ensure!(tx.execute("UPDATE qiao_native_guards SET lineage=?2 WHERE task_id=?1 AND attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1) AND cleared=0",
+                    params![id,serde_json::to_string(lineage)?])? == 1, "integration attempt lost its process guard");
+                tx.commit()?;
+                return Ok(());
+            }
+        }
         let recorded = tx.execute(
             "INSERT INTO qiao_native_processes(task_id,attempt,cwd,worker_pid,native_pid)
              SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?3,?4,?5

@@ -124,7 +124,7 @@ pub(crate) fn try_task_guard(db: &Path, task: i64) -> Result<Option<File>> {
     let dir = directory(db)?;
     private_dir(&dir, true)?;
     let meta = fs::symlink_metadata(db)?;
-    let name = format!("task-{:x}-{:x}-{task}.lock", meta.dev(), meta.ino());
+    let name = task_lock_name(&meta, task);
     let file = private_file(
         &dir.join(name),
         OpenOptions::new().read(true).write(true).create(true),
@@ -134,6 +134,81 @@ pub(crate) fn try_task_guard(db: &Path, task: i64) -> Result<Option<File>> {
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(err)) => Err(err.into()),
     }
+}
+
+fn task_lock_name(meta: &fs::Metadata, task: i64) -> String {
+    format!("task-{:x}-{:x}-{task}.lock", meta.dev(), meta.ino())
+}
+
+/// Earlier v5 runs predate the artifact owner record. Their original driver state and
+/// task lock names still identify the database inode, even when the DB itself was copied.
+pub(crate) fn legacy_artifact_owner(db: &Path) -> Result<bool> {
+    let dir = directory(db)?;
+    if !private_dir(&dir, false)? {
+        return Ok(false);
+    }
+    if read_config(db, &dir)?.is_some() {
+        return Ok(true);
+    }
+    let meta = fs::metadata(db)?;
+    let prefix = format!("task-{:x}-{:x}-", meta.dev(), meta.ino());
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".lock"))
+        {
+            private_file(&entry.path(), OpenOptions::new().read(true))?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Hold every relevant lock through GC. The SQLite writer reservation also prevents new task
+/// IDs and lease changes between enumeration and removal. A preview never creates lock files.
+pub(crate) fn cleanup_locks(db: &Path, ids: &[i64], preview: bool) -> Result<Option<Vec<File>>> {
+    let dir = directory(db)?;
+    let meta = fs::symlink_metadata(db)?;
+    let mut paths = std::collections::BTreeSet::new();
+    if private_dir(&dir, !preview)? {
+        paths.extend(["lock", "approve.lock"].map(|s| dir.join(s)));
+        for id in ids {
+            paths.insert(dir.join(task_lock_name(&meta, *id)));
+        }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("task-") && s.ends_with(".lock") {
+                paths.insert(entry.path());
+            }
+        }
+    }
+    let mut snapshot = db.as_os_str().to_owned();
+    snapshot.push(".snapshots.lock");
+    paths.insert(snapshot.into());
+    let mut locks = Vec::new();
+    for path in paths {
+        let file = match private_file(
+            &path,
+            OpenOptions::new()
+                .read(true)
+                .write(!preview)
+                .create(!preview),
+        ) {
+            Ok(f) => f,
+            Err(e) if preview && e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        match file.try_lock() {
+            Ok(()) => locks.push(file),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    Ok(Some(locks))
 }
 
 pub(crate) fn worker_log(db: &Path) -> Result<File> {
@@ -160,7 +235,11 @@ fn handoff_lock(dir: &Path) -> Result<File> {
 }
 
 fn take_resume_request(dir: &Path) -> Result<bool> {
-    match fs::remove_file(dir.join("resume.request")) {
+    take_request(dir, "resume.request")
+}
+
+fn take_request(dir: &Path, name: &str) -> Result<bool> {
+    match fs::remove_file(dir.join(name)) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
@@ -305,6 +384,7 @@ impl DriverGuard {
         }
         // A fresh process starts by checking all ready tasks, including requests preceding a crash.
         take_resume_request(&guard.dir)?;
+        take_request(&guard.dir, "stop.request")?;
         persist(&guard.dir, &guard.record)?;
         Ok((guard, previous, handoff))
     }
@@ -317,6 +397,8 @@ impl DriverGuard {
                 let resume = take_resume_request(&self.dir)?;
                 if Inbox::open_read_only(db)?.is_cancelled()? {
                     Ok(Some("cancelled"))
+                } else if take_request(&self.dir, "stop.request")? {
+                    Ok(Some("stopped"))
                 } else if resume {
                     Ok(None)
                 } else {
@@ -376,6 +458,9 @@ pub fn status(db: &Path) -> Result<DriverStatus> {
     } else if active && record.state == "idle" {
         record.state = "starting".into();
     }
+    if active && record.state == "running" && dir.join("stop.request").try_exists()? {
+        record.state = "stopping".into();
+    }
     Ok(record)
 }
 
@@ -386,66 +471,78 @@ pub fn wake_active(db: &Path) -> Result<Option<DriverStatus>> {
     }
     let _handoff = handoff_lock(&dir)?;
     let driver = status(db)?;
-    if driver.state != "running"
+    if !matches!(driver.state.as_str(), "running" | "stopping")
         || driver.mode.as_deref() != Some("background")
         || read_config(db, &dir)?.is_none()
     {
         return Ok(None);
     }
     ensure!(!Inbox::open_read_only(db)?.is_cancelled()?, "run cancelled");
+    take_request(&dir, "stop.request")?;
     private_file(
         &dir.join("resume.request"),
         OpenOptions::new().write(true).create(true),
     )?;
-    Ok(Some(driver))
+    Ok(Some(status(db)?))
 }
 
-pub fn start(
-    db: &Path,
-    project: Option<&Path>,
-    dir: &Path,
-    check: &[String],
-    check_idle_timeout_secs: Option<u64>,
-    check_wall_timeout_secs: Option<u64>,
-    concurrency: Option<u32>,
-    resuming: bool,
-) -> Result<DriverStatus> {
+pub fn stop(db: &Path) -> Result<DriverStatus> {
+    let dir = directory(db)?;
+    if !private_dir(&dir, false)? {
+        return Ok(empty(&dir));
+    }
+    let _handoff = handoff_lock(&dir)?;
+    let driver = status(db)?;
+    if driver.state == "running" {
+        ensure!(
+            driver.mode.as_deref() == Some("background"),
+            "stop requires a background driver"
+        );
+        take_resume_request(&dir)?;
+        private_file(
+            &dir.join("stop.request"),
+            OpenOptions::new().write(true).create(true),
+        )?;
+    }
+    status(db)
+}
+
+pub fn stop_marker(db: &Path) -> Result<PathBuf> {
+    Ok(directory(db)?.join("stop.request"))
+}
+
+pub fn read_log(db: &Path) -> Result<Option<File>> {
+    let dir = directory(db)?;
+    if !private_dir(&dir, false)? {
+        return Ok(None);
+    }
+    match private_file(&dir.join("driver.log"), OpenOptions::new().read(true)) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn start(db: &Path, opts: &RunOptions, resuming: bool) -> Result<DriverStatus> {
     let mut child = Command::new(std::env::current_exe()?);
     child
         .arg("--db")
         .arg(db.canonicalize()?)
-        .arg("__drive-service")
-        .arg("--work-dir")
-        .arg(std::path::absolute(dir)?);
-    if let Some(project) = project {
-        child.arg("--project").arg(project.canonicalize()?);
-    }
-    if let Some(secs) = check_idle_timeout_secs {
-        child.arg("--check-idle-timeout-secs").arg(secs.to_string());
-    }
-    if let Some(secs) = check_wall_timeout_secs {
-        child.arg("--check-wall-timeout-secs").arg(secs.to_string());
-    }
-    if let Some(limit) = concurrency {
-        child.arg("--concurrency").arg(limit.to_string());
-    }
+        .arg("__drive-service");
     if resuming {
         child.arg("--resume");
     }
-    if !check.is_empty() {
-        child.arg("--").args(check);
-    }
-    launch(db, child)
+    launch(db, child, Some(opts))
 }
 
-fn launch(db: &Path, mut child: Command) -> Result<DriverStatus> {
+fn launch(db: &Path, mut child: Command, opts: Option<&RunOptions>) -> Result<DriverStatus> {
     let dir = directory(db)?;
     private_dir(&dir, true)?;
     let log_path = dir.join("driver.log");
     let log = private_file(&log_path, OpenOptions::new().append(true).create(true))?;
     // A dedicated socket on stdin lets the child acknowledge readiness independently
     // of its logs. The command never reads interactive input.
-    let (parent, ready) = UnixStream::pair()?;
+    let (mut parent, ready) = UnixStream::pair()?;
     parent.set_read_timeout(Some(Duration::from_secs(15)))?;
     let mut process = child
         .stdin(Stdio::from(OwnedFd::from(ready)))
@@ -459,6 +556,10 @@ fn launch(db: &Path, mut child: Command) -> Result<DriverStatus> {
         let _ = process.wait();
     });
     let mut line = String::new();
+    if let Some(opts) = opts {
+        serde_json::to_writer(&mut parent, opts)?;
+    }
+    parent.shutdown(std::net::Shutdown::Write)?;
     let received = BufReader::new(parent).read_line(&mut line);
     match received {
         Ok(0) => bail!(
@@ -475,6 +576,15 @@ fn launch(db: &Path, mut child: Command) -> Result<DriverStatus> {
         "unexpected driver startup confirmation"
     );
     Ok(record)
+}
+
+pub fn serve_launch(db: &Path, resume: bool) -> Result<()> {
+    let opts: RunOptions = serde_json::from_reader(io::stdin().lock())?;
+    serve(db, &opts, resume, || {
+        let project =
+            crate::driver_project(&crate::backend::existing(db)?, opts.project.as_deref())?;
+        crate::runner::drive(db, project.as_ref(), None, &opts).map(|_| ())
+    })
 }
 
 pub fn serve(
@@ -525,7 +635,9 @@ mod tests {
         RunOptions {
             concurrency: None,
             project: Some(db.with_file_name("source project")),
-            work_dir: db.with_file_name("worker trees"),
+            work_dir: Some(db.with_file_name("worker trees")),
+            checks: None,
+            worktree_setup: None,
             check_idle_timeout_secs: None,
             check_wall_timeout_secs: None,
             check: vec![
@@ -708,7 +820,7 @@ mod tests {
         let db = db(&temp);
         let mut inbox = Inbox::open(&db)?;
         inbox.enqueue("external", "Wait for a host")?;
-        launch(&db, fixture(&db))?;
+        launch(&db, fixture(&db), None)?;
         inbox.cancel_run()?;
         fs::write(db.with_extension("release"), b"")?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -726,13 +838,13 @@ mod tests {
     fn detached_child_confirms_exclusion_and_persists_error_after_exit() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let db = db(&temp);
-        let started = launch(&db, fixture(&db))?;
+        let started = launch(&db, fixture(&db), None)?;
         assert_eq!(started.state, "running");
         assert_ne!(started.pid, Some(std::process::id()));
         assert_eq!(status(&db)?.pid, started.pid);
         assert!(foreground_guard(&db).is_err());
         assert!(
-            launch(&db, fixture(&db))
+            launch(&db, fixture(&db), None)
                 .unwrap_err()
                 .to_string()
                 .contains("already running")
@@ -754,7 +866,7 @@ mod tests {
             ensure!(Instant::now() < deadline, "child did not exit");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(launch(&db, Command::new("/usr/bin/false")).is_err());
+        assert!(launch(&db, Command::new("/usr/bin/false"), None).is_err());
         Ok(())
     }
 }

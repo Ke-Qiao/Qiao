@@ -6,7 +6,7 @@ use nix::{
 use qiao_core::{
     contracts::{DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS, DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS},
     crypto::sha256_hex,
-    pipeline::Project,
+    pipeline::{CheckStep, Project},
     retry::CheckLogIdentity,
     review::{DeliveryMode, DeliveryOptions, DeliveryReceipt},
 };
@@ -35,6 +35,8 @@ pub const DEFAULT_CHECK_TIMEOUTS: ExecutionTimeouts = ExecutionTimeouts {
 #[derive(Clone, Debug)]
 pub struct IntegrateOptions<'a> {
     pub timeouts: ExecutionTimeouts,
+    pub steps: &'a [CheckStep],
+    pub setup: Option<&'a crate::config::WorktreeSetup>,
     pub build_cache_dir: Option<&'a Path>,
     /// Outer environment value used for both cache selection and the child check.
     pub cargo_target_dir: Option<OsString>,
@@ -44,6 +46,8 @@ impl Default for IntegrateOptions<'_> {
     fn default() -> Self {
         Self {
             timeouts: DEFAULT_CHECK_TIMEOUTS,
+            steps: &[],
+            setup: None,
             build_cache_dir: None,
             cargo_target_dir: std::env::var_os("CARGO_TARGET_DIR"),
         }
@@ -257,11 +261,22 @@ pub fn ensure_included(source: &Project, candidate: &str, workers: &[Change]) ->
     Ok(())
 }
 
+#[cfg(test)]
 pub fn worktree_with_inputs(
     source: &Project,
     path: &Path,
     prior: Option<&Change>,
     ancestors: &[Change],
+) -> Result<PathBuf> {
+    worktree_with_inputs_bound(source, path, prior, ancestors, &|_| Ok(()))
+}
+
+pub fn worktree_with_inputs_bound(
+    source: &Project,
+    path: &Path,
+    prior: Option<&Change>,
+    ancestors: &[Change],
+    created: &dyn Fn(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     for change in ancestors {
         validate_stored_commit(source, change)?;
@@ -270,6 +285,7 @@ pub fn worktree_with_inputs(
         Some(previous) => worktree_from_change(source, path, previous)?,
         None => worktree(source, path)?,
     };
+    created(&path)?;
     for change in ancestors {
         if !is_ancestor(&path, &change.commit, "HEAD")? {
             merge_commit(&path, &change.commit).with_context(|| {
@@ -463,10 +479,186 @@ pub(crate) struct ManagedTree {
     git_link_hash: String,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+struct TreeOwner {
+    database: (u64, u64),
+    directory: (u64, u64),
+    task: i64,
+}
+
+pub(crate) fn bind_owner(inbox: &qiao_core::Inbox, task: i64, path: &Path) -> Result<()> {
+    let meta = fs::metadata(inbox.database_path()?)?;
+    let owner = TreeOwner {
+        database: (meta.dev(), meta.ino()),
+        directory: directory_identity(path)?,
+        task,
+    };
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(admin(path)?.join("qiao-owner.json"))?;
+    serde_json::to_writer(file, &owner)?;
+    Ok(())
+}
+
 fn directory_identity(path: &Path) -> Result<(u64, u64)> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_dir(), "expected original worktree directory");
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// GC accepts paths recorded by the worktree host. Check Git's backlink as well as
+/// Qiao's origin, so a replacement checkout or a forged .git file cannot redirect removal.
+pub(crate) fn cleanup_tree(
+    project: &Project,
+    db: &Path,
+    task: i64,
+    path: &Path,
+    require_owner: bool,
+) -> Result<Option<PathBuf>> {
+    ensure!(
+        path.is_absolute()
+            && !db.starts_with(path)
+            && !path.starts_with(&project.root)
+            && !project.root.starts_with(path),
+        "unexpected cleanup path for the run database or source project"
+    );
+    let registry = common_dir(&project.root)?.join("worktrees");
+    let (dir, identity) = match fs::symlink_metadata(path) {
+        Ok(_) => {
+            ensure!(path.canonicalize()? == path, "worktree path was replaced");
+            scratch(project, path)?;
+            let dir = admin(path)?;
+            ensure!(
+                dir.parent() == Some(&registry),
+                "unexpected Git worktree admin directory"
+            );
+            verify_backlink(&dir, path)?;
+            (dir, Some(directory_identity(path)?))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let Some(dir) = missing_registration(&registry, path)? else {
+                return Ok(None);
+            };
+            let origin: Project = serde_json::from_slice(
+                &qiao_sys::fs_private::read_regular_bounded(&dir.join("qiao-origin.json"), 65536)?,
+            )?;
+            ensure!(
+                origin == *project,
+                "stale worktree belongs to another project baseline"
+            );
+            let head = qiao_sys::fs_private::read_regular_bounded(&dir.join("HEAD"), 128)?;
+            oid(std::str::from_utf8(head.trim_ascii())?)?;
+            (dir, None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match qiao_sys::fs_private::read_regular_bounded(&dir.join("qiao-owner.json"), 4096) {
+        Ok(body) => {
+            let meta = fs::metadata(db)?;
+            let owner: TreeOwner = serde_json::from_slice(&body)?;
+            ensure!(
+                owner.database == (meta.dev(), meta.ino())
+                    && owner.task == task
+                    && identity.is_none_or(|ino| ino == owner.directory),
+                "worktree belongs to a different run, task or directory"
+            );
+        }
+        Err(e)
+            if !require_owner
+                && e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(Some(dir))
+}
+
+fn missing_registration(registry: &Path, tree: &Path) -> Result<Option<PathBuf>> {
+    let dirs = match fs::read_dir(registry) {
+        Ok(d) => d,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    for dir in dirs {
+        let dir = dir?;
+        if !dir.file_type()?.is_dir() {
+            continue;
+        }
+        let admin = dir.path();
+        let back = qiao_sys::fs_private::read_regular_bounded(&admin.join("gitdir"), 16 * 1024)?;
+        let backlink = OsStr::from_bytes(back.strip_suffix(b"\n").unwrap_or(&back));
+        if destination(&admin.join(backlink))? == tree.join(".git") {
+            return Ok(Some(admin));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn worktree_origin(tree: &Path) -> Result<Project> {
+    let src =
+        qiao_sys::fs_private::read_regular_bounded(&admin(tree)?.join("qiao-origin.json"), 65536)?;
+    Ok(serde_json::from_slice(&src)?)
+}
+
+fn verify_backlink(dir: &Path, tree: &Path) -> Result<()> {
+    let back = qiao_sys::fs_private::read_regular_bounded(&dir.join("gitdir"), 16 * 1024)?;
+    let backlink = OsStr::from_bytes(back.strip_suffix(b"\n").unwrap_or(&back));
+    ensure!(
+        dir.join(backlink).canonicalize()? == tree.join(".git"),
+        "Git administrative record belongs to another worktree"
+    );
+    Ok(())
+}
+
+pub(crate) fn remove_worktree(project: &Project, path: &Path) -> Result<()> {
+    git(
+        &project.root,
+        &["worktree", "remove", "--force", "--", path_arg(path)?],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn prune_worktrees(root: &Path) -> Result<()> {
+    // remove already unregisters each selected tree. Never expire unrelated missing checkouts.
+    git(root, &["worktree", "prune", "--expire=never"])?;
+    Ok(())
+}
+
+pub(crate) fn run_refs(project: &Project, uuid: &str) -> Result<Vec<(String, String)>> {
+    ensure!(
+        uuid.len() == 36
+            && uuid
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| if [8, 13, 18, 23].contains(&i) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }),
+        "invalid run UUID"
+    );
+    let prefix = format!("refs/qiao/runs/{uuid}/");
+    git(
+        &project.root,
+        &["for-each-ref", "--format=%(objectname) %(refname)", &prefix],
+    )?
+    .lines()
+    .map(|line| {
+        let (tip, name) = line.split_once(' ').context("invalid Git ref record")?;
+        oid(tip)?;
+        ensure!(name.starts_with(&prefix), "unexpected Git ref namespace");
+        Ok((name.into(), tip.into()))
+    })
+    .collect()
+}
+
+pub(crate) fn remove_run_ref(project: &Project, name: &str, tip: &str) -> Result<()> {
+    git(
+        &project.root,
+        &["update-ref", "--no-deref", "-d", name, tip],
+    )?;
+    Ok(())
 }
 
 fn git_link_hash(path: &Path) -> Result<String> {
@@ -580,10 +772,7 @@ fn inspect_worktree_status(path: &Path) -> Result<WorktreeStatus> {
             untracked.push(rel.to_owned());
         } else {
             if entry.len() >= 2
-                && (entry[0] == b'R'
-                    || entry[0] == b'C'
-                    || entry[1] == b'R'
-                    || entry[1] == b'C')
+                && (entry[0] == b'R' || entry[0] == b'C' || entry[1] == b'R' || entry[1] == b'C')
             {
                 let _ = entries.next();
             }
@@ -697,17 +886,41 @@ pub(crate) fn resolve_project_cache_dir_with_env(
     } else {
         std::path::absolute(&base)?
     };
-    let checked_base = if base.try_exists()? {
-        base.canonicalize()?
-    } else {
-        base
-    };
+    let checked_base = destination(&base)?;
     ensure!(
         !checked_base.starts_with(&project_root),
         "build cache directory must be outside the source project: {}",
         checked_base.display()
     );
-    Ok(Some(checked_base.join(project_hash)))
+    // Keep the caller's spelling for a cache not yet created (e.g. macOS /var).
+    // Creation rechecks the canonical destination before using the directory.
+    let planned_base = if base.try_exists()? { checked_base } else { base };
+    Ok(Some(planned_base.join(project_hash)))
+}
+
+/// Resolve existing symlinks before any directory creation, including when the final
+/// components are missing. This also normalizes macOS /var and /private/var aliases.
+pub fn destination(path: &Path) -> Result<PathBuf> {
+    let mut parent = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    loop {
+        match fs::symlink_metadata(&parent) {
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                missing.push(
+                    parent
+                        .file_name()
+                        .context("invalid directory path")?
+                        .to_owned(),
+                );
+                ensure!(parent.pop(), "missing directory root");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut resolved = parent.canonicalize()?;
+    resolved.extend(missing.into_iter().rev());
+    Ok(resolved)
 }
 
 pub fn prepare_cargo_target_dir(
@@ -715,8 +928,23 @@ pub fn prepare_cargo_target_dir(
     project_root: &Path,
     worktree: &Path,
 ) -> Result<PathBuf> {
+    prepare_cache_subdir(cache_dir, project_root, worktree, Path::new("cargo-target"))
+}
+
+fn prepare_cache_subdir(
+    cache_dir: &Path,
+    project_root: &Path,
+    worktree: &Path,
+    name: &Path,
+) -> Result<PathBuf> {
     let root = project_root.canonicalize()?;
     let tree = worktree.canonicalize()?;
+    let planned = destination(cache_dir)?;
+    ensure!(
+        !planned.starts_with(&root) && !planned.starts_with(&tree),
+        "build cache directory must be outside both the source project and worktree: {}",
+        planned.display()
+    );
     if let Some(parent) = cache_dir.parent() {
         let require_parent_private = parent.file_name() == Some(OsStr::new(".qiao-cache"));
         ensure_dir_exists_private(parent, require_parent_private)?;
@@ -728,8 +956,14 @@ pub fn prepare_cargo_target_dir(
         "build cache directory must be outside both the source project and worktree: {}",
         canonical_cache.display()
     );
-    let target = canonical_cache.join("cargo-target");
-    ensure_dir_exists_private(&target, true)?;
+    let mut target = canonical_cache;
+    for component in name.components() {
+        let std::path::Component::Normal(child) = component else {
+            bail!("invalid cache directory")
+        };
+        target.push(child);
+        ensure_dir_exists_private(&target, true)?;
+    }
     let target = target.canonicalize()?;
     ensure!(
         !target.starts_with(&root) && !target.starts_with(&tree),
@@ -834,6 +1068,83 @@ fn build_cache_env_for_check(
     Ok(vec![("CARGO_TARGET_DIR".to_owned(), target)])
 }
 
+pub(crate) fn configured_cache_env(
+    setup: &crate::config::WorktreeSetup,
+    project: &Project,
+    tree: &Path,
+    cache: Option<&Path>,
+) -> Result<Vec<(String, PathBuf)>> {
+    setup.validate()?;
+    let mut env = Vec::new();
+    if let Some(cache) = cache {
+        for (key, name) in &setup.cache_env {
+            if std::env::var_os(key).is_none_or(|v| v.is_empty()) {
+                env.push((
+                    key.clone(),
+                    prepare_cache_subdir(cache, &project.root, tree, name)?,
+                ));
+            }
+        }
+    }
+    Ok(env)
+}
+
+fn check_cache_env(
+    project: &Project,
+    tree: &Path,
+    argv: &[String],
+    cache_dir: Option<&Path>,
+    outer_cargo: Option<&OsStr>,
+    mapped: &[(String, PathBuf)],
+) -> Result<Vec<(String, Option<PathBuf>)>> {
+    let cargo = mapped
+        .iter()
+        .find(|(k, _)| k == "CARGO_TARGET_DIR")
+        .map(|(_, v)| v.as_os_str())
+        .or(outer_cargo);
+    let mut env = build_cache_env_for_check(&project.root, tree, argv, cache_dir, cargo)?;
+    env.extend(
+        mapped
+            .iter()
+            .filter(|(k, _)| k != "CARGO_TARGET_DIR")
+            .map(|(k, v)| (k.clone(), Some(v.clone()))),
+    );
+    Ok(env)
+}
+
+pub(crate) fn setup_worktree(
+    setup: &crate::config::WorktreeSetup,
+    project: &Project,
+    tree: &Path,
+    cache_dir: Option<&Path>,
+    env: &[(String, PathBuf)],
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<()> {
+    if let Some(command) = &setup.command {
+        let mut log = StepLog::create(&admin(tree)?.join("qiao-setup.log"))?;
+        let argv = command.argv();
+        let env = check_cache_env(
+            project,
+            tree,
+            &argv,
+            cache_dir,
+            std::env::var_os("CARGO_TARGET_DIR").as_deref(),
+            env,
+        )?;
+        run_check_step(
+            &mut log,
+            tree,
+            "worktree setup",
+            &argv,
+            DEFAULT_CHECK_TIMEOUTS,
+            &env,
+            cancel,
+            &|_, _, _| Ok(()),
+        )?;
+    }
+    Ok(())
+}
+
 fn admin(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?)
 }
@@ -868,9 +1179,34 @@ fn log_header(nonce: u128) -> String {
 
 type RecordCheck<'a> = dyn Fn(&Path, u32, &CheckLogIdentity) -> Result<()> + 'a;
 
-fn check_command(
+struct StepLog {
+    file: fs::File,
+    identity: CheckLogIdentity,
+}
+
+impl StepLog {
+    fn create(log: &Path) -> Result<Self> {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(log)?;
+        let meta = file.metadata()?;
+        let identity = CheckLogIdentity {
+            path: log.to_owned(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            nonce: qiao_protocol::crypto::random_u128()?,
+        };
+        file.write_all(log_header(identity.nonce).as_bytes())?;
+        Ok(Self { file, identity })
+    }
+}
+
+fn run_check_step(
+    output: &mut StepLog,
     path: &Path,
-    log: &Path,
+    name: &str,
     check: &[String],
     timeouts: ExecutionTimeouts,
     extra_env: &[(String, Option<PathBuf>)],
@@ -878,20 +1214,11 @@ fn check_command(
     record: &RecordCheck<'_>,
 ) -> Result<()> {
     check_cancel(cancel)?;
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(log)?;
-    let meta = file.metadata()?;
-    let identity = CheckLogIdentity {
-        path: log.to_owned(),
-        device: meta.dev(),
-        inode: meta.ino(),
-        nonce: qiao_protocol::crypto::random_u128()?,
-    };
-    file.write_all(log_header(identity.nonce).as_bytes())?;
+    let file = &mut output.file;
+    let identity = &output.identity;
+    let log = &identity.path;
     writeln!(file, "Command {}", serde_json::to_string(check)?)?;
+    writeln!(file, "=== {name} ===")?;
     // EOF means the worker died before authorizing the check. exec preserves the
     // recorded process identity. The operator's command is always passed as argv.
     // Resolve leading dashes so exec cannot consume the name as an option.
@@ -940,7 +1267,7 @@ exec "$@" </dev/null
     let pgid = Pid::from_raw(child.id() as i32);
     let mut last_log_len = file.metadata()?.len();
     let outcome = (|| {
-        record(path, child.id(), &identity).context("record integration check process")?;
+        record(path, child.id(), identity).context("record integration check process")?;
         check_cancel(cancel)?;
         child
             .stdin
@@ -1018,6 +1345,28 @@ exec "$@" </dev/null
 }
 
 #[cfg(test)]
+fn check_command(
+    path: &Path,
+    log: &Path,
+    check: &[String],
+    timeouts: ExecutionTimeouts,
+    env: &[(String, Option<PathBuf>)],
+    cancel: &dyn Fn() -> Result<bool>,
+    record: &RecordCheck<'_>,
+) -> Result<()> {
+    run_check_step(
+        &mut StepLog::create(log)?,
+        path,
+        "check",
+        check,
+        timeouts,
+        env,
+        cancel,
+        record,
+    )
+}
+
+#[cfg(test)]
 pub fn integrate(
     source: &Project,
     path: &Path,
@@ -1044,6 +1393,7 @@ pub fn integrate_cancellable(
         changes,
         check,
         IntegrateOptions::default(),
+        &|_| Ok(()),
         cancel,
         record,
     )
@@ -1055,13 +1405,14 @@ pub fn integrate_cancellable_with_options(
     changes: &[Change],
     check: &[String],
     options: IntegrateOptions<'_>,
+    created: &dyn Fn(&Path) -> Result<()>,
     cancel: &dyn Fn() -> Result<bool>,
     record: &RecordCheck<'_>,
 ) -> Result<Change> {
     check_cancel(cancel)?;
     ensure!(!changes.is_empty(), "no worker candidates to integrate");
     ensure!(
-        check.first().is_some_and(|c| !c.is_empty()),
+        !options.steps.is_empty() || check.first().is_some_and(|c| !c.is_empty()),
         "provide a test command and its arguments"
     );
     for candidate in changes {
@@ -1070,6 +1421,7 @@ pub fn integrate_cancellable_with_options(
     }
     check_cancel(cancel)?;
     let path = worktree(source, path)?;
+    created(&path)?;
     for candidate in changes {
         check_cancel(cancel)?;
         merge_commit(&path, &candidate.commit)
@@ -1083,22 +1435,50 @@ pub fn integrate_cancellable_with_options(
         "Combined worker changes passed the operator check",
         Some(log.clone()),
     )?;
-    let extra_env = build_cache_env_for_check(
-        &source.root,
-        &path,
-        check,
-        options.build_cache_dir,
-        options.cargo_target_dir.as_deref(),
-    )?;
-    check_command(
-        &path,
-        &log,
-        check,
-        options.timeouts,
-        &extra_env,
-        cancel,
-        record,
-    )?;
+    let mut output = StepLog::create(&log)?;
+    let setup = options.setup.cloned().unwrap_or_default();
+    let mapped = configured_cache_env(&setup, source, &path, options.build_cache_dir)?;
+    let mut execute = |name: &str, argv: &[String], timeouts| -> Result<()> {
+        let env = check_cache_env(
+            source,
+            &path,
+            argv,
+            options.build_cache_dir,
+            options.cargo_target_dir.as_deref(),
+            &mapped,
+        )?;
+        run_check_step(
+            &mut output,
+            &path,
+            name,
+            argv,
+            timeouts,
+            &env,
+            cancel,
+            record,
+        )
+        .with_context(|| format!("step {name} failed"))
+    };
+    if let Some(command) = &setup.command {
+        execute("worktree setup", &command.argv(), options.timeouts)?;
+    }
+    if check.is_empty() {
+        for step in options.steps {
+            let timeouts = ExecutionTimeouts {
+                idle: step
+                    .idle_timeout_secs
+                    .map(Duration::from_secs)
+                    .or(options.timeouts.idle),
+                wall: step
+                    .wall_timeout_secs
+                    .map(Duration::from_secs)
+                    .unwrap_or(options.timeouts.wall),
+            };
+            execute(&step.name, &step.command.argv(), timeouts)?;
+        }
+    } else {
+        execute("check", check, options.timeouts)?;
+    }
     // Reject checks that change HEAD, modify tracked files, or alter the index.
     // Untracked temporary test artifacts are never included in the pinned candidate
     // commit and are noted at the end of qiao-check.log.
@@ -1236,19 +1616,7 @@ pub(super) fn legacy_check_log(source: &Project, change: &Change) -> Result<Opti
         change.worktree.canonicalize()? == change.worktree && admin(&change.worktree)? == dir,
         "integration worktree was redirected"
     );
-    let link = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(dir.join("gitdir"))?;
-    ensure!(link.metadata()?.is_file(), "invalid Git worktree backlink");
-    let mut backlink = Vec::new();
-    link.take(16 * 1024 + 1).read_to_end(&mut backlink)?;
-    ensure!(backlink.len() <= 16 * 1024, "invalid Git worktree backlink");
-    let backlink = OsStr::from_bytes(backlink.strip_suffix(b"\n").unwrap_or(&backlink));
-    ensure!(
-        dir.join(backlink).canonicalize()? == change.worktree.join(".git"),
-        "Git administrative record belongs to another worktree"
-    );
+    verify_backlink(&dir, &change.worktree)?;
     let mut file = verified_log_in(source, &change.worktree, &change.commit, &dir)?;
     // A new run at the same path may have exactly the same candidate commit.
     // Its nonce-bearing log cannot belong to an attempt from an older worker.
@@ -2379,7 +2747,9 @@ mod tests {
                     timeouts: DEFAULT_CHECK_TIMEOUTS,
                     build_cache_dir,
                     cargo_target_dir: outer_target.map(OsStr::to_owned),
+                    ..Default::default()
                 },
+                &|_| Ok(()),
                 &|| Ok(false),
                 &|_, _, _| Ok(()),
             )?;

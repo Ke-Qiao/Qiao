@@ -917,6 +917,24 @@ impl Inbox {
         Ok((task, next, PathBuf::from(path)))
     }
 
+    pub fn database_path(&self) -> Result<&Path> {
+        Ok(Path::new(
+            self.conn.path().context("expected a file-backed run")?,
+        ))
+    }
+
+    pub fn record_local_worktree(&self, id: i64, token: &str, path: &Path) -> Result<()> {
+        ensure!(path.is_absolute(), "expected an absolute worktree");
+        let changed = self.conn.execute(
+            "UPDATE qiao_attempt_details SET worktree=?3 WHERE task_id=?1 AND (worktree IS NULL OR worktree=?3)
+             AND attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1)
+             AND EXISTS(SELECT 1 FROM inbox_tasks WHERE id=?1 AND status='claimed' AND token=?2)",
+            params![id,token,path.to_str().context("non-UTF8 worktree")?],
+        )?;
+        ensure!(changed == 1, "task no longer owns this worktree");
+        Ok(())
+    }
+
     /// Record the managed tree only while the external coding receipt still owns this attempt.
     pub fn record_external_worktree(
         &mut self,
@@ -1112,6 +1130,31 @@ impl Inbox {
             "node key is ambiguous; use the numeric task ID"
         );
         Ok(id)
+    }
+
+    /// Exclude writers during filesystem cleanup without migrating or updating the run.
+    pub fn with_cleanup_reservation<T>(
+        &self,
+        run: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let mut conn = Connection::open_with_flags(
+            sqlite_path(self.database_path()?)?,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let _tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        run().map(Some)
     }
 
     /// Opens an existing Qiao run for viewing, without creating or migrating it.

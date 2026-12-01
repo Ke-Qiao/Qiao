@@ -1,0 +1,10 @@
+{
+  "nodes": [
+    {
+      "id": "review",
+      "agent": "codex",
+      "role": "review",
+      "instruction": "Review the requested code in the project. Report findings with file paths and explain what you checked."
+    }
+  ]
+}

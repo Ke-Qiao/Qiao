@@ -133,21 +133,19 @@ pub(crate) fn resolve_timeouts(
     }
 }
 
-fn local_roles(inbox: &Inbox, check: &[String]) -> Result<Vec<&'static str>> {
+fn local_roles(inbox: &Inbox) -> Result<Vec<&'static str>> {
     let mut roles = Vec::new();
     for agent in NATIVE_AGENT_IDS {
         if crate::backend::is_local(Some(inbox), agent)? {
             roles.push(agent);
         }
     }
-    if !check.is_empty() {
-        roles.push("integrator");
-    }
+    roles.push("integrator");
     Ok(roles)
 }
 
-pub(super) fn has_ready_work(inbox: &Inbox, check: &[String]) -> Result<bool> {
-    for role in local_roles(inbox, check)? {
+pub(super) fn has_ready_work(inbox: &Inbox) -> Result<bool> {
+    for role in local_roles(inbox)? {
         if inbox.has_ready_task(role)? {
             return Ok(true);
         }
@@ -270,6 +268,7 @@ pub(super) fn native(
     let env_effort = env_codex_reasoning_effort()?;
     let env_timeouts = env_agent_timeouts()?;
     let codex_share_cache = env_codex_share_build_cache();
+    let config = crate::config::Config::load(Some(&project.root))?;
     execute_claim(db_path, inbox, agent, |db, task| {
         native_output(
             db,
@@ -280,6 +279,7 @@ pub(super) fn native(
             env_timeouts,
             None,
             codex_share_cache,
+            config.worktree_setup.as_ref(),
         )
     })
 }
@@ -373,6 +373,7 @@ fn native_output(
     agent_timeouts: TimeoutOverrides,
     build_cache_dir: Option<&Path>,
     codex_share_build_cache: bool,
+    setup: Option<&crate::config::WorktreeSetup>,
 ) -> Result<String> {
     let agent = task.agent.as_str();
     let token = task.token.as_deref().context("missing claim receipt")?;
@@ -397,7 +398,10 @@ fn native_output(
         qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)
             .map_err(classify_native_error)?;
     }
-    let run_native = |cwd: &Path, edit: bool, codex_cargo_target_dir: Option<&Path>| {
+    let run_native = |cwd: &Path,
+                      edit: bool,
+                      codex_cargo_target_dir: Option<&Path>,
+                      cache_env: &[(String, PathBuf)]| {
         qiao_agents::run_observed_with_options(
             agent,
             cwd,
@@ -408,6 +412,7 @@ fn native_output(
                 reasoning_effort: reasoning_effort.as_deref(),
                 timeouts,
                 codex_cargo_target_dir,
+                cache_env,
                 ..Default::default()
             },
             &cancel,
@@ -431,7 +436,7 @@ fn native_output(
                 empty.path()
             }
         };
-        let result = run_native(cwd, false, None)?;
+        let result = run_native(cwd, false, None, &[])?;
         if output == RequiredOutput::DispatchPlan {
             inbox.preview_dispatch(task.id, agent, token, &result)?;
         }
@@ -464,21 +469,29 @@ fn native_output(
                 )?)
             })
             .collect::<Result<Vec<_>>>()?;
-        let dir = git::worktree_with_inputs(project, &path, previous.as_ref(), &ancestors)?;
-        let owned_cache_dir = if build_cache_dir.is_none() && codex_share_build_cache {
-            dir.parent()
-                .map(|parent| git::resolve_project_cache_dir(project, parent))
-                .transpose()?
-                .flatten()
-        } else {
-            None
-        };
+        let dir =
+            git::worktree_with_inputs_bound(project, &path, previous.as_ref(), &ancestors, &|p| {
+                git::bind_owner(inbox, task.id, p)?;
+                inbox.record_local_worktree(task.id, token, p)
+            })?;
+        let owned_cache_dir =
+            if build_cache_dir.is_none() && (codex_share_build_cache || setup.is_some()) {
+                dir.parent()
+                    .map(|parent| git::resolve_project_cache_dir(project, parent))
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
         let effective_cache = build_cache_dir.or(owned_cache_dir.as_deref());
+        let setup = setup.cloned().unwrap_or_default();
+        let cache_env = git::configured_cache_env(&setup, project, &dir, effective_cache)?;
         let has_explicit_cargo_target =
             std::env::var_os("CARGO_TARGET_DIR").is_some_and(|v| !v.is_empty());
         let codex_cargo_target = if agent == "codex"
             && codex_share_build_cache
             && !has_explicit_cargo_target
+            && !cache_env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR")
             && dir.join("Cargo.toml").is_file()
             && let Some(cache) = effective_cache
         {
@@ -486,15 +499,19 @@ fn native_output(
         } else {
             None
         };
-        let summary = run_native(&dir, true, codex_cargo_target.as_deref())
+        git::setup_worktree(&setup, project, &dir, effective_cache, &cache_env, &cancel)?;
+        let summary = run_native(&dir, true, codex_cargo_target.as_deref(), &cache_env)
             .with_context(|| format!("inspect retained worktree {}", dir.display()))?;
         ensure!(!cancel()?, "run cancelled");
         return Ok(serde_json::to_string(&git::capture(
             project, &dir, &summary,
         )?)?);
     }
-    ensure!(inbox.project()?.is_none(), "provide --worktree for a coding task or run drive");
-    run_native(&project.root, false, None)
+    ensure!(
+        inbox.project()?.is_none(),
+        "provide --worktree for a coding task or run drive"
+    );
+    run_native(&project.root, false, None, &[])
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -523,10 +540,13 @@ pub(super) fn integrate_with_timeouts(
     check: &[String],
     cli_check_timeouts: TimeoutOverrides,
 ) -> Result<Option<Task>> {
-    ensure!(
-        !check.is_empty(),
-        "provide an integration test command after --"
-    );
+    let config = crate::config::Config::load(Some(&project.root))?;
+    if let Some((id, _)) = inbox.ready_direct_attempt("integrator")? {
+        ensure!(
+            !check.is_empty() || config.checks.is_some() || inbox.task_checks(id)?.is_some(),
+            "provide an integration test command after -- or configure checks"
+        );
+    }
     cli_check_timeouts.validate("check")?;
     let env_timeouts = env_check_timeouts()?;
     execute_claim(db_path, inbox, "integrator", |db, task| {
@@ -539,6 +559,8 @@ pub(super) fn integrate_with_timeouts(
             env_timeouts,
             cli_check_timeouts,
             None,
+            config.checks.as_deref(),
+            config.worktree_setup.as_ref(),
         )
     })
 }
@@ -553,6 +575,8 @@ fn integration_output(
     env_check_timeouts: TimeoutOverrides,
     cli_check_timeouts: TimeoutOverrides,
     build_cache_dir: Option<&Path>,
+    defaults: Option<&[qiao_core::pipeline::CheckStep]>,
+    setup: Option<&crate::config::WorktreeSetup>,
 ) -> Result<String> {
     let mut changes = Vec::new();
     for parent in inbox.parents(task.id)? {
@@ -598,6 +622,18 @@ fn integration_output(
         None
     };
     let effective_cache = build_cache_dir.or(owned_cache_dir.as_deref());
+    let mut steps = if check.is_empty() {
+        inbox
+            .task_checks(task.id)?
+            .unwrap_or_else(|| defaults.unwrap_or_default().to_vec())
+    } else {
+        Vec::new()
+    };
+    let overrides = env_check_timeouts.with_fallback(cli_check_timeouts);
+    for step in &mut steps {
+        step.idle_timeout_secs = overrides.idle_secs.or(step.idle_timeout_secs);
+        step.wall_timeout_secs = overrides.wall_secs.or(step.wall_timeout_secs);
+    }
     let change = git::integrate_cancellable_with_options(
         project,
         &target_path,
@@ -606,7 +642,13 @@ fn integration_output(
         git::IntegrateOptions {
             timeouts,
             build_cache_dir: effective_cache,
+            steps: &steps,
+            setup,
             ..Default::default()
+        },
+        &|path| {
+            git::bind_owner(inbox, task.id, path)?;
+            inbox.record_local_worktree(task.id, token, path)
         },
         &|| inbox.claim_should_stop(task.id, token),
         &|cwd, pid, log| record_process(inbox, task.id, token, cwd, pid, Some(log)),
@@ -615,23 +657,16 @@ fn integration_output(
 }
 
 fn work_directory(dir: &Path, project: Option<&Project>) -> Result<PathBuf> {
-    let dir = if dir.try_exists()? {
-        dir.canonicalize()?
-    } else {
-        let parent = dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        parent
-            .canonicalize()
-            .context("work directory parent must exist")?
-            .join(dir.file_name().context("expected a work directory name")?)
-    };
+    let dir = git::destination(dir)?;
     ensure!(
         project.is_none_or(|project| !dir.starts_with(&project.root)),
         "work directory must be outside the source checkout"
     );
-    fs::create_dir_all(&dir)?;
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)?;
     ensure!(dir.is_dir(), "expected a work directory");
     Ok(dir)
 }
@@ -641,6 +676,7 @@ pub(super) fn prepare(
     project: Option<&Project>,
     dir: &Path,
     check: &[String],
+    checks: Option<&[qiao_core::pipeline::CheckStep]>,
 ) -> Result<PathBuf> {
     let tasks = reader.list()?;
     ensure!(!tasks.is_empty(), "submit a pipeline or task first");
@@ -653,13 +689,15 @@ pub(super) fn prepare(
             );
         }
     }
-    if tasks
+    for t in tasks
         .iter()
-        .any(|t| t.agent == "integrator" && t.status == "queued")
+        .filter(|t| t.agent == "integrator" && t.status == "queued")
     {
         ensure!(
-            check.first().is_some_and(|cmd| !cmd.is_empty()),
-            "integrator requires a test command after --"
+            check.first().is_some_and(|cmd| !cmd.is_empty())
+                || checks.is_some()
+                || reader.task_checks(t.id)?.is_some(),
+            "integrator requires a test command after -- or configured checks"
         );
     }
     work_directory(dir, project)
@@ -671,6 +709,10 @@ struct WorkerSettings {
     project: Option<Project>,
     work_dir: PathBuf,
     check: Vec<String>,
+    #[serde(default)]
+    checks: Option<Vec<qiao_core::pipeline::CheckStep>>,
+    #[serde(default)]
+    setup: Option<crate::config::WorktreeSetup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "TimeoutOverrides::is_empty")]
@@ -716,7 +758,7 @@ fn execute_attempt(
     );
     let mut inbox = crate::backend::existing(db)?;
     ensure!(
-        local_roles(&inbox, &options.check)?.contains(&role),
+        local_roles(&inbox)?.contains(&role),
         "invalid local worker role"
     );
     let Some(_guard) = background::try_task_guard(db, id)? else {
@@ -746,6 +788,8 @@ fn execute_attempt(
             effective_check_timeouts,
             TimeoutOverrides::default(),
             options.build_cache_dir.as_deref(),
+            options.checks.as_deref(),
+            options.setup.as_ref(),
         )
     } else {
         native_output(
@@ -757,6 +801,7 @@ fn execute_attempt(
             effective_agent_timeouts,
             options.build_cache_dir.as_deref(),
             options.codex_share_build_cache,
+            options.setup.as_ref(),
         )
     };
     let task = resolve_claim(&mut inbox, &task, outcome)?;
@@ -846,20 +891,25 @@ fn notify_external_ready(db: &Path, agent: &str, id: i64, attempt: u32) -> Resul
 pub(super) fn drive(
     db: &Path,
     project: Option<&Project>,
-    dir: &Path,
     wait: Option<Duration>,
-    concurrency: Option<u32>,
-    check: &[String],
-    cli_check_timeouts: TimeoutOverrides,
+    opts: &crate::RunOptions,
 ) -> Result<bool> {
-    cli_check_timeouts.validate("check")?;
+    opts.validate()?;
+    let cli_check_timeouts = opts.check_timeouts();
+    let check = &opts.check;
     let database = database_identity(db)?;
     let mut reader = Inbox::open(db)?;
     ensure!(
         database_identity(db)? == database,
         "run database was replaced during startup"
     );
-    let work_dir = prepare(&reader, project, dir, check)?;
+    let work_dir = prepare(
+        &reader,
+        project,
+        opts.work_dir()?,
+        check,
+        opts.checks.as_deref(),
+    )?;
     let build_cache_dir = project
         .map(|p| git::resolve_project_cache_dir(p, &work_dir))
         .transpose()?.flatten();
@@ -868,15 +918,23 @@ pub(super) fn drive(
         project: project.cloned(),
         work_dir,
         check: check.to_owned(),
+        checks: opts.checks.clone(),
+        setup: opts.worktree_setup.clone(),
         reasoning_effort: env_codex_reasoning_effort()?,
         agent_timeouts: env_agent_timeouts()?,
         check_timeouts: env_check_timeouts()?.with_fallback(cli_check_timeouts),
         build_cache_dir,
         codex_share_build_cache: env_codex_share_build_cache(),
     };
-    let limit = concurrency.unwrap_or(qiao_core::inbox::DEFAULT_CONCURRENCY);
+    let limit = opts
+        .concurrency
+        .unwrap_or(qiao_core::inbox::DEFAULT_CONCURRENCY);
     reader.set_concurrency(limit)?;
-    let roles = local_roles(&reader, check)?;
+    let roles = local_roles(&reader)?;
+    let stop = wait
+        .is_none()
+        .then(|| background::stop_marker(db))
+        .transpose()?;
     thread::scope(|scope| {
         let mut active = BTreeMap::<i64, ScopedJoinHandle<'_, Result<()>>>::new();
         let hook_enabled =
@@ -904,6 +962,12 @@ pub(super) fn drive(
                     .map_err(|_| anyhow::anyhow!("worker for task {id} panicked"))??;
                 changed = true;
                 idle_since = Instant::now();
+            }
+            // Scope exit joins in-flight workers. Never invalidate their receipts on stop.
+            if let Some(marker) = &stop
+                && marker.try_exists()?
+            {
+                return Ok(false);
             }
             if changed {
                 last_seq = Some(seq);
@@ -1032,6 +1096,8 @@ mod tests {
             }),
             work_dir: tmp.path().join("trees"),
             check: vec!["false".into()],
+            checks: None,
+            setup: None,
             reasoning_effort: None,
             agent_timeouts: TimeoutOverrides::default(),
             check_timeouts: TimeoutOverrides::default(),

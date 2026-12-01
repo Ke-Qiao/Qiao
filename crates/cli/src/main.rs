@@ -3,13 +3,17 @@ mod backend;
 mod background;
 mod check_log;
 mod coding_host;
+mod config;
+mod gc;
 mod git;
 mod inventory;
+mod output;
 mod process_tree;
 mod project_runs;
 mod runner;
 mod service_queries;
 mod setup;
+mod templates;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -18,7 +22,7 @@ use qiao_core::pipeline::{Pipeline, Project};
 use qiao_core::review::{DeliveryMode, DeliveryOptions};
 use serde::Serialize;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -68,12 +72,43 @@ enum Action {
         #[arg(long, conflicts_with = "db")]
         library: Option<PathBuf>,
     },
+    /// Create a private run, submit its pipeline and start the background driver.
+    Run(templates::Run),
+    /// List the built-in and personal pipeline templates.
+    Templates {
+        #[arg(long, value_enum, default_value = "json")]
+        format: output::Format,
+    },
+    /// Preview or remove artifacts of inactive runs. SQLite history is retained.
+    #[command(visible_alias = "cleanup")]
+    Gc(gc::Options),
+    /// Submit the automatic planning template to this database.
+    SubmitAuto {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        request: String,
+    },
+    /// Validate a pipeline JSON file.
+    Validate {
+        #[arg(
+            value_name = "PIPELINE",
+            required_unless_present = "file",
+            conflicts_with = "file"
+        )]
+        path: Option<PathBuf>,
+        #[arg(long, visible_alias = "pipeline")]
+        file: Option<PathBuf>,
+    },
+    /// Read the original pipeline from the run database.
+    PipelineTemplate,
     /// List runs for one Git project in the selected run library.
     ProjectRuns {
         #[arg(long)]
         project: PathBuf,
         #[arg(long)]
-        library: PathBuf,
+        library: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "json")]
+        format: output::Format,
     },
     /// List models offered to this agent in the current environment.
     Models { agent: String },
@@ -117,9 +152,17 @@ enum Action {
         request: String,
     },
     /// Show persisted task states and results, including failures.
-    Status { id: Option<i64> },
+    Status {
+        id: Option<i64>,
+        #[arg(long, value_enum, default_value = "json")]
+        format: output::Format,
+    },
     /// List the attempts for one task, including earlier errors.
-    Attempts { id: i64 },
+    Attempts {
+        id: i64,
+        #[arg(long, value_enum, default_value = "json")]
+        format: output::Format,
+    },
     /// Show the named assignments and dependencies published by a dispatch planner.
     DispatchPlan { task: i64 },
     /// Show unmet dependencies, model choices and the next assignment for each role.
@@ -133,9 +176,14 @@ enum Action {
         after: i64,
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        #[arg(long, short = 'f')]
+        follow: bool,
     },
     /// Show token counts reported by native workers across attempts in this run.
-    Usage,
+    Usage {
+        #[arg(long, value_enum, default_value = "json")]
+        format: output::Format,
+    },
     /// Read a page of integration test output for one attempt, even while it runs.
     CheckLog {
         task: i64,
@@ -148,6 +196,8 @@ enum Action {
         /// Write the bytes in this page directly to stdout.
         #[arg(long)]
         raw: bool,
+        #[arg(long, short = 'f')]
+        follow: bool,
     },
     /// Give this task guidance for its current supported session or its next attempt.
     Guidance { task: i64, text: String },
@@ -217,7 +267,7 @@ enum Action {
         /// Wall-time timeout cap in seconds for the integration check (1..=86400).
         #[arg(long)]
         check_wall_timeout_secs: Option<u64>,
-        #[arg(last = true, required = true, num_args = 1..)]
+        #[arg(last = true, num_args = 1..)]
         check: Vec<String>,
     },
     /// Run ready native workers in parallel. External roles claim tasks over MCP.
@@ -226,7 +276,7 @@ enum Action {
         project: Option<PathBuf>,
         /// New worktrees are created here and retained for review.
         #[arg(long)]
-        work_dir: PathBuf,
+        work_dir: Option<PathBuf>,
         /// Maximum simultaneous local tasks across all agents (default 2).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         concurrency: Option<u32>,
@@ -258,7 +308,18 @@ enum Action {
         after: i64,
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        #[arg(long, short = 'f')]
+        follow: bool,
     },
+    /// Tail the driver log.
+    DriverLog {
+        #[arg(long, short = 'n', default_value_t = 100)]
+        lines: usize,
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+    /// Stop scheduling and let running workers finish. Resume continues the same run.
+    Stop,
     /// Start a detached driver for the selected run.
     Start(RunOptions),
     /// Continue this run with its last background work directory and check command.
@@ -303,8 +364,6 @@ enum Action {
     Service {
         #[arg(long)]
         resume: bool,
-        #[command(flatten)]
-        options: RunOptions,
     },
     #[command(name = "__external-ready", hide = true)]
     ExternalReady,
@@ -334,6 +393,9 @@ enum Action {
         /// Commit message for squash delivery.
         #[arg(long)]
         message: Option<String>,
+        /// Clean this run after a successful delivery.
+        #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+        cleanup: Option<bool>,
     },
 }
 
@@ -353,7 +415,13 @@ struct RunOptions {
     #[arg(long)]
     project: Option<PathBuf>,
     #[arg(long)]
-    work_dir: PathBuf,
+    work_dir: Option<PathBuf>,
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checks: Option<Vec<qiao_core::pipeline::CheckStep>>,
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree_setup: Option<config::WorktreeSetup>,
     /// Idle timeout in seconds for integration checks (1..=86400).
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +436,47 @@ struct RunOptions {
 }
 
 impl RunOptions {
+    fn apply_config(&mut self, cfg: config::Config, db: &Path) {
+        if self.work_dir.is_none() {
+            self.work_dir = Some(
+                cfg.default_work_dir
+                    .unwrap_or_else(|| db.with_extension("worktrees")),
+            );
+        }
+        self.concurrency = self.concurrency.or(cfg.concurrency);
+        if self.checks.is_none() && self.check.is_empty() {
+            self.checks = cfg.checks;
+        }
+        if let Some(mut base) = cfg.worktree_setup {
+            if let Some(explicit) = self.worktree_setup.take() {
+                if explicit.command.is_some() {
+                    base.command = explicit.command;
+                }
+                base.cache_env.extend(explicit.cache_env);
+            }
+            self.worktree_setup = Some(base);
+        }
+    }
+
+    fn work_dir(&self) -> Result<&Path> {
+        self.work_dir.as_deref().context("missing work directory")
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.concurrency != Some(0), "concurrency must be positive");
+        ensure!(
+            self.checks.is_none() || self.check.is_empty(),
+            "choose check or checks"
+        );
+        if let Some(steps) = &self.checks {
+            qiao_core::pipeline::validate_checks(steps)?;
+        }
+        if let Some(setup) = &self.worktree_setup {
+            setup.validate()?;
+        }
+        self.check_timeouts().validate("check")
+    }
+
     fn check_timeouts(&self) -> runner::TimeoutOverrides {
         runner::TimeoutOverrides {
             idle_secs: self.check_idle_timeout_secs,
@@ -414,6 +523,16 @@ fn library_or_default(path: Option<PathBuf>) -> Result<PathBuf> {
     path.map_or_else(setup::default_library, Ok)
 }
 
+fn project_library(project: &Path, library: Option<PathBuf>) -> Result<PathBuf> {
+    match library {
+        Some(lib) => Ok(lib),
+        None => {
+            let cfg = config::Config::load(Some(&git::project_root(project)?))?;
+            library_or_default(cfg.library.or(cfg.default_work_dir))
+        }
+    }
+}
+
 fn main() -> Result<ExitCode> {
     let Cli { db, command } = Cli::parse();
     let explicit_db = db.is_some();
@@ -446,8 +565,66 @@ fn main() -> Result<ExitCode> {
                 live,
             )?)
         }
-        Action::ProjectRuns { project, library } => {
-            print_json(&project_runs::list(&project, &library)?)
+        Action::Run(run) => {
+            ensure!(
+                !explicit_db,
+                "run creates a fresh database; select its parent with --library"
+            );
+            let follow = run.follow;
+            let (database, started) = run.start()?;
+            if follow {
+                output::line(&serde_json::json!({"type":"run","run":started}))?;
+                output::follow_run(&database)
+            } else {
+                print_json(&started)
+            }
+        }
+        Action::Templates { format } => output::show(
+            &templates::list()?,
+            format,
+            None,
+            &["name", "source", "path"],
+        ),
+        Action::Gc(opts) => {
+            ensure!(
+                !explicit_db || (opts.library.is_none() && opts.run.is_none()),
+                "choose --db, --run or --library"
+            );
+            let report = gc::clean(&db, &opts)?;
+            print_json(&report)?;
+            if !report.errors.is_empty() {
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(())
+        }
+        Action::SubmitAuto { project, request } => print_json(&api::dispatch(
+            &db,
+            api::Operation::SubmitAuto { project, request },
+        )?),
+        Action::Validate { path, file } => {
+            let path = file.or(path).context("provide a pipeline JSON file")?;
+            print_json(&api::dispatch(
+                &db,
+                api::Operation::Validate {
+                    pipeline: templates::read(&path)?,
+                },
+            )?)
+        }
+        Action::PipelineTemplate => {
+            print_json(&api::dispatch(&db, api::Operation::PipelineTemplate)?)
+        }
+        Action::ProjectRuns {
+            project,
+            library,
+            format,
+        } => {
+            let library = project_library(&project, library)?;
+            output::show(
+                &project_runs::list(&project, &library)?,
+                format,
+                Some("runs"),
+                &["database", "status", "request_summary", "latest_activity"],
+            )
         }
         Action::Models { agent } => print_json(&qiao_agents::models::catalog(&agent)?),
         Action::ModelPolicy { mode } => {
@@ -535,14 +712,24 @@ fn main() -> Result<ExitCode> {
                 ensure!(body.len() <= 256 * 1024, "export policy exceeds 256 KiB");
                 flow.export_policy_toml = Some(body);
             }
-            print_json(&backend::submit(&db, &flow, &request, project.as_deref())?)
+            print_json(&backend::submit(&db, flow, &request, project.as_deref())?)
         }
-        Action::Status { id } => {
+        Action::Status { id, format } => {
             let inbox = Inbox::open_read_only(&db)?;
             if let Some(id) = id {
-                print_json(&inbox.get(id)?)
+                output::show(
+                    &inbox.get(id)?,
+                    format,
+                    None,
+                    &["id", "agent", "status", "instruction"],
+                )
             } else {
-                print_json(&inbox.list()?)
+                output::show(
+                    &inbox.list()?,
+                    format,
+                    None,
+                    &["id", "agent", "status", "instruction"],
+                )
             }
         }
         Action::Guidance { task, text } => {
@@ -579,7 +766,12 @@ fn main() -> Result<ExitCode> {
             default_effort,
             feedback.as_deref(),
         )?),
-        Action::Attempts { id } => print_json(&Inbox::open_read_only(&db)?.attempts(id)?),
+        Action::Attempts { id, format } => output::show(
+            &Inbox::open_read_only(&db)?.attempts(id)?,
+            format,
+            None,
+            &["number", "status", "requested_model", "worktree"],
+        ),
         Action::DispatchPlan { task } => {
             print_json(&Inbox::open_read_only(&db)?.dispatch_plan(task)?)
         }
@@ -589,23 +781,28 @@ fn main() -> Result<ExitCode> {
             attempt,
             after,
             limit,
-        } => print_json(&Inbox::open_read_only(&db)?.activity(task, attempt, after, limit)?),
-        Action::Usage => print_json(&Inbox::open_read_only(&db)?.usage()?),
+            follow,
+        } => output::activity(&db, task, attempt, after, limit, follow),
+        Action::Usage { format } => output::show(
+            &Inbox::open_read_only(&db)?.usage()?,
+            format,
+            Some("agents"),
+            &[
+                "agent",
+                "attempts",
+                "reported_attempts",
+                "tokens.input_tokens",
+                "tokens.output_tokens",
+            ],
+        ),
         Action::CheckLog {
             task,
             attempt,
             offset,
             limit,
             raw,
-        } => {
-            let page = check_log::read(&db, task, attempt, offset, limit)?;
-            if raw {
-                std::io::stdout().lock().write_all(&page.data)?;
-                Ok(())
-            } else {
-                print_json(&page)
-            }
-        }
+            follow,
+        } => output::check(&db, task, attempt, offset, limit, raw, follow),
         Action::Work {
             agent,
             project,
@@ -652,18 +849,23 @@ fn main() -> Result<ExitCode> {
             check,
         } => {
             let project = driver_project(&Inbox::open(&db)?, project.as_deref())?;
+            let mut options = RunOptions {
+                project: project.as_ref().map(|p| p.root.clone()),
+                work_dir,
+                check,
+                checks: None,
+                worktree_setup: None,
+                concurrency,
+                check_idle_timeout_secs,
+                check_wall_timeout_secs,
+            };
+            options.apply_config(config::Config::load(options.project.as_deref())?, &db);
             let _driver = background::foreground_guard(&db)?;
             let complete = runner::drive(
                 &db,
                 project.as_ref(),
-                &work_dir,
                 Some(Duration::from_secs(wait)),
-                concurrency,
-                &check,
-                runner::TimeoutOverrides {
-                    idle_secs: check_idle_timeout_secs,
-                    wall_secs: check_wall_timeout_secs,
-                },
+                &options,
             )?;
             print_json(&Inbox::open_read_only(&db)?.list()?)?;
             if !complete {
@@ -685,26 +887,18 @@ fn main() -> Result<ExitCode> {
             explicit_db,
             library.as_deref(),
         )?),
-        Action::Events { after, limit } => {
-            print_json(&Inbox::open_read_only(&db)?.events(after, limit)?)
-        }
+        Action::Events {
+            after,
+            limit,
+            follow,
+        } => output::events(&db, after, limit, follow),
+        Action::DriverLog { lines, follow } => output::driver_log(&db, lines, follow),
+        Action::Stop => print_json(&background::stop(&db)?),
         Action::Driver => print_json(&background::status(&db)?),
         Action::Start(opts) => print_json(&backend::start(&db, &opts)?),
         Action::Resume => print_json(&backend::resume(&db)?),
         Action::RunConfig => print_json(&background::saved_config(&db)?),
-        Action::Service { resume, options } => background::serve(&db, &options, resume, || {
-            let project = driver_project(&backend::existing(&db)?, options.project.as_deref())?;
-            runner::drive(
-                &db,
-                project.as_ref(),
-                &options.work_dir,
-                None,
-                options.concurrency,
-                &options.check,
-                options.check_timeouts(),
-            )
-            .map(|_| ())
-        }),
+        Action::Service { resume } => background::serve_launch(&db, resume),
         Action::ExternalReady => runner::external_ready_hook(),
         Action::RunAttempt {
             agent,
@@ -748,29 +942,20 @@ fn main() -> Result<ExitCode> {
             mode,
             target_branch,
             message,
-        } => {
-            let approved = backend::approve(
-                &db,
-                &project,
-                task,
-                &expect,
-                review_revision,
-                DeliveryOptions {
-                    mode,
-                    target_branch,
-                    message,
-                },
-            )?;
-            if let Some(delivery) = approved.delivery {
-                println!(
-                    "Approved {expect} (review revision {review_revision}) on {} at {}",
-                    delivery.target_branch, delivery.delivered_commit
-                );
-            } else {
-                println!("Approved {expect} (review revision {review_revision})");
-            }
-            Ok(())
-        }
+            cleanup,
+        } => print_json(&backend::approve_and_cleanup(
+            &db,
+            &project,
+            task,
+            &expect,
+            review_revision,
+            DeliveryOptions {
+                mode,
+                target_branch,
+                message,
+            },
+            cleanup,
+        )?),
     }?;
     Ok(ExitCode::SUCCESS)
 }

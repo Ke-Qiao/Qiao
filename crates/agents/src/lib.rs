@@ -26,6 +26,7 @@ pub struct ExecutionOptions<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub timeouts: ExecutionTimeouts,
     pub codex_cargo_target_dir: Option<&'a Path>,
+    pub cache_env: &'a [(String, std::path::PathBuf)],
     pub claude_tools_profile: Option<ClaudeToolsProfile>,
 }
 
@@ -36,6 +37,7 @@ impl Default for ExecutionOptions<'_> {
             reasoning_effort: None,
             timeouts: DEFAULT_AGENT_TIMEOUTS,
             codex_cargo_target_dir: None,
+            cache_env: &[],
             claude_tools_profile: None,
         }
     }
@@ -220,6 +222,7 @@ async fn execute(
                 options.model,
                 options.reasoning_effort,
                 options.codex_cargo_target_dir,
+                options.cache_env,
                 cancel,
             )
             .await?
@@ -238,6 +241,9 @@ async fn execute(
         }
         _ => bail!("unknown native agent: {agent}"),
     };
+    if edit {
+        cmd.envs(options.cache_env.iter().map(|(k, v)| (k, v)));
+    }
     let agy_input;
     let input = if agent == "agy-cli" {
         agy_input = agy::prompt(instruction)?;
@@ -597,6 +603,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
                 None,
                 None,
                 None,
+                &[],
                 &|| Ok(false),
             ))
         };

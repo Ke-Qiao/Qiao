@@ -211,7 +211,15 @@ impl Planner {
     }
 
     fn prepare(&self, tx: &Transaction, id: i64, result: &str) -> Result<DispatchPlan> {
-        let plan = DispatchPlan::parse(result, &self.config)?;
+        let mut plan = DispatchPlan::parse(result, &self.config)?;
+        let defaults: (Option<String>, Option<String>) = if crate::inbox::has_table(
+            tx,
+            "qiao_pipeline_template",
+        )? {
+            tx.query_row("SELECT json_extract(body,'$.default_model'),json_extract(body,'$.default_effort') FROM qiao_pipeline_template", [], |r| Ok((r.get(0)?, r.get(1)?)))?
+        } else {
+            (None, None)
+        };
         // Future worker results are size-checked at claim time. The planner's
         // known handoff, including JSON escaping, must already fit at publication.
         let handoff = serde_json::json!({"task_id":id,"agent":self.agent,"result":plan.summary});
@@ -223,7 +231,7 @@ impl Planner {
             [id],
             |r| r.get(0),
         )?;
-        for task in &plan.tasks {
+        for task in &mut plan.tasks {
             if contracts {
                 // Migrated planners may predate registration of their future workers.
                 let registered: bool = tx.query_row(
@@ -259,6 +267,14 @@ impl Planner {
                             .is_some(),
                         "MCP coding requires a pinned Git project"
                     );
+                }
+                if svc.adapter.transport == TransportKind::NativeCli {
+                    if task.model.is_none() {
+                        task.model.clone_from(&defaults.0);
+                    }
+                    if task.reasoning_effort.is_none() {
+                        task.reasoning_effort.clone_from(&defaults.1);
+                    }
                 }
                 crate::pipeline::validate_worker_choices(
                     &svc,

@@ -34,7 +34,7 @@ pub(super) enum Operation {
     Inventory,
     ProjectRuns {
         project: PathBuf,
-        library: PathBuf,
+        library: Option<PathBuf>,
     },
     Models {
         agent: String,
@@ -83,6 +83,10 @@ pub(super) enum Operation {
         limit: usize,
     },
     Driver,
+    Stop,
+    Templates,
+    #[serde(alias = "gc")]
+    Cleanup(crate::gc::Options),
     Start(RunOptions),
     Resume {},
     RunConfig {},
@@ -163,6 +167,7 @@ pub(super) enum Operation {
         mode: Option<DeliveryMode>,
         target_branch: Option<String>,
         message: Option<String>,
+        cleanup: Option<bool>,
     },
 }
 
@@ -179,6 +184,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::Doctor => to_value(qiao_agents::discover())?,
         Operation::Inventory => to_value(inventory::inspect(db)?)?,
         Operation::ProjectRuns { project, library } => {
+            let library = crate::project_library(&project, library)?;
             to_value(crate::project_runs::list(&project, &library)?)?
         }
         Operation::Models { agent } => to_value(qiao_agents::models::catalog(&agent)?)?,
@@ -212,24 +218,10 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             pipeline,
             request,
             project,
-        } => to_value(backend::submit(
-            db,
-            &pipeline,
-            &request,
-            project.as_deref(),
-        )?)?,
+        } => to_value(backend::submit(db, pipeline, &request, project.as_deref())?)?,
         Operation::SubmitAuto { request, project } => {
-            let pipeline = if project.is_some() {
-                serde_json::from_str(include_str!("../../../examples/dispatch.json"))?
-            } else {
-                serde_json::from_value(json!({"nodes": [{
-                    "id": "auto",
-                    "agent": "agy-cli",
-                    "role": "plan",
-                    "instruction": "根据用户描述的目标自主规划步骤并完成文本交付。"
-                }]}))?
-            };
-            to_value(backend::submit(db, &pipeline, &request, project.as_deref())?)?
+            let pipeline = crate::templates::auto(project.is_some())?;
+            to_value(backend::submit(db, pipeline, &request, project.as_deref())?)?
         }
         Operation::Enqueue { agent, instruction } => {
             to_value(Inbox::open(db)?.enqueue(&agent, &instruction)?)?
@@ -243,6 +235,9 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             let events = Inbox::open_read_only(db)?.events(after, limit)?;
             json!({"next_cursor": events.last().map_or(after, |event| event.seq), "events": events})
         }
+        Operation::Cleanup(opts) => to_value(crate::gc::clean(db, &opts)?)?,
+        Operation::Templates => to_value(crate::templates::list()?)?,
+        Operation::Stop => to_value(background::stop(db)?)?,
         Operation::Driver => to_value(background::status(db)?)?,
         Operation::Start(options) => to_value(backend::start(db, &options)?)?,
         Operation::Resume {} => to_value(backend::resume(db)?)?,
@@ -345,7 +340,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             mode,
             target_branch,
             message,
-        } => to_value(backend::approve(
+            cleanup,
+        } => to_value(backend::approve_and_cleanup(
             db,
             &project,
             task,
@@ -356,6 +352,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
                 target_branch,
                 message,
             },
+            cleanup,
         )?)?,
     })
 }
