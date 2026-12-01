@@ -13,7 +13,7 @@ use qiao_core::{
 use qiao_sys::supervisor::ExecutionTimeouts;
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, DirBuilder, OpenOptions},
     io::{ErrorKind, Read, Seek, Write},
     os::unix::{
@@ -32,10 +32,12 @@ pub const DEFAULT_CHECK_TIMEOUTS: ExecutionTimeouts = ExecutionTimeouts {
     wall: Duration::from_secs(DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS as u64),
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct IntegrateOptions<'a> {
     pub timeouts: ExecutionTimeouts,
     pub build_cache_dir: Option<&'a Path>,
+    /// Outer environment value used for both cache selection and the child check.
+    pub cargo_target_dir: Option<OsString>,
 }
 
 impl Default for IntegrateOptions<'_> {
@@ -43,6 +45,7 @@ impl Default for IntegrateOptions<'_> {
         Self {
             timeouts: DEFAULT_CHECK_TIMEOUTS,
             build_cache_dir: None,
+            cargo_target_dir: std::env::var_os("CARGO_TARGET_DIR"),
         }
     }
 }
@@ -818,18 +821,17 @@ fn build_cache_env_for_check(
     check: &[String],
     cache_dir: Option<&Path>,
     process_cargo_target_dir: Option<&OsStr>,
-) -> Result<Vec<(String, PathBuf)>> {
-    let mut envs = Vec::new();
-    let Some(cache_dir) = cache_dir else {
-        return Ok(envs);
+) -> Result<Vec<(String, Option<PathBuf>)>> {
+    let target = if let Some(cache_dir) = cache_dir
+        && process_cargo_target_dir.is_none_or(OsStr::is_empty)
+        && worktree.join("Cargo.toml").is_file()
+        && !check_overrides_env_var(check, "CARGO_TARGET_DIR")
+    {
+        Some(prepare_cargo_target_dir(cache_dir, project_root, worktree)?)
+    } else {
+        process_cargo_target_dir.map(PathBuf::from)
     };
-    let has_explicit_cargo_target = process_cargo_target_dir.is_some_and(|v| !v.is_empty())
-        || check_overrides_env_var(check, "CARGO_TARGET_DIR");
-    if worktree.join("Cargo.toml").is_file() && !has_explicit_cargo_target {
-        let target = prepare_cargo_target_dir(cache_dir, project_root, worktree)?;
-        envs.push(("CARGO_TARGET_DIR".to_owned(), target));
-    }
-    Ok(envs)
+    Ok(vec![("CARGO_TARGET_DIR".to_owned(), target)])
 }
 
 fn admin(path: &Path) -> Result<PathBuf> {
@@ -871,7 +873,7 @@ fn check_command(
     log: &Path,
     check: &[String],
     timeouts: ExecutionTimeouts,
-    extra_env: &[(String, PathBuf)],
+    extra_env: &[(String, Option<PathBuf>)],
     cancel: &dyn Fn() -> Result<bool>,
     record: &RecordCheck<'_>,
 ) -> Result<()> {
@@ -915,7 +917,11 @@ exec "$@" </dev/null
         .stdout(file.try_clone()?)
         .stderr(file.try_clone()?);
     for (key, value) in extra_env {
-        command.env(key, value);
+        if let Some(value) = value {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
     }
     #[cfg(target_os = "linux")]
     // SAFETY: setsid is async-signal-safe and does not allocate.
@@ -1082,7 +1088,7 @@ pub fn integrate_cancellable_with_options(
         &path,
         check,
         options.build_cache_dir,
-        std::env::var_os("CARGO_TARGET_DIR").as_deref(),
+        options.cargo_target_dir.as_deref(),
     )?;
     check_command(
         &path,
@@ -2346,107 +2352,69 @@ mod tests {
             0o700
         );
 
-        // Integration check lazily creates 0700 cache and injects CARGO_TARGET_DIR outside both repo and worktree.
-        let tree_auto = work_dir.join("int-auto");
-        let record_out = tmp.path().join("observed-auto.txt");
-        integrate_cancellable_with_options(
-            &source,
-            &tree_auto,
-            std::slice::from_ref(&change),
-            &[
-                "/bin/sh".into(),
-                "-c".into(),
-                format!(
-                    "printf '%s' \"${{CARGO_TARGET_DIR:-UNSET}}\" > '{}'",
-                    record_out.display()
-                ),
-            ],
-            IntegrateOptions {
-                timeouts: DEFAULT_CHECK_TIMEOUTS,
-                build_cache_dir: Some(&cache_dir),
-            },
-            &|| Ok(false),
-            &|_, _, _| Ok(()),
-        )?;
-        let observed = PathBuf::from(fs::read_to_string(&record_out)?);
+        let observed_target = |name: &str,
+                               build_cache_dir: Option<&Path>,
+                               outer_target: Option<&OsStr>,
+                               command_target: Option<&Path>|
+         -> Result<String> {
+            let tree = work_dir.join(name);
+            let mut check = Vec::new();
+            if let Some(target) = command_target {
+                check.extend([
+                    "/usr/bin/env".to_owned(),
+                    format!("CARGO_TARGET_DIR={}", target.display()),
+                ]);
+            }
+            check.extend([
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                r#"printf '%s' "${CARGO_TARGET_DIR-UNSET}" > observed-target"#.to_owned(),
+            ]);
+            integrate_cancellable_with_options(
+                &source,
+                &tree,
+                std::slice::from_ref(&change),
+                &check,
+                IntegrateOptions {
+                    timeouts: DEFAULT_CHECK_TIMEOUTS,
+                    build_cache_dir,
+                    cargo_target_dir: outer_target.map(OsStr::to_owned),
+                },
+                &|| Ok(false),
+                &|_, _, _| Ok(()),
+            )?;
+            Ok(fs::read_to_string(tree.join("observed-target"))?)
+        };
+
+        let outer = tmp.path().join("outer-target");
+        assert_eq!(
+            observed_target(
+                "int-preset",
+                Some(&cache_dir),
+                Some(outer.as_os_str()),
+                None
+            )?,
+            outer.to_string_lossy()
+        );
+        let explicit = tmp.path().join("explicit-target");
+        assert_eq!(
+            observed_target("int-override", Some(&cache_dir), None, Some(&explicit))?,
+            explicit.to_string_lossy()
+        );
+        assert!(!cache_dir.exists(), "overrides must skip cache creation");
+        assert_eq!(observed_target("int-disabled", None, None, None)?, "UNSET");
+
+        let observed = PathBuf::from(observed_target("int-auto", Some(&cache_dir), None, None)?);
         let expected_target = cache_dir.join("cargo-target").canonicalize()?;
         assert_eq!(observed, expected_target);
         assert!(!observed.starts_with(source.root.canonicalize()?));
-        assert!(!observed.starts_with(tree_auto.canonicalize()?));
+        assert!(!observed.starts_with(work_dir.join("int-auto").canonicalize()?));
         assert_eq!(
             fs::metadata(&cache_dir)?.permissions().mode() & 0o777,
             0o700
         );
-        assert_eq!(
-            fs::metadata(&observed)?.permissions().mode() & 0o777,
-            0o700
-        );
+        assert_eq!(fs::metadata(&observed)?.permissions().mode() & 0o777, 0o700);
 
-        // Explicit `env CARGO_TARGET_DIR=...` in check command is respected and not overwritten.
-        let explicit_target = tmp.path().join("explicit-target");
-        let tree_override = work_dir.join("int-override");
-        let override_out = tmp.path().join("observed-override.txt");
-        integrate_cancellable_with_options(
-            &source,
-            &tree_override,
-            std::slice::from_ref(&change),
-            &[
-                "/usr/bin/env".into(),
-                format!("CARGO_TARGET_DIR={}", explicit_target.display()),
-                "/bin/sh".into(),
-                "-c".into(),
-                format!(
-                    "printf '%s' \"${{CARGO_TARGET_DIR:-UNSET}}\" > '{}'",
-                    override_out.display()
-                ),
-            ],
-            IntegrateOptions {
-                timeouts: DEFAULT_CHECK_TIMEOUTS,
-                build_cache_dir: Some(&cache_dir),
-            },
-            &|| Ok(false),
-            &|_, _, _| Ok(()),
-        )?;
-        assert_eq!(
-            fs::read_to_string(&override_out)?,
-            explicit_target.to_string_lossy()
-        );
-
-        // Explicit process env CARGO_TARGET_DIR prevents auto-injection.
-        let planned_with_env = build_cache_env_for_check(
-            &source.root,
-            &tree_auto,
-            &["cargo".into(), "test".into()],
-            Some(&cache_dir),
-            Some(OsStr::new("/tmp/user-target")),
-        )?;
-        assert!(planned_with_env.is_empty());
-
-        // Cache disabled (`None`) injects nothing.
-        let tree_disabled = work_dir.join("int-disabled");
-        let disabled_out = tmp.path().join("observed-disabled.txt");
-        integrate_cancellable_with_options(
-            &source,
-            &tree_disabled,
-            std::slice::from_ref(&change),
-            &[
-                "/bin/sh".into(),
-                "-c".into(),
-                format!(
-                    "printf '%s' \"${{CARGO_TARGET_DIR:-UNSET}}\" > '{}'",
-                    disabled_out.display()
-                ),
-            ],
-            IntegrateOptions {
-                timeouts: DEFAULT_CHECK_TIMEOUTS,
-                build_cache_dir: None,
-            },
-            &|| Ok(false),
-            &|_, _, _| Ok(()),
-        )?;
-        // Unless outer test runner explicitly set CARGO_TARGET_DIR, it stays UNSET.
-        let expected_disabled = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "UNSET".into());
-        assert_eq!(fs::read_to_string(&disabled_out)?, expected_disabled);
         Ok(())
     }
 }

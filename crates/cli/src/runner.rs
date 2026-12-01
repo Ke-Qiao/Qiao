@@ -513,6 +513,7 @@ fn integration_output(
         git::IntegrateOptions {
             timeouts,
             build_cache_dir: effective_cache,
+            ..Default::default()
         },
         &|| inbox.is_cancelled(),
         &|cwd, pid, log| record_process(inbox, task.id, token, cwd, pid, Some(log)),

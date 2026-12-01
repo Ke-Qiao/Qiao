@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Serialize)]
@@ -182,6 +182,18 @@ fn schema_version(db: &Connection) -> Result<(i32, i32)> {
     )?)
 }
 
+fn sqlite_path(path: &Path) -> Result<PathBuf> {
+    // SQLite's NOFOLLOW also rejects symlinked parents, including /var on macOS.
+    // Resolve only the parent so SQLite can still reject a symlink at the filename.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(dir
+        .canonicalize()?
+        .join(path.file_name().context("expected a database file")?))
+}
+
 impl Inbox {
     /// Opens a private SQLite file and creates missing parent directories.
     pub fn open(path: &Path) -> Result<Self> {
@@ -211,11 +223,12 @@ impl Inbox {
         let metadata = fs::symlink_metadata(path)?;
         ensure!(metadata.is_file(), "inbox must be a regular file");
         ensure!(
-            metadata.permissions().mode() & 0o077 == 0,
-            "inbox requires owner-only permissions"
+            metadata.permissions().mode() & 0o7777 == 0o600,
+            "inbox requires owner-only read/write permissions (0600)"
         );
+        let path = sqlite_path(path)?;
         let mut db = Connection::open_with_flags(
-            path,
+            &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(Duration::from_secs(5))?;
@@ -243,7 +256,7 @@ impl Inbox {
             if version < 4 {
                 crate::models::migrate(&tx)?;
             }
-            crate::state_machine::migrate_v5(&tx, Some(path))?;
+            crate::state_machine::migrate_v5(&tx, Some(&path))?;
             crate::retry::install_attempt_tracking(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -292,7 +305,7 @@ impl Inbox {
         crate::review::migrate(&tx)?;
         crate::dispatch::migrate(&tx)?;
         crate::models::migrate(&tx)?;
-        crate::state_machine::migrate_v5(&tx, Some(path))?;
+        crate::state_machine::migrate_v5(&tx, Some(&path))?;
         crate::retry::install_attempt_tracking(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -750,15 +763,8 @@ impl Inbox {
             meta.permissions().mode() & 0o077 == 0,
             "inbox requires owner-only permissions"
         );
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let path = dir
-            .canonicalize()?
-            .join(path.file_name().context("expected a database file")?);
         let conn = Connection::open_with_flags(
-            path,
+            sqlite_path(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(busy_timeout)?;
@@ -960,6 +966,29 @@ mod tests {
         assert!(Inbox::open(&link).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         assert!(Inbox::open(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn open_existing_accepts_a_symlinked_parent_but_requires_a_regular_0600_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = temp.path().join("runs/run.sqlite");
+        Inbox::open(&db)?;
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink("runs", &alias)?;
+
+        let path = alias.join("run.sqlite");
+        let task = Inbox::open_existing(&path)?.enqueue("codex", "review")?;
+        assert_eq!(
+            Inbox::open_read_only(&db)?.get(task.id)?.instruction,
+            "review"
+        );
+
+        let link = alias.join("link.sqlite");
+        std::os::unix::fs::symlink("run.sqlite", &link)?;
+        assert!(Inbox::open_existing(&link).is_err());
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o700))?;
+        assert!(Inbox::open_existing(&path).is_err());
         Ok(())
     }
 
