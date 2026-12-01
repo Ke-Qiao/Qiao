@@ -104,6 +104,7 @@ extension WorkbenchStore {
         let inventory = try await withTaskCancellationHandler { try await scan.value } onCancel: { scan.cancel() }
         var preview = StorageCleanupPreview(totalBytes: inventory.bytes)
         guard !inventory.databases.isEmpty else { return preview }
+        let rootPath = ProjectRunsScanner.canonicalPath(root.path)
         let bin = try requireExecutable()
         let records = Dictionary(runs.map { (ProjectRunsScanner.canonicalPath($0.databasePath), $0) },
                                  uniquingKeysWith: { first, _ in first })
@@ -126,7 +127,8 @@ extension WorkbenchStore {
                 preview.skipped.merge(report.skippedRuns) { _, new in new }
                 for active in report.skippedActiveRuns { preview.skipped[active] = "运行中或已锁定" }
                 if report.canClean {
-                    let name = db.deletingLastPathComponent() == root ? db.lastPathComponent : db.deletingLastPathComponent().lastPathComponent
+                    let parent = db.deletingLastPathComponent()
+                    let name = parent.path == rootPath ? db.lastPathComponent : parent.lastPathComponent
                     preview.candidates.append(CleanupCandidate(database: db, title: record?.title ?? name, group: group,
                         report: report, cursor: snap.cursor, keepLatestAttempt: keep, fileNumber: fileNumber))
                 }
@@ -144,7 +146,7 @@ extension WorkbenchStore {
             let client = QiaoIPCClient(executableURL: bin, databaseURL: candidate.database)
             defer { Task { await client.close() } }
             do {
-                let root = managedRunsRootURL.resolvingSymlinksInPath().path
+                let root = ProjectRunsScanner.canonicalPath(managedRunsRootURL.path)
                 guard path.hasPrefix(root + "/"), try RunsDiskInventory.fileNumber(candidate.database) == candidate.fileNumber else {
                     result.skipped[path] = "数据库已更换"
                     continue

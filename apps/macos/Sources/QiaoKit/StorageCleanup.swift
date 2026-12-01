@@ -55,7 +55,7 @@ struct RunsDiskInventory: Sendable {
 
     static func fileNumber(_ url: URL) throws -> UInt64 {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard url.resolvingSymlinksInPath().path == url.path,
+        guard ProjectRunsScanner.canonicalPath(url.path) == url.path,
               attrs[.type] as? FileAttributeType == .typeRegular,
               let number = attrs[.systemFileNumber] as? NSNumber else {
             throw QiaoAPIError(code: "database_path", message: "运行数据库路径已改变。")
@@ -68,7 +68,7 @@ struct RunsDiskInventory: Sendable {
         guard try root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
             throw QiaoAPIError(code: "library_path", message: "运行库必须是本地目录。")
         }
-        let root = root.resolvingSymlinksInPath().standardizedFileURL
+        let root = URL(fileURLWithPath: ProjectRunsScanner.canonicalPath(root.path), isDirectory: true)
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .linkCountKey, .fileResourceIdentifierKey]
         var readError: Error?
         guard let entries = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys), errorHandler: { _, error in
@@ -86,7 +86,9 @@ struct RunsDiskInventory: Sendable {
             result.bytes += Int64(info.fileSize ?? 0)
             let loose = entries.level == 1 && ["db", "sqlite", "sqlite3"].contains(file.pathExtension)
             let named = entries.level == 2 && ["run.sqlite", "inbox.sqlite"].contains(file.lastPathComponent)
-            if (named || loose) && info.linkCount == 1 { result.databases.append(file) }
+            if (named || loose) && info.linkCount == 1 {
+                result.databases.append(URL(fileURLWithPath: ProjectRunsScanner.canonicalPath(file.path)))
+            }
         }
         if let readError { throw readError }
         result.databases.sort { $0.path < $1.path }

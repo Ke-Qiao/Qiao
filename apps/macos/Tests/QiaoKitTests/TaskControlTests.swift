@@ -149,7 +149,7 @@ struct TaskControlTests {
         let id = try #require(ids["code"])
         try claimCodingTask(binary: binary, db: db, work: work, task: id)
         let active = try await client.cleanup(dryRun: true)
-        #expect(active.skippedActiveRuns == [db.resolvingSymlinksInPath().path] && active.plannedWorktrees.isEmpty)
+        #expect(active.skippedActiveRuns == [ProjectRunsScanner.canonicalPath(db.path)] && active.plannedWorktrees.isEmpty)
         let path = try #require(try await client.attempts(task: id).last?.worktree)
         _ = try await client.cancelTask(task: id)
         _ = try await client.cancel()

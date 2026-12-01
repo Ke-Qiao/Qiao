@@ -11,8 +11,9 @@ struct WorkbenchControlsTests {
         let defaults: UserDefaults
         let suite = "qiao-workbench-" + UUID().uuidString
         init() throws {
-            root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            root = URL(fileURLWithPath: ProjectRunsScanner.canonicalPath(directory.path), isDirectory: true)
             defaults = try #require(UserDefaults(suiteName: suite))
         }
         func remove() {
@@ -238,6 +239,29 @@ struct WorkbenchControlsTests {
         #expect(receipt.removedWorktrees == ["/old"] && receipt.skippedActiveRuns == ["/live"])
         #expect(receipt.errors["/busy"] == "changed" && receipt.skippedRuns["/copy"] == "copied_database")
         #expect(receipt.plannedRefs.count == 1 && receipt.prunedRefs.isEmpty && receipt.removedLogs.isEmpty)
+    }
+
+    @Test func cleanupInventoryUsesCanonicalPathsAndRejectsSymbolicLinks() throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let fm = FileManager.default
+        let parent = f.root.appendingPathComponent("library")
+        let runs = parent.appendingPathComponent("Runs")
+        try fm.createDirectory(at: runs, withIntermediateDirectories: true)
+        let db = runs.appendingPathComponent("loose.sqlite")
+        try Data([1]).write(to: db)
+        let linkedDB = runs.appendingPathComponent("linked.sqlite")
+        try fm.createSymbolicLink(at: linkedDB, withDestinationURL: db)
+        let alias = f.root.appendingPathComponent("alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: parent)
+
+        let runsViaAlias = alias.appendingPathComponent("Runs")
+        let inventory = try RunsDiskInventory.scan(runsViaAlias)
+        #expect(inventory.databases.map(\.path) == [db.path])
+        _ = try RunsDiskInventory.fileNumber(db)
+        #expect(throws: QiaoAPIError.self) { try RunsDiskInventory.fileNumber(linkedDB) }
+        #expect(throws: QiaoAPIError.self) { try RunsDiskInventory.fileNumber(runsViaAlias.appendingPathComponent("loose.sqlite")) }
+        #expect(throws: QiaoAPIError.self) { try RunsDiskInventory.scan(alias) }
     }
 
     @Test func cleanupWizardRechecksLockedRunsAndOnlyDeletesConfirmedArtifacts() async throws {
