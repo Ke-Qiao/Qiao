@@ -1,10 +1,32 @@
 import QiaoKit
 import SwiftUI
 
+private struct RerunDestination: Equatable {
+    let store: WorkbenchStore
+    let ui: UIState
+    let opensMainWindow: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.store === rhs.store && lhs.ui === rhs.ui && lhs.opensMainWindow == rhs.opensMainWindow
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var rerunDestination: RerunDestination?
+}
+
+extension View {
+    public func rerunDestination(store: WorkbenchStore, ui: UIState, opensMainWindow: Bool = false) -> some View {
+        environment(\.rerunDestination, RerunDestination(store: store, ui: ui, opensMainWindow: opensMainWindow))
+    }
+}
+
 struct RunInspector: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
     let run: RunRecord
+    @Environment(\.rerunDestination) private var rerunDestination
+    @Environment(\.openWindow) private var openWindow
 
     @State private var copied: String?
     @State private var isDriverLogExpanded = false
@@ -162,6 +184,13 @@ struct RunInspector: View {
                 if let snapshot = store.snapshot, !snapshot.tasks.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         SectionLabel("管线复用")
+                        Button {
+                            if rerunDestination?.opensMainWindow == true { openWindow(id: "main") }
+                            (rerunDestination?.ui ?? ui).openRerun(run, in: rerunDestination?.store ?? store)
+                        } label: {
+                            Label("以此运行为起点新建…", systemImage: "plus.square.on.square")
+                        }
+                        .controlSize(.small)
                         HStack {
                             Text("将本次运行的任务图拓扑与通用指令提取为可编辑模板。")
                                 .font(.caption)

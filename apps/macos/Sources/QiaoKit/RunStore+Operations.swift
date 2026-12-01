@@ -1,5 +1,12 @@
 import Foundation
 
+public struct RerunDraft: Equatable, Sendable {
+    public let projectPath: String?
+    public let checkCommand: [String]
+    public let pipeline: PipelineWire
+    public let request: String
+}
+
 extension WorkbenchStore {
     // MARK: - Environment Diagnostics & Catalog Probing
 
@@ -79,6 +86,88 @@ extension WorkbenchStore {
         return out
     }
 
+    // MARK: - Storage cleanup
+
+    public var runsDirectory: URL { managedRunsRootURL }
+
+    private func cleanupGroup(status: String, archived: Bool) -> CleanupRunGroup? {
+        if archived && ["completed", "cancelled", "failed"].contains(status) { return .archived }
+        if status == "completed" { return .completed }
+        if status == "cancelled" { return .cancelled }
+        return nil
+    }
+
+    public func previewStorageCleanup() async throws -> StorageCleanupPreview {
+        if isPreview { return StorageCleanupPreview(totalBytes: 0) }
+        let root = managedRunsRootURL
+        let scan = Task.detached(priority: .utility) { try RunsDiskInventory.scan(root) }
+        let inventory = try await withTaskCancellationHandler { try await scan.value } onCancel: { scan.cancel() }
+        var preview = StorageCleanupPreview(totalBytes: inventory.bytes)
+        guard !inventory.databases.isEmpty else { return preview }
+        let bin = try requireExecutable()
+        let records = Dictionary(runs.map { (ProjectRunsScanner.canonicalPath($0.databasePath), $0) },
+                                 uniquingKeysWith: { first, _ in first })
+        for db in inventory.databases {
+            try Task.checkCancellation()
+            let path = db.path
+            let client = QiaoIPCClient(executableURL: bin, databaseURL: db)
+            defer { Task { await client.close() } }
+            do {
+                let fileNumber = try RunsDiskInventory.fileNumber(db)
+                let snap = try await client.snapshot()
+                let record = records[path]
+                guard let group = cleanupGroup(status: snap.status, archived: record?.isArchived == true) else {
+                    preview.skipped[path] = snap.status
+                    continue
+                }
+                let keep = snap.status == "completed" && snap.approval == nil && snap.tasks.contains(where: \.isIntegrator)
+                let report = try await client.cleanup(dryRun: true, keepLatestAttempt: keep)
+                preview.errors.merge(report.errors) { _, new in new }
+                preview.skipped.merge(report.skippedRuns) { _, new in new }
+                for active in report.skippedActiveRuns { preview.skipped[active] = "运行中或已锁定" }
+                if report.canClean {
+                    let name = db.deletingLastPathComponent() == root ? db.lastPathComponent : db.deletingLastPathComponent().lastPathComponent
+                    preview.candidates.append(CleanupCandidate(database: db, title: record?.title ?? name, group: group,
+                        report: report, cursor: snap.cursor, keepLatestAttempt: keep, fileNumber: fileNumber))
+                }
+            } catch { preview.errors[path] = error.localizedDescription }
+        }
+        return preview
+    }
+
+    public func applyStorageCleanup(_ preview: StorageCleanupPreview) async throws -> StorageCleanupResult {
+        var result = StorageCleanupResult()
+        guard !isPreview else { return result }
+        let bin = try requireExecutable()
+        for candidate in preview.candidates {
+            let path = candidate.database.path
+            let client = QiaoIPCClient(executableURL: bin, databaseURL: candidate.database)
+            defer { Task { await client.close() } }
+            do {
+                let root = managedRunsRootURL.resolvingSymlinksInPath().path
+                guard path.hasPrefix(root + "/"), try RunsDiskInventory.fileNumber(candidate.database) == candidate.fileNumber else {
+                    result.skipped[path] = "数据库已更换"
+                    continue
+                }
+                let snapshot = try await client.snapshot()
+                let archived = runs.first { ProjectRunsScanner.canonicalPath($0.databasePath) == path }?.isArchived == true
+                guard snapshot.cursor == candidate.cursor,
+                      cleanupGroup(status: snapshot.status, archived: archived) == candidate.group,
+                      try await client.cleanup(dryRun: true, keepLatestAttempt: candidate.keepLatestAttempt) == candidate.report else {
+                    result.skipped[path] = "预览后状态或清理范围已改变"
+                    continue
+                }
+                let receipt = try await client.cleanup(dryRun: false, keepLatestAttempt: candidate.keepLatestAttempt)
+                result.reclaimedBytes += receipt.reclaimedBytes
+                result.worktrees += receipt.removedWorktrees.count
+                result.errors.merge(receipt.errors) { _, new in new }
+                result.skipped.merge(receipt.skippedRuns) { _, new in new }
+                for active in receipt.skippedActiveRuns { result.skipped[active] = "运行中或已锁定" }
+            } catch { result.errors[path] = error.localizedDescription }
+        }
+        return result
+    }
+
     // MARK: - Creating, Importing & Extracting Runs
 
     public func allocateManagedRunPaths(slug: String = "run") throws -> (dbPath: String, workDirPath: String) {
@@ -116,12 +205,17 @@ extension WorkbenchStore {
         let bin = try requireExecutable()
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: run.databasePath))
         defer { Task { await client.close() } }
+        return try await pipelineDraft(using: client)
+    }
+
+    private func pipelineDraft(using client: QiaoIPCClient, snapshot: SnapshotWire? = nil) async throws -> PipelineWire {
         do {
             if let submitted = try await client.pipelineTemplate() { return submitted }
         } catch where Self.isUnsupportedOperationError(error) {
             // Older helpers can still provide the historical graph.
         }
-        let snap = try await client.snapshot()
+        let snap: SnapshotWire
+        if let snapshot { snap = snapshot } else { snap = try await client.snapshot() }
         guard !snap.tasks.isEmpty else {
             throw QiaoAPIError(code: "empty_pipeline", message: "这个运行还没有可以保存为模板的任务。")
         }
@@ -140,6 +234,44 @@ extension WorkbenchStore {
         return PipelineTemplateStore.extractDraft(from: snap)
     }
 
+    public func draftForRerun(_ run: RunRecord) async throws -> RerunDraft {
+        let snap: SnapshotWire
+        let config: RunConfigWire?
+        let pipeline: PipelineWire
+        if isPreview, run.id == selectedRunID, let snapshot {
+            snap = snapshot
+            config = savedRunConfig
+            pipeline = PipelineTemplateStore.extractDraft(from: snapshot)
+        } else {
+            let client = QiaoIPCClient(executableURL: try requireExecutable(), databaseURL: URL(fileURLWithPath: run.databasePath))
+            defer { Task { await client.close() } }
+            snap = try await client.snapshot()
+            pipeline = try await pipelineDraft(using: client, snapshot: snap)
+            do { config = try await client.runConfig() }
+            catch where Self.isUnsupportedOperationError(error) { config = nil }
+        }
+        let instructions = snap.tasks.sorted { $0.id < $1.id }.map { ParsedTaskInstruction.parse($0.instruction) }
+        let request = run.originalRequest ?? instructions.lazy.compactMap(\.userRequest).first
+            ?? instructions.first?.coreInstruction ?? ""
+        return RerunDraft(projectPath: snap.project?.root ?? config?.project ?? run.projectPath,
+                          checkCommand: config?.check ?? run.checkCommand, pipeline: pipeline, request: request)
+    }
+
+    private func pipelineWithModelPreferences(_ pipeline: PipelineWire) -> PipelineWire {
+        var result = pipeline
+        for index in result.nodes.indices where TaskWire.nativeAgents.contains(result.nodes[index].agent) {
+            let preference = RoleModelPreference.load(for: result.nodes[index].agent, from: preferences)
+            if pipeline.defaultModel == nil && result.nodes[index].model == nil { result.nodes[index].model = preference.model }
+            if pipeline.defaultEffort == nil && result.nodes[index].reasoningEffort == nil { result.nodes[index].reasoningEffort = preference.effort }
+        }
+        return result
+    }
+
+    private func runTitle(_ title: String, request: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? String(request.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48)) : trimmed
+    }
+
     public func createPipelineRun(
         title: String,
         pipeline: PipelineWire,
@@ -156,16 +288,16 @@ extension WorkbenchStore {
         let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "run")
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: dbPath))
         defer { Task { await client.close() } }
-        _ = try await client.submit(pipeline: pipeline, request: request, projectPath: projectPath)
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? String(request.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
-            : title
+        let submitted = requireModelChoice ? pipeline : pipelineWithModelPreferences(pipeline)
+        _ = try await client.submit(pipeline: submitted, request: request, projectPath: projectPath)
+        if pipeline.hasIntegrator { rememberCheck(checkCommand, forProjectPath: projectPath) }
         let record = RunRecord(
-            title: cleanTitle,
+            title: runTitle(title, request: request),
             databasePath: dbPath,
             workDirPath: workDirPath,
             projectPath: projectPath,
             checkCommand: checkCommand,
+            originalRequest: request,
             lastKnownStatus: "pending"
         )
         runs.insert(record, at: 0)
@@ -221,17 +353,16 @@ extension WorkbenchStore {
             }
         }
 
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? String(request.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
-            : title
         let record = RunRecord(
-            title: cleanTitle,
+            title: runTitle(title, request: request),
             databasePath: dbPath,
             workDirPath: workDirPath,
             projectPath: normalizedProject,
             checkCommand: checkCommand,
+            originalRequest: request,
             lastKnownStatus: "pending"
         )
+        rememberCheck(checkCommand, forProjectPath: normalizedProject)
         runs.insert(record, at: 0)
         selectedRunID = record.id
         savePersistedRuns()
@@ -241,6 +372,8 @@ extension WorkbenchStore {
         do {
             if requireModelChoice {
                 _ = try await client.setModelPolicy(requireChoice: true)
+            } else {
+                try await applyAutoModelPreferences(using: client)
             }
             if autoStartDriver {
                 // Older helpers assign unbound text tasks to their external MCP inbox.
@@ -258,15 +391,34 @@ extension WorkbenchStore {
         }
     }
 
+    // submit_auto owns its topology. Apply desktop preferences to its queued native nodes before start.
+    private func applyAutoModelPreferences(using client: QiaoIPCClient) async throws {
+        let byAgent = Dictionary(uniqueKeysWithValues: TaskWire.nativeAgents.map {
+            ($0, RoleModelPreference.load(for: $0, from: preferences))
+        }).filter { $0.value != RoleModelPreference() }
+        guard !byAgent.isEmpty else { return }
+        for task in try await client.snapshot().tasks where task.status == "queued" {
+            guard let preference = byAgent[task.agent], let attempt = try await client.attempts(task: task.id).last else { continue }
+            let model = attempt.modelSelected == true ? nil : preference.model
+            let effort = attempt.requestedReasoningEffort == nil ? preference.effort : nil
+            if model != nil || effort != nil {
+                try await client.selectModel(task: task.id, expectedAttempt: attempt.number,
+                    choice: model.map(ModelSelectionChoice.specific) ?? .inherit,
+                    effort: effort.map(ModelSelectionChoice.specific) ?? .inherit)
+            }
+        }
+    }
+
     public func createStandaloneTaskRun(
         agent: String,
-        instruction: String
+        instruction: String,
+        title: String = ""
     ) async throws {
         if TaskWire.nativeAgents.contains(agent) {
             let pipeline = PipelineWire(nodes: [
                 PipelineNodeWire(id: "task", agent: agent, instruction: "根据用户需求交付文本结果。", role: "plan")
             ])
-            try await createPipelineRun(title: "", pipeline: pipeline, request: instruction,
+            try await createPipelineRun(title: title, pipeline: pipeline, request: instruction,
                                         projectPath: nil, checkCommand: [], autoStartDriver: true)
             return
         }
@@ -284,13 +436,13 @@ extension WorkbenchStore {
             throw error
         }
 
-        let title = String(instruction.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
         let record = RunRecord(
-            title: title,
+            title: runTitle(title, request: instruction),
             databasePath: dbPath,
             workDirPath: workDirPath,
             projectPath: nil,
             checkCommand: [],
+            originalRequest: instruction,
             lastKnownStatus: "pending"
         )
         runs.insert(record, at: 0)
@@ -328,7 +480,7 @@ extension WorkbenchStore {
             .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent)-worktrees")
             .path(percentEncoded: false)
         let suggestedCheck = existingConfig?.check ?? snap.project.map {
-            PipelinePresets.tokenizeCommand(PipelinePresets.suggestedCheckCommand(forProjectPath: $0.root))
+            PipelinePresets.tokenizeCommand(checkSuggestion(forProjectPath: $0.root).command)
         } ?? []
 
         let record = RunRecord(
@@ -380,6 +532,7 @@ extension WorkbenchStore {
                 workDirPath: workDir,
                 check: check
             )
+            rememberCheck(check, forProjectPath: projectPath)
             await refreshRun(using: activeClient, full: true)
         } catch {
             guard self.activeClient === activeClient else { return }
@@ -417,7 +570,8 @@ extension WorkbenchStore {
     public func selectModelForTask(
         taskID: Int64,
         expectedAttempt: UInt32,
-        choice: ModelSelectionChoice
+        choice: ModelSelectionChoice,
+        effort: ModelSelectionChoice = .inherit
     ) async {
         guard let activeClient else { return }
         actionsInFlight += 1
@@ -428,7 +582,7 @@ extension WorkbenchStore {
             _ = try await activeClient.selectModel(
                 task: taskID,
                 expectedAttempt: expectedAttempt,
-                choice: choice
+                choice: choice, effort: effort
             )
             guard self.activeClient === activeClient else { return }
             taskAttempts.removeValue(forKey: taskID)
@@ -437,6 +591,28 @@ extension WorkbenchStore {
             guard self.activeClient === activeClient else { return }
             bannerErrorMessage = error.localizedDescription
         }
+    }
+
+    public func assignModels(_ rows: [BatchModelAssignment], to runID: UUID) async -> [Int64: String] {
+        func failures(_ message: String) -> [Int64: String] { Dictionary(uniqueKeysWithValues: rows.map { ($0.id, message) }) }
+        guard let client = activeClient, selectedRunID == runID else { return failures("运行已切换。") }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let waiting: [AwaitingModelWire]
+        do { waiting = try await client.modelPolicy().awaiting }
+        catch { return failures(error.localizedDescription) }
+        var errors: [Int64: String] = [:]
+        for row in rows {
+            guard activeClient === client, selectedRunID == runID else { errors[row.id] = "运行已切换。"; continue }
+            guard waiting.contains(row.task) else { errors[row.id] = "这次尝试已变化或已选定模型。"; continue }
+            do {
+                try await client.selectModel(task: row.id, expectedAttempt: row.task.attempt,
+                                             choice: row.model, effort: row.effort)
+                if activeClient === client { taskAttempts.removeValue(forKey: row.id) }
+            } catch { errors[row.id] = error.localizedDescription }
+        }
+        if activeClient === client { await refreshRun(using: client, full: true) }
+        return errors
     }
 
     public func cancelCurrentRun() async {

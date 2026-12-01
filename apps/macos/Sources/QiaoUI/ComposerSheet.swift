@@ -1,3 +1,4 @@
+import AppKit
 import QiaoKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -44,10 +45,14 @@ struct ComposerSheet: View {
     var initialProjectPath: String? = nil
     var initialRequest: String = ""
     var initialMode: String? = nil
+    var initialCheck: [String]? = nil
+    var initialPipeline: PipelineWire? = nil
     var appendingTo: RunRecord? = nil
+    var closeSheet: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     @State private var request = ""
+    @State private var title = ""
     @State private var projectPath = ""
     @State private var mode: ComposerOrchestrationMode = .customPipeline
 
@@ -65,7 +70,8 @@ struct ComposerSheet: View {
     @State private var presetDraftSummary = ""
     @State private var presetSaveNotice: String?
 
-    @State private var checkCommand = ""
+    @State private var checkOverride: String?
+    @State private var checkSuggestion = RepositoryCheckSuggestion()
     @State private var showsAdvanced = false
     @State private var startImmediately = true
     @State private var requireModelChoice = false
@@ -77,6 +83,10 @@ struct ComposerSheet: View {
 
     @FocusState private var requestFocused: Bool
 
+    fileprivate var minimumSize: CGSize { appendingTo == nil ? CGSize(width: 650, height: 440) : CGSize(width: 450, height: 300) }
+    fileprivate var initialSize: CGSize { appendingTo == nil ? CGSize(width: 880, height: 760) : CGSize(width: 560, height: 400) }
+    private func close() { if let closeSheet { closeSheet() } else { dismiss() } }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
@@ -86,6 +96,9 @@ struct ComposerSheet: View {
                     requestEditor
 
                     if appendingTo == nil {
+                        field("运行标题（可选）") {
+                            TextField("默认使用任务目标", text: $title).textFieldStyle(.roundedBorder)
+                        }
                         if showsProjectField {
                             field(mode == .autoDesign ? "目标仓库（可选）" : "仓库") {
                                 projectPicker
@@ -129,7 +142,8 @@ struct ComposerSheet: View {
 
             footerBar
         }
-        .frame(width: appendingTo == nil ? 880 : 560, height: appendingTo == nil ? 760 : 400)
+        .frame(minWidth: minimumSize.width, idealWidth: initialSize.width, maxWidth: .infinity,
+               minHeight: minimumSize.height, idealHeight: initialSize.height, maxHeight: .infinity)
         .disabled(isSubmitting)
         .interactiveDismissDisabled(isSubmitting)
         .onAppear {
@@ -150,6 +164,11 @@ struct ComposerSheet: View {
             if let initialProjectPath, !initialProjectPath.isEmpty {
                 setProject(URL(fileURLWithPath: initialProjectPath))
             }
+            if let initialPipeline {
+                editorModel = PipelineEditorModel(pipeline: initialPipeline)
+                activeBuiltinPreset = nil
+            }
+            if let initialCheck { checkOverride = PipelinePresets.displayCommand(initialCheck) }
             requestFocused = request.isEmpty
         }
         .onChange(of: editorModel) { _, newValue in
@@ -277,6 +296,8 @@ struct ComposerSheet: View {
             if !projectPath.isEmpty && mode == .autoDesign {
                 Button("清除") {
                     projectPath = ""
+                    checkOverride = nil
+                    checkSuggestion = RepositoryCheckSuggestion()
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
@@ -604,12 +625,12 @@ struct ComposerSheet: View {
     private var checkField: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                TextField("cargo test --offline", text: $checkCommand)
+                TextField(configuredCheckLabel ?? "输入集成检查命令", text: Binding(get: { checkCommand }, set: { checkOverride = $0 }))
                     .font(.system(size: 13, design: .monospaced))
                     .textFieldStyle(.roundedBorder)
                 Menu {
                     ForEach(["cargo test --offline", "swift test", "npm test", "pytest", "go test ./..."], id: \.self) { preset in
-                        Button(preset) { checkCommand = preset }
+                        Button(preset) { checkOverride = preset }
                     }
                 } label: {
                     Label("常用命令", systemImage: "list.bullet")
@@ -617,7 +638,8 @@ struct ComposerSheet: View {
                 .controlSize(.small)
                 .fixedSize()
             }
-            Text(startImmediately ? "立即启动需要一条测试命令。在合并后的工作树中执行，退出码为 0 视为通过。" : "可以在稍后启动后台执行器时填写。")
+            Text(configuredCheckLabel.map { "留空时\($0)。填写命令可覆盖本次检查。" }
+                 ?? (startImmediately ? "在合并后的工作树中执行，退出码为 0 视为通过。" : "可以在稍后启动后台执行器时填写。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -649,7 +671,7 @@ struct ComposerSheet: View {
 
             Spacer()
 
-            Button("取消", role: .cancel) { dismiss() }
+            Button("取消", role: .cancel) { close() }
                 .keyboardShortcut(.cancelAction)
 
             Button {
@@ -713,6 +735,15 @@ struct ComposerSheet: View {
         editorModel.toPipelineWire()
     }
 
+    private var configuredCheckLabel: String? {
+        if mode == .customPipeline && currentCustomPipeline.integratorsHaveChecks { return "使用管线节点的检查步骤" }
+        return checkSuggestion.configurationFile.map { "使用 \($0) 的检查步骤" }
+    }
+
+    private var checkCommand: String {
+        checkOverride ?? (configuredCheckLabel == nil ? checkSuggestion.command : "")
+    }
+
     private var showsProjectField: Bool {
         appendingTo == nil && mode != .singleTask
     }
@@ -749,7 +780,7 @@ struct ComposerSheet: View {
             }
             if currentCustomPipeline.requiresProject && projectPath.isEmpty { return "请为这条管线选择 Git 仓库。" }
         }
-        if showsCheckField && startImmediately && (PipelinePresets.tokenizeCommand(checkCommand).first ?? "").isEmpty {
+        if showsCheckField && startImmediately && configuredCheckLabel == nil && (PipelinePresets.tokenizeCommand(checkCommand).first ?? "").isEmpty {
             return "请填写集成测试命令，或关闭立即启动。"
         }
         return nil
@@ -770,10 +801,10 @@ struct ComposerSheet: View {
 
     private func setProject(_ url: URL) {
         let path = url.path(percentEncoded: false)
+        guard projectPath != path else { return }
         projectPath = path
-        if checkCommand.trimmingCharacters(in: .whitespaces).isEmpty {
-            checkCommand = PipelinePresets.suggestedCheckCommand(forProjectPath: path)
-        }
+        checkOverride = nil
+        checkSuggestion = store.checkSuggestion(forProjectPath: path)
     }
 
     private func importPipeline() {
@@ -804,11 +835,11 @@ struct ComposerSheet: View {
             } else {
                 switch mode {
                 case .singleTask:
-                    try await store.createStandaloneTaskRun(agent: singleAgent, instruction: request)
+                    try await store.createStandaloneTaskRun(agent: singleAgent, instruction: request, title: title)
 
                 case .autoDesign:
                     try await store.createAutoOrchestratedRun(
-                        title: "",
+                        title: title,
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
                         checkCommand: projectPath.isEmpty ? [] : PipelinePresets.tokenizeCommand(checkCommand),
@@ -820,19 +851,86 @@ struct ComposerSheet: View {
                     let pipe = currentCustomPipeline
                     try await store.validatePipeline(pipe)
                     try await store.createPipelineRun(
-                        title: "",
+                        title: title,
                         pipeline: pipe,
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
-                        checkCommand: PipelinePresets.tokenizeCommand(checkCommand),
+                        checkCommand: showsCheckField ? PipelinePresets.tokenizeCommand(checkCommand) : [],
                         requireModelChoice: requireModelChoice,
                         autoStartDriver: startImmediately
                     )
                 }
             }
-            dismiss()
+            close()
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+}
+
+extension View {
+    func composerSheet(isPresented: Bool, onDismiss: @escaping () -> Void,
+                       content: @escaping () -> ComposerSheet?) -> some View {
+        background(ComposerSheetPresenter(isPresented: isPresented, onDismiss: onDismiss, content: content)
+            .frame(width: 0, height: 0))
+    }
+}
+
+// AppKit owns the sheet's resize limits. The SwiftUI form keeps the same draft as the user drags an edge.
+private struct ComposerSheetPresenter: NSViewRepresentable {
+    let isPresented: Bool
+    let onDismiss: () -> Void
+    let content: () -> ComposerSheet?
+
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ anchor: Anchor, context: Context) {
+        anchor.presentation = self
+        anchor.synchronize()
+    }
+    static func dismantleNSView(_ anchor: Anchor, coordinator: ()) {
+        anchor.presentation = nil
+        anchor.endSheet()
+    }
+
+    final class Anchor: NSView {
+        var presentation: ComposerSheetPresenter?
+        private var sheet: NSPanel?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            synchronize()
+        }
+
+        func synchronize() {
+            guard presentation?.isPresented == true else { endSheet(); return }
+            guard sheet == nil, let parent = window, let presentation, var composer = presentation.content() else { return }
+            let minimum = composer.minimumSize, ideal = composer.initialSize
+            let size = parent.screen.map { screen in
+                CGSize(width: max(minimum.width, min(ideal.width, screen.visibleFrame.width - 32)),
+                       height: max(minimum.height, min(ideal.height, screen.visibleFrame.height - 64)))
+            } ?? ideal
+            let panel = NSPanel(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .resizable],
+                                backing: .buffered, defer: false)
+            sheet = panel
+            panel.title = composer.appendingTo == nil ? "新建运行" : "追加任务"
+            panel.titleVisibility = .hidden
+            panel.isReleasedWhenClosed = false
+            composer.closeSheet = presentation.onDismiss
+            let container = NSView(frame: CGRect(origin: .zero, size: size))
+            let host = NSHostingView(rootView: composer.background(Color(nsColor: .windowBackgroundColor)))
+            host.frame = container.bounds
+            host.autoresizingMask = [.width, .height]
+            container.addSubview(host)
+            panel.contentView = container
+            parent.beginSheet(panel)
+            panel.contentMinSize = minimum
+        }
+
+        func endSheet() {
+            guard let sheet else { return }
+            self.sheet = nil
+            sheet.sheetParent?.endSheet(sheet)
+            sheet.orderOut(nil)
         }
     }
 }
@@ -988,6 +1086,7 @@ struct StartDriverSheet: View {
 
     @State private var workDir = ""
     @State private var checkCommand = ""
+    @State private var configuredCheckLabel: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -1021,10 +1120,10 @@ struct StartDriverSheet: View {
             if requiresCheck || !checkCommand.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel("集成测试命令")
-                    TextField("cargo test --offline", text: $checkCommand)
+                    TextField(configuredCheckLabel ?? "输入集成检查命令", text: $checkCommand)
                         .font(.system(size: 13, design: .monospaced))
                         .textFieldStyle(.roundedBorder)
-                    if requiresCheck && PipelinePresets.tokenizeCommand(checkCommand).isEmpty {
+                    if requiresCheck && configuredCheckLabel == nil && PipelinePresets.tokenizeCommand(checkCommand).isEmpty {
                         Text("这次运行包含集成节点，需要一条测试命令。")
                             .font(.caption)
                             .foregroundStyle(.orange)
@@ -1047,7 +1146,7 @@ struct StartDriverSheet: View {
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(store.selectedRunID != run.id || store.isPerformingAction
-                    || workDir.isEmpty || (requiresCheck && PipelinePresets.tokenizeCommand(checkCommand).isEmpty))
+                    || workDir.isEmpty || (requiresCheck && configuredCheckLabel == nil && PipelinePresets.tokenizeCommand(checkCommand).isEmpty))
             }
         }
         .padding(24)
@@ -1056,6 +1155,14 @@ struct StartDriverSheet: View {
             if store.selectedRunID == run.id {
                 workDir = store.savedRunConfig?.workDir ?? run.workDirPath
                 checkCommand = PipelinePresets.displayCommand(store.savedRunConfig?.check ?? run.checkCommand)
+                if let path = store.snapshot?.project?.root ?? run.projectPath {
+                    configuredCheckLabel = store.checkSuggestion(forProjectPath: path).configurationFile.map { "使用 \($0) 的检查步骤" }
+                }
+            }
+        }
+        .task(id: run.id) {
+            if requiresCheck, configuredCheckLabel == nil, (try? await store.extractPipelineDraft(for: run))?.integratorsHaveChecks == true {
+                configuredCheckLabel = "使用管线节点的检查步骤"
             }
         }
     }

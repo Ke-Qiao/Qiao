@@ -29,6 +29,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var workDirPath: String
     public var projectPath: String?
     public var checkCommand: [String]
+    public var originalRequest: String?
     public var createdAt: Date
     public var lastViewedAt: Date?
     public var lastKnownStatus: String
@@ -46,6 +47,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         workDirPath: String,
         projectPath: String?,
         checkCommand: [String],
+        originalRequest: String? = nil,
         createdAt: Date = Date(),
         lastKnownStatus: String = "pending",
         isApproved: Bool = false,
@@ -60,6 +62,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.workDirPath = workDirPath
         self.projectPath = projectPath
         self.checkCommand = checkCommand
+        self.originalRequest = originalRequest
         self.createdAt = createdAt
         self.lastKnownStatus = lastKnownStatus
         self.isApproved = isApproved
@@ -70,7 +73,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, databasePath, workDirPath, projectPath, checkCommand, createdAt
+        case id, title, databasePath, workDirPath, projectPath, checkCommand, originalRequest, createdAt
         case lastKnownStatus, isApproved, isPinned, isUnread, isArchived, isImported
         case sidebarStatus, lastViewedAt
     }
@@ -83,6 +86,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         workDirPath = try c.decode(String.self, forKey: .workDirPath)
         projectPath = try c.decodeIfPresent(String.self, forKey: .projectPath)
         checkCommand = try c.decodeIfPresent([String].self, forKey: .checkCommand) ?? []
+        originalRequest = try c.decodeIfPresent(String.self, forKey: .originalRequest)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         lastViewedAt = try c.decodeIfPresent(Date.self, forKey: .lastViewedAt)
         lastKnownStatus = try c.decodeIfPresent(String.self, forKey: .lastKnownStatus) ?? "pending"
@@ -486,11 +490,13 @@ public final class WorkbenchStore {
     var monitorTask: Task<Void, Never>?
     let statusMonitor = RunStatusMonitor()
     let storageRootURL: URL
+    let preferences: UserDefaults
     var managedRunsRootURL: URL { storageRootURL.appendingPathComponent("Runs", isDirectory: true) }
     let indexFileURL: URL
     let ignoredDatabasesURL: URL
 
-    public init(customStorageRoot: URL? = nil, preview: Bool = false, persistsIndex: Bool = true) {
+    public init(customStorageRoot: URL? = nil, preview: Bool = false, persistsIndex: Bool = true,
+                preferences: UserDefaults = .standard) {
         let baseDir: URL
         if let customStorageRoot {
             baseDir = customStorageRoot
@@ -499,6 +505,7 @@ public final class WorkbenchStore {
             baseDir = appSupport.appendingPathComponent("Qiao", isDirectory: true)
         }
         self.storageRootURL = baseDir
+        self.preferences = preferences
         self.indexFileURL = baseDir.appendingPathComponent("runs-index.json")
         self.ignoredDatabasesURL = baseDir.appendingPathComponent("ignored-databases.json")
         self.isPreview = preview
@@ -571,7 +578,7 @@ public final class WorkbenchStore {
     }
 
     public func refreshExecutableLocation() {
-        let located = BackendLocator.resolve()
+        let located = BackendLocator.resolve(customPath: preferences.string(forKey: BackendLocator.userDefaultsKey))
         if located != resolvedExecutableURL {
             backendVersion = nil
             environmentInventory = nil

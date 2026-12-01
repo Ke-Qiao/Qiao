@@ -104,16 +104,7 @@ struct TaskControlTests {
         let project = root.appendingPathComponent("project")
         let db = root.appendingPathComponent("run.sqlite")
         let work = root.appendingPathComponent("work")
-        for args in [["init", "-q", project.path],
-                     ["-C", project.path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
-                      "-c", "commit.gpgsign=false", "commit", "-qm", "base", "--allow-empty"]] {
-            let git = Process()
-            git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            git.arguments = args
-            try git.run()
-            git.waitUntilExit()
-            try #require(git.terminationStatus == 0)
-        }
+        try initializeProject(project)
 
         let client = QiaoIPCClient(executableURL: binary, databaseURL: db)
         defer { Task { await client.close() } }
@@ -140,6 +131,50 @@ struct TaskControlTests {
         #expect(try await client.status(task: other).status == "queued")
         #expect(try await client.retry(task: id, expectedAttempt: 2, feedback: "use smaller steps").status == "queued")
         #expect(try await client.attempts(task: id).last?.number == 3)
+    }
+
+    @Test @MainActor func cancelledWorktreeSurvivesPreviewAndIsRemovedOnlyAfterConfirming() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("repo")
+        try initializeProject(project)
+        let store = WorkbenchStore(customStorageRoot: root.appendingPathComponent("library"))
+        let paths = try store.allocateManagedRunPaths()
+        let db = URL(fileURLWithPath: paths.dbPath), work = URL(fileURLWithPath: paths.workDirPath)
+        let binary = try #require(BackendLocator.resolve())
+        let client = QiaoIPCClient(executableURL: binary, databaseURL: db)
+        defer { Task { await client.close() } }
+        let ids = try await client.submit(pipeline: .init(nodes: [.init(id: "code", agent: "agy", instruction: "code", role: "code")]),
+                                          request: "fixture", projectPath: project.path)
+        let id = try #require(ids["code"])
+        try claimCodingTask(binary: binary, db: db, work: work, task: id)
+        let active = try await client.cleanup(dryRun: true)
+        #expect(active.skippedActiveRuns == [db.resolvingSymlinksInPath().path] && active.plannedWorktrees.isEmpty)
+        let path = try #require(try await client.attempts(task: id).last?.worktree)
+        _ = try await client.cancelTask(task: id)
+        _ = try await client.cancel()
+        let preview = try await store.previewStorageCleanup()
+        let candidate = try #require(preview.candidates.first)
+        #expect(candidate.report.plannedWorktrees == [path] && candidate.report.removedWorktrees.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: path))
+        let result = try await store.applyStorageCleanup(preview)
+        #expect(result.worktrees == 1 && result.reclaimedBytes == candidate.report.plannedBytes && result.errors.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: path))
+        #expect(FileManager.default.fileExists(atPath: project.appendingPathComponent(".git").path))
+        #expect(try await client.snapshot().status == "cancelled")
+    }
+
+    private func initializeProject(_ project: URL) throws {
+        for args in [["init", "-q", project.path],
+                     ["-C", project.path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+                      "-c", "commit.gpgsign=false", "commit", "-qm", "base", "--allow-empty"]] {
+            let git = Process()
+            git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            git.arguments = args
+            try git.run()
+            git.waitUntilExit()
+            try #require(git.terminationStatus == 0)
+        }
     }
 
     private func claimCodingTask(binary: URL, db: URL, work: URL, task: Int64) throws {

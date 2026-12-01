@@ -98,7 +98,7 @@ public final class PipelineTemplateStore {
         id: UUID? = nil,
         name: String,
         summary: String,
-        symbol: String = "point.3.connected.trianglepath.dotted",
+        symbol: String? = nil,
         pipeline: PipelineWire
     ) throws -> SavedPipelineTemplate {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,7 +114,7 @@ public final class PipelineTemplateStore {
             id: targetID,
             name: trimmedName,
             summary: cleanSummary.isEmpty ? "\(pipeline.nodes.count) 个阶段节点" : cleanSummary,
-            symbol: symbol,
+            symbol: symbol ?? existingIdx.map { templates[$0].meta.symbol } ?? "point.3.connected.trianglepath.dotted",
             fileName: fileName,
             updatedAt: Date()
         )
@@ -127,41 +127,55 @@ public final class PipelineTemplateStore {
             try pipelineData.write(to: fileURL, options: .atomic)
         }
 
-        if let existingIdx {
-            templates[existingIdx] = record
-        } else {
-            templates.insert(record, at: 0)
-        }
-
-        if !isPreview {
-            try persistIndex()
+        var updated = templates
+        if let existingIdx { updated[existingIdx] = record } else { updated.insert(record, at: 0) }
+        do { try commitIndex(updated) }
+        catch {
+            let url = fileURL(for: record)
+            if let existingIdx { try Self.export(templates[existingIdx].pipeline, to: url) }
+            else { try FileManager.default.removeItem(at: url) }
+            throw error
         }
         return record
+    }
+
+    @discardableResult
+    public func duplicate(id: UUID) throws -> SavedPipelineTemplate {
+        guard let source = templates.first(where: { $0.id == id }) else {
+            throw QiaoAPIError(code: "missing_template", message: "找不到原模板。")
+        }
+        let base = source.meta.name + " 副本"
+        var name = base
+        var n = 2
+        while templates.contains(where: { $0.meta.name == name }) { name = "\(base) \(n)"; n += 1 }
+        return try save(name: name, summary: source.meta.summary, symbol: source.meta.symbol, pipeline: source.pipeline)
     }
 
     public func rename(id: UUID, name: String, summary: String? = nil) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = templates.firstIndex(where: { $0.id == id }) else { return }
-        templates[idx].meta.name = trimmed
+        var updated = templates
+        updated[idx].meta.name = trimmed
         if let summary {
             let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanSummary.isEmpty {
-                templates[idx].meta.summary = cleanSummary
+                updated[idx].meta.summary = cleanSummary
             }
         }
-        templates[idx].meta.updatedAt = Date()
-        if !isPreview {
-            try persistIndex()
-        }
+        updated[idx].meta.updatedAt = Date()
+        try commitIndex(updated)
     }
 
     public func delete(id: UUID) throws {
         guard let idx = templates.firstIndex(where: { $0.id == id }) else { return }
-        let removed = templates.remove(at: idx)
+        let original = templates
+        var updated = templates
+        let removed = updated.remove(at: idx)
+        try commitIndex(updated)
         if !isPreview {
-            let fileURL = directoryURL.appendingPathComponent(removed.meta.fileName)
-            try? FileManager.default.removeItem(at: fileURL)
-            try persistIndex()
+            do { try FileManager.default.removeItem(at: fileURL(for: removed)) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile { return }
+            catch { try commitIndex(original); throw error }
         }
     }
 
@@ -253,12 +267,15 @@ public final class PipelineTemplateStore {
         )
     }
 
-    private func persistIndex() throws {
-        try ensureDirectory()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(templates.map(\.meta))
-        try data.write(to: indexURL, options: .atomic)
+    private func commitIndex(_ updated: [SavedPipelineTemplate]) throws {
+        if !isPreview {
+            try ensureDirectory()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(updated.map(\.meta))
+            try data.write(to: indexURL, options: .atomic)
+        }
+        templates = updated
     }
 
     private func makeFileName(name: String, id: UUID) -> String {
@@ -447,7 +464,8 @@ public enum PipelineDraftAnalyzer {
             let codingParents = node.needs.allSatisfy { id in
                 guard let parent = nodeByID[id] else { return false }
                 if let dispatch = parent.dispatch {
-                    return dispatch.agents.allSatisfy { TaskWire.nativeAgents.contains($0) }
+                    // Rust validates the actual service registry, including custom MCP coding workers.
+                    return dispatch.agents.allSatisfy { !["integrator", "aider", "chatgpt-web"].contains($0) }
                 }
                 return parent.isCodingRole && parent.agent != "integrator"
             }

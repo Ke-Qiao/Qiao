@@ -11,6 +11,7 @@ struct TaskInspector: View {
     @State private var reviseChoice: ModelSelectionChoice = .inherit
     @State private var retryChoice: ModelSelectionChoice = .inherit
     @State private var queuedChoice: ModelSelectionChoice = .nativeDefault
+    @State private var queuedEffort: ModelSelectionChoice = .inherit
     @State private var isPromptExpanded = false
     @State private var showRawPrompt = false
 
@@ -92,11 +93,13 @@ struct TaskInspector: View {
             await store.refreshSelectedTaskDetails()
         }
         .onChange(of: activeAttempt, initial: true) { _, attempt in
-            if let model = attempt?.requestedModel {
+            let preference = RoleModelPreference.load(for: task.agent)
+            if let model = attempt?.requestedModel ?? (attempt?.modelSelected == true ? nil : preference.model) {
                 queuedChoice = .specific(model)
             } else {
                 queuedChoice = .nativeDefault
             }
+            queuedEffort = (attempt?.requestedReasoningEffort ?? preference.effort).map(ModelSelectionChoice.specific) ?? .inherit
         }
     }
 
@@ -232,6 +235,8 @@ struct TaskInspector: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 modelCatalogStatus
+                ModelMenu(title: "推理深度", models: RoleModelPreference.efforts(for: task.agent),
+                          selection: $queuedEffort, allowInherit: true, inheritTitle: "沿用节点设置")
                 HStack {
                     ModelMenu(title: "模型", models: models, selection: $queuedChoice, allowInherit: false)
                     Spacer()
@@ -239,7 +244,7 @@ struct TaskInspector: View {
                         guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
                         Task {
                             guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
-                            await store.selectModelForTask(taskID: task.id, expectedAttempt: number, choice: queuedChoice)
+                            await store.selectModelForTask(taskID: task.id, expectedAttempt: number, choice: queuedChoice, effort: queuedEffort)
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -834,8 +839,7 @@ private struct ConflictResolutionView: View {
     @State private var effort = ""
 
     private var efforts: [String] {
-        agent == "codex" ? ["none", "low", "medium", "high", "xhigh", "ultra", "max"]
-                         : ["low", "medium", "high", "xhigh", "max"]
+        RoleModelPreference.efforts(for: agent)
     }
 
     var body: some View {
@@ -1093,13 +1097,15 @@ struct ModelMenu: View {
     let models: [String]
     @Binding var selection: ModelSelectionChoice
     let allowInherit: Bool
+    var defaultTitle = "CLI 默认"
+    var inheritTitle = "沿用上次"
 
     var body: some View {
         Picker(title, selection: $selection) {
             if allowInherit {
-                Text("沿用上次").tag(ModelSelectionChoice.inherit)
+                Text(inheritTitle).tag(ModelSelectionChoice.inherit)
             }
-            Text("CLI 默认").tag(ModelSelectionChoice.nativeDefault)
+            Text(defaultTitle).tag(ModelSelectionChoice.nativeDefault)
             if case .specific(let model) = selection, !models.contains(model) {
                 Text("\(model)（已记录）").tag(selection).disabled(true)
             }

@@ -40,6 +40,7 @@ struct QiaoWorkbenchApp: App {
                 if let run {
                     StandaloneRunWindowView(run: run)
                         .applyQiaoAppearance(appearanceRaw)
+                        .rerunDestination(store: store, ui: ui, opensMainWindow: true)
                 }
             }
             .defaultSize(width: 1020, height: 780)

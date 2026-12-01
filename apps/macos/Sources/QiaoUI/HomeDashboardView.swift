@@ -2,6 +2,38 @@ import AppKit
 import QiaoKit
 import SwiftUI
 
+struct HomeLaunchDraft {
+    var request = ""
+    private(set) var projectPath: String?
+    private(set) var suggestion = RepositoryCheckSuggestion()
+    var checkCommand = ""
+
+    @MainActor mutating func selectProject(_ path: String, in store: WorkbenchStore) {
+        projectPath = path
+        suggestion = store.checkSuggestion(forProjectPath: path)
+        checkCommand = suggestion.command
+    }
+
+    private var project: String? { projectPath.flatMap { $0.isEmpty ? nil : $0 } }
+    private var arguments: [String] { project == nil ? [] : PipelinePresets.tokenizeCommand(checkCommand) }
+    var canLaunch: Bool {
+        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if let first = arguments.first { return !first.isEmpty }
+        return project == nil || suggestion.configurationFile != nil
+    }
+
+    @MainActor func launch(in store: WorkbenchStore) async throws {
+        guard canLaunch else { throw QiaoAPIError(code: "incomplete_draft", message: "请填写任务目标和集成检查。") }
+        try await store.createAutoOrchestratedRun(title: "", request: request, projectPath: project,
+                                                 checkCommand: arguments, autoStartDriver: true)
+    }
+
+    @MainActor func customize(in ui: UIState) {
+        ui.openComposer(forProjectPath: project, initialRequest: request, initialMode: "custom",
+                        initialCheck: checkCommand == suggestion.command ? nil : arguments)
+    }
+}
+
 /// Qiao Homepage: quick goal launcher + automatic read-only discovery of existing local
 /// Codex, Claude Code, and Antigravity (AGY) projects & sessions.
 struct HomeDashboardView: View {
@@ -9,8 +41,9 @@ struct HomeDashboardView: View {
     @Bindable var ui: UIState
     @Environment(\.openSettings) private var openSettings
 
-    @State private var quickPrompt = ""
-    @State private var selectedProjectPath: String = ""
+    @State private var draft = HomeLaunchDraft()
+    @State private var isLaunching = false
+    @State private var launchError: String?
     @State private var agentFilter: String = "all"
     @State private var expandedProjects: Set<String> = []
 
@@ -67,14 +100,17 @@ struct HomeDashboardView: View {
         }
         .background(Palette.canvas)
         .onAppear {
-            if selectedProjectPath.isEmpty, let first = availableProjectPaths.first {
-                selectedProjectPath = first
+            if draft.projectPath == nil, let first = availableProjectPaths.first {
+                draft.selectProject(first, in: store)
             }
         }
         .onChange(of: store.externalAgentProjects) { _, updated in
-            if selectedProjectPath.isEmpty, let first = updated.first?.projectPath {
-                selectedProjectPath = first
+            if draft.projectPath == nil, let first = updated.first?.projectPath {
+                draft.selectProject(first, in: store)
             }
+        }
+        .onChange(of: draft.projectPath) {
+            launchError = nil
         }
     }
 
@@ -244,11 +280,12 @@ struct HomeDashboardView: View {
 
     private var quickLaunchCard: some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let selectedProjectPath = draft.projectPath ?? ""
 
         return VStack(alignment: .leading, spacing: 12) {
             TextField(
                 "描述你要完成的事情（例如：重构鉴权中间件并补齐集成测试），可直接交由程序自主设计编排…",
-                text: $quickPrompt,
+                text: $draft.request,
                 axis: .vertical
             )
             .lineLimit(2...5)
@@ -259,23 +296,35 @@ struct HomeDashboardView: View {
 
             Divider().opacity(0.6)
 
+            if !selectedProjectPath.isEmpty {
+                HStack {
+                    Text("集成检查").font(.callout)
+                    TextField(draft.suggestion.configurationFile.map { "使用 \($0) 的检查步骤" } ?? "输入集成检查命令",
+                              text: $draft.checkCommand)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout.monospaced())
+                }
+            }
+            if let launchError {
+                Text(launchError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
             HStack(spacing: 10) {
                 Menu {
                     Button("不绑定 Git 仓库（独立运行）") {
-                        selectedProjectPath = ""
+                        draft.selectProject("", in: store)
                     }
                     if !availableProjectPaths.isEmpty {
                         Divider()
                         ForEach(availableProjectPaths, id: \.self) { path in
                             Button(URL(fileURLWithPath: path).lastPathComponent + "  (\(path.abbreviatingHome))") {
-                                selectedProjectPath = path
+                                draft.selectProject(path, in: store)
                             }
                         }
                     }
                     Divider()
                     Button("选择其他仓库文件夹…") {
                         if let url = Platform.chooseDirectory(title: "选择 Git 仓库") {
-                            selectedProjectPath = url.path(percentEncoded: false)
+                            draft.selectProject(url.path(percentEncoded: false), in: store)
                         }
                     }
                 } label: {
@@ -297,35 +346,43 @@ struct HomeDashboardView: View {
                 Spacer(minLength: 8)
 
                 Button {
-                    ui.openComposer(
-                        forProjectPath: selectedProjectPath.isEmpty ? nil : selectedProjectPath,
-                        initialRequest: quickPrompt,
-                        initialMode: "custom"
-                    )
+                    draft.customize(in: ui)
                 } label: {
-                    Label("新建与自定义编排…", systemImage: "point.3.connected.trianglepath.dotted")
+                    Label("自定义编排…", systemImage: "point.3.connected.trianglepath.dotted")
                 }
                 .controlSize(.regular)
 
                 Button {
-                    ui.openComposer(
-                        forProjectPath: selectedProjectPath.isEmpty ? nil : selectedProjectPath,
-                        initialRequest: quickPrompt,
-                        initialMode: "auto"
-                    )
+                    launchAutonomous()
                 } label: {
-                    Label("自主编排", systemImage: "wand.and.stars")
+                    if isLaunching { ProgressView().controlSize(.small) }
+                    else { Label("自主编排", systemImage: "wand.and.stars") }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
+                .disabled(!draft.canLaunch || store.isPerformingAction)
             }
         }
+        .disabled(isLaunching)
         .padding(16)
         .background(Palette.tile, in: shape)
         .overlay {
             shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
         }
         .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
+    }
+
+    private func launchAutonomous() {
+        guard !isLaunching else { return }
+        isLaunching = true
+        launchError = nil
+        let submitted = draft
+        Task {
+            defer { isLaunching = false }
+            do {
+                try await submitted.launch(in: store)
+            } catch { launchError = error.localizedDescription }
+        }
     }
 
     // MARK: - 3. Discovered Local Agent Projects & Sessions

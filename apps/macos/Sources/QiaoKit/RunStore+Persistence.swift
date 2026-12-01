@@ -1,6 +1,79 @@
 import Foundation
 
+public struct RepositoryCheckSuggestion: Equatable, Sendable {
+    public var command = ""
+    public var configurationFile: String?
+    public init() {}
+}
+
 extension WorkbenchStore {
+    private func repositoryRoot(for path: String) -> URL? {
+        guard !path.isEmpty else { return nil }
+        let selected = URL(fileURLWithPath: ProjectRunsScanner.canonicalPath(path))
+        var directory = selected
+        while directory.path != "/" {
+            if FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) { return directory }
+            directory.deleteLastPathComponent()
+        }
+        return selected
+    }
+
+    public func checkSuggestion(forProjectPath path: String) -> RepositoryCheckSuggestion {
+        var suggestion = RepositoryCheckSuggestion()
+        guard let root = repositoryRoot(for: path) else { return suggestion }
+        let configHome = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].flatMap {
+            ($0 as NSString).isAbsolutePath ? URL(fileURLWithPath: $0) : nil
+        } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config")
+        for file in [root.appendingPathComponent(".qiao.toml"), configHome.appendingPathComponent("qiao/config.toml")] {
+            if Self.declaresChecks(in: file) {
+                suggestion.configurationFile = file.lastPathComponent
+                return suggestion
+            }
+        }
+        let key = "io.qiao.repoCheck." + root.path
+        if let remembered = preferences.stringArray(forKey: key) {
+            suggestion.command = PipelinePresets.displayCommand(remembered)
+        } else if let previous = runs.filter({ run in
+            guard !run.isImported, !run.checkCommand.isEmpty, let path = run.projectPath else { return false }
+            return repositoryRoot(for: path)?.path == root.path
+        }).max(by: { $0.createdAt < $1.createdAt }) {
+            // Migrate the latest known command from pre-memory sidebar records.
+            suggestion.command = PipelinePresets.displayCommand(previous.checkCommand)
+            rememberCheck(previous.checkCommand, forProjectPath: root.path)
+        } else {
+            suggestion.command = PipelinePresets.suggestedCheckCommand(forProjectPath: root.path)
+        }
+        return suggestion
+    }
+
+    func rememberCheck(_ arguments: [String], forProjectPath path: String?) {
+        guard !isPreview, let path, let root = repositoryRoot(for: path), !arguments.isEmpty else { return }
+        preferences.set(arguments, forKey: "io.qiao.repoCheck." + root.path)
+    }
+
+    // Detect the root key only. The helper interprets the actual TOML steps, argv and timeouts.
+    private static func declaresChecks(in url: URL) -> Bool {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              size.isRegularFile == true, let bytes = size.fileSize, bytes <= 1024 * 1024,
+              let source = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        // Ignore comments and multiline strings, including apparent table headers inside shell scripts.
+        let lexicalTokens = /(?s:"""(?:\\.|"(?!\"\")|[^"\\])*"""|'''[\s\S]*?''')|"(?:\\.|[^"\\])*"|'[^'\n]*'|#[^\n]*/
+        let declarations = source.replacing(lexicalTokens) { token in
+            let text = token.output
+            if text.hasPrefix("#") { return "" }
+            if text.hasPrefix("\"\"\"") || text.hasPrefix("'''") { return "\"\"" }
+            return String(text)
+        }
+        var atRoot = true
+        for line in declarations.split(whereSeparator: \.isNewline) {
+            let key = line.trimmingCharacters(in: .whitespaces)
+            if key.wholeMatch(of: /\[\[\s*(?:checks|"checks"|'checks')\s*\]\]/) != nil { return true }
+            if key.hasPrefix("[") { atRoot = false }
+            if atRoot, key.prefixMatch(of: /(?:checks|"checks"|'checks')\s*=/) != nil { return true }
+        }
+        return false
+    }
+
     // MARK: - Sidebar Management, Metadata Sync & Persistence
 
     public func removeRunFromSidebar(_ id: UUID) {

@@ -5,39 +5,21 @@ import UniformTypeIdentifiers
 
 // MARK: - Stable-UID Editor Model (D7: Renaming / Clearing Node IDs Never Drops Upstream References)
 
+@dynamicMemberLookup
 struct EditorPipelineNode: Identifiable, Equatable, Sendable {
     let uid: UUID
-    var id: String
-    var agent: String
-    var instruction: String
+    var definition: PipelineNodeWire
     var dependencyUIDs: [UUID]
-    var dispatch: DispatchWire?
-    var role: String?
-    var model: String?
-    var allowTakeover: Bool?
 
-    var identity: UUID { uid }
+    var id: String {
+        get { definition.id }
+        set { definition.id = newValue }
+    }
 
-    init(
-        uid: UUID = UUID(),
-        id: String,
-        agent: String,
-        instruction: String,
-        dependencyUIDs: [UUID] = [],
-        dispatch: DispatchWire? = nil,
-        role: String? = nil,
-        model: String? = nil,
-        allowTakeover: Bool? = nil
-    ) {
-        self.uid = uid
-        self.id = id
-        self.agent = agent
-        self.instruction = instruction
-        self.dependencyUIDs = dependencyUIDs
-        self.dispatch = dispatch
-        self.role = role
-        self.model = model
-        self.allowTakeover = allowTakeover
+    // Edit the submitted definition in place, preserving backend-owned checks and retry settings.
+    subscript<T>(dynamicMember key: WritableKeyPath<PipelineNodeWire, T>) -> T {
+        get { definition[keyPath: key] }
+        set { definition[keyPath: key] = newValue }
     }
 }
 
@@ -57,19 +39,7 @@ struct PipelineEditorModel: Equatable, Sendable {
             if uidBySlug[wire.id] == nil {
                 uidBySlug[wire.id] = uid
             }
-            initial.append(
-                EditorPipelineNode(
-                    uid: uid,
-                    id: wire.id,
-                    agent: wire.agent,
-                    instruction: wire.instruction,
-                    dependencyUIDs: [],
-                    dispatch: wire.dispatch,
-                    role: wire.role,
-                    model: wire.model,
-                    allowTakeover: wire.allowTakeover
-                )
-            )
+            initial.append(EditorPipelineNode(uid: uid, definition: wire, dependencyUIDs: []))
         }
 
         for (index, wire) in sourceNodes.enumerated() {
@@ -82,20 +52,9 @@ struct PipelineEditorModel: Equatable, Sendable {
     func toPipelineWire() -> PipelineWire {
         let slugByUID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.uid, $0.id) })
         let wireNodes = nodes.map { node in
-            let resolvedNeeds = node.dependencyUIDs.compactMap { depUID -> String? in
-                guard let targetSlug = slugByUID[depUID] else { return nil }
-                return targetSlug
-            }
-            return PipelineNodeWire(
-                id: node.id,
-                agent: node.agent,
-                instruction: node.instruction,
-                needs: resolvedNeeds,
-                dispatch: node.dispatch,
-                role: node.role,
-                model: node.model,
-                allowTakeover: node.allowTakeover
-            )
+            var definition = node.definition
+            definition.needs = node.dependencyUIDs.compactMap { slugByUID[$0] }
+            return definition
         }
         var draft = sourcePipeline
         draft.nodes = wireNodes
@@ -118,6 +77,8 @@ struct PipelineEditorModel: Equatable, Sendable {
             nodes[index].role = nil
         }
         nodes[index].model = nil
+        nodes[index].reasoningEffort = nil
+        if agent != "integrator" { nodes[index].definition.clearChecks() }
     }
 
     mutating func setAGYCoding(at index: Int, enabled: Bool) {
@@ -156,9 +117,8 @@ struct PipelineEditorModel: Equatable, Sendable {
         let parentUID = nodes.last?.uid
         nodes.append(
             EditorPipelineNode(
-                id: newID,
-                agent: "agy-cli",
-                instruction: "请说明当前阶段的具体执行要求与交付标准。",
+                uid: UUID(),
+                definition: PipelineNodeWire(id: newID, agent: "agy-cli", instruction: "请说明当前阶段的具体执行要求与交付标准。"),
                 dependencyUIDs: parentUID.map { [$0] } ?? []
             )
         )
@@ -176,16 +136,9 @@ struct PipelineEditorModel: Equatable, Sendable {
             copyID = "\(base)_copy_\(suffix)"
             suffix += 1
         }
-        let copy = EditorPipelineNode(
-            id: copyID,
-            agent: source.agent,
-            instruction: source.instruction,
-            dependencyUIDs: source.dependencyUIDs,
-            dispatch: nil,
-            role: source.role,
-            model: source.model,
-            allowTakeover: source.allowTakeover
-        )
+        var copy = EditorPipelineNode(uid: UUID(), definition: source.definition, dependencyUIDs: source.dependencyUIDs)
+        copy.id = copyID
+        copy.dispatch = nil
         let insertIndex = min(nodes.count, index + 1)
         nodes.insert(copy, at: insertIndex)
         return insertIndex
@@ -561,7 +514,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
 
-                        HStack(spacing: 6) {
+                        FlowLayout(spacing: 6) {
                             ForEach(["agy-cli", "claude", "codex", "integrator", "agy"], id: \.self) { presetRole in
                                 let active = node.agent == presetRole
                                 Button {
@@ -624,7 +577,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                                 else { model.nodes[idx].model = nil }
                             }
                         ),
-                        allowInherit: false
+                        allowInherit: false, defaultTitle: "使用默认设置"
                     )
                     .task(id: node.agent) {
                         catalogError = nil
@@ -640,6 +593,20 @@ struct HorizontalPipelineEditorWorkspace: View {
                     if let catalogError {
                         Text(catalogError).font(.caption).foregroundStyle(.secondary)
                     }
+                    Picker("推理深度", selection: Binding(
+                        get: { model.nodes[idx].reasoningEffort },
+                        set: { model.nodes[idx].reasoningEffort = $0 }
+                    )) {
+                        Text("使用默认设置").tag(String?.none)
+                        ForEach(RoleModelPreference.efforts(for: node.agent), id: \.self) { Text($0).tag(Optional($0)) }
+                    }
+                    .fixedSize()
+                } else if node.agent == "chatgpt-web" {
+                    Picker("模型模式", selection: $model.nodes[idx].definition.model) {
+                        Text("使用服务默认设置").tag(String?.none)
+                        ForEach(["pro", "thinking", "standard"], id: \.self) { Text($0).tag(Optional($0)) }
+                    }
+                    .fixedSize()
                 } else if node.agent == "agy" {
                     Picker("AGY 职责", selection: Binding(
                         get: { model.nodes[idx].role == "code" },
@@ -661,7 +628,13 @@ struct HorizontalPipelineEditorWorkspace: View {
                     }
                 }
 
-                // Instruction
+                Toggle("允许服务接管此节点", isOn: Binding(
+                    get: { model.nodes[idx].allowTakeover == true },
+                    set: { model.nodes[idx].allowTakeover = $0 }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
                 VStack(alignment: .leading, spacing: 5) {
                     Text("角色指令 (Instruction)")
                         .font(.caption.weight(.medium))
@@ -770,14 +743,17 @@ struct HorizontalPipelineEditorWorkspace: View {
             .font(.callout)
 
             if isEnabled, let dispatch = node.dispatch {
-                HStack(spacing: 16) {
-                    ForEach(TaskWire.nativeAgents, id: \.self) { agent in
-                        Toggle(RoleStyle.name(agent), isOn: Binding(
-                            get: { dispatch.agents.contains(agent) },
-                            set: { toggleDispatchAgent(at: idx, role: agent, include: $0) }
-                        ))
+                let commonAgents = TaskWire.nativeAgents + ["agy"]
+                let agents = commonAgents + dispatch.agents.filter { !commonAgents.contains($0) }
+                VStack(alignment: .leading, spacing: 8) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), alignment: .leading)], alignment: .leading) {
+                        ForEach(agents, id: \.self) { agent in
+                            Toggle(RoleStyle.name(agent), isOn: Binding(
+                                get: { dispatch.agents.contains(agent) },
+                                set: { toggleDispatchAgent(at: idx, role: agent, include: $0) }
+                            ))
+                        }
                     }
-                    Divider().frame(height: 16)
                     Stepper(
                         "最多 \(dispatch.maxTasks) 项",
                         value: Binding(
@@ -981,7 +957,7 @@ public struct PipelineEditorView: View {
             }
             .disabled(!validationState.isValid)
 
-            if !savesAsTemplateOnly {
+            if !savesAsTemplateOnly && editingTemplateID == nil {
                 Button("另存为预设…") {
                     saveError = nil
                     if presetName.isEmpty {
@@ -1018,6 +994,18 @@ public struct PipelineEditorView: View {
                 .popover(isPresented: $isPresentingSavePopover, arrowEdge: .top) {
                     savePresetPopover(draftWire: draftWire)
                 }
+            } else if let editingTemplateID {
+                Button("保存更改") {
+                    do {
+                        let saved = try store.templateStore.save(id: editingTemplateID, name: presetName,
+                                                                 summary: presetSummary, pipeline: draftWire)
+                        onApply(saved.meta.name, draftWire, saved)
+                        dismiss()
+                    } catch { saveError = error.localizedDescription }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!validationState.isValid)
             } else {
                 Button("使用此编排") {
                     let label = presetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

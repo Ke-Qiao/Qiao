@@ -369,8 +369,8 @@ struct RunPaneActions: ViewModifier {
                         }
                 }
             }
-            .sheet(item: $ui.appendingTo) { run in
-                ComposerSheet(store: store, appendingTo: run)
+            .composerSheet(isPresented: ui.appendingTo != nil, onDismiss: { ui.appendingTo = nil }) {
+                ui.appendingTo.map { ComposerSheet(store: store, appendingTo: $0) }
             }
             .sheet(item: $ui.startingRun) { run in
                 StartDriverSheet(store: store, run: run)

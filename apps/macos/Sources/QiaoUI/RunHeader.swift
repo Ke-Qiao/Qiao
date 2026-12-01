@@ -65,6 +65,7 @@ struct RunHeader: View {
     let snapshot: SnapshotWire
 
     @State private var showsAllAlerts = false
+    @State private var showsBatchModels = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -96,6 +97,19 @@ struct RunHeader: View {
                 Spacer(minLength: 0)
             }
 
+            let waiting = store.modelPolicy?.awaiting ?? []
+            if (waiting.count > 1 || showsBatchModels) && snapshot.status != "cancelled" && snapshot.approval == nil {
+                Button { showsBatchModels = true } label: {
+                    Label("\(waiting.count) 个任务等待选模 · 批量分配…", systemImage: "cpu")
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .font(.callout)
+                .buttonStyle(.plain)
+                .popover(isPresented: $showsBatchModels) {
+                    BatchModelPopover(store: store, runID: run.id)
+                }
+            }
             let alerts = attentions
             if alerts.count > 1 {
                 DisclosureGroup("需处理 \(alerts.count) 项", isExpanded: $showsAllAlerts) {
@@ -139,7 +153,7 @@ struct RunHeader: View {
         guard let req = store.userRequest, !req.isEmpty else {
             return run.title
         }
-        if req == run.title || req.hasPrefix(run.title) {
+        if run.title == String(req.prefix(48)) {
             return req
         }
         return run.title
@@ -147,7 +161,7 @@ struct RunHeader: View {
 
     private var customTitleRequestSubtitle: String? {
         guard let req = store.userRequest, !req.isEmpty else { return nil }
-        if req == run.title || req.hasPrefix(run.title) { return nil }
+        if run.title == String(req.prefix(48)) { return nil }
         return req
     }
 
@@ -160,7 +174,7 @@ struct RunHeader: View {
     var attentions: [Attention] {
         guard snapshot.status != "cancelled", snapshot.approval == nil else { return [] }
         var alerts: [Attention] = []
-        for item in store.modelPolicy?.awaiting ?? [] {
+        if let waiting = store.modelPolicy?.awaiting, waiting.count == 1, let item = waiting.first {
             alerts.append(Attention(id: "model-\(item.taskID)", symbol: "cpu", tint: .orange,
                                     text: "任务 #\(item.taskID) 等待选择模型。", actionTitle: "去选择") {
                 inspect(item.taskID)
@@ -223,6 +237,83 @@ struct RunHeader: View {
     private func inspectDriverLog() {
         inspect(nil)
         Task { await store.refreshDriverLogTail(force: true) }
+    }
+}
+
+private struct BatchModelPopover: View {
+    let store: WorkbenchStore
+    let runID: UUID
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = BatchModelAssignmentState()
+    @State private var applying = false
+    @State private var errors: [Int64: String] = [:]
+
+    private var waiting: [AwaitingModelWire] { store.modelPolicy?.awaiting ?? [] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("批量分配模型").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach($draft.rows) { $row in
+                        VStack(alignment: .leading, spacing: 5) {
+                            let task = store.snapshot?.tasks.first { $0.id == row.id }
+                            Text("#\(row.id) · \(task.map(store.nodeTitle(for:)) ?? row.task.agent) · \(RoleStyle.name(row.task.agent))")
+                                .font(.callout.weight(.medium))
+                            let models = store.modelCatalogs[row.task.agent]?.models ?? []
+                            ModelMenu(title: "模型", models: models, selection: $row.model, allowInherit: false)
+                            ModelMenu(title: "推理深度", models: RoleModelPreference.efforts(for: row.task.agent),
+                                      selection: $row.effort, allowInherit: true, inheritTitle: "沿用节点设置")
+                            if let error = store.modelCatalogErrors[row.task.agent] {
+                                Text(error).font(.caption).foregroundStyle(.secondary)
+                            } else if let choice = row.model.specificValue, store.modelCatalogs[row.task.agent] != nil,
+                                      !models.contains(choice) {
+                                Text("原先的模型已不在目录中，请重新选择。").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Divider()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 330)
+            .fixedSize(horizontal: false, vertical: true)
+            ForEach(errors.keys.sorted(), id: \.self) { id in
+                Text("#\(id) · \(errors[id] ?? "")").font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("关闭") { dismiss() }
+                Button("确认全部（\(draft.rows.count)）") {
+                    applying = true
+                    let submitted = draft.rows
+                    Task {
+                        errors = await store.assignModels(submitted, to: runID)
+                        applying = false
+                        draft.synchronize(waiting)
+                        draft.rows.removeAll { row in errors[row.id] == nil && submitted.contains { $0.task == row.task } }
+                        if errors.isEmpty && draft.rows.isEmpty { dismiss() }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(draft.rows.isEmpty || store.isPerformingAction || draft.rows.contains { row in
+                    guard let model = row.model.specificValue else { return false }
+                    return store.modelCatalogs[row.task.agent]?.models.contains(model) != true
+                })
+            }
+        }
+        .disabled(applying)
+        .padding(16)
+        .frame(width: 410)
+        .onChange(of: waiting, initial: true) { _, tasks in
+            if !applying { draft.synchronize(tasks) }
+        }
+        .task(id: Set(waiting.map(\.agent))) {
+            for agent in Set(waiting.map(\.agent)).sorted() {
+                guard !Task.isCancelled else { return }
+                await store.refreshModelCatalog(for: agent)
+            }
+        }
     }
 }
 

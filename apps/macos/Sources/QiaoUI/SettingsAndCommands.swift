@@ -82,7 +82,7 @@ public enum QiaoSettingsCategory: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum SettingsSearchTopic: CaseIterable {
-    case appearance, launch, topology, motion, backend, adapters, mcp, models, discovery, notifications, about
+    case appearance, launch, topology, motion, backend, adapters, mcp, models, discovery, notifications, storage, templates, about
 
     private var keywords: String {
         switch self {
@@ -93,9 +93,11 @@ enum SettingsSearchTopic: CaseIterable {
         case .backend: "常规 后端引擎 qiao 可执行文件 路径 自动检测 backend executable path cargo"
         case .adapters: "代理与服务 编码代理 运行时 后台执行器 环境诊断 重新检测 连接 安装 AGY CLI agy-cli Antigravity Claude Code Codex Aider agent doctor runtime"
         case .mcp: "代理与服务 MCP 接入服务 服务器 运行库 连接命令 配置 编码 规划 汇报 复制 AGY JSON library setup server"
-        case .models: "模型 模型目录 来源 可选模型 应用 还原 Magpie CLI JSON Codex Claude AGY agy-cli model catalog"
+        case .models: "模型 模型目录 来源 可选模型 应用 还原 角色 默认 偏好 推理深度 Magpie CLI JSON Codex Claude AGY agy-cli model catalog effort"
         case .discovery: "会话发现 自动读取 本机 项目 会话扫描 只读 Codex Claude Antigravity AGY session discovery project"
         case .notifications: "通知与数据 提醒 角标 程序坞 数据库 访达 模板 存储 需我处理 待选模型 待合入 已中断 集成失败 notification dock badge finder storage"
+        case .storage: "通知与数据 存储 磁盘 空间 工作树 清理 预演 回收 Runs storage cleanup gc worktree"
+        case .templates: "通知与数据 模板管理 管线 预设 重命名 编辑 复制 导出 删除 template rename duplicate export JSON"
         case .about: "关于 应用版本 后端版本 构建 Qiao 架构 Swift macOS version build about"
         }
     }
@@ -126,6 +128,7 @@ public struct QiaoSettingsView: View {
     @State private var draftCatalog = ModelCatalogConfiguration.load()
     @State private var catalogError: String?
     @State private var catalogPreviews: [String: CatalogPreviewEntry] = [:]
+    @State private var expandedCatalogs = Set<String>()
     @State private var isProbingCatalog = false
     @State private var mcpCopyFormat = "cli"
 
@@ -594,11 +597,33 @@ public struct QiaoSettingsView: View {
                     ) {
                         HStack(spacing: 8) {
                             catalogCapsule(for: role)
+                            if case .ok(let catalog) = catalogPreviews[role], !catalog.models.isEmpty {
+                                SettingsActionPill(title: expandedCatalogs.contains(role) ? "收起" : "全部 \(catalog.models.count) 项") {
+                                    if !expandedCatalogs.insert(role).inserted { expandedCatalogs.remove(role) }
+                                }
+                            }
                             SettingsActionPill(title: isProbingCatalog ? "刷新中…" : "刷新") {
                                 Task { await refreshCatalogPreview() }
                             }
+                            .disabled(isProbingCatalog)
                         }
                     }
+                    if expandedCatalogs.contains(role), case .ok(let catalog) = catalogPreviews[role] {
+                        FlowLayout(spacing: 6) {
+                            ForEach(catalog.models, id: \.self) { model in
+                                Text(model).font(.caption.monospaced()).textSelection(.enabled)
+                                    .padding(.horizontal, 9).padding(.vertical, 4).background(Palette.well, in: Capsule())
+                            }
+                        }
+                        .padding(14)
+                    }
+                }
+            }
+
+            SettingsSectionGroup(title: "角色默认模型与推理深度") {
+                ForEach(TaskWire.nativeAgents, id: \.self) { role in
+                    let models = if case .ok(let catalog) = catalogPreviews[role] { catalog.models } else { [String]() }
+                    RolePreferenceRow(role: role, models: models, preview: store.isPreview)
                 }
             }
         }
@@ -632,7 +657,6 @@ public struct QiaoSettingsView: View {
     }
 
     private func refreshCatalogPreview() async {
-        guard !store.isPreview else { return }
         isProbingCatalog = true
         defer { isProbingCatalog = false }
         let results = await store.probeModelCatalogs(configuration: savedCatalog)
@@ -733,9 +757,7 @@ public struct QiaoSettingsView: View {
             }
 
             SettingsSectionGroup(title: "本地数据与模板") {
-                let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("Qiao", isDirectory: true)
-                    .path(percentEncoded: false)
+                let appSupport = store.runsDirectory.deletingLastPathComponent().path(percentEncoded: false)
 
                 SettingsRow(
                     title: "托管运行数据库与自定义管线目录",
@@ -748,6 +770,8 @@ public struct QiaoSettingsView: View {
                 }
             }
         }
+        if matches(.storage) { StorageCleanupSection(store: store) }
+        if matches(.templates) { TemplateManagementSection(store: store) }
     }
 
     // MARK: - 6. 关于 (About)
@@ -792,6 +816,200 @@ public struct QiaoSettingsView: View {
 }
 
 // MARK: - Magpie-Style Reusable Building Blocks
+
+private struct RolePreferenceRow: View {
+    let role: String
+    let models: [String]
+    let preview: Bool
+    @State private var preference: RoleModelPreference
+
+    init(role: String, models: [String], preview: Bool) {
+        self.role = role
+        self.models = models
+        self.preview = preview
+        _preference = State(initialValue: preview ? .init() : .load(for: role))
+    }
+
+    var body: some View {
+        SettingsRow(title: RoleStyle.name(role), leadingIcon: { RoleGlyph(agent: role, size: 24) }) {
+            VStack(alignment: .trailing, spacing: 6) {
+                ModelMenu(title: "模型", models: models, selection: Binding(
+                    get: { preference.model.map(ModelSelectionChoice.specific) ?? .nativeDefault },
+                    set: { preference.model = $0.specificValue }), allowInherit: false)
+                ModelMenu(title: "推理深度", models: RoleModelPreference.efforts(for: role), selection: Binding(
+                    get: { preference.effort.map(ModelSelectionChoice.specific) ?? .nativeDefault },
+                    set: { preference.effort = $0.specificValue }), allowInherit: false)
+            }
+        }
+        .onChange(of: preference) { _, new in if !preview { new.save(for: role) } }
+    }
+}
+
+private struct StorageCleanupSection: View {
+    let store: WorkbenchStore
+    @State private var preview: StorageCleanupPreview?
+    @State private var result: StorageCleanupResult?
+    @State private var error: String?
+    @State private var scanning = false
+    @State private var cleaning = false
+    @State private var showingWizard = false
+
+    private func size(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var body: some View {
+        SettingsSectionGroup(title: "运行库存储与工作树清理") {
+            SettingsRow(title: "Runs/ 总大小", subtitle: store.runsDirectory.path.abbreviatingHome) {
+                HStack {
+                    if scanning { ProgressView().controlSize(.small) }
+                    if let preview { Text(size(preview.totalBytes)).monospacedDigit() }
+                    SettingsActionPill(title: "刷新") { Task { await refresh() } }.disabled(scanning || cleaning)
+                }
+            }
+            if let preview {
+                ForEach(CleanupRunGroup.allCases, id: \.self) { group in
+                    let rows = preview.candidates.filter { $0.group == group }
+                    let count = rows.reduce(0) { $0 + $1.report.plannedWorktrees.count }
+                    SettingsRow(title: group.rawValue, subtitle: "\(rows.count) 个可清理运行 · \(count) 棵工作树") {
+                        Text(size(rows.reduce(0) { $0 + $1.report.plannedBytes })).monospacedDigit()
+                    }
+                }
+                SettingsRow(title: "可回收 \(size(preview.plannedBytes))",
+                            subtitle: "含工作树、私有引用和日志。待合入运行保留最新尝试。") {
+                    SettingsActionPill(title: "预览清理…", prominent: true) { showingWizard = true }
+                        .disabled(scanning || cleaning)
+                }
+            }
+            if let result {
+                SettingsRow(title: "已回收 \(size(result.reclaimedBytes))", subtitle: "移除了 \(result.worktrees) 棵工作树。") { EmptyView() }
+                details(skipped: result.skipped, errors: result.errors)
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+        }
+        .task { await refresh() }
+        .sheet(isPresented: $showingWizard) {
+            if let preview {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("确认清理运行产物").font(.headline)
+                    Text("\(preview.candidates.count) 个运行预计可回收 \(size(preview.plannedBytes))。确认后会重新检查运行状态和锁。")
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(preview.candidates) { item in
+                                DisclosureGroup {
+                                    ForEach(item.report.plannedWorktrees + item.report.plannedRefs + item.report.plannedLogs, id: \.self) {
+                                        Text($0).font(.caption.monospaced()).textSelection(.enabled)
+                                    }
+                                } label: {
+                                    Text("\(item.title) · \(item.group.rawValue) · \(size(item.report.plannedBytes))")
+                                }
+                            }
+                            details(skipped: preview.skipped, errors: preview.errors)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack {
+                        if cleaning { ProgressView().controlSize(.small) }
+                        Spacer()
+                        Button("关闭", role: .cancel) { showingWizard = false }
+                        Button("确认清理", role: .destructive) {
+                            guard !cleaning else { return }
+                            cleaning = true
+                            Task {
+                                do { result = try await store.applyStorageCleanup(preview) }
+                                catch { self.error = error.localizedDescription }
+                                showingWizard = false
+                                cleaning = false
+                                await refresh(clearError: false)
+                            }
+                        }
+                        .disabled(preview.candidates.isEmpty)
+                    }
+                }
+                .padding(20).frame(width: 530, height: 350)
+                .disabled(cleaning).interactiveDismissDisabled(cleaning)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func details(skipped: [String: String], errors: [String: String]) -> some View {
+        if !skipped.isEmpty || !errors.isEmpty {
+            DisclosureGroup("已跳过 \(skipped.count) 个运行，\(errors.count) 个错误") {
+                ForEach(skipped.keys.sorted(), id: \.self) { Text("\($0) · \(skipped[$0] ?? "")") }
+                ForEach(errors.keys.sorted(), id: \.self) { Text("\($0) · \(errors[$0] ?? "")").foregroundStyle(.red) }
+            }
+            .font(.caption).textSelection(.enabled).padding(8)
+        }
+    }
+
+    private func refresh(clearError: Bool = true) async {
+        guard !scanning else { return }
+        scanning = true
+        defer { scanning = false }
+        if clearError { error = nil }
+        do { preview = try await store.previewStorageCleanup() }
+        catch is CancellationError { return }
+        catch { preview = nil; self.error = error.localizedDescription }
+    }
+}
+
+private struct TemplateManagementSection: View {
+    let store: WorkbenchStore
+    @State private var editing: SavedPipelineTemplate?
+    @State private var renaming: SavedPipelineTemplate?
+    @State private var deleting: SavedPipelineTemplate?
+    @State private var name = ""
+    @State private var error: String?
+
+    var body: some View {
+        SettingsSectionGroup(title: "管线模板管理") {
+            if store.templateStore.templates.isEmpty {
+                SettingsRow(title: "暂无自定义模板", subtitle: "在自定义编排中点击「存为预设」即可添加。") { EmptyView() }
+            }
+            ForEach(store.templateStore.templates) { item in
+                SettingsRow(title: item.meta.name, subtitle: item.meta.summary) {
+                    Menu("管理") {
+                        Button("重命名…") { name = item.meta.name; renaming = item }
+                        Button("编辑管线…") { editing = item }
+                        Button("制作副本") { perform { _ = try store.templateStore.duplicate(id: item.id) } }
+                        Button("导出 JSON…") {
+                            let panel = NSSavePanel()
+                            panel.allowedContentTypes = [.json]
+                            panel.nameFieldStringValue = item.meta.name + ".json"
+                            if panel.runModal() == .OK, let url = panel.url {
+                                perform { try PipelineTemplateStore.export(item.pipeline, to: url) }
+                            }
+                        }
+                        Divider()
+                        Button("删除…", role: .destructive) { deleting = item }
+                    }
+                    .fixedSize()
+                }
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+        }
+        .onAppear { store.templateStore.reload() }
+        .sheet(item: $editing) { item in
+            PipelineEditorView(store: store, initialPipeline: item.pipeline, editingTemplateID: item.id,
+                               initialName: item.meta.name, initialSummary: item.meta.summary)
+        }
+        .alert("重命名模板", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { item in
+            TextField("模板名称", text: $name)
+            Button("取消", role: .cancel) {}
+            Button("保存") { perform { try store.templateStore.rename(id: item.id, name: name) } }
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .confirmationDialog("删除此模板？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible, presenting: deleting) { item in
+            Button("删除「\(item.meta.name)」", role: .destructive) { perform { try store.templateStore.delete(id: item.id) } }
+        }
+    }
+
+    private func perform(_ action: () throws -> Void) {
+        do { try action(); error = nil } catch { self.error = error.localizedDescription }
+    }
+}
 
 private struct SettingsSectionGroup<Content: View>: View {
     var title: String? = nil

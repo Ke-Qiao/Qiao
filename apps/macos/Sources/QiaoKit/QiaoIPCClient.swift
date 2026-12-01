@@ -11,6 +11,19 @@ private struct ModelsOpPayload: Encodable, Sendable {
     let agent: String
 }
 
+private struct CleanupPayload: Encodable, Sendable {
+    let op: String
+    let library: String?
+    let dryRun: Bool
+    let keepLatestAttempt: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, library
+        case dryRun = "dry_run"
+        case keepLatestAttempt = "keep_latest_attempt"
+    }
+}
+
 private struct SetModelPolicyOpPayload: Encodable, Sendable {
     let op = "set_model_policy"
     let requireChoice: Bool
@@ -27,6 +40,8 @@ private struct SelectModelOpPayload: Encodable, Sendable {
     let expectedAttempt: UInt32
     let model: String?
     let defaultModel: Bool
+    let reasoningEffort: String?
+    let defaultEffort: Bool?
 
     enum CodingKeys: String, CodingKey {
         case op
@@ -34,6 +49,8 @@ private struct SelectModelOpPayload: Encodable, Sendable {
         case expectedAttempt = "expected_attempt"
         case model
         case defaultModel = "default_model"
+        case reasoningEffort = "reasoning_effort"
+        case defaultEffort = "default_effort"
     }
 }
 
@@ -292,6 +309,15 @@ public actor QiaoIPCClient {
         try await call(SimpleOpPayload(op: "inventory"))
     }
 
+    public func cleanup(dryRun: Bool, library: URL? = nil, keepLatestAttempt: Bool = false) async throws -> CleanupReport {
+        let result: CleanupReport = try await call(CleanupPayload(op: dryRun ? "gc" : "cleanup",
+            library: library?.path(percentEncoded: false), dryRun: dryRun, keepLatestAttempt: keepLatestAttempt))
+        guard result.dryRun == dryRun else {
+            throw QiaoAPIError(code: "cleanup_mode", message: "清理回执与请求的预演模式不一致。")
+        }
+        return result
+    }
+
     public func models(agent: String) async throws -> ModelCatalogWire {
         try await call(ModelsOpPayload(agent: agent))
     }
@@ -309,15 +335,19 @@ public actor QiaoIPCClient {
     public func selectModel(
         task: Int64,
         expectedAttempt: UInt32,
-        choice: ModelSelectionChoice
+        choice: ModelSelectionChoice,
+        effort: ModelSelectionChoice = .inherit
     ) async throws -> TaskWire {
         let (model, defaultModel) = Self.encodeChoice(choice)
+        let (reasoningEffort, defaultEffort) = Self.encodeChoice(effort)
         return try await call(
             SelectModelOpPayload(
                 task: task,
                 expectedAttempt: expectedAttempt,
                 model: model,
-                defaultModel: defaultModel
+                defaultModel: defaultModel,
+                reasoningEffort: reasoningEffort,
+                defaultEffort: defaultEffort ? true : nil
             )
         )
     }

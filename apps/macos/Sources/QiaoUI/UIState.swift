@@ -181,6 +181,9 @@ public final class UIState {
     public var prefilledProjectPath: String?
     public var prefilledRequest: String = ""
     public var prefilledOrchestrationMode: String?
+    var prefilledCheck: [String]?
+    var prefilledPipeline: PipelineWire?
+    private var composerRequestID = UUID()
     public var startingRun: RunRecord?
     public var appendingTo: RunRecord?
     public var cancellingRun: RunRecord?
@@ -319,12 +322,32 @@ public final class UIState {
     public func openComposer(
         forProjectPath path: String? = nil,
         initialRequest: String = "",
-        initialMode: String? = nil
+        initialMode: String? = nil,
+        initialCheck: [String]? = nil,
+        initialPipeline: PipelineWire? = nil
     ) {
+        composerRequestID = UUID()
         prefilledProjectPath = path
         prefilledRequest = initialRequest
         prefilledOrchestrationMode = initialMode
+        prefilledCheck = initialCheck
+        prefilledPipeline = initialPipeline
         isPresentingComposer = true
+    }
+
+    public func openRerun(_ run: RunRecord, in store: WorkbenchStore) {
+        let requestID = UUID()
+        composerRequestID = requestID
+        Task {
+            do {
+                let draft = try await store.draftForRerun(run)
+                guard requestID == composerRequestID else { return }
+                openComposer(forProjectPath: draft.projectPath, initialRequest: draft.request, initialMode: "custom",
+                             initialCheck: draft.checkCommand, initialPipeline: draft.pipeline)
+            } catch {
+                if requestID == composerRequestID { store.bannerErrorMessage = error.localizedDescription }
+            }
+        }
     }
 
     public func openTemplateExtractor(for run: RunRecord, in store: WorkbenchStore) {

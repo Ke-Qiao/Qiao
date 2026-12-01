@@ -68,11 +68,23 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
     public var dispatch: DispatchWire?
     public var role: String?
     public var model: String?
+    public var reasoningEffort: String?
     public var allowTakeover: Bool?
+    private var checks: [PipelineSetting]?
+    private var retryPolicy: PipelineSetting?
+    private var idleTimeoutSecs: UInt64?
+    private var maxWallTimeSecs: UInt64?
+
+    public var hasConfiguredChecks: Bool { checks?.isEmpty == false }
+    public mutating func clearChecks() { checks = nil }
 
     enum CodingKeys: String, CodingKey {
-        case id, agent, instruction, needs, dispatch, role, model
+        case id, agent, instruction, needs, dispatch, role, model, checks
+        case reasoningEffort = "reasoning_effort"
         case allowTakeover = "allow_takeover"
+        case retryPolicy = "retry_policy"
+        case idleTimeoutSecs = "idle_timeout_secs"
+        case maxWallTimeSecs = "max_wall_time_secs"
     }
 
     public init(
@@ -83,6 +95,7 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         dispatch: DispatchWire? = nil,
         role: String? = nil,
         model: String? = nil,
+        reasoningEffort: String? = nil,
         allowTakeover: Bool? = nil
     ) {
         self.id = id
@@ -92,6 +105,7 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         self.dispatch = dispatch
         self.role = role
         self.model = model
+        self.reasoningEffort = reasoningEffort
         self.allowTakeover = allowTakeover
     }
 
@@ -104,6 +118,11 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         dispatch = try c.decodeIfPresent(DispatchWire.self, forKey: .dispatch)
         role = try c.decodeIfPresent(String.self, forKey: .role)
         model = try c.decodeIfPresent(String.self, forKey: .model)
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        checks = try c.decodeIfPresent([PipelineSetting].self, forKey: .checks)
+        retryPolicy = try c.decodeIfPresent(PipelineSetting.self, forKey: .retryPolicy)
+        idleTimeoutSecs = try c.decodeIfPresent(UInt64.self, forKey: .idleTimeoutSecs)
+        maxWallTimeSecs = try c.decodeIfPresent(UInt64.self, forKey: .maxWallTimeSecs)
         allowTakeover = c.contains(.allowTakeover) ? try c.decode(Bool.self, forKey: .allowTakeover) : nil
     }
 
@@ -145,10 +164,18 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
     private var services: [String: [String: PipelineSetting]]?
     private var attachments: [[String: PipelineSetting]]?
     private var exportPolicyTOML: String?
+    public private(set) var defaultModel: String?
+    public private(set) var defaultEffort: String?
+    private var retryPolicy: PipelineSetting?
+    private var onConflict: PipelineSetting?
 
     enum CodingKeys: String, CodingKey {
         case nodes, services, attachments
         case exportPolicyTOML = "export_policy_toml"
+        case defaultModel = "default_model"
+        case defaultEffort = "default_effort"
+        case retryPolicy = "retry_policy"
+        case onConflict = "on_conflict"
     }
 
     public init(nodes: [PipelineNodeWire]) {
@@ -161,6 +188,10 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
         services = c.contains(.services) ? try c.decode([String: [String: PipelineSetting]].self, forKey: .services) : nil
         attachments = c.contains(.attachments) ? try c.decode([[String: PipelineSetting]].self, forKey: .attachments) : nil
         exportPolicyTOML = try c.decodeIfPresent(String.self, forKey: .exportPolicyTOML)
+        defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
+        defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
+        retryPolicy = try c.decodeIfPresent(PipelineSetting.self, forKey: .retryPolicy)
+        onConflict = try c.decodeIfPresent(PipelineSetting.self, forKey: .onConflict)
     }
 
     /// Mirrors `Pipeline::requires_project` in `crates/core/src/pipeline.rs`.
@@ -182,6 +213,10 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
 
     public var hasIntegrator: Bool {
         nodes.contains { $0.agent == "integrator" }
+    }
+
+    public var integratorsHaveChecks: Bool {
+        hasIntegrator && nodes.filter { $0.agent == "integrator" }.allSatisfy(\.hasConfiguredChecks)
     }
 
     /// Scope lists refer to node IDs just like graph edges. Keep a listed node's
@@ -440,6 +475,7 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
     public let status: String
     public let result: String?
     public let requestedModel: String?
+    public let requestedReasoningEffort: String?
     public let modelSelected: Bool?
     public let nativeProcess: NativeProcessWire?
     public let usage: TokenUsageWire?
@@ -460,6 +496,7 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         status: String,
         result: String? = nil,
         requestedModel: String? = nil,
+        requestedReasoningEffort: String? = nil,
         modelSelected: Bool? = nil,
         nativeProcess: NativeProcessWire? = nil,
         usage: TokenUsageWire? = nil,
@@ -472,6 +509,7 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         self.status = status
         self.result = result
         self.requestedModel = requestedModel
+        self.requestedReasoningEffort = requestedReasoningEffort
         self.modelSelected = modelSelected
         self.nativeProcess = nativeProcess
         self.usage = usage
@@ -486,6 +524,7 @@ public struct AttemptWire: Codable, Sendable, Equatable, Identifiable {
         case status
         case result
         case requestedModel = "requested_model"
+        case requestedReasoningEffort = "requested_reasoning_effort"
         case modelSelected = "model_selected"
         case nativeProcess = "native_process"
         case startedAtMs = "started_at_ms"
@@ -498,6 +537,11 @@ public enum ModelSelectionChoice: Sendable, Equatable, Hashable {
     case inherit
     case nativeDefault
     case specific(String)
+
+    public var specificValue: String? {
+        if case .specific(let value) = self { return value }
+        return nil
+    }
 }
 
 public struct ModelCatalogWire: Codable, Sendable, Equatable {

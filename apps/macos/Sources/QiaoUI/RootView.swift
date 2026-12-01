@@ -30,12 +30,14 @@ public struct QiaoRootView: View {
         } detail: {
             RunContainerView(store: store, ui: ui)
         }
-        .sheet(isPresented: $ui.isPresentingComposer) {
+        .composerSheet(isPresented: ui.isPresentingComposer, onDismiss: { ui.isPresentingComposer = false }) {
             ComposerSheet(
                 store: store,
                 initialProjectPath: ui.prefilledProjectPath,
                 initialRequest: ui.prefilledRequest,
-                initialMode: ui.prefilledOrchestrationMode
+                initialMode: ui.prefilledOrchestrationMode,
+                initialCheck: ui.prefilledCheck,
+                initialPipeline: ui.prefilledPipeline
             )
         }
         .confirmationDialog(
@@ -68,6 +70,7 @@ public struct QiaoRootView: View {
         .onChange(of: store.runs) { _, newRuns in
             ui.syncSplitMetadata(from: newRuns)
         }
+        .rerunDestination(store: store, ui: ui)
     }
 
     private var deleteConfirmationBinding: Binding<Bool> {
@@ -1064,6 +1067,11 @@ private struct SidebarRunItem: View {
             Label("复制", systemImage: "doc.on.doc")
         }
 
+        Button {
+            ui.openRerun(run, in: store)
+        } label: {
+            Label("以此运行为起点新建…", systemImage: "plus.square.on.square")
+        }
         Button {
             ui.openTemplateExtractor(for: run, in: store)
         } label: {
