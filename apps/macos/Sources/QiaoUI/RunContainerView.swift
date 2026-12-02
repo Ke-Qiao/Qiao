@@ -71,6 +71,9 @@ struct RunContainerView: View {
             .toolbar(removing: .title)
             .toolbar { toolbarContent }
             .sheet(item: $archive) { ArchiveReplaySheet(bundle: $0) }
+            .onChange(of: ui.archiveOpenToken) { _, _ in
+                openArchive(in: ui.activeWorkspace(primaryStore: store).store)
+            }
     }
 
     @ViewBuilder
@@ -215,7 +218,7 @@ struct RunContainerView: View {
                     }
                     Divider()
                     if target.store.backendCapabilities.contains(.exportBundle) {
-                        Button("导出黑匣子 (.qiaorun)…") { ArchivePanels.export(run, in: target.store, ui: target.ui) }
+                        Button("导出运行记录 (.qiaorun)…") { ArchivePanels.export(run, in: target.store, ui: target.ui) }
                     }
                     if target.store.backendCapabilities.contains(.inspectBundle) {
                         openArchiveButton(in: target.store)
@@ -247,23 +250,25 @@ struct RunContainerView: View {
                     .help("显示或隐藏详情面板 (⌥⌘I)")
                 }
             }
-        } else if store.backendCapabilities.contains(.inspectBundle) {
-            ToolbarItem(placement: .primaryAction) {
-                openArchiveButton(in: store)
-            }
         }
+        // Home keeps a clean toolbar; opening an archive lives in the File menu.
     }
 
     private func openArchiveButton(in source: WorkbenchStore) -> some View {
-        Button(inspectingArchive ? "正在校验档案…" : "打开黑匣子档案…") {
-            inspectingArchive = true
-            Task {
-                defer { inspectingArchive = false }
-                do { archive = try await ArchivePanels.inspect(in: source) }
-                catch { source.bannerErrorMessage = error.localizedDescription }
-            }
+        Button(inspectingArchive ? "正在校验记录…" : "打开运行记录…") {
+            openArchive(in: source)
         }
         .disabled(inspectingArchive)
+    }
+
+    private func openArchive(in source: WorkbenchStore) {
+        guard !inspectingArchive else { return }
+        inspectingArchive = true
+        Task {
+            defer { inspectingArchive = false }
+            do { archive = try await ArchivePanels.inspect(in: source) }
+            catch { source.bannerErrorMessage = error.localizedDescription }
+        }
     }
 
     private struct DriverAction {
@@ -340,6 +345,9 @@ struct SingleRunWorkspacePane: View {
                     .contentShape(Rectangle())
                     .onTapGesture { onActivatePane?() }
             }
+        } else if let session = ui.selectedExternalSession {
+            ExternalSessionDetailView(store: store, ui: ui, session: session)
+                .id(session.listID)
         } else {
             HomeDashboardView(store: store, ui: ui)
         }
@@ -464,14 +472,14 @@ struct WelcomeView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 34, height: 34)
-                        .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                 }
             }
             .padding(.bottom, 8)
 
             VStack(spacing: 10) {
                 Text("把一次改动交给一个团队")
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(Typo.display)
                 Text("选择一个 Git 仓库，描述你想要的改动。AGY 拆分方案，Claude 与 Codex 在各自的工作树里并行完成，测试通过后由你决定是否合入。")
                     .font(.body)
                     .foregroundStyle(.secondary)

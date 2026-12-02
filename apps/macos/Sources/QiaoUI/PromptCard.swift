@@ -10,7 +10,7 @@ struct PromptInspectorCard: View {
 
     var body: some View {
         let prompt = EffectiveAgentPrompt.build(for: task, in: snapshot)
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
 
         VStack(alignment: .leading, spacing: 8) {
             SectionLabel("提示词")
@@ -72,7 +72,7 @@ struct PromptInspectorCard: View {
                         if showRawPrompt {
                             ScrollView([.vertical, .horizontal]) {
                                 Text(prompt.rawPrompt)
-                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(.primary)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -80,7 +80,7 @@ struct PromptInspectorCard: View {
                             }
                             .frame(maxHeight: 280)
                             .padding(10)
-                            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                         } else {
                             promptBlock("角色指令", text: prompt.parsed.coreInstruction)
 
@@ -121,7 +121,7 @@ struct PromptInspectorCard: View {
                                             }
                                         }
                                         .padding(8)
-                                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                                     }
                                 }
                             }
@@ -163,7 +163,7 @@ struct PromptInspectorCard: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
             Text(text)
-                .font(mono ? .system(size: 11.5, design: .monospaced) : .callout)
+                .font(mono ? .system(size: 12, design: .monospaced) : .callout)
                 .foregroundStyle(.primary)
                 .lineSpacing(2.5)
                 .textSelection(.enabled)

@@ -77,7 +77,8 @@ struct Phase1DesktopTests {
         store.driverStatus = DriverStatusWire(state: "interrupted", mode: nil, pid: nil, startedAt: nil, endedAt: nil, error: nil, log: "")
         #expect(flow.onboardingTask?.id == 2)
         let header = RunHeader(store: store, ui: ui, run: run, snapshot: snap)
-        #expect(Set(header.attentions.map(\.id)) == ["model-1", "mcp-2", "failed-3", "driver"])
+        // Task 2 already has the dedicated MCP guide card, so the header does not repeat it as an alert.
+        #expect(Set(header.attentions.map(\.id)) == ["model-1", "failed-3", "driver"])
         header.attentions.first { $0.id == "failed-3" }?.action?()
         #expect(store.selectedTaskID == 3 && ui.isShowingInspector)
         store.sessions = [MCPSessionWire(sessionID: "test", agent: "agy", clientName: "fixture", source: "mcp-stdio",

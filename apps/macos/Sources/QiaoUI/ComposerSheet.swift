@@ -217,19 +217,11 @@ struct ComposerSheet: View {
             Text(appendingTo.map { "向「\($0.title)」追加任务" } ?? "新建运行")
                 .font(.title2.weight(.semibold))
             Spacer()
-            if appendingTo == nil {
-                Text(mode == .autoDesign ? "自主规划模式" : (mode == .customPipeline ? "横向管线直编" : "轻量单角色"))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background(Palette.well, in: Capsule())
-            }
         }
     }
 
     private var requestEditor: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         let placeholderText: String = {
             if appendingTo != nil {
                 return "描述要追加给该角色的具体任务……"
@@ -246,7 +238,7 @@ struct ComposerSheet: View {
 
         return ZStack(alignment: .topLeading) {
             TextEditor(text: $request)
-                .font(.system(size: 14.5))
+                .font(.system(size: 15))
                 .lineSpacing(3.5)
                 .scrollContentBackground(.hidden)
                 .focused($requestFocused)
@@ -254,7 +246,7 @@ struct ComposerSheet: View {
                 .padding(.vertical, 10)
             if request.isEmpty {
                 Text(placeholderText)
-                    .font(.system(size: 14.5))
+                    .font(.system(size: 15))
                     .lineSpacing(3.5)
                     .foregroundStyle(.tertiary)
                     .padding(.horizontal, 15)
@@ -292,7 +284,7 @@ struct ComposerSheet: View {
     }
 
     private var projectPicker: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         let hasAGYCoding = mode == .customPipeline && currentCustomPipeline.nodes.contains { $0.agent == "agy" && $0.role == "code" }
         return HStack(spacing: 12) {
             Image(systemName: projectPath.isEmpty ? "folder.badge.plus" : "folder.fill")
@@ -455,7 +447,7 @@ struct ComposerSheet: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(Color.accentColor)
                             Text("导入：\(importedFileName)")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
@@ -532,7 +524,7 @@ struct ComposerSheet: View {
     }
 
     private var autoDesignPreviewCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         let stages: [(symbol: String, title: String, detail: String)] = projectPath.isEmpty ? [
             ("text.magnifyingglass", "读取目标", "AGY CLI 读取需求"),
             ("wand.and.stars", "规划与执行", "AGY 自行安排步骤"),
@@ -560,7 +552,7 @@ struct ComposerSheet: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Image(systemName: stage.symbol)
-                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(Color.accentColor)
                                 Text(stage.title)
                                     .font(.system(size: 12, weight: .semibold))
@@ -572,9 +564,9 @@ struct ComposerSheet: View {
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                                 .strokeBorder(Palette.hairline, lineWidth: 0.5)
                         }
 
@@ -600,7 +592,7 @@ struct ComposerSheet: View {
     }
 
     private var singleRoleStrip: some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         let roles = Set((store.inventory?.agents.map(\.id) ?? []) + ["agy"] + TaskWire.nativeAgents)
             .filter { canAssignSingleTask(to: $0) }.sorted()
 
@@ -623,10 +615,10 @@ struct ComposerSheet: View {
                     .padding(.vertical, 6)
                     .background(
                         active ? Color.accentColor.opacity(0.12) : Palette.well,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     )
                     .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                             .strokeBorder(active ? Color.accentColor : Palette.hairline, lineWidth: active ? 1.2 : 0.5)
                     }
                 }
@@ -1026,7 +1018,7 @@ private struct ModeCard: View {
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         Button(action: select) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
@@ -1081,21 +1073,21 @@ private struct PresetPillButton: View {
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
                 Text(title)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
                 Text(subtitle)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5.5)
+            .padding(.vertical, 6)
             .background(
                 isSelected ? Color.accentColor.opacity(0.1) : (hovering ? Palette.well : Palette.tile),
                 in: shape
@@ -1120,22 +1112,22 @@ private struct SavedTemplateChip: View {
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
         Button(action: onSelect) {
             HStack(spacing: 6) {
                 Image(systemName: template.meta.symbol)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
                 Text(template.meta.name)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text("\(template.pipeline.nodes.count) 节点")
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5.5)
+            .padding(.vertical, 6)
             .background(
                 isSelected ? Color.accentColor.opacity(0.1) : (hovering ? Palette.well : Palette.tile),
                 in: shape
@@ -1193,7 +1185,7 @@ struct StartDriverSheet: View {
                     }
                 }
                 .padding(10)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             }
 
             if store.backendCapabilities.contains(.previewArtifacts), store.snapshot?.tasks.contains(where: \.isIntegrator) == true {

@@ -41,8 +41,8 @@ struct ReviewVerdictView: View {
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
         .padding(12)
-        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.tileStroke) }
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.card))
+        .overlay { RoundedRectangle(cornerRadius: Radius.card).strokeBorder(Palette.tileStroke) }
     }
 
     private func findingRow(_ finding: ReviewFindingWire) -> some View {
@@ -64,7 +64,7 @@ struct ReviewVerdictView: View {
                 .font(.caption.monospaced())
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: 4))
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.control))
             Text(finding.comment).font(.callout)
         }
     }

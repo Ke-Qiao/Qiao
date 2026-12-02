@@ -47,6 +47,8 @@ struct HomeDashboardView: View {
     @State private var agentFilter: String = "all"
     @State private var expandedProjects: Set<String> = []
     @State private var showROI = false
+    private enum LaunchField: Hashable { case request, check }
+    @FocusState private var focusedField: LaunchField?
 
     private var availableProjectPaths: [String] {
         var seen = Set<String>()
@@ -116,6 +118,9 @@ struct HomeDashboardView: View {
         .onChange(of: draft.projectPath) {
             launchError = nil
         }
+        .onChange(of: draft.request) {
+            if launchError != nil { launchError = nil }
+        }
     }
 
     struct EnvironmentStatusItem: Identifiable, Equatable {
@@ -173,26 +178,38 @@ struct HomeDashboardView: View {
         return items
     }
 
+    /// Items that actually block work. The external MCP slot is optional, and "待检测" means the
+    /// probe has not answered yet; neither deserves a banner.
+    static func environmentProblems(in items: [EnvironmentStatusItem]) -> [EnvironmentStatusItem] {
+        items.filter { $0.id != "mcp" && !$0.ready && $0.status == "未找到" }
+    }
+
+    @ViewBuilder
     private var environmentBar: some View {
-        let items = Self.environmentStatuses(for: store)
-        return HStack(spacing: 8) {
-            Text("环境就绪").font(.callout.weight(.medium))
-            ForEach(items) { item in
-                environmentItem(item.name, status: item.status, ready: item.ready, category: item.category)
+        let problems = Self.environmentProblems(in: Self.environmentStatuses(for: store))
+        if !problems.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("\(problems.count) 项需要配置").font(.callout.weight(.medium))
+                ForEach(problems) { item in
+                    environmentItem(item.name, status: item.status, ready: item.ready, category: item.category)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    store.refreshExecutableLocation()
+                    Task { await store.refreshEnvironmentDiagnostics() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("重新检测环境")
+                .accessibilityLabel("重新检测环境")
             }
-            Spacer(minLength: 0)
-            Button {
-                store.refreshExecutableLocation()
-                Task { await store.refreshEnvironmentDiagnostics() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .help("重新检测环境")
-            .accessibilityLabel("重新检测环境")
+            .buttonStyle(.plain)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, 10)
+            .background(Color.orange.opacity(Tint.subtle), in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .padding(10)
-        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func environmentItem(_ name: String, status: String, ready: Bool, category: QiaoSettingsCategory) -> some View {
@@ -201,14 +218,14 @@ struct HomeDashboardView: View {
             openSettings()
         } label: {
             HStack(spacing: 4) {
-                Circle().fill(ready ? Color.green : Color.secondary).frame(width: 6, height: 6)
+                Circle().fill(ready ? Color.green : Color.orange).frame(width: 6, height: 6)
                 Text(name).fontWeight(.medium)
                 Text(status).foregroundStyle(.secondary)
             }
             .font(.caption)
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
-            .background(Palette.well, in: Capsule())
+            .background(Palette.tile, in: Capsule())
         }
         .help("打开「\(category.rawValue)」设置")
     }
@@ -219,7 +236,7 @@ struct HomeDashboardView: View {
         HStack(alignment: .center, spacing: 20) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("把一次改动交给一个团队")
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(Typo.display)
                 Text("直接描述目标由程序自主设计编排，或在下方接续本机已有的 Codex、Claude 与 AGY 项目会话。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -241,7 +258,7 @@ struct HomeDashboardView: View {
                 RoleGlyph(agent: "claude", size: 20)
                 RoleGlyph(agent: "codex", size: 20)
                 Text("并行")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 9)
@@ -259,7 +276,7 @@ struct HomeDashboardView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Text("合入")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 9)
@@ -272,7 +289,7 @@ struct HomeDashboardView: View {
         HStack(spacing: 5) {
             RoleGlyph(agent: agent, size: 20)
             Text(label)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 9)
@@ -283,7 +300,7 @@ struct HomeDashboardView: View {
     // MARK: - 2. Quick Goal Launcher Card
 
     private var quickLaunchCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
         let selectedProjectPath = draft.projectPath ?? ""
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -295,22 +312,34 @@ struct HomeDashboardView: View {
             .lineLimit(2...5)
             .textFieldStyle(.plain)
             .font(.system(size: 14))
+            .focused($focusedField, equals: .request)
             .padding(.horizontal, 4)
             .padding(.top, 2)
 
             Divider().opacity(0.6)
 
             if !selectedProjectPath.isEmpty {
-                HStack {
-                    Text("集成检查").font(.callout)
-                    TextField(draft.suggestion.configurationFile.map { "使用 \($0) 的检查步骤" } ?? "输入集成检查命令",
+                HStack(spacing: Space.s) {
+                    Label("集成检查", systemImage: "checkmark.shield")
+                        .labelStyle(CompactLabelStyle())
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    TextField(draft.suggestion.configurationFile.map { "使用 \($0) 的检查步骤" } ?? "输入集成检查命令，例如 cargo test",
                               text: $draft.checkCommand)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
                         .font(.callout.monospaced())
+                        .focused($focusedField, equals: .check)
+                        .padding(.horizontal, Space.s)
+                        .padding(.vertical, 5)
+                        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 }
             }
             if let launchError {
-                Text(launchError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                Label(launchError, systemImage: "exclamationmark.circle")
+                    .labelStyle(CompactLabelStyle())
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
             }
             HStack(spacing: 10) {
                 Menu {
@@ -343,14 +372,13 @@ struct HomeDashboardView: View {
                 .fixedSize()
 
                 if draft.project != nil, store.backendCapabilities.contains(.analytics) {
-                    Button { showROI = true } label: { Label("项目 ROI", systemImage: "chart.bar.xaxis") }
-                        .buttonBorderShape(.capsule).controlSize(.small)
+                    Button { showROI = true } label: {
+                        Image(systemName: "chart.bar.xaxis")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("查看此仓库的投入产出（ROI）")
+                    .accessibilityLabel("项目 ROI")
                 }
-
-                Button("打开数据库…") {
-                    Platform.openDatabase(into: store)
-                }
-                .controlSize(.small)
 
                 Spacer(minLength: 8)
 
@@ -369,7 +397,10 @@ struct HomeDashboardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
-                .disabled(!draft.canLaunch || store.isPerformingAction)
+                .keyboardShortcut(.return, modifiers: .command)
+                // Stay enabled: a disabled prominent button loses its bezel. Explain what is missing on click.
+                .disabled(store.isPerformingAction)
+                .help("让程序自主设计编排并立即开始 (⌘↩)")
             }
         }
         .disabled(isLaunching)
@@ -383,6 +414,16 @@ struct HomeDashboardView: View {
 
     private func launchAutonomous() {
         guard !isLaunching else { return }
+        guard draft.canLaunch else {
+            if draft.request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                launchError = "先描述你要完成的事情。"
+                focusedField = .request
+            } else {
+                launchError = "请填写集成检查命令，或在仓库中提供检查配置。"
+                focusedField = .check
+            }
+            return
+        }
         isLaunching = true
         launchError = nil
         let submitted = draft
@@ -413,7 +454,7 @@ struct HomeDashboardView: View {
                                 .background(Palette.well, in: Capsule())
                         }
                     }
-                    Text("点选会话可打开原 Agent。右键可用会话标题在同一项目新建 Qiao 运行。")
+                    Text("点选会话可在 Qiao 中查看并留言；悬停可在原 Agent 继续或交给团队开工。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -437,7 +478,7 @@ struct HomeDashboardView: View {
                             .frame(width: 24, height: 24)
                     } else {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .frame(width: 24, height: 24)
                     }
                 }
@@ -465,7 +506,7 @@ struct HomeDashboardView: View {
             }
         } label: {
             Text(label)
-                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                .font(.system(size: 12, weight: active ? .semibold : .regular))
                 .foregroundStyle(active ? .primary : .secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
@@ -490,11 +531,11 @@ struct HomeDashboardView: View {
             Spacer()
         }
         .padding(18)
-        .background(Palette.well, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     private func externalProjectCard(_ project: ExternalAgentProject) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         let isExpanded = expandedProjects.contains(project.id)
         let visibleSessions = isExpanded ? project.sessions : Array(project.sessions.prefix(3))
         let referenceNow = store.isPreview ? (project.sessions.first?.updatedAt.addingTimeInterval(600) ?? Date()) : Date()
@@ -536,8 +577,9 @@ struct HomeDashboardView: View {
                     }
                 }
 
+                // Icon-only, borderless: repeated on every card, so they must not shout.
                 if let localDB = project.localQiaoDatabasePath {
-                    Button("导入仓库运行库") {
+                    Button {
                         Task {
                             do {
                                 try await store.openExistingDatabase(at: URL(fileURLWithPath: localDB))
@@ -545,16 +587,22 @@ struct HomeDashboardView: View {
                                 store.bannerErrorMessage = error.localizedDescription
                             }
                         }
+                    } label: {
+                        Image(systemName: "tray.and.arrow.down")
                     }
-                    .controlSize(.small)
+                    .buttonStyle(.borderless)
+                    .help("导入此仓库里的 Qiao 运行库")
+                    .accessibilityLabel("导入仓库运行库")
                 }
 
                 Button {
                     ui.openComposer(forProjectPath: project.projectPath, initialMode: "auto")
                 } label: {
-                    Label("在此仓库新建运行", systemImage: "plus")
+                    Image(systemName: "plus")
                 }
-                .controlSize(.small)
+                .buttonStyle(.borderless)
+                .help("在此仓库新建运行")
+                .accessibilityLabel("在此仓库新建运行")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -570,6 +618,7 @@ struct HomeDashboardView: View {
                     ExternalSessionRow(
                         session: session,
                         referenceNow: referenceNow,
+                        onSelect: { ui.selectExternalSession(session, in: store) },
                         onOpen: { Task { await Platform.openExternalSession(session, in: store, ui: ui) } },
                         onDistill: { ui.openHandoff(from: session, in: store) },
                         onCreateRun: {
@@ -615,6 +664,7 @@ struct HomeDashboardView: View {
 private struct ExternalSessionRow: View {
     let session: ExternalAgentSession
     let referenceNow: Date
+    let onSelect: () -> Void
     let onOpen: () -> Void
     let onDistill: () -> Void
     let onCreateRun: () -> Void
@@ -623,20 +673,30 @@ private struct ExternalSessionRow: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Button(action: onOpen) { rowLabel }
+            Button(action: onSelect) { rowLabel }
                 .buttonStyle(.plain)
+                .help("在 Qiao 中查看会话")
+            // Row actions appear on hover only, so a long list stays calm.
+            HStack(spacing: 2) {
+                Button(action: onOpen) {
+                    Image(systemName: "arrow.up.forward.app")
+                }
                 .help(session.openActionHelp)
-                .accessibilityHint(session.openActionHelp)
-            Button(action: onDistill) {
-                Label("提炼上下文，交给团队开工", systemImage: "shippingbox")
-                    .labelStyle(.iconOnly)
+                .accessibilityLabel(session.openActionTitle)
+                Button(action: onDistill) {
+                    Image(systemName: "shippingbox")
+                }
+                .help("提炼上下文，交给团队开工")
+                .accessibilityLabel("提炼上下文，交给团队开工")
             }
             .buttonStyle(.borderless)
-            .help("提炼上下文，交给团队开工")
+            .opacity(hovering ? 1 : 0)
             .padding(.trailing, 14)
         }
+        .background(hovering ? Palette.sidebarHover : Color.clear)
         .onHover { hovering = $0 }
         .contextMenu {
+            Button("在 Qiao 中查看", action: onSelect)
             Button(session.openActionTitle, action: onOpen)
             Button("提炼上下文，交给团队开工", action: onDistill)
             Button("以标题新建 Qiao 运行…", action: onCreateRun)
@@ -663,7 +723,7 @@ private struct ExternalSessionRow: View {
                         HStack(spacing: 4) {
                             Circle().fill(.green).frame(width: 5.5, height: 5.5)
                             Text("活跃中")
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.green)
                         }
                     }
@@ -674,7 +734,7 @@ private struct ExternalSessionRow: View {
                     if let model = session.model, !model.isEmpty {
                         Text("·")
                         Text(model)
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                     }
                     Text("·")
                     Text(TimeFormat.relative(session.updatedAt, now: referenceNow))
@@ -684,16 +744,9 @@ private struct ExternalSessionRow: View {
             }
 
             Spacer(minLength: 8)
-
-            if hovering {
-                Text(session.openActionTitle)
-                    .font(.caption)
-                    .transition(.opacity)
-            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-        .background(hovering ? Palette.sidebarHover : Color.clear)
         .contentShape(Rectangle())
     }
 }

@@ -81,6 +81,9 @@ public struct QiaoRootView: View {
         .onChange(of: store.runs) { _, newRuns in
             ui.syncSplitMetadata(from: newRuns)
         }
+        .onChange(of: store.selectedRunID) { _, runID in
+            if runID != nil { ui.closeExternalSession() }
+        }
         .rerunDestination(store: store, ui: ui)
     }
 
@@ -103,7 +106,7 @@ struct SidebarView: View {
     @State private var expandedFullProjects: Set<String> = []
     @State private var isPinnedSectionExpanded = true
     @State private var isArchivedSectionExpanded = false
-    @State private var isExternalSectionExpanded = true
+    @AppStorage("io.qiao.sidebar.externalSessionsExpanded") private var isExternalSectionExpanded = false
     @FocusState private var isSearchFocused: Bool
 
     private let collapsedRunLimit = 5
@@ -215,9 +218,10 @@ struct SidebarView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     VStack(spacing: 4) {
-                        HomeSidebarButton(isSelected: store.selectedRunID == nil) {
+                        HomeSidebarButton(isSelected: store.selectedRunID == nil && ui.selectedExternalSession == nil) {
                             ui.activePane = .primary
                             store.selectedRunID = nil
+                            ui.closeExternalSession()
                         }
 
                         NewRunSidebarButton {
@@ -291,7 +295,7 @@ struct SidebarView: View {
                 HStack(spacing: 4) {
                     Text("置顶")
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .rotationEffect(.degrees(isPinnedSectionExpanded ? 0 : -90))
                 }
                 .font(.system(size: 11, weight: .medium))
@@ -419,13 +423,13 @@ struct SidebarView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "archivebox")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                     Text("已归档")
                     Text("\(archivedRuns.count)")
                         .monospacedDigit()
                         .foregroundStyle(.tertiary)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .rotationEffect(.degrees((isArchivedSectionExpanded || hasActiveSearch) ? 0 : -90))
                 }
                 .font(.system(size: 11, weight: .medium))
@@ -468,7 +472,7 @@ struct SidebarView: View {
                         .monospacedDigit()
                         .foregroundStyle(.tertiary)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 9, weight: .bold))
                         .rotationEffect(.degrees((isExternalSectionExpanded || hasActiveSearch) ? 0 : -90))
                 }
                 .font(.system(size: 11, weight: .medium))
@@ -485,11 +489,11 @@ struct SidebarView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Image(systemName: "folder.badge.gearshape")
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                                     .frame(width: 16)
                                 HighlightedText(extProj.projectName, query: trimmedSearchQuery, baseWeight: .medium)
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
@@ -497,7 +501,7 @@ struct SidebarView: View {
                                     ui.openComposer(forProjectPath: extProj.projectPath, initialMode: "auto")
                                 } label: {
                                     Image(systemName: "plus")
-                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.secondary)
                                         .frame(width: 18, height: 18)
                                 }
@@ -511,7 +515,11 @@ struct SidebarView: View {
                                 SidebarExternalSessionItem(
                                     session: session,
                                     searchQuery: trimmedSearchQuery,
+                                    isSelected: ui.selectedExternalSession?.listID == session.listID,
+                                    hasDrafts: !(ui.externalSessionDrafts[session.listID]?.isEmpty ?? true),
+                                    onSelect: { ui.selectExternalSession(session, in: store) },
                                     onOpen: { Task { await Platform.openExternalSession(session, in: store, ui: ui) } },
+                                    onHandoff: { ui.openHandoff(from: session, in: store) },
                                     onCreateRun: {
                                         ui.openComposer(
                                             forProjectPath: session.projectPath,
@@ -570,7 +578,7 @@ private struct HomeSidebarButton: View {
             .padding(.vertical, 6)
             .background(
                 isSelected ? Palette.sidebarSelection : (hovering ? Palette.sidebarHover : Color.clear),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
             )
             .contentShape(Rectangle())
         }
@@ -582,39 +590,54 @@ private struct HomeSidebarButton: View {
 private struct SidebarExternalSessionItem: View {
     let session: ExternalAgentSession
     let searchQuery: String
+    let isSelected: Bool
+    let hasDrafts: Bool
+    let onSelect: () -> Void
     let onOpen: () -> Void
+    let onHandoff: () -> Void
     let onCreateRun: () -> Void
     @State private var hovering = false
 
     var body: some View {
-        Button(action: onOpen) {
+        Button(action: onSelect) {
             HStack(spacing: 7) {
                 RoleGlyph(agent: session.agent, size: 16)
-                HighlightedText(session.title, query: searchQuery)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                HighlightedText(session.title, query: searchQuery, baseWeight: isSelected ? .medium : .regular)
+                    .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
+                if hasDrafts {
+                    Image(systemName: "pencil.line")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .help("有未发送的草稿")
+                }
                 if session.isRunning {
-                    Circle().fill(.green).frame(width: 5, height: 5)
+                    Circle().fill(.green).frame(width: 6, height: 6)
+                        .help("活跃中")
                 }
             }
-            .padding(.leading, 26)
+            .padding(.leading, 12)
             .padding(.trailing, 8)
-            .padding(.vertical, 4.5)
+            .padding(.vertical, 4)
             .background(
-                hovering ? Palette.sidebarHover : Color.clear,
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                isSelected ? Palette.sidebarSelection : (hovering ? Palette.sidebarHover : Color.clear),
+                in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(session.openActionHelp)
-        .accessibilityHint(session.openActionHelp)
+        .help("在 Qiao 中查看会话。右键可在原 Agent 继续")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .contextMenu {
+            Button("在 Qiao 中查看", action: onSelect)
             Button(session.openActionTitle, action: onOpen)
+            Divider()
+            Button("交给团队开工…", action: onHandoff)
             Button("以标题新建 Qiao 运行…", action: onCreateRun)
+            Divider()
             Button("复制会话标题") { Platform.copy(session.title) }
             Button("在访达中显示项目") { Platform.reveal(session.projectPath) }
         }
@@ -641,7 +664,7 @@ private struct NewRunSidebarButton: View {
             .padding(.vertical, 6)
             .background(
                 hovering ? Palette.sidebarHover : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
             )
             .contentShape(Rectangle())
         }
@@ -685,7 +708,7 @@ private struct SidebarSearchAndFilterBar: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
 
             Menu {
                 ForEach(SidebarRunFilter.allCases) { option in
@@ -702,12 +725,12 @@ private struct SidebarSearchAndFilterBar: View {
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(filter == .all ? Color.secondary : Color.accentColor)
                         .frame(width: 26, height: 26)
                         .background(
                             filter == .all ? Palette.well : Color.accentColor.opacity(0.12),
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                         )
                     if filter != .all {
                         Circle()
@@ -745,7 +768,7 @@ private struct ProjectHeaderRow: View {
             Button(action: onToggleCollapse) {
                 HStack(spacing: 7) {
                     Image(systemName: iconName)
-                        .font(.system(size: 12.5, weight: .regular))
+                        .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(.secondary)
                         .frame(width: 16)
                     HighlightedText(name, query: searchQuery, baseWeight: .medium)
@@ -762,17 +785,17 @@ private struct ProjectHeaderRow: View {
                 Button {
                     isShowingDiscoveredPopover.toggle()
                 } label: {
-                    Text("未登记 \(discoveredRuns.count)")
-                        .font(.system(size: 10.5, weight: .medium))
+                    Text("未导入 \(discoveredRuns.count)")
+                        .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6.5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Palette.well, in: Capsule())
                         .fixedSize()
                 }
                 .buttonStyle(.plain)
-                .help("发现 \(discoveredRuns.count) 个未登记运行")
+                .help("发现 \(discoveredRuns.count) 个尚未导入侧栏的运行")
                 .popover(isPresented: $isShowingDiscoveredPopover, arrowEdge: .trailing) {
                     discoveredRunsPopover
                 }
@@ -794,7 +817,7 @@ private struct ProjectHeaderRow: View {
         .padding(.vertical, 5)
         .background(
             hovering ? Palette.sidebarHover : Color.clear,
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
         )
         .onHover { hovering = $0 }
         .contextMenu {
@@ -809,7 +832,7 @@ private struct ProjectHeaderRow: View {
 
     private var discoveredRunsPopover: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("未登记的项目运行")
+            Text("尚未导入的项目运行")
                 .font(.callout.weight(.semibold))
             Text("以下运行数据库位于应用目录中并绑定了 \(name)，但尚未纳入侧边栏。")
                 .font(.caption)
@@ -905,7 +928,7 @@ private struct SidebarRunItem: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
         HStack(spacing: 6) {
             if isRenaming {
                 inlineRenameField
@@ -916,12 +939,8 @@ private struct SidebarRunItem: View {
                     store.markRunRead(run.id)
                 } label: {
                     HStack(spacing: 7) {
-                        if run.isUnread {
-                            Circle()
-                                .fill(Color.accentColor)
-                                .frame(width: 6, height: 6)
-                                .help("未读")
-                        }
+                        // Fixed status slot: every title starts at the same x, unread or not.
+                        StatusDot(indicator: indicator)
 
                         VStack(alignment: .leading, spacing: 1) {
                             HighlightedText(run.title, query: ui.sidebarSearchQuery, baseWeight: titleWeight)
@@ -953,9 +972,9 @@ private struct SidebarRunItem: View {
                 }
             }
         }
-        .padding(.leading, indented ? 28 : 10)
+        .padding(.leading, 16)
         .padding(.trailing, 8)
-        .padding(.vertical, 5.5)
+        .padding(.vertical, 6)
         .background(rowBackground, in: shape)
         .onHover { hovering = $0 }
         .onChange(of: isRenaming, initial: true) { _, active in
@@ -984,9 +1003,9 @@ private struct SidebarRunItem: View {
             .focused($renameFocused)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1)
             )
             .onSubmit {
@@ -1175,19 +1194,22 @@ private struct SidebarRunItem: View {
         }
     }
 
+    private var indicator: RunIndicator {
+        RunIndicator.of(run, extra: store.liveAttention(for: run))
+    }
+
+    /// Calm states stay a dot in the leading slot; only "needs you" states earn a capsule.
     @ViewBuilder
     private var trailingStatusIndicator: some View {
-        if let done = run.sidebarStatus.completed, let total = run.sidebarStatus.total, total > 0 {
-            capsule("\(done)/\(total)", tint: .secondary)
+        if let label = indicator.label {
+            capsule(label, tint: indicator.tint)
+                .help(indicator.help)
+        } else if indicator.kind == .running,
+                  let done = run.sidebarStatus.completed, let total = run.sidebarStatus.total, total > 0 {
+            Text("\(done)/\(total)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.tertiary)
                 .help("已完成 \(done) 个任务，共 \(total) 个")
-        }
-        let reasons = run.attentionReasons
-        if let first = reasons.first {
-            capsule(first.rawValue + (reasons.count > 1 ? " +\(reasons.count - 1)" : ""),
-                    tint: first == .failed ? .red : .orange)
-                .help(reasons.map(\.rawValue).joined(separator: "、"))
-        } else if run.lastKnownStatus == "running", run.sidebarStatus.total == nil {
-            capsule("运行中", tint: .secondary)
         }
     }
 
@@ -1195,9 +1217,9 @@ private struct SidebarRunItem: View {
         Text(label)
             .font(.caption2.monospacedDigit())
             .foregroundStyle(tint)
-            .padding(.horizontal, 5)
+            .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(tint.opacity(0.10), in: Capsule())
+            .background(tint.opacity(Tint.fill), in: Capsule())
             .fixedSize()
     }
 }
@@ -1207,6 +1229,7 @@ private struct BackendFooter: View {
 
     var body: some View {
         let ready = store.resolvedExecutableURL != nil
+        let halted = ready && store.isDriverHalted
         HStack(spacing: 8) {
             Circle()
                 .fill(ready ? Color.green : Color.orange)
@@ -1214,6 +1237,17 @@ private struct BackendFooter: View {
             Text(ready ? "后端就绪" : "未找到 qiao")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if halted {
+                // The CLI is fine but this run's driver is not; say so instead of a blanket green.
+                Text("·").font(.caption).foregroundStyle(.quaternary)
+                Circle()
+                    .fill(Color.orange)
+                    .frame(width: 6, height: 6)
+                Text("执行器已停止")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .help("当前运行的后台执行器已停止，可在运行页恢复")
+            }
             Spacer()
             SettingsLink {
                 Image(systemName: "gearshape")

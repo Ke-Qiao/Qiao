@@ -56,7 +56,7 @@ struct SplitPaneHeader: View {
                 .foregroundStyle(.tertiary)
             if let run {
                 Text(run.projectDisplayName)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
                     .opacity(isActive ? 1.0 : 0.75)
                 Text("·")
@@ -92,7 +92,7 @@ struct SplitPaneHeader: View {
                 }
             } label: {
                 Image(systemName: "sidebar.trailing")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(ui.isShowingInspector ? .primary : .secondary)
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
@@ -104,7 +104,7 @@ struct SplitPaneHeader: View {
                 if let onPromote {
                     Button(action: onPromote) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                             .frame(width: 22, height: 22)
                             .contentShape(Rectangle())
@@ -115,7 +115,7 @@ struct SplitPaneHeader: View {
                 if let onClose {
                     Button(action: onClose) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 22, height: 22)
                             .contentShape(Rectangle())

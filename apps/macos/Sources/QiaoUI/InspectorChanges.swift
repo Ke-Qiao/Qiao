@@ -168,7 +168,7 @@ struct CheckLogStreamContentView: View {
                     .font(.caption)
                 }
                 Text(message)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }

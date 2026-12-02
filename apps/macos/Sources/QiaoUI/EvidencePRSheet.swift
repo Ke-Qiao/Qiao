@@ -53,7 +53,7 @@ struct EvidencePRSheet: View {
                     Text(verbatim: draft.body).font(.callout.monospaced()).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 }
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: 8))
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row))
                 HStack {
                     TextField("交付分支", text: $targetBranch).accessibilityLabel("交付分支").disabled(branchDelivered)
                     TextField("PR 基线（默认 \(candidate.branch)）", text: $baseBranch).accessibilityLabel("PR 基线分支")

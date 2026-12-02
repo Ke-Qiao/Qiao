@@ -348,6 +348,15 @@ MainActor.assumeIsolated {
                 QiaoSettingsView(store: store, initialCategory: .models)
             }
         }
+        // 17. External agent session opened inside Qiao (sidebar section expanded, local draft)
+        do {
+            let store = DemoData.makeStore(.welcome)
+            let ui = UIState()
+            DemoData.prepareExternalSessionDemo(store: store, ui: ui)
+            UserDefaults.standard.set(true, forKey: DemoData.externalSessionsExpandedKey)
+            render("17-external-session-\(suffix)", size: size, dark: dark) { QiaoRootView(store: store, ui: ui) }
+            UserDefaults.standard.removeObject(forKey: DemoData.externalSessionsExpandedKey)
+        }
     }
 
     if baselineDirectory != nil {

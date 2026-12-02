@@ -263,6 +263,7 @@ struct FlowView: View {
                 lastChange: store.lastChange(for: task.id),
                 referenceNow: store.isPreview ? (store.events.last.flatMap { TimeFormat.date($0.timestamp) } ?? Date()) : Date(),
                 mcpOnline: store.sessions.contains { $0.agent == task.agent },
+                stalledByDriver: store.isStalledByDriver(task),
                 width: tileWidth
             )
             .id("flow-node-\(task.id)")
@@ -312,6 +313,8 @@ struct FlowView: View {
 
     private func edgeSpecs(_ layout: DAGLayoutResult, affected: Set<Int64>) -> [EdgeSpec] {
         let status = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ("task-\($0.id)", $0.status) })
+        // Driver-owned work that is "claimed" but not moving must not get the flowing edge.
+        let stalled = Set(snapshot.tasks.filter { store.isStalledByDriver($0) }.map { "task-\($0.id)" })
         func taskID(_ nodeID: String) -> Int64? {
             nodeID.hasPrefix("task-") ? Int64(nodeID.dropFirst(5)) : nil
         }
@@ -328,7 +331,7 @@ struct FlowView: View {
                 tone = .affected
             } else if edge.isPlaceholder {
                 tone = .pending
-            } else if from == "completed" && to == "claimed" {
+            } else if from == "completed" && to == "claimed" && !stalled.contains(edge.toNodeID) {
                 tone = .active
             } else if from == "completed" {
                 tone = .done
@@ -342,7 +345,7 @@ struct FlowView: View {
         guard snapshot.project != nil else { return specs }
 
         for node in layout.columns.first ?? [] {
-            let tone: EdgeSpec.Tone = status[node.id] == "claimed" ? .active : .done
+            let tone: EdgeSpec.Tone = status[node.id] == "claimed" && !stalled.contains(node.id) ? .active : .done
             specs.append(EdgeSpec(id: "pier-\(node.id)", from: "pier", to: node.id, tone: tone))
         }
         for node in layout.columns.flatMap({ $0 }) where !hasOutgoing.contains(node.id) {
@@ -463,12 +466,13 @@ private struct TaskTile: View {
     let lastChange: Date?
     var referenceNow: Date = Date()
     let mcpOnline: Bool
+    var stalledByDriver = false
     let width: CGFloat
 
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
 
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 10) {
@@ -483,7 +487,15 @@ private struct TaskTile: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                StatusGlyph(status: task.status, size: 15)
+                if stalledByDriver {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .frame(width: 15, height: 15)
+                        .accessibilityLabel("执行器已停止")
+                } else {
+                    StatusGlyph(status: task.status, size: 15)
+                }
             }
 
             Text(verdict?.summary ?? NodeNaming.detail(for: task, cached: parsedInstruction))
@@ -523,13 +535,14 @@ private struct TaskTile: View {
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
+    /// The role glyph already says who is working; the meta line spends its width on when and how often.
     private var meta: String {
-        var parts = [RoleStyle.name(task.agent)]
+        var parts: [String] = []
         if attempt > 1 { parts.append("第 \(attempt) 次") }
         if let lastChange, ["claimed", "completed", "failed"].contains(task.status) {
             parts.append(TimeFormat.relative(lastChange, now: referenceNow))
         }
-        return parts.joined(separator: " · ")
+        return parts.isEmpty ? RoleStyle.name(task.agent) : parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -560,6 +573,11 @@ private struct TaskTile: View {
                 Text("已交付")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
+            case ("claimed", _) where stalledByDriver:
+                Label("执行器已停止", systemImage: "pause.circle")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .labelStyle(CompactLabelStyle())
             case ("claimed", _):
                 Text(task.adapterKind == "mcp" ? "代理正在处理…" : "正在编写…")
                     .font(.system(size: 11, weight: .medium))
@@ -614,7 +632,7 @@ private struct DispatchSlotTile: View {
 
     var body: some View {
         let parsed = NodeNaming.dispatchHint(hint)
-        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
 
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 10) {
@@ -622,7 +640,7 @@ private struct DispatchSlotTile: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 28, height: 28)
-                    .background(Palette.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text("等待派发")
                         .font(.system(size: 13, weight: .semibold))
@@ -676,9 +694,9 @@ private struct PierCard: View {
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 9)
-        .background(Palette.well, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                 .strokeBorder(Palette.tileStroke, lineWidth: 0.5)
         }
     }
@@ -700,7 +718,7 @@ private struct GateCard: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(tint)
                 Text(title)
                     .font(.system(size: 12, weight: .semibold))
@@ -713,13 +731,13 @@ private struct GateCard: View {
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 9)
-        .background(background, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(background, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         .overlay {
             if phase == .ready {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                     .strokeBorder(Color.accentColor.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
             } else {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                     .strokeBorder(Palette.tileStroke, lineWidth: 0.5)
             }
         }

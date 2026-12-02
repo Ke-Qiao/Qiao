@@ -45,8 +45,8 @@ struct DiffFileList: View {
                             .textSelection(.enabled)
                     }
                 }
-                .background(Palette.tile, in: RoundedRectangle(cornerRadius: 9))
-                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.row))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.row))
             }
             if document.hiddenPreviewLines > 0 {
                 Text("还有 \(document.hiddenPreviewLines) 行未显示").font(.caption).foregroundStyle(.secondary)
@@ -86,7 +86,7 @@ private struct DiffFileHeader: View {
             .help(quote == nil ? "展开或折叠文件" : "将文件路径加入返工反馈")
         }
         .buttonStyle(.plain)
-        .font(.system(size: 11.5, design: .monospaced))
+        .font(.system(size: 12, design: .monospaced))
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(Palette.tile)
@@ -158,7 +158,7 @@ private struct DiffLineRow: View {
                         .help("文件末尾没有换行").accessibilityLabel("文件末尾没有换行")
                 }
             }
-            .font(.system(size: 11.5, design: .monospaced))
+            .font(.system(size: 12, design: .monospaced))
             .padding(.trailing, 6).padding(.vertical, 1)
             .background(line.kind == .added ? Palette.added : line.kind == .removed ? Palette.removed : .clear)
         }
@@ -166,7 +166,7 @@ private struct DiffLineRow: View {
 
     @ViewBuilder private func gutter(_ number: Int?, oldSide: Bool) -> some View {
         let label = Text(number.map(String.init) ?? "")
-            .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
+            .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
             .frame(minWidth: 32, alignment: .trailing).padding(.trailing, 4)
         if let number, let quote {
             Button { quote(number, oldSide) } label: { label.contentShape(Rectangle()) }
@@ -228,12 +228,12 @@ struct LogBox: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.down")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                             Text("回到最新")
                                 .font(.system(size: 11, weight: .medium))
                         }
                         .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
+                        .padding(.vertical, 4)
                         .background(.regularMaterial, in: Capsule())
                         .overlay { Capsule().strokeBorder(Palette.hairline, lineWidth: 0.5) }
                     }
@@ -243,7 +243,7 @@ struct LogBox: View {
             }
         }
         .frame(height: height, alignment: .topLeading)
-        .background(Palette.well, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
     }
 }
 
@@ -757,11 +757,11 @@ private struct DiffFileJumpRow: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
         Button(action: action) {
             HStack(spacing: 7) {
                 Text(statusBadge.text)
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundStyle(statusBadge.tint)
                     .frame(width: 12)
 

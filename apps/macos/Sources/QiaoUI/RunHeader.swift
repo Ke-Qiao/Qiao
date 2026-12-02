@@ -23,7 +23,7 @@ struct RunView: View {
                     MCPConnectionGuide(store: store, ui: ui, run: run, task: first)
                         .id(first.id)
                         .id(run.id)
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, 28)
                 }
                 FlowView(store: store, ui: ui, snapshot: snapshot, onActivatePane: onActivatePane)
             case .activity:
@@ -54,6 +54,11 @@ struct RunView: View {
     }
 
     var onboardingTask: TaskWire? {
+        Self.onboardingTask(store: store, snapshot: snapshot)
+    }
+
+    /// The first ready MCP task whose agent has not connected yet; it gets a dedicated guide card.
+    static func onboardingTask(store: WorkbenchStore, snapshot: SnapshotWire) -> TaskWire? {
         guard store.hasSessionSample || store.isPreview else { return nil }
         let awaiting = Set(store.modelPolicy?.awaiting.map(\.taskID) ?? [])
         guard let first = snapshot.readyTasks.first(where: { !awaiting.contains($0.id) }),
@@ -79,7 +84,7 @@ struct RunHeader: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(headlineText)
-                    .font(.system(size: 21, weight: .semibold))
+                    .font(Typo.display)
                     .lineLimit(2)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -94,16 +99,16 @@ struct RunHeader: View {
             }
 
             FlowLayout(spacing: 12) {
-                ProgressStrip(tasks: snapshot.tasks)
+                ProgressStrip(tasks: snapshot.tasks, halted: store.isDriverHalted)
                     .frame(width: min(CGFloat(snapshot.tasks.count) * 26, 200))
                 Text(progressText)
                     .font(.callout)
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(store.isDriverHalted ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
                 if let status = store.healStatus, status.isVisible {
                     Button { showsHealLedger = true } label: { AutoHealCapsule(status: status) }
                         .buttonStyle(.plain)
-                        .help("查看自愈记录")
+                        .help("查看自动重试记录")
                         .popover(isPresented: $showsHealLedger) {
                             ScrollView { AutoHealStatusView(status: status, tasks: snapshot.tasks) }
                                 .frame(width: 350)
@@ -118,7 +123,7 @@ struct RunHeader: View {
                 Button { showsBatchModels = true } label: {
                     Label("\(waiting.count) 个任务等待选模 · 批量分配…", systemImage: "cpu")
                         .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: Radius.row))
                 }
                 .font(.callout)
                 .buttonStyle(.plain)
@@ -183,8 +188,14 @@ struct RunHeader: View {
 
     private var progressText: String {
         let done = snapshot.tasks.filter { $0.status == "completed" }.count
-        let status = snapshot.status == "completed" && snapshot.reviewGatePassed == false
-            ? "审查未通过" : RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label
+        let status: String
+        if store.isDriverHalted {
+            status = store.driverStatus?.state == "failed" ? "执行器异常停止" : "执行器已中断"
+        } else if snapshot.status == "completed" && snapshot.reviewGatePassed == false {
+            status = "审查未通过"
+        } else {
+            status = RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label
+        }
         return "\(done)/\(snapshot.tasks.count) 完成 · \(status)"
     }
 
@@ -228,13 +239,16 @@ struct RunHeader: View {
         default: break
         }
 
+        let guidedTaskID = RunView.onboardingTask(store: store, snapshot: snapshot)?.id
         for task in snapshot.readyExternalTasks {
             if task.isAGYCodingRole {
                 alerts.append(Attention(id: "handoff-\(task.id)", symbol: "antenna.radiowaves.left.and.right", tint: .orange,
                                         text: "AGY 编码任务「\(store.nodeTitle(for: task))」已就绪。", actionTitle: "打开任务交接") {
                     inspect(task.id)
                 })
-            } else if (store.hasSessionSample || store.isPreview), !store.sessions.contains(where: { $0.agent == task.agent }) {
+            } else if task.id != guidedTaskID,
+                      (store.hasSessionSample || store.isPreview), !store.sessions.contains(where: { $0.agent == task.agent }) {
+                // The connection guide card below the header already explains this task; one prompt is enough.
                 alerts.append(Attention(id: "mcp-\(task.id)", symbol: "antenna.radiowaves.left.and.right", tint: .orange,
                                         text: "「\(store.nodeTitle(for: task))」等待 \(RoleStyle.name(task.agent)) 连接。",
                                         actionTitle: "复制连接命令") {
@@ -362,8 +376,10 @@ private struct MCPConnectionGuide: View {
                     .font(.callout.weight(.medium))
             }
         }
-        .padding(10)
-        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background((online ? Color.green : Color.orange).opacity(Tint.subtle),
+                    in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         .onChange(of: online, initial: true) { _, connected in expanded = !connected }
     }
 }
@@ -395,7 +411,7 @@ struct AttentionLine: View {
         .font(.callout)
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(attention.tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(attention.tint.opacity(0.09), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
     }
 }
 

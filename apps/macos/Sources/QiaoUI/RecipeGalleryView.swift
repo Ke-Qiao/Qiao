@@ -124,7 +124,7 @@ struct RecipeGalleryView: View {
                 }
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.tile, in: RoundedRectangle(cornerRadius: 9))
+            .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.row))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).help("载入「\(recipe.name)」到下方管线编辑器")

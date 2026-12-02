@@ -118,8 +118,18 @@ struct TaskInspector: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    StatusPill(status: task.status)
-                    if task.status == "claimed", let since = store.lastChange(for: task.id) {
+                    if store.isStalledByDriver(task) {
+                        Label("执行器已停止", systemImage: "pause.circle.fill")
+                            .labelStyle(CompactLabelStyle())
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(Tint.fill), in: Capsule())
+                    } else {
+                        StatusPill(status: task.status)
+                    }
+                    if task.status == "claimed", !store.isStalledByDriver(task), let since = store.lastChange(for: task.id) {
                         ElapsedBadge(
                             since: since,
                             frozenNow: store.isPreview ? store.events.last.flatMap { TimeFormat.date($0.timestamp) } : nil
@@ -205,7 +215,7 @@ struct TaskInspector: View {
                     Text("执行失败")
                         .font(.callout.weight(.semibold))
                     Text(task.result ?? "没有记录原因。")
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .lineLimit(10)
@@ -391,7 +401,7 @@ struct TaskInspector: View {
                 } else if task.isIntegrator {
                     if let cmd = (store.savedRunConfig?.check ?? store.selectedRun?.checkCommand), !cmd.isEmpty {
                         Text(PipelinePresets.displayCommand(cmd))
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     if let stream = checkLogStream {
@@ -429,7 +439,7 @@ struct TaskInspector: View {
                 }
             }
             .padding(12)
-            .tileSurface(cornerRadius: 11)
+            .tileSurface(cornerRadius: Radius.card)
 
             if runIsLive, let runID = store.selectedRunID {
                 Button("停止此任务", role: .destructive) {
@@ -552,7 +562,7 @@ struct TaskInspector: View {
                 }
             }
             .padding(12)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         }
     }
 
@@ -610,7 +620,7 @@ struct TaskInspector: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
         case .text(let text):
             VStack(alignment: .leading, spacing: 10) {
@@ -622,7 +632,7 @@ struct TaskInspector: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
         case .none:
             EmptyView()
@@ -685,7 +695,7 @@ struct TaskInspector: View {
                     }
                 }
                 .padding(12)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             } else if task.isIntegrator, let stream = checkLogStream {
                 VStack(alignment: .leading, spacing: 10) {
                     CheckLogStreamContentView(
@@ -697,7 +707,7 @@ struct TaskInspector: View {
                     )
                 }
                 .padding(12)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
         }
     }
@@ -793,7 +803,7 @@ struct TaskInspector: View {
                 Platform.reveal(path)
             } label: {
                 Image(systemName: "folder")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.borderless)
@@ -804,7 +814,7 @@ struct TaskInspector: View {
                 Platform.openTerminal(at: path)
             } label: {
                 Image(systemName: "terminal")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12))
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.borderless)
@@ -948,11 +958,11 @@ struct LiveTouchedFileList: View {
             ForEach(files.prefix(12)) { file in
                 HStack(spacing: 7) {
                     Text(badge(file.kind).text)
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(badge(file.kind).color)
                         .frame(width: 14)
                     Text(file.path)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -1017,7 +1027,7 @@ struct CommitCard: View {
                 .font(.callout)
         }
         .padding(12)
-        .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {

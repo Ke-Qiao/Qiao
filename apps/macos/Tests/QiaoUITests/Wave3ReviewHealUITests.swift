@@ -67,7 +67,7 @@ struct Wave3ReviewHealUITests {
         """)
         #expect(status.isVisible)
         let text = try renderedText(AutoHealStatusView(status: status, tasks: tasks))
-        for visible in ["自愈2/3", "自愈预算已满", "用量上报不完整", "第1轮", "第2轮", "测试失败", "审查打回",
+        for visible in ["自动重试2/3", "重试次数已用完", "用量上报不完整", "第1轮", "第2轮", "测试失败", "审查打回",
                         "#6", "#7", "api#2", "frontend#3", "第3次尝试", "启动时Token45", "启动时Token86",
                         "Fixbounds", "Fixlabel", "Retest"] {
             #expect(text.contains(visible))
@@ -77,7 +77,7 @@ struct Wave3ReviewHealUITests {
         {"policy":{"max_revisions":1},"rounds_used":1,"tokens_used":9,"usage_complete":true,"budget_exhausted":false,"ledger":[]}
         """)
         let badge = try renderedText(AutoHealCapsule(status: lastRound))
-        #expect(badge.contains("自愈1/1") && !badge.contains("预算已满"))
+        #expect(badge.contains("自动重试1/1") && !badge.contains("已用完"))
         let disabled = try decode(HealStatusWire.self, """
         {"policy":null,"rounds_used":0,"tokens_used":0,"usage_complete":true,"budget_exhausted":false,"ledger":[]}
         """)
@@ -125,11 +125,11 @@ struct Wave3ReviewHealUITests {
             """)
         }
         store.healStatus = try status(policy: #"{"max_revisions":5,"on_check_failure":true}"#, rounds: 0)
-        #expect(try renderedText(header).contains("自愈0/5"))
+        #expect(try renderedText(header).contains("自动重试0/5"))
         store.healStatus = try status(policy: "null", rounds: 2)
-        #expect(try renderedText(header).contains("自愈2/—"))
+        #expect(try renderedText(header).contains("自动重试2/—"))
         store.healStatus = try status(policy: "null", rounds: 0)
-        #expect(try !renderedText(header).contains("自愈"))
+        #expect(try !renderedText(header).contains("自动重试"))
     }
 
     @Test func currentAttemptAndBackendGateControlReviewAndDelivery() throws {

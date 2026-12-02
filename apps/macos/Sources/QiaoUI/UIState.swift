@@ -6,7 +6,7 @@ import SwiftUI
 public enum FlowMode: String, CaseIterable, Identifiable, Sendable {
     case flow = "流程"
     case activity = "活动"
-    case flight = "黑匣子"
+    case flight = "回放"
 
     public var id: String { rawValue }
 
@@ -233,6 +233,23 @@ public final class UIState {
     public var deletingRun: RunRecord?
     public var splitPane: SplitPane?
     public var splitFraction: CGFloat = 0.5
+
+    // External agent sessions opened inside Qiao. Replies are kept as local drafts until the
+    // backend can relay them into the original agent (see `ExternalSessionChannel`).
+    public var selectedExternalSession: ExternalAgentSession?
+    var externalSessionDrafts: [String: [ExternalSessionMessage]] = [:]
+    /// Bumped by File ▸ 打开运行记录… so the window that owns the replay sheet can present it.
+    var archiveOpenToken = 0
+
+    public func selectExternalSession(_ session: ExternalAgentSession, in store: WorkbenchStore) {
+        activePane = .primary
+        if store.selectedRunID != nil { store.selectedRunID = nil }
+        selectedExternalSession = session
+    }
+
+    public func closeExternalSession() {
+        selectedExternalSession = nil
+    }
     public var activePane: ActivePane = .primary
     private(set) var pendingNotificationTarget: RunNotificationTarget?
 

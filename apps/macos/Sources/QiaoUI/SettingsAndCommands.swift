@@ -246,12 +246,12 @@ public struct QiaoSettingsView: View {
                             .font(.system(size: 13, weight: isActive ? .semibold : .regular))
                             .foregroundStyle(isActive ? Color.primary : Color.secondary)
                             .padding(.horizontal, 11)
-                            .padding(.vertical, 5.5)
+                            .padding(.vertical, 6)
                             .background(
                                 isActive ? Color.primary.opacity(0.10) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                             )
-                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -262,28 +262,28 @@ public struct QiaoSettingsView: View {
             // Search box ("查找设置")
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.tertiary)
                 TextField("查找设置", text: $searchQuery)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 13))
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5.5)
+            .padding(.vertical, 6)
             .frame(width: 196)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .strokeBorder(Palette.tileStroke, lineWidth: 0.6)
             }
         }
@@ -313,7 +313,7 @@ public struct QiaoSettingsView: View {
 
     @ViewBuilder
     private var generalSections: some View {
-        let showInterface = [SettingsSearchTopic.appearance, .launch, .topology, .motion, .menuBar].contains(where: matches)
+        let showInterface = [SettingsSearchTopic.appearance, .launch, .motion, .menuBar].contains(where: matches)
         let showBackend = matches(.backend)
 
         if showInterface {
@@ -336,15 +336,6 @@ public struct QiaoSettingsView: View {
                             options: [("home", "主页"), (WorkbenchStore.lastRunDestination, "上次运行")],
                             selection: $launchDestination
                         )
-                    }
-                }
-
-                if matches(.topology) {
-                    SettingsRow(
-                        title: "多角色管线拓扑方向",
-                        subtitle: "单 Agent 活动时间线保持纵向阅读，多阶段协作管线固定从左至右推进"
-                    ) {
-                        SettingsStaticBadge(symbol: "arrow.left.and.right", text: "横向（左 → 右）")
                     }
                 }
 
@@ -372,7 +363,7 @@ public struct QiaoSettingsView: View {
                     let resolved = store.resolvedExecutableURL?.path(percentEncoded: false).abbreviatingHome ?? "未找到可执行文件"
                     HStack(spacing: 8) {
                         Text(resolved)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(store.resolvedExecutableURL == nil ? Color.red : Color.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -451,7 +442,7 @@ public struct QiaoSettingsView: View {
                             selection: $mcpCopyFormat
                         )
                         Text(sampleCommand)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1029,7 +1020,7 @@ struct SettingsSectionGroup<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
             if let title, !title.isEmpty {
                 Text(title)
@@ -1118,7 +1109,7 @@ struct SettingsRow<Leading: View, Trailing: View>: View {
 
             VStack(alignment: .leading, spacing: 3.5) {
                 Text(title)
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
 
                 if let actionLinkTitle, let onActionLink {
@@ -1132,7 +1123,7 @@ struct SettingsRow<Leading: View, Trailing: View>: View {
 
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 11.5, design: isMonospacedSubtitle ? .monospaced : .default))
+                        .font(.system(size: 12, design: isMonospacedSubtitle ? .monospaced : .default))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.middle)
@@ -1155,11 +1146,11 @@ struct SettingsSegmentedPill<Value: Hashable>: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let trackShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let trackShape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
         HStack(spacing: 2) {
             ForEach(options, id: \.value) { option in
                 let isSelected = selection == option.value
-                let itemShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                let itemShape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 Button {
                     withAnimation(.snappy(duration: 0.14)) {
                         selection = option.value
@@ -1169,7 +1160,7 @@ struct SettingsSegmentedPill<Value: Hashable>: View {
                         .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 4.5)
+                        .padding(.vertical, 4)
                         .background {
                             if isSelected {
                                 itemShape
@@ -1197,14 +1188,11 @@ private struct SettingsBooleanPill: View {
     @Binding var isOn: Bool
 
     var body: some View {
-        let stringBinding = Binding<String>(
-            get: { isOn ? "on" : "off" },
-            set: { isOn = ($0 == "on") }
-        )
-        SettingsSegmentedPill(
-            options: [("off", "关闭"), ("on", "开启")],
-            selection: stringBinding
-        )
+        // On/off is a switch on macOS, not a two-way segmented choice.
+        Toggle("", isOn: $isOn)
+            .toggleStyle(.switch)
+            .labelsHidden()
+            .controlSize(.small)
     }
 }
 
@@ -1215,7 +1203,7 @@ private struct SettingsActionPill: View {
     @State private var hovering = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
         Button(action: action) {
             Text(title)
                 .font(.system(size: 12, weight: prominent ? .semibold : .medium))
@@ -1248,7 +1236,7 @@ private struct SettingsStatusCapsule: View {
                 .fill(ok ? Color.green : Color.secondary.opacity(0.55))
                 .frame(width: 6.5, height: 6.5)
             Text(text)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.primary.opacity(0.88))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1292,7 +1280,7 @@ private struct SettingsCopyIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(copied ? Color.green : Color.secondary)
                 .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
@@ -1360,6 +1348,9 @@ public struct QiaoCommands: Commands {
             }
             .keyboardShortcut("o")
             .disabled(context?.hasSidebar != true)
+            Button("打开运行记录 (.qiaorun)…") { context?.ui.archiveOpenToken += 1 }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(context?.store.backendCapabilities.contains(.inspectBundle) != true)
         }
 
         CommandMenu("运行") {
@@ -1379,6 +1370,7 @@ public struct QiaoCommands: Commands {
                 Button("回到主页") {
                     context.ui.activePane = .primary
                     context.store.selectedRunID = nil
+                    context.ui.closeExternalSession()
                 }
                 .keyboardShortcut("h", modifiers: [.command, .shift])
                 .disabled(!context.hasSidebar)
@@ -1389,7 +1381,7 @@ public struct QiaoCommands: Commands {
                 Button("活动") { active.ui.mode = .activity }
                     .keyboardShortcut("2")
                 if active.store.backendCapabilities.contains(.timeline) {
-                    Button("黑匣子") { active.ui.mode = .flight }
+                    Button("回放") { active.ui.mode = .flight }
                         .keyboardShortcut("3")
                 }
                 Divider()

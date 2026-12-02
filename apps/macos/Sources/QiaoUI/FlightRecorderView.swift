@@ -97,7 +97,7 @@ struct FlightRecorderView: View {
                 } else if error == nil {
                     if store.isPreview || !store.backendCapabilities.contains(.timeline) {
                         ContentUnavailableView("暂无时间线", systemImage: "clock")
-                    } else { ProgressView("正在读取黑匣子…") }
+                    } else { ProgressView("正在读取回放…") }
                 }
                 if let error = error ?? capsuleError {
                     Text(error).foregroundStyle(.red).textSelection(.enabled)
@@ -218,7 +218,7 @@ private struct FlightChart: View {
             if let span = timeline.spans.first(where: { $0.id == selected }) { detail(span) }
         }
         .padding(14)
-        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 12))
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.card))
         .onChange(of: timeline.spans.map(\.id), initial: true) { _, ids in
             if !ids.contains(where: { $0 == selected }) { selected = ids.first }
         }
@@ -258,7 +258,7 @@ private struct FlightChart: View {
             }
         }
         .font(.callout).frame(height: 24).padding(.horizontal, 4)
-        .background(selected == span.id ? Palette.sidebarSelection : .clear, in: RoundedRectangle(cornerRadius: 4))
+        .background(selected == span.id ? Palette.sidebarSelection : .clear, in: RoundedRectangle(cornerRadius: Radius.control))
         .accessibilityLabel("\(span.nodeSlug)，第 \(span.attempt) 次尝试\(critical ? "，关键路径" : "")\(bottleneck ? "，瓶颈" : "")")
     }
 
@@ -331,7 +331,7 @@ struct ArchiveReplaySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("黑匣子档案 · 只读回放", systemImage: "archivebox").font(.title2.bold())
+                Label("运行记录 · 只读回放", systemImage: "archivebox").font(.title2.bold())
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -396,7 +396,7 @@ struct ArchiveReplaySheet: View {
 enum ArchivePanels {
     static func inspect(in store: WorkbenchStore) async throws -> QiaoRunBundleWire? {
         let panel = NSOpenPanel()
-        panel.title = "打开黑匣子档案"
+        panel.title = "打开运行记录"
         panel.allowedContentTypes = [UTType(filenameExtension: "qiaorun") ?? .json]
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let file = panel.url else { return nil }
@@ -405,7 +405,7 @@ enum ArchivePanels {
 
     static func export(_ run: RunRecord, in store: WorkbenchStore, ui: UIState) {
         let panel = NSSavePanel()
-        panel.title = "导出黑匣子"
+        panel.title = "导出运行记录"
         panel.message = "请选择新的 .qiaorun 文件名。"
         panel.allowedContentTypes = [UTType(filenameExtension: "qiaorun") ?? .json]
         panel.nameFieldStringValue = "Qiao-\(run.id.uuidString.prefix(8)).qiaorun"

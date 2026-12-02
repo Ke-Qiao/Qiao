@@ -24,8 +24,8 @@ struct ContextCapsuleCard: View {
             }
         }
         .font(.callout).controlSize(.small).padding(12)
-        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.tileStroke, lineWidth: 0.6) }
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.card))
+        .overlay { RoundedRectangle(cornerRadius: Radius.card).strokeBorder(Palette.tileStroke, lineWidth: 0.6) }
         .sheet(isPresented: $editing) {
             ContextCapsuleSheet(draft: capsule) { capsule = $0 }
         }
@@ -172,7 +172,7 @@ private struct PlaybookProposalSheet: View {
                     Text(proposal.markdown).font(.body.monospaced()).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 }
-                .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
+                .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.card))
                 Text(proposal.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             } else if busy { ProgressView("正在扫描运行库…") }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }

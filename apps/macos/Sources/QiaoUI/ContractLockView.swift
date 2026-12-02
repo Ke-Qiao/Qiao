@@ -147,7 +147,7 @@ struct ContractGateEditor: View {
             .textFieldStyle(.roundedBorder)
             .controlSize(.small)
             .padding(10)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: 8))
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row))
         }
     }
 }

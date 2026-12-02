@@ -133,7 +133,7 @@ struct VisualDiffSliderView: View {
                             }
                             .padding(.horizontal, 8).padding(.vertical, 5)
                             .background(item.name == pair?.name ? Palette.sidebarSelection : .clear,
-                                        in: RoundedRectangle(cornerRadius: 5))
+                                        in: RoundedRectangle(cornerRadius: Radius.control))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -172,7 +172,7 @@ private struct SnapshotComparison: View {
                 Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).textSelection(.enabled)
             } else if ready {
                 SnapshotImageCanvas(before: before, after: after, name: pair.name, sideBySide: sideBySide, split: $split)
-                    .frame(height: 225).clipShape(RoundedRectangle(cornerRadius: 8))
+                    .frame(height: 225).clipShape(RoundedRectangle(cornerRadius: Radius.row))
                 Label("SHA-256 已校验", systemImage: "checkmark.seal")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 7).padding(.vertical, 3)
                     .background(Palette.well, in: Capsule())

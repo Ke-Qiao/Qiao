@@ -173,7 +173,7 @@ struct ActivityView: View {
                     }
                 } label: {
                     Text(item.rawValue)
-                        .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                        .font(.system(size: 12, weight: active ? .semibold : .regular))
                         .foregroundStyle(active ? Color.accentColor : Color.secondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
@@ -297,7 +297,7 @@ private struct ActivityRow<Content: View>: View {
             .frame(width: 10)
 
             if let onSelect {
-                let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+                let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 Button(action: onSelect) {
                     HStack(spacing: 8) {
                         content

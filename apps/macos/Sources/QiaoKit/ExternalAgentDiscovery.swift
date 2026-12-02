@@ -13,7 +13,8 @@ public struct ExternalAgentSession: Sendable, Equatable, Hashable, Identifiable 
     public let isRunning: Bool
     public let updatedAt: Date
     let transcriptURL: URL?
-    let summaryPreview: String?
+    /// First user message of the session, when the transcript exposes one.
+    public let summaryPreview: String?
 
     public init(
         id: String,

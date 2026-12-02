@@ -101,6 +101,22 @@ public enum DemoData {
         ComposerSheet(store: store)
     }
 
+    /// Home store with the first discovered AGY session open in the detail column and one local draft.
+    public static func prepareExternalSessionDemo(store: WorkbenchStore, ui: UIState) {
+        guard let session = store.externalAgentProjects.first?.sessions.first else { return }
+        ui.selectExternalSession(session, in: store)
+        ui.externalSessionDrafts[session.listID] = [
+            ExternalSessionMessage(
+                role: .user,
+                text: "合入闸口那一列在窄窗口下会被裁掉，能否在检查器打开时切换为紧凑节点？",
+                date: session.updatedAt.addingTimeInterval(120),
+                delivery: .draft
+            )
+        ]
+    }
+
+    public static let externalSessionsExpandedKey = "io.qiao.sidebar.externalSessionsExpanded"
+
     private static func demoExternalAgentProjects(
         now: Date,
         fypRoot: String,
@@ -122,7 +138,8 @@ public enum DemoData {
                         branch: "main",
                         model: "claude-opus-4-6",
                         isRunning: true,
-                        updatedAt: now.addingTimeInterval(-240)
+                        updatedAt: now.addingTimeInterval(-240),
+                        summaryPreview: "把流程视图从纵向改成左到右的横向画布：基线在最左，合入闸口在最右，同一阶段的并行任务上下排列。改完后接入自主编排，让规划节点直接派发编码任务。"
                     ),
                     ExternalAgentSession(
                         id: "codex:qiao-2",

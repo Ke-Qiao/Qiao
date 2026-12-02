@@ -101,7 +101,7 @@ struct ROIDashboardView: View {
             Text(value).font(.title3.weight(.semibold)).monospacedDigit()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12).background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
+        .padding(12).background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.card))
     }
 
     private func groupRow(_ group: ROIAnalyticsWire.Group, scale: Double) -> some View {
@@ -121,6 +121,6 @@ struct ROIDashboardView: View {
                 .foregroundStyle(.secondary)
         }
         .font(.caption).padding(12)
-        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.card))
     }
 }

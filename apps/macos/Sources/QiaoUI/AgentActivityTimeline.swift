@@ -47,7 +47,7 @@ struct AgentActivityTimeline: View {
                 Spacer()
                 if let usage = stream.usage, usage.hasAnyReportedField {
                     Text(UsageFormatter.attemptSummary(usage))
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .help(UsageFormatter.cacheBreakdownTooltip(usage))
                 }
@@ -64,12 +64,12 @@ struct AgentActivityTimeline: View {
                         let mapped = Self.mapKind(event.kind)
                         HStack(spacing: 8) {
                             Text(TimeFormat.date(event.timestamp).map(TimeFormat.clock) ?? "")
-                                .font(.system(size: 10.5, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(.tertiary)
                                 .frame(width: 52, alignment: .leading)
 
                             Image(systemName: mapped.symbol)
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(mapped.tint)
                                 .frame(width: 14)
 
@@ -95,7 +95,7 @@ struct AgentActivityTimeline: View {
                     }
                 }
                 .padding(10)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             }
         }
     }

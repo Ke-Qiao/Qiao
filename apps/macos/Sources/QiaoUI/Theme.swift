@@ -33,6 +33,56 @@ enum Palette {
     )
 }
 
+// MARK: - Design Tokens
+//
+// One scale per dimension. New code should reach for these instead of literals so that
+// neighbouring surfaces share the same rhythm.
+
+enum Typo {
+    /// Point sizes aligned with the macOS text styles (body = 13).
+    enum Size {
+        static let micro: CGFloat = 9      // disclosure chevrons
+        static let caption2: CGFloat = 10
+        static let caption: CGFloat = 11
+        static let callout: CGFloat = 12
+        static let body: CGFloat = 13
+        static let title: CGFloat = 15
+        static let display: CGFloat = 22
+    }
+
+    static let display = Font.system(size: Size.display, weight: .semibold)
+    static let title = Font.system(size: Size.title, weight: .semibold)
+    static let body = Font.system(size: Size.body)
+    static let bodyEmphasis = Font.system(size: Size.body, weight: .medium)
+    static let callout = Font.system(size: Size.callout)
+    static let caption = Font.system(size: Size.caption)
+    static let sectionHeader = Font.system(size: Size.caption, weight: .medium)
+    static let mono = Font.system(size: Size.caption, design: .monospaced)
+}
+
+enum Space {
+    static let xs: CGFloat = 4
+    static let s: CGFloat = 8
+    static let m: CGFloat = 12
+    static let l: CGFloat = 16
+    static let xl: CGFloat = 24
+    static let xxl: CGFloat = 32
+}
+
+enum Radius {
+    static let control: CGFloat = 6
+    static let row: CGFloat = 8
+    static let card: CGFloat = 12
+    static let panel: CGFloat = 16
+}
+
+enum Tint {
+    /// Background wash behind a tinted label or callout.
+    static let subtle: Double = 0.08
+    /// Filled chip / glyph plate.
+    static let fill: Double = 0.14
+}
+
 // MARK: - Roles
 
 enum RoleStyle {
@@ -114,6 +164,111 @@ struct RunStatusStyle {
         case "cancelled": RunStatusStyle(label: "已取消", tint: .secondary)
         default: RunStatusStyle(label: "空", tint: .secondary)
         }
+    }
+}
+
+// MARK: - Run Indicator
+//
+// One mapping from run state to colour and shape, shared by the sidebar, run header and
+// menu bar so the same run never reads "running" in one place and "stopped" in another.
+
+struct RunIndicator: Equatable {
+    enum Kind: Equatable {
+        case running
+        case attention
+        case failed
+        case done
+        case idle
+    }
+
+    let kind: Kind
+    /// Short label for a capsule. Only attention states carry one; calm states stay a dot.
+    let label: String?
+    let help: String
+
+    var tint: Color {
+        switch kind {
+        case .running: .accentColor
+        case .attention: .orange
+        case .failed: .red
+        // Calm states stay grey so colour is reserved for "look here".
+        case .done: Color.secondary.opacity(0.45)
+        case .idle: Color.secondary.opacity(0.2)
+        }
+    }
+
+    /// Most urgent first, so the capsule always names the thing that blocks progress.
+    private static let severity: [RunAttentionReason] = [.failed, .interrupted, .awaitingModel, .waitingMCP, .approval]
+
+    static func of(_ run: RunRecord, extra: [RunAttentionReason] = []) -> RunIndicator {
+        let present = Set(run.attentionReasons + extra)
+        let reasons = severity.filter(present.contains)
+        if let first = reasons.first {
+            let suffix = reasons.count > 1 ? " +\(reasons.count - 1)" : ""
+            let isError = first == .failed
+            return RunIndicator(kind: isError ? .failed : .attention, label: first.rawValue + suffix,
+                                help: reasons.map(\.rawValue).joined(separator: "、"))
+        }
+        if run.isApproved { return RunIndicator(kind: .done, label: nil, help: "已合入") }
+        switch run.lastKnownStatus {
+        case "running":
+            return RunIndicator(kind: .running, label: nil, help: "运行中")
+        case "completed":
+            return RunIndicator(kind: .done, label: nil, help: "已完成")
+        case "cancelled":
+            return RunIndicator(kind: .idle, label: nil, help: "已取消")
+        default:
+            return RunIndicator(kind: .idle, label: nil, help: "等待中")
+        }
+    }
+}
+
+/// A fixed-width leading status slot so every sidebar title starts on the same x.
+struct StatusDot: View {
+    let indicator: RunIndicator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            if indicator.kind == .running && !reduceMotion && !appReduceMotion {
+                Circle()
+                    .fill(indicator.tint.opacity(0.35))
+                    .frame(width: 6, height: 6)
+                    .scaleEffect(pulse ? 2.0 : 1.0)
+                    .opacity(pulse ? 0 : 1)
+                    .animation(.easeOut(duration: 1.4).repeatForever(autoreverses: false), value: pulse)
+                    .onAppear { pulse = true }
+            }
+            Circle()
+                .fill(indicator.tint)
+                .frame(width: 6, height: 6)
+        }
+        .frame(width: 8, height: 8)
+        .help(indicator.help)
+        .accessibilityLabel(indicator.help)
+    }
+}
+
+extension WorkbenchStore {
+    /// The run still has local work, but its background driver stopped unexpectedly. Every
+    /// "in progress" signal for driver-owned tasks must yield to this.
+    var isDriverHalted: Bool {
+        guard let snapshot, snapshot.approval == nil,
+              ["pending", "running", "failed"].contains(snapshot.status) else { return false }
+        return ["failed", "interrupted"].contains(driverStatus?.state ?? "")
+    }
+
+    /// Native and integrator tasks only advance while the driver is alive; MCP tasks do not.
+    func isStalledByDriver(_ task: TaskWire) -> Bool {
+        isDriverHalted && task.status == "claimed" && (task.isNative || task.isIntegrator)
+    }
+
+    /// Live driver state for the selected run, folded into the persisted sidebar reasons.
+    func liveAttention(for run: RunRecord) -> [RunAttentionReason] {
+        guard run.id == selectedRunID, isDriverHalted else { return [] }
+        return driverStatus?.state == "failed" ? [.failed] : [.interrupted]
     }
 }
 
@@ -376,7 +531,7 @@ struct CommitChip: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .help(commit)
     }
 }
@@ -425,12 +580,14 @@ struct Callout<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(12)
-        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 }
 
 struct ProgressStrip: View {
     let tasks: [TaskWire]
+    /// When the driver has stopped, in-flight segments turn orange instead of pretending to move.
+    var halted = false
 
     var body: some View {
         HStack(spacing: 3) {
@@ -448,7 +605,7 @@ struct ProgressStrip: View {
     private func color(_ status: String) -> Color {
         switch status {
         case "completed": return .green
-        case "claimed": return .accentColor
+        case "claimed": return halted ? .orange : .accentColor
         case "failed": return .red
         case "blocked": return Color.secondary.opacity(0.35)
         default: return Color.primary.opacity(0.12)

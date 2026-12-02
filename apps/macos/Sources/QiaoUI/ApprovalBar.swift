@@ -45,12 +45,25 @@ struct ApprovalBar: View {
             }
             .controlSize(.large)
 
-            Button("交付…") {
-                approval = target
+            if target == nil {
+                // A disabled prominent button loses its bezel and reads as plain text; show the wait instead.
+                Button {} label: {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("读取候选…")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(true)
+            } else {
+                Button("交付…") {
+                    approval = target
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(store.isPerformingAction)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(target == nil || store.isPerformingAction)
         }
         .padding(.leading, 14)
         .padding(.trailing, 12)
@@ -124,7 +137,7 @@ struct ApprovalDeliverySheet: View {
                         }
                     }
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Palette.well, in: RoundedRectangle(cornerRadius: 8))
+                    .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row))
                 }
                 if !status.worktreeClean {
                     Text("请先处理主仓中的未提交改动。").font(.caption).foregroundStyle(.secondary)

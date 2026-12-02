@@ -76,7 +76,7 @@ struct RunInspector: View {
                             .font(.caption)
                         }
                         Text(errorText)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.primary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
@@ -90,7 +90,7 @@ struct RunInspector: View {
                         row("基线", project.shortBase, mono: true, help: project.base)
                     }
                     if let snapshot = store.snapshot {
-                        row("状态", RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label)
+                        row("状态", store.isDriverHalted ? "已中断（执行器停止）" : RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label)
                     }
                     if let driver = store.driverStatus {
                         row("执行器", driverLabel(driver))
@@ -280,13 +280,13 @@ struct RunInspector: View {
                             Text("输入 \(inputFormatted)")
                             Text("输出 \(outputFormatted)")
                         }
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .padding(.leading, 32)
 
                         if agent.tokens.cacheReadTokens != nil || agent.tokens.cacheWriteTokens != nil {
                             Text("缓存读 \(UsageFormatter.formatCount(agent.tokens.cacheReadTokens)) · 写 \(UsageFormatter.formatCount(agent.tokens.cacheWriteTokens))（已含于输入）")
-                                .font(.system(size: 10.5, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(.tertiary)
                                 .padding(.leading, 32)
                         }
@@ -296,7 +296,7 @@ struct RunInspector: View {
                 }
             }
             .padding(.horizontal, 12)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         }
     }
 
@@ -368,7 +368,7 @@ struct RunInspector: View {
                 .foregroundStyle(.secondary)
                 .gridColumnAlignment(.trailing)
             Text(value)
-                .font(mono ? .system(size: 11.5, design: .monospaced) : .callout)
+                .font(mono ? .system(size: 12, design: .monospaced) : .callout)
                 .lineLimit(2)
                 .truncationMode(.middle)
                 .textSelection(.enabled)

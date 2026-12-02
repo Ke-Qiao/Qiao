@@ -6,13 +6,13 @@ struct AutoHealCapsule: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text("自愈 \(status.roundsUsed)/\(status.policy.map { String($0.maxRevisions) } ?? "—")")
+            Text("自动重试 \(status.roundsUsed)/\(status.policy.map { String($0.maxRevisions) } ?? "—")")
                 .monospacedDigit()
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .background(Palette.well, in: Capsule())
             if status.budgetExhausted {
-                Label("自愈预算已满", systemImage: "exclamationmark.circle")
+                Label("重试次数已用完", systemImage: "exclamationmark.circle")
                     .foregroundStyle(.orange)
                     .labelStyle(CompactLabelStyle())
             }
@@ -44,7 +44,7 @@ struct AutoHealStatusView: View {
     var body: some View {
         let rounds = Dictionary(grouping: status.ledger, by: \.round)
         VStack(alignment: .leading, spacing: 10) {
-            SectionLabel("有界自愈环")
+            SectionLabel("失败自动重试")
             AutoHealCapsule(status: status)
             let cap = status.policy?.maxTokens.map { " / \($0.formatted())" } ?? ""
             Text("累计 Token \(status.tokensUsed.formatted())\(cap)\(status.usageComplete ? "" : " · 用量不完整")")
@@ -65,8 +65,8 @@ struct AutoHealStatusView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
         .padding(12)
-        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.tileStroke) }
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.card))
+        .overlay { RoundedRectangle(cornerRadius: Radius.card).strokeBorder(Palette.tileStroke) }
     }
 
     private func roundView(_ trigger: HealRoundWire, targets: [HealRoundWire]) -> some View {
@@ -103,7 +103,7 @@ struct AutoHealSettingsStrip: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("有界自愈环", isOn: Binding(
+            Toggle("失败自动重试", isOn: Binding(
                 get: { (model.autoHeal?.maxRevisions ?? 0) > 0 },
                 set: { model.setAutoHealEnabled($0) }
             ))

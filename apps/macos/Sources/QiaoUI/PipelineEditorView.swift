@@ -281,15 +281,15 @@ struct HorizontalPipelineEditorWorkspace: View {
 
     var body: some View {
         let draftWire = model.toPipelineWire()
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
 
         VStack(spacing: 0) {
             canvasToolbar(draftWire: draftWire)
 
             if store.backendCapabilities.contains(.hubNodes) {
-                Picker("工作机池", selection: Binding(get: { model.workerPool ?? .localOnly }, set: { model.workerPool = $0 })) {
-                    Text("仅本机").tag(WorkerPoolPolicyWire.localOnly)
-                    Text("自动跨机池").tag(WorkerPoolPolicyWire.auto)
+                Picker("执行位置", selection: Binding(get: { model.workerPool ?? .localOnly }, set: { model.workerPool = $0 })) {
+                    Text("本机").tag(WorkerPoolPolicyWire.localOnly)
+                    Text("自动分配").tag(WorkerPoolPolicyWire.auto)
                 }
                 .pickerStyle(.segmented).fixedSize().frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 14).padding(.vertical, 6)
@@ -390,7 +390,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                         ForEach(Array(layout.columns.enumerated()), id: \.offset) { stageIdx, nodes in
                             VStack(alignment: .center, spacing: 8) {
                                 Text("阶段 \(stageIdx + 1)")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(.tertiary)
                                     .frame(height: 16)
 
@@ -473,7 +473,7 @@ struct HorizontalPipelineEditorWorkspace: View {
             let idx = Int(task.id - 1)
             let isSelected = idx == safeSelectedIndex
             let nodeID = idx < model.nodes.count ? model.nodes[idx].id : "\(task.id)"
-            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
 
             Button {
                 if model.nodes.indices.contains(idx) {
@@ -489,7 +489,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Text(RoleStyle.name(task.agent))
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -529,10 +529,10 @@ struct HorizontalPipelineEditorWorkspace: View {
             }
 
         case .dispatchPlaceholder:
-            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
             HStack(spacing: 6) {
                 Image(systemName: "square.stack.3d.down.right")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Text("动态派发槽")
                     .font(.system(size: 11, weight: .medium))
@@ -590,7 +590,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                                 set: { model.nodes[idx].id = $0 }
                             )
                         )
-                        .font(.system(size: 12.5, design: .monospaced))
+                        .font(.system(size: 13, design: .monospaced))
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 176)
                     }
@@ -609,16 +609,16 @@ struct HorizontalPipelineEditorWorkspace: View {
                                     HStack(spacing: 5) {
                                         RoleGlyph(agent: presetRole, size: 17)
                                         Text(presetRole == "agy" ? "AGY 原聊天" : RoleStyle.name(presetRole))
-                                            .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                                            .font(.system(size: 12, weight: active ? .semibold : .regular))
                                     }
                                     .padding(.horizontal, 8)
-                                    .padding(.vertical, 4.5)
+                                    .padding(.vertical, 4)
                                     .background(
                                         active ? Color.accentColor.opacity(0.12) : Palette.well,
-                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                     )
                                     .overlay {
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                             .strokeBorder(active ? Color.accentColor : Palette.hairline, lineWidth: active ? 1.2 : 0.5)
                                     }
                                 }
@@ -632,7 +632,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                                     set: { model.setAgent(at: idx, to: $0) }
                                 )
                             )
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 12, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 96)
                             .help("自定义 MCP 角色名")
@@ -734,14 +734,14 @@ struct HorizontalPipelineEditorWorkspace: View {
                     Text("角色指令 (Instruction)")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     TextEditor(
                         text: Binding(
                             get: { model.nodes[idx].instruction },
                             set: { model.nodes[idx].instruction = $0 }
                         )
                     )
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 13))
                     .lineSpacing(2.5)
                     .scrollContentBackground(.hidden)
                     .padding(7)
@@ -798,7 +798,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                                     .font(.system(size: 11))
                                     .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
                                 Text(displayLabel)
-                                    .font(.system(size: 11.5, weight: isChecked ? .semibold : .regular, design: .monospaced))
+                                    .font(.system(size: 12, weight: isChecked ? .semibold : .regular, design: .monospaced))
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
@@ -861,7 +861,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                 .toggleStyle(.checkbox)
                 .font(.callout)
                 .padding(9)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             }
         }
     }
