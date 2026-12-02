@@ -9,6 +9,84 @@ private struct NodeAnchorKey: PreferenceKey {
     }
 }
 
+/// Column widths are also used to lay out the bookends, so fit includes long branch names.
+struct FlowCanvasMetrics {
+    static let inset = Space.l
+    let tileWidth: CGFloat
+    let isCompact: Bool
+    let columnGap: CGFloat
+    let pierWidth: CGFloat
+    let gateWidth: CGFloat
+    let graphWidth: CGFloat
+    let scale: CGFloat
+
+    init(viewportWidth: CGFloat, stages: Int, hasProject: Bool, fit: Bool) {
+        let available = max(0, viewportWidth - 2 * Self.inset)
+        let stageCount = CGFloat(stages)
+        let gaps = CGFloat(max(0, stages + (hasProject ? 2 : 0) - 1))
+        let defaultPier: CGFloat = hasProject ? 84 : 0
+        let defaultGate: CGFloat = hasProject ? 128 : 0
+        let regular = floor((available - defaultPier - defaultGate - gaps * Space.xl) / max(1, stageCount))
+        isCompact = regular < 176
+        let compactMinimum = stageCount * 152 + defaultPier + defaultGate + gaps * Space.l
+        if fit && isCompact && compactMinimum > available {
+            // Reflow first. Simply shrinking a 152 pt tile to fit an inspector pane makes its type unreadable.
+            // With two 4 pt insets, 56 pt leaves room for a seven-character monospace commit.
+            pierWidth = hasProject ? min(defaultPier, max(56, floor(available * 0.10))) : 0
+            gateWidth = hasProject ? min(defaultGate, max(56, floor(available * 0.13))) : 0
+            columnGap = available < 600 ? Space.s : Space.m
+            let perStage = (available - pierWidth - gateWidth - gaps * columnGap) / max(1, stageCount)
+            tileWidth = min(164, max(72, floor(perStage)))
+        } else {
+            pierWidth = defaultPier
+            gateWidth = defaultGate
+            columnGap = isCompact ? Space.l : Space.xl
+            let perStage = (available - pierWidth - gateWidth - gaps * columnGap) / max(1, stageCount)
+            tileWidth = isCompact ? min(164, max(152, floor(perStage))) : min(240, regular)
+        }
+        graphWidth = stageCount * tileWidth + gaps * columnGap + pierWidth + gateWidth
+        scale = fit && graphWidth > available ? available / graphWidth : 1
+    }
+}
+
+/// A scale effect changes drawing and hit testing. Give the scroll view its scaled size as well.
+private struct ScaledGraphLayout: Layout {
+    let scale: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let natural = subviews[0].sizeThatFits(.unspecified)
+        return CGSize(width: natural.width * scale, height: natural.height * scale)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+    }
+}
+
+/// Badges can make one branch taller. Equal-height slots keep its connector opposite its sibling.
+struct FlowBranchLayout: Layout {
+    let spacing = Space.m
+
+    func centerY(index: Int, slotHeight: CGFloat) -> CGFloat {
+        CGFloat(index) * (slotHeight + spacing) + slotHeight / 2
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let height = (sizes.map(\.height).max() ?? 0) * CGFloat(sizes.count)
+        return CGSize(width: sizes.map(\.width).max() ?? 0, height: height + CGFloat(max(0, sizes.count - 1)) * spacing)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let slotHeight = (bounds.height - CGFloat(subviews.count - 1) * spacing) / CGFloat(subviews.count)
+        for (index, subview) in subviews.enumerated() {
+            let y = bounds.minY + centerY(index: index, slotHeight: slotHeight)
+            subview.place(at: CGPoint(x: bounds.midX, y: y), anchor: .center, proposal: .unspecified)
+        }
+    }
+}
+
 /// The run as a horizontal Left -> Right pipeline: baseline on the left, parallel work stacked
 /// vertically within each stage column, and the merge gate on the right.
 struct FlowView: View {
@@ -21,16 +99,8 @@ struct FlowView: View {
     @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
     @FocusState private var isCanvasFocused: Bool
 
-    private let columnGap: CGFloat = 26
-    private let branchGap: CGFloat = 14
-    private let stageHeaderHeight: CGFloat = 22
-
-    private func computeTileWidth(viewportWidth: CGFloat, columnCount: Int, hasProject: Bool) -> CGFloat {
-        let stages = max(1, columnCount)
-        let bookendEstimate: CGFloat = hasProject ? 198 : 0
-        let available = viewportWidth - 44 - bookendEstimate - CGFloat(max(0, stages + (hasProject ? 1 : -1))) * columnGap
-        let fitted = floor(available / CGFloat(stages))
-        return min(240, max(176, fitted))
+    private var flowAnimation: Animation? {
+        reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.2, extraBounce: 0)
     }
 
     var body: some View {
@@ -41,62 +111,35 @@ struct FlowView: View {
             && specs.contains { $0.tone == .active || $0.tone == .affected }
 
         GeometryReader { proxy in
-            let tileWidth = computeTileWidth(
+            let metrics = FlowCanvasMetrics(
                 viewportWidth: proxy.size.width,
-                columnCount: layout.columns.count,
-                hasProject: snapshot.project != nil
+                stages: layout.columns.count,
+                hasProject: snapshot.project != nil,
+                fit: ui.isFlowFitToWidth
             )
 
             ScrollViewReader { scrollProxy in
                 ScrollView([.horizontal, .vertical]) {
-                    ZStack(alignment: .center) {
-                        // Full-bleed blank canvas hit layer: single click anywhere outside a card dismisses the panel
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                onActivatePane?()
-                                isCanvasFocused = true
-                                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                                    ui.dismissInspector(in: store)
+                    ScaledGraphLayout(scale: metrics.scale) {
+                        graph(layout, metrics: metrics, affected: affected)
+                            .backgroundPreferenceValue(NodeAnchorKey.self) { anchors in
+                                GeometryReader { geometry in
+                                    EdgeLayer(segments: resolve(specs, anchors: anchors, in: geometry), animate: animate)
                                 }
                             }
-
-                        HStack(alignment: .center, spacing: columnGap) {
-                            if let project = snapshot.project {
-                                stageColumn("基线") {
-                                    PierCard(project: project)
-                                        .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["pier": $0] }
-                                }
-                            }
-
-                            ForEach(Array(layout.columns.enumerated()), id: \.offset) { index, nodes in
-                                stageColumn(columnLabel(nodes, index: index, total: layout.columns.count)) {
-                                    VStack(spacing: branchGap) {
-                                        ForEach(nodes) { node in
-                                            nodeView(node, affected: affected, tileWidth: tileWidth)
-                                                .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { [node.id: $0] }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let project = snapshot.project {
-                                stageColumn("合入") {
-                                    GateCard(project: project, phase: gatePhase)
-                                        .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["gate": $0] }
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.top, 24)
-                        .padding(.bottom, 128)
-                        .backgroundPreferenceValue(NodeAnchorKey.self) { anchors in
-                            GeometryReader { geometry in
-                                EdgeLayer(segments: resolve(specs, anchors: anchors, in: geometry), animate: animate)
-                            }
+                            .scaleEffect(metrics.scale, anchor: .topLeading)
+                    }
+                    .padding(.horizontal, FlowCanvasMetrics.inset)
+                    .padding(.top, Space.xl)
+                    .padding(.bottom, Space.xl)
+                    .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .top)
+                    .background {
+                        Color.clear.contentShape(Rectangle()).onTapGesture {
+                            onActivatePane?()
+                            isCanvasFocused = true
+                            withAnimation(flowAnimation) { ui.dismissInspector(in: store) }
                         }
                     }
-                    .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .center)
                 }
                 .scrollIndicators(.automatic)
                 .onAppear {
@@ -108,14 +151,14 @@ struct FlowView: View {
                 }
                 .onChange(of: store.selectedTaskID) { _, tid in
                     guard let tid else { return }
-                    withAnimation(.snappy(duration: 0.2, extraBounce: 0)) {
+                    withAnimation(flowAnimation) {
                         scrollProxy.scrollTo("flow-node-\(tid)", anchor: .center)
                     }
                 }
                 .onChange(of: ui.isShowingInspector) { _, showing in
                     guard showing, let tid = store.selectedTaskID else { return }
                     DispatchQueue.main.async {
-                        withAnimation(.snappy(duration: 0.2, extraBounce: 0)) {
+                        withAnimation(flowAnimation) {
                             scrollProxy.scrollTo("flow-node-\(tid)", anchor: .center)
                         }
                     }
@@ -132,12 +175,31 @@ struct FlowView: View {
                 .onKeyPress(.escape) {
                     guard ui.isShowingInspector,
                           !(NSApp.keyWindow?.firstResponder is NSText) else { return .ignored }
-                    withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                    withAnimation(flowAnimation) {
                         ui.dismissInspector(in: store)
                     }
                     return .handled
                 }
             }
+        }
+        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+            Button {
+                onActivatePane?()
+                ui.isFlowFitToWidth.toggle()
+            } label: {
+                Label(ui.isFlowFitToWidth ? "100%" : "适应宽度", systemImage: "arrow.left.and.right")
+                    .font(Typo.sectionHeader)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.xs)
+                    .background(Palette.tile, in: Capsule())
+                    .overlay { Capsule().strokeBorder(Palette.tileStroke, lineWidth: 1) }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityValue(ui.isFlowFitToWidth ? "当前适应宽度" : "当前为 100%")
+            .help(ui.isFlowFitToWidth ? "恢复 100% 大小 (⌘0)" : "适应画布宽度 (⌘0)")
+            .padding(.trailing, FlowCanvasMetrics.inset)
+            .padding(.bottom, Space.s)
         }
         .onAppear {
             claimCanvasFocusIfIdle()
@@ -145,6 +207,7 @@ struct FlowView: View {
         .onChange(of: store.selectedRunID) { _, _ in
             claimCanvasFocusIfIdle()
         }
+        .environment(\.neutralRoleGlyphs, true)
         .background {
             GridDots()
                 .mask(LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.14)))
@@ -169,7 +232,7 @@ struct FlowView: View {
             return .ignored
         }
         onActivatePane?()
-        withAnimation(.snappy(duration: 0.18, extraBounce: 0)) {
+        withAnimation(flowAnimation) {
             store.selectedTaskID = nextID
             scrollProxy.scrollTo("flow-node-\(nextID)", anchor: .center)
         }
@@ -179,7 +242,7 @@ struct FlowView: View {
     private func toggleInspectorForSelection(in layout: DAGLayoutResult) -> KeyPress.Result {
         onActivatePane?()
         if store.selectedTaskID != nil {
-            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+            withAnimation(flowAnimation) {
                 if ui.isShowingInspector {
                     ui.dismissInspector(in: store)
                 } else {
@@ -189,7 +252,7 @@ struct FlowView: View {
             return .handled
         }
         if let firstID = layout.neighborTaskID(from: nil, direction: .right) {
-            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+            withAnimation(flowAnimation) {
                 store.selectedTaskID = firstID
                 ui.isShowingInspector = true
             }
@@ -200,21 +263,36 @@ struct FlowView: View {
 
     // MARK: Stage Columns
 
-    /// Every column reserves an identical `stageHeaderHeight + 8` top band above its content,
-    /// guaranteeing that 1-card, 2-card, and bookend columns share the exact same horizontal spine Y!
-    @ViewBuilder
-    private func stageColumn<Content: View>(
-        _ label: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .center, spacing: 8) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.tertiary)
-                .frame(height: stageHeaderHeight)
-                .allowsHitTesting(false)
+    private func graph(_ layout: DAGLayoutResult, metrics: FlowCanvasMetrics, affected: Set<Int64>) -> some View {
+        Grid(alignment: .center, horizontalSpacing: metrics.columnGap, verticalSpacing: Space.s) {
+            GridRow(alignment: .firstTextBaseline) {
+                if snapshot.project != nil { Text("基线") }
+                ForEach(Array(layout.columns.enumerated()), id: \.offset) { index, nodes in
+                    Text(columnLabel(nodes, index: index, total: layout.columns.count))
+                }
+                if snapshot.project != nil { Text("合入") }
+            }
+            .font(Typo.sectionHeader)
+            .foregroundStyle(.secondary)
 
-            content()
+            GridRow(alignment: .center) {
+                if let project = snapshot.project {
+                    PierCard(project: project, width: metrics.pierWidth)
+                        .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["pier": $0] }
+                }
+                ForEach(Array(layout.columns.enumerated()), id: \.offset) { _, nodes in
+                    FlowBranchLayout {
+                        ForEach(nodes) { node in
+                            nodeView(node, affected: affected, metrics: metrics)
+                                .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { [node.id: $0] }
+                        }
+                    }
+                }
+                if let project = snapshot.project {
+                    GateCard(project: project, phase: gatePhase, width: metrics.gateWidth)
+                        .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["gate": $0] }
+                }
+            }
         }
     }
 
@@ -245,7 +323,7 @@ struct FlowView: View {
     }
 
     @ViewBuilder
-    private func nodeView(_ node: DAGLayoutNode, affected: Set<Int64>, tileWidth: CGFloat) -> some View {
+    private func nodeView(_ node: DAGLayoutNode, affected: Set<Int64>, metrics: FlowCanvasMetrics) -> some View {
         switch node.kind {
         case .task(let task):
             let verdict = store.currentVerdict(for: task)
@@ -264,20 +342,20 @@ struct FlowView: View {
                 referenceNow: store.isPreview ? (store.events.last.flatMap { TimeFormat.date($0.timestamp) } ?? Date()) : Date(),
                 mcpOnline: store.sessions.contains { $0.agent == task.agent },
                 stalledByDriver: store.isStalledByDriver(task),
-                width: tileWidth
+                width: metrics.tileWidth, compact: metrics.isCompact, animation: flowAnimation
             )
             .id("flow-node-\(task.id)")
             .onTapGesture {
                 onActivatePane?()
                 isCanvasFocused = true
-                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                withAnimation(flowAnimation) {
                     ui.selectAgent(task.id, in: store)
                 }
             }
             .contextMenu { tileMenu(task) }
 
         case .dispatchPlaceholder(_, let hint):
-            DispatchSlotTile(hint: hint, width: tileWidth)
+            DispatchSlotTile(hint: hint, width: metrics.tileWidth, compact: metrics.isCompact)
         }
     }
 
@@ -405,7 +483,7 @@ private struct EdgeLayer: View {
             let phase = animate ? CGFloat(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 60)) * -16 : 0
             Canvas { context, _ in
                 for segment in segments {
-                    let dx = max(20, (segment.end.x - segment.start.x) * 0.54)
+                    let dx = max(1, (segment.end.x - segment.start.x) * 0.54)
                     var path = Path()
                     path.move(to: segment.start)
                     let (color, style) = appearance(segment.tone, phase: phase)
@@ -468,44 +546,51 @@ private struct TaskTile: View {
     let mcpOnline: Bool
     var stalledByDriver = false
     let width: CGFloat
+    let compact: Bool
+    let animation: Animation?
 
     @State private var hovering = false
+    private var narrow: Bool { width < 128 }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+        let title = NodeNaming.title(for: task, cached: parsedInstruction)
+        let detail = verdict?.summary ?? NodeNaming.detail(for: task, cached: parsedInstruction)
 
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 10) {
-                RoleGlyph(agent: task.agent, size: 28)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(NodeNaming.title(for: task, cached: parsedInstruction))
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                    Text(meta)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        VStack(alignment: .leading, spacing: compact ? Space.xs : Space.s) {
+            if narrow {
+                HStack {
+                    RoleGlyph(agent: task.agent, size: Space.xl)
+                    Spacer(minLength: 0)
+                    statusGlyph
                 }
-                Spacer(minLength: 4)
-                if stalledByDriver {
-                    Image(systemName: "pause.circle.fill")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.orange)
-                        .frame(width: 15, height: 15)
-                        .accessibilityLabel("执行器已停止")
-                } else {
-                    StatusGlyph(status: task.status, size: 15)
+                Text(title).font(Typo.callout.weight(.semibold))
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true).help(title)
+                metadata
+            } else {
+                HStack(spacing: Space.s) {
+                    RoleGlyph(agent: task.agent, size: compact ? Space.xl : 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: Space.xs) {
+                            Text(title).font(Typo.body.weight(.semibold)).lineLimit(1).help(title)
+                            Spacer(minLength: 0)
+                            statusGlyph
+                        }
+                        metadata
+                    }
+                    .layoutPriority(1)
                 }
             }
 
-            Text(verdict?.summary ?? NodeNaming.detail(for: task, cached: parsedInstruction))
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .lineLimit(2, reservesSpace: true)
-                .lineSpacing(1.5)
+            if width >= 104 {
+                Text(detail)
+                    .font(Typo.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(compact ? 1 : 2, reservesSpace: true)
+            }
 
             if overlapCount > 0 || conflict != nil || contract.lock != nil || contract.hasPathViolation || contract.redUnexpectedlyPassed {
-                FlowLayout(spacing: 4) {
+                evidenceLayout {
                     if overlapCount > 0 { CollisionBadge(count: overlapCount) }
                     if let conflict {
                         EvidenceCapsule(title: conflict.title, symbol: "arrow.triangle.merge", tint: conflict.tint)
@@ -517,97 +602,128 @@ private struct TaskTile: View {
                 if let verdict { ReviewVerdictPill(record: verdict) }
                 else { footer }
             }
-            .frame(height: 18)
+            .frame(minHeight: 18, alignment: .leading)
         }
-        .padding(12)
+        .padding(narrow ? Space.xs : (compact ? Space.s : Space.m))
         .frame(width: width, alignment: .leading)
         .background(Palette.tile, in: shape)
         .overlay {
             shape.strokeBorder(borderColor, style: borderStyle)
         }
         .shadow(color: .black.opacity(hovering ? 0.10 : 0.045), radius: hovering ? 10 : 2.5, y: hovering ? 4 : 1)
-        .offset(y: hovering ? -1 : 0)
-        .animation(.snappy(duration: 0.18), value: hovering)
-        .animation(.snappy(duration: 0.18), value: isSelected)
+        .offset(y: hovering && animation != nil ? -1 : 0)
+        .animation(animation, value: hovering)
+        .animation(animation, value: isSelected)
         .onHover { hovering = $0 }
         .contentShape(shape)
+        .help(detail)
         .accessibilityElement(children: .combine)
+        .accessibilityHint(width < 104 ? detail : "")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
+    private var metadata: some View {
+        let parts = metaParts
+        return ViewThatFits(in: .horizontal) {
+            Text(parts.joined(separator: " · ")).fixedSize()
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(parts, id: \.self) { Text($0) }
+            }
+        }
+        .font(Typo.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private var statusGlyph: some View {
+        if stalledByDriver {
+            Image(systemName: "pause.circle.fill")
+                .font(Typo.title)
+                .foregroundStyle(.orange)
+                .accessibilityLabel("执行器已停止")
+        } else {
+            StatusGlyph(status: task.status, size: Typo.Size.title)
+        }
+    }
+
+    private var evidenceLayout: AnyLayout {
+        narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xs)) : AnyLayout(FlowLayout(spacing: Space.xs))
+    }
+
     /// The role glyph already says who is working; the meta line spends its width on when and how often.
-    private var meta: String {
+    private var metaParts: [String] {
         var parts: [String] = []
         if attempt > 1 { parts.append("第 \(attempt) 次") }
         if let lastChange, ["claimed", "completed", "failed"].contains(task.status) {
             parts.append(TimeFormat.relative(lastChange, now: referenceNow))
         }
-        return parts.isEmpty ? RoleStyle.name(task.agent) : parts.joined(separator: " · ")
+        return parts.isEmpty ? [RoleStyle.name(task.agent)] : parts
     }
 
     @ViewBuilder
     private var footer: some View {
         let result = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role)
-        HStack(spacing: 8) {
+        evidenceLayout {
             switch (task.status, result) {
             case ("completed", .gitChange(let change)):
                 CommitChip(commit: change.commit)
                 if task.isIntegrator {
                     Label("测试通过", systemImage: "checkmark")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(Typo.sectionHeader)
                         .foregroundStyle(.green)
                         .labelStyle(CompactLabelStyle())
                 } else if let stat = DiffStat.parse(change.diffstat) {
                     DiffStatLabel(insertions: stat.insertions, deletions: stat.deletions)
                 }
             case ("completed", .dispatchPlan(let plan)):
-                HStack(spacing: 3) {
-                    ForEach(Array(plan.tasks.enumerated()), id: \.offset) { _, item in
-                        RoleGlyph(agent: item.agent, size: 18)
-                    }
+                let glyphs = ForEach(Array(plan.tasks.enumerated()), id: \.offset) { _, item in
+                    RoleGlyph(agent: item.agent, size: 18)
                 }
+                if narrow { FlowLayout(spacing: Space.xs) { glyphs } } else { glyphs }
                 Text("已派发 \(plan.tasks.count) 项")
-                    .font(.system(size: 11))
+                    .font(Typo.caption)
                     .foregroundStyle(.secondary)
             case ("completed", _):
                 Text("已交付")
-                    .font(.system(size: 11))
+                    .font(Typo.caption)
                     .foregroundStyle(.tertiary)
             case ("claimed", _) where stalledByDriver:
                 Label("执行器已停止", systemImage: "pause.circle")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(Typo.sectionHeader)
                     .foregroundStyle(.orange)
                     .labelStyle(CompactLabelStyle())
             case ("claimed", _):
                 Text(task.adapterKind == "mcp" ? "代理正在处理…" : "正在编写…")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(Typo.sectionHeader)
                     .foregroundStyle(.tint)
             case ("failed", _):
                 Label("需要处理", systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(Typo.sectionHeader)
                     .foregroundStyle(.red)
                     .labelStyle(CompactLabelStyle())
             case ("queued", _) where task.isAGYCodingRole:
                 Text("待交给 AGY 编码")
-                    .font(.system(size: 11))
+                    .font(Typo.caption)
                     .foregroundStyle(.secondary)
             case ("queued", _) where task.adapterKind == "mcp":
-                Circle()
-                    .fill(mcpOnline ? Color.green : Color.orange)
-                    .frame(width: 6, height: 6)
-                Text(mcpOnline ? "代理在线" : "等待代理连接")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: Space.xs) {
+                    Circle()
+                        .fill(mcpOnline ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(mcpOnline ? "代理在线" : "等待代理连接")
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
+                }
             case ("blocked", _):
                 Text("已暂停")
-                    .font(.system(size: 11))
+                    .font(Typo.caption)
                     .foregroundStyle(.tertiary)
             default:
                 Text("等待上游")
-                    .font(.system(size: 11))
+                    .font(Typo.caption)
                     .foregroundStyle(.tertiary)
             }
-            Spacer(minLength: 0)
         }
     }
 
@@ -629,71 +745,86 @@ private struct TaskTile: View {
 private struct DispatchSlotTile: View {
     let hint: String
     let width: CGFloat
+    let compact: Bool
 
     var body: some View {
         let parsed = NodeNaming.dispatchHint(hint)
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+        let narrow = width < 128
+        let header = narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xs)) : AnyLayout(HStackLayout(spacing: Space.s))
+        let detail = parsed.range.isEmpty ? "规划完成后，这里会出现具体的编码任务。" : "规划完成后，将在这里生成 \(parsed.range) 项编码任务。"
 
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: compact ? Space.xs : Space.s) {
+            header {
                 Image(systemName: "square.stack.3d.down.right")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(Typo.callout.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
+                    .frame(width: compact ? Space.xl : 28, height: compact ? Space.xl : 28)
                     .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text("等待派发")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(Typo.body.weight(.semibold))
                     Text("由规划决定")
-                        .font(.system(size: 11))
+                        .font(Typo.caption)
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
             }
-            Text(parsed.range.isEmpty ? "规划完成后，这里会出现具体的编码任务。" : "规划完成后，将在这里生成 \(parsed.range) 项编码任务。")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .lineLimit(2, reservesSpace: true)
-            HStack(spacing: 4) {
+            if width >= 104 {
+                Text(detail)
+                    .font(Typo.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(compact ? 1 : 2, reservesSpace: true)
+            }
+            FlowLayout(spacing: Space.xs) {
                 ForEach(parsed.roles, id: \.self) { role in
                     RoleGlyph(agent: role, size: 18)
+                        .accessibilityHidden(true)
                 }
-                Text(parsed.roles.map(RoleStyle.name).joined(separator: "、"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                    .padding(.leading, 2)
-                Spacer()
             }
-            .frame(height: 18)
+            if !parsed.roles.isEmpty {
+                Text(parsed.roles.map(RoleStyle.name).joined(separator: "、"))
+                    .font(Typo.caption)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .padding(12)
+        .padding(narrow ? Space.xs : (compact ? Space.s : Space.m))
         .frame(width: width, alignment: .leading)
         .overlay {
             shape.strokeBorder(Color.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
         }
+        .help(detail)
+        .accessibilityHint(width < 104 ? detail : "")
     }
 }
 
 private struct PierCard: View {
     let project: ProjectWire
+    let width: CGFloat
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        let narrow = width < 72
+        let header = narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xs)) : AnyLayout(HStackLayout(spacing: Space.xs))
+        VStack(alignment: .leading, spacing: Space.xs) {
+            header {
                 Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(Typo.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Text(project.displayBranch)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
+                    .font(Typo.callout.weight(.semibold))
+                    .lineLimit(narrow ? 2 : 1)
+                    .help(project.displayBranch)
             }
             Text(project.shortBase)
-                .font(.system(size: 11, design: .monospaced))
+                .font(Typo.mono)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(project.base)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 9)
+        .padding(.horizontal, narrow ? Space.xs : Space.s)
+        .padding(.vertical, Space.s)
+        .frame(width: width, alignment: .leading)
         .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
@@ -713,24 +844,29 @@ private struct GateCard: View {
 
     let project: ProjectWire
     let phase: Phase
+    let width: CGFloat
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        let narrow = width < 96
+        let header = narrow ? AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xs)) : AnyLayout(HStackLayout(spacing: Space.xs))
+        VStack(alignment: .leading, spacing: Space.xs) {
+            header {
                 Image(systemName: symbol)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(Typo.callout.weight(.semibold))
                     .foregroundStyle(tint)
                 Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
+                    .font(Typo.callout.weight(.semibold))
+                    .lineLimit(narrow ? 2 : 1)
+                    .help(title)
             }
             Text(subtitle)
-                .font(.system(size: 11, design: subtitleDesign))
+                .font(.system(size: Typo.Size.caption, design: subtitleDesign))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 9)
+        .padding(.horizontal, narrow ? Space.xs : Space.s)
+        .padding(.vertical, Space.s)
+        .frame(width: width, alignment: .leading)
         .background(background, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         .overlay {
             if phase == .ready {

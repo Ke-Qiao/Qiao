@@ -1,4 +1,3 @@
-import AppKit
 import QiaoKit
 import SwiftUI
 
@@ -60,6 +59,11 @@ struct InterventionDraft {
     var mode = SteeringMode.nextTurn
     var invalidateInFlight = false
     var patchSummary = ""
+    var guidanceExpanded: Bool?
+
+    func showsGuidance(hasHistory: Bool, addressed: Bool) -> Bool {
+        addressed || (guidanceExpanded ?? hasHistory)
+    }
 
     mutating func inspect(attempt number: UInt32?) {
         // A poll can briefly evict the attempt details while the same task is still selected.
@@ -92,6 +96,7 @@ struct SteeringTakeoverView: View {
     let task: TaskWire
     let snapshot: SnapshotWire
     let attempt: AttemptWire?
+    @Binding var persistentGuidance: String
     let scrollToGuidance: () -> Void
 
     static let guidanceAnchor = "task-steering-guidance"
@@ -104,49 +109,103 @@ struct SteeringTakeoverView: View {
         return InterventionTarget(runID: runID, taskID: task.id, attempt: attempt.number)
     }
 
+    private var canSteer: Bool {
+        task.canSteer(in: snapshot) && store.backendCapabilities.contains(.steer)
+    }
+
+    private var canSendPersistentGuidance: Bool {
+        let editable = task.canSteer(in: snapshot)
+            || (task.status == "failed" && snapshot.approval == nil && snapshot.status != "cancelled")
+        return editable && store.backendCapabilities.contains(.persistentGuidance)
+    }
+
+    private var addressedFocus: SteeringFocus? {
+        guard canSteer, target != nil,
+              draft.matches(ui.steeringFocus, runID: store.selectedRunID, taskID: task.id) else { return nil }
+        return ui.steeringFocus
+    }
+
+    private var canSubmitPatch: Bool {
+        guard store.backendCapabilities.contains(.humanPatch),
+              let path = task.interventionWorktree(attempt: attempt, live: store.liveTaskWork[task.id]) else { return false }
+        return task.canSubmitHumanPatch(in: snapshot, attempt: attempt, path: path)
+    }
+
     var body: some View {
-        let canSteer = task.canSteer(in: snapshot) && store.backendCapabilities.contains(.steer)
         let history = store.taskGuidance[task.id] ?? []
-        let focus = ui.steeringFocus
-        let addressed = target != nil && draft.matches(focus, runID: store.selectedRunID, taskID: task.id)
+        let hasGuidance = canSteer || canSendPersistentGuidance || !history.isEmpty
+        let expanded = draft.showsGuidance(hasHistory: !history.isEmpty, addressed: addressedFocus != nil)
+        let canTakeOver = task.canTakeOver(in: snapshot) && store.backendCapabilities.contains(.takeover)
         Group {
-            if canSteer || !history.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    SectionLabel("中途纠偏")
-                    if canSteer { composer }
-                    if !history.isEmpty { guidanceHistory(history) }
+            if hasGuidance || canTakeOver || canSubmitPatch {
+                VStack(alignment: .leading, spacing: Space.m) {
+                    HStack(spacing: Space.s) {
+                        if hasGuidance {
+                            Button {
+                                draft.guidanceExpanded = !expanded
+                            } label: {
+                                HStack(spacing: Space.s) {
+                                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                        .font(.system(size: Typo.Size.micro, weight: .semibold))
+                                        .frame(width: Space.m)
+                                    Text(canSteer || !history.isEmpty ? "中途纠偏" : "持续指导")
+                                        .font(Typo.bodyEmphasis)
+                                    Spacer(minLength: 0)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityValue(expanded ? "已展开" : "已收起")
+                        }
+                        if canTakeOver {
+                            Button("转交接管…") { takeover = target }
+                                .controlSize(.small)
+                                .disabled(target == nil || store.isPerformingAction)
+                        }
+                    }
+                    if hasGuidance && expanded {
+                        if canSteer { composer }
+                        if canSendPersistentGuidance {
+                            if canSteer {
+                                DisclosureGroup("持续指导") { persistentComposer }.font(Typo.callout)
+                            } else {
+                                persistentComposer
+                            }
+                        }
+                        if !history.isEmpty { guidanceHistory(history) }
+                    }
+                    if canSubmitPatch {
+                        DisclosureGroup("人工修改") { patchComposer }
+                            .font(Typo.callout)
+                    }
                 }
-                .padding(12).tileSurface()
+                .padding(Space.m)
+                .tileSurface(cornerRadius: Radius.card)
                 .id(Self.guidanceAnchor)
-                .onChange(of: addressed ? focus : nil, initial: true) { _, focus in
-                    guard canSteer, let focus else { return }
+                .sheet(item: $takeover) { target in
+                    TakeoverSheet(store: store, ui: ui, target: target, task: task)
+                }
+            }
+        }
+        .onChange(of: attempt?.number, initial: true) { _, number in draft.inspect(attempt: number) }
+        .onChange(of: history.last?.id) { _, latest in
+            if latest != nil { draft.guidanceExpanded = true }
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            TextField("给代理的指导", text: $draft.message, axis: .vertical)
+                .lineLimit(2...6).textFieldStyle(.roundedBorder)
+                .focused($editingGuidance)
+                .onChange(of: addressedFocus, initial: true) { _, focus in
+                    guard let focus else { return }
+                    draft.guidanceExpanded = true
                     if draft.message.isEmpty { draft.message = focus.path + " " }
                     scrollToGuidance()
                     editingGuidance = true
                     ui.steeringFocus = nil
                 }
-            }
-            if task.canTakeOver(in: snapshot), store.backendCapabilities.contains(.takeover) {
-                Button("转交接管…") { takeover = target }
-                    .controlSize(.small)
-                    .disabled(target == nil || store.isPerformingAction)
-                    .sheet(item: $takeover) { target in
-                        TakeoverSheet(store: store, ui: ui, target: target, task: task)
-                    }
-            }
-            if store.backendCapabilities.contains(.humanPatch),
-               let path = task.interventionWorktree(attempt: attempt, live: store.liveTaskWork[task.id]) {
-                workspace(path)
-            }
-        }
-        .onChange(of: attempt?.number, initial: true) { _, number in draft.inspect(attempt: number) }
-    }
-
-    private var composer: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            TextField("给代理的指导", text: $draft.message, axis: .vertical)
-                .lineLimit(2...6).textFieldStyle(.roundedBorder)
-                .focused($editingGuidance)
             SettingsSegmentedPill(options: [(.nextTurn, "下一轮"), (.currentTurn, "当前轮")], selection: $draft.mode)
                 .disabled(task.status == "claimed" && draft.invalidateInFlight)
                 .accessibilityLabel("指导生效时间")
@@ -194,11 +253,11 @@ struct SteeringTakeoverView: View {
 
     private func guidanceHistory(_ entries: [GuidanceEntryWire]) -> some View {
         let newest = entries.reversed()
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: Space.s) {
             ForEach(newest.prefix(3)) { historyRow($0) }
             if entries.count > 3 {
                 DisclosureGroup("更早的 \(entries.count - 3) 条指导") {
-                    LazyVStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: Space.s) {
                         ForEach(newest.dropFirst(3)) { historyRow($0) }
                     }
                 }.font(.caption)
@@ -207,7 +266,7 @@ struct SteeringTakeoverView: View {
     }
 
     private func historyRow(_ entry: GuidanceEntryWire) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Space.xs) {
             Divider()
             HStack {
                 Text(entry.targetAttempt.map { "第 \($0) 次尝试" } ?? "持续指导")
@@ -216,39 +275,55 @@ struct SteeringTakeoverView: View {
                 Text(entry.status.label)
                     .font(.caption2.weight(.medium)).foregroundStyle(entry.status.tint)
                     .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(entry.status.tint.opacity(0.12), in: Capsule())
+                    .background(entry.status.tint.opacity(Tint.fill), in: Capsule())
             }
             Text(verbatim: entry.content).font(.callout).textSelection(.enabled)
         }
     }
 
-    private func workspace(_ path: String) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            SectionLabel("人工介入工作区")
-            Text(verbatim: path).font(.caption.monospaced()).textSelection(.enabled)
-            HStack {
-                Button("在 Finder 打开") { NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true)) }
-                Button("复制路径") { ui.copy(path, feedback: "已复制工作区路径") }
-            }.controlSize(.small)
-            if task.canSubmitHumanPatch(in: snapshot, attempt: attempt, path: path) {
-                Divider()
-                TextField("修改摘要（可选）", text: $draft.patchSummary, axis: .vertical)
-                    .textFieldStyle(.roundedBorder).lineLimit(1...4)
-                Button("提交人工修改并继续") {
-                    guard let target else { return }
-                    let summary = draft.patchSummary.optionalField
-                    Task {
-                        guard target.isCurrent(in: store), !store.isPerformingAction,
-                              let receipt = await store.submitHumanPatch(taskID: target.taskID, expectedAttempt: target.attempt,
-                                                                         summary: summary),
-                              target.isCurrent(in: store) else { return }
-                        if draft.patchSummary.optionalField == summary { draft.patchSummary = "" }
-                        ui.toast = .init(message: "人工修改已提交 · \(receipt.commit.prefix(7))")
+    private var persistentComposer: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            TextField("补充任务指导（可选）", text: $persistentGuidance, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(1...5)
+            Button("发送持续指导") {
+                guard let runID = store.selectedRunID, let submitted = persistentGuidance.optionalField else { return }
+                Task {
+                    guard store.selectedRunID == runID, store.selectedTaskID == task.id,
+                          let receipt = await store.sendGuidance(taskID: task.id, text: submitted),
+                          store.selectedRunID == runID else { return }
+                    if persistentGuidance.optionalField == submitted { persistentGuidance = "" }
+                    switch receipt.outcome {
+                    case "queued_for_next_attempt": ui.toast = .init(message: "已保存指导，代理下次领取时读取")
+                    case "delivered_in_flight": ui.toast = .init(message: "已将指导发往当前尝试")
+                    case "requires_revise_or_retry": ui.toast = .init(message: "已保存指导，重试或返工时生效")
+                    default: ui.toast = .init(message: "已保存任务指导")
                     }
                 }
-                .controlSize(.small).disabled(target == nil || store.isPerformingAction)
             }
-        }.padding(12).tileSurface()
+            .buttonStyle(.link)
+            .disabled(persistentGuidance.optionalField == nil || store.isPerformingAction)
+        }
+    }
+
+    private var patchComposer: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            TextField("修改摘要（可选）", text: $draft.patchSummary, axis: .vertical)
+                .textFieldStyle(.roundedBorder).lineLimit(1...4)
+            Button("提交人工修改并继续") {
+                guard let target else { return }
+                let summary = draft.patchSummary.optionalField
+                Task {
+                    guard target.isCurrent(in: store), !store.isPerformingAction,
+                          let receipt = await store.submitHumanPatch(taskID: target.taskID, expectedAttempt: target.attempt,
+                                                                     summary: summary),
+                          target.isCurrent(in: store) else { return }
+                    if draft.patchSummary.optionalField == summary { draft.patchSummary = "" }
+                    ui.toast = .init(message: "人工修改已提交 · \(receipt.commit.prefix(7))")
+                }
+            }
+            .controlSize(.small).disabled(target == nil || store.isPerformingAction)
+        }
     }
 }
 
@@ -275,7 +350,7 @@ private struct TakeoverSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: Space.l) {
             Text("转交接管").font(.title3.weight(.semibold))
             Text("任务 #\(task.id) · \(RoleStyle.name(task.agent)) · 第 \(target.attempt) 次尝试")
                 .font(.callout).foregroundStyle(.secondary)
@@ -311,7 +386,7 @@ private struct TakeoverSheet: View {
             }
         }
         .disabled(store.isPerformingAction)
-        .padding(22).frame(width: 380)
+        .padding(Space.xl).frame(width: 380)
     }
 
     private func confirm() {

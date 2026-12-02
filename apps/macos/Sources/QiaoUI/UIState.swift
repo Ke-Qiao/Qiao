@@ -216,6 +216,7 @@ public final class UIState {
     public var isShowingInspector = false
     public var inspectorWidth: CGFloat = 384
     public var mode: FlowMode = .flow
+    var isFlowFitToWidth = true
     public var activityFilter: ActivityEventFilter = .all
     public var inspectorTab: InspectorTab = .overview
     var steeringFocus: SteeringFocus?

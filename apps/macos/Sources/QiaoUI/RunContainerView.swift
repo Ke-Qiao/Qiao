@@ -304,6 +304,8 @@ struct RunContainerView: View {
 struct SingleRunWorkspacePane: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
     let isInSplit: Bool
     var onActivatePane: (() -> Void)? = nil
 
@@ -337,6 +339,12 @@ struct SingleRunWorkspacePane: View {
                         }
                     }
                     .animation(.snappy(duration: 0.22, extraBounce: 0), value: ui.isShowingInspector)
+                    .transaction { transaction in
+                        if reduceMotion || appReduceMotion {
+                            transaction.animation = nil
+                            transaction.disablesAnimations = true
+                        }
+                    }
                 }
             } else {
                 ProgressView()

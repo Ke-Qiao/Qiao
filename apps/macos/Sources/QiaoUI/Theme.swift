@@ -467,17 +467,23 @@ extension WorkbenchStore {
 
 // MARK: - Primitive Components
 
+extension EnvironmentValues {
+    @Entry var neutralRoleGlyphs = false
+}
+
 struct RoleGlyph: View {
     let agent: String
     var size: CGFloat = 24
+    @Environment(\.neutralRoleGlyphs) private var neutral
 
     var body: some View {
-        let tint = RoleStyle.tint(agent)
+        let tint = neutral ? Color.secondary : RoleStyle.tint(agent)
         Image(systemName: RoleStyle.symbol(agent))
             .font(.system(size: size * 0.44, weight: .semibold))
             .foregroundStyle(tint)
             .frame(width: size, height: size)
-            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+            .background(neutral ? Palette.well : tint.opacity(0.13),
+                        in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
             .accessibilityLabel(RoleStyle.name(agent))
     }
 }

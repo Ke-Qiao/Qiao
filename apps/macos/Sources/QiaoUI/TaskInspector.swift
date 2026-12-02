@@ -7,7 +7,10 @@ struct TaskInspector: View {
     let task: TaskWire
     let snapshot: SnapshotWire
 
-    @State private var guidance = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
+    @State private var retryFeedback = ""
+    @State private var persistentGuidance = ""
     @State private var reviseChoice: ModelSelectionChoice = .inherit
     @State private var retryChoice: ModelSelectionChoice = .inherit
     @State private var queuedChoice: ModelSelectionChoice = .nativeDefault
@@ -58,23 +61,23 @@ struct TaskInspector: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-                .padding(.horizontal, 18)
-                .padding(.top, 16)
-                .padding(.bottom, 12)
+                .padding(.horizontal, Space.l)
+                .padding(.top, Space.l)
+                .padding(.bottom, Space.m)
 
             Picker("面板", selection: $ui.inspectorTab) {
                 ForEach(tabs) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .padding(.horizontal, 18)
-            .padding(.bottom, 12)
+            .padding(.horizontal, Space.l)
+            .padding(.bottom, Space.m)
 
             Divider()
 
             ScrollViewReader { scroll in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: Space.l) {
                         switch tab {
                         case .overview:
                             overview(scroll: scroll)
@@ -84,9 +87,16 @@ struct TaskInspector: View {
                             InspectorHistorySection(store: store, task: task)
                         }
                     }
-                    .padding(18)
+                    .padding(Space.l)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            }
+        }
+        .environment(\.neutralRoleGlyphs, true)
+        .transaction { transaction in
+            if reduceMotion || appReduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
             }
         }
         .task(id: task.id) {
@@ -142,14 +152,34 @@ struct TaskInspector: View {
                 }
                 .padding(.top, 2)
             }
-            Spacer(minLength: 4)
+            Spacer(minLength: Space.xs)
+            if task.status == "claimed", runIsLive, let runID = store.selectedRunID {
+                Menu {
+                    Button("停止此任务", role: .destructive) {
+                        let number = activeAttempt?.number
+                        Task {
+                            guard store.selectedRunID == runID, store.selectedTaskID == task.id,
+                                  store.selectedTask?.status == "claimed",
+                                  store.taskAttempts[task.id]?.last?.number == number else { return }
+                            await store.cancelTask(task.id)
+                        }
+                    }
+                    .disabled(store.isPerformingAction)
+                } label: {
+                    Label("更多任务操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("更多任务操作")
+            }
             Button {
-                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                withAnimation(reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0)) {
                     ui.dismissInspector(in: store)
                 }
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: Typo.Size.caption, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 24, height: 24)
                     .background(Palette.well, in: Circle())
@@ -163,11 +193,10 @@ struct TaskInspector: View {
 
     @ViewBuilder
     private func overview(scroll: ScrollViewProxy) -> some View {
-        CollisionRadarView(store: store, ui: ui, taskID: task.id)
-        SteeringTakeoverView(store: store, ui: ui, task: task, snapshot: snapshot, attempt: activeAttempt) {
-            scroll.scrollTo(SteeringTakeoverView.guidanceAnchor, anchor: .top)
-        }
-        ContractLockView(evidence: store.contractPresentation(for: task))
+        let contract = store.contractPresentation(for: task)
+        let contractWarning = contract.hasPathViolation || contract.redUnexpectedlyPassed
+        if hasRadarWarning { collisionRadar }
+        if contractWarning { ContractLockView(evidence: contract) }
         decisionBanner
         if let verdict = store.currentVerdict(for: task) {
             ReviewVerdictView(record: verdict)
@@ -178,6 +207,22 @@ struct TaskInspector: View {
             AutoHealStatusView(status: status, tasks: snapshot.tasks)
         }
         codingActivitySection
+
+        if !hasRadarWarning { collisionRadar }
+        if !contractWarning { ContractLockView(evidence: contract) }
+        if canSelectModel && !isAwaitingModel {
+            DisclosureGroup("执行模型") { modelSelectionControls }
+                .font(Typo.callout)
+                .padding(Space.m)
+                .tileSurface(cornerRadius: Radius.card)
+        }
+        SteeringTakeoverView(store: store, ui: ui, task: task, snapshot: snapshot,
+                             attempt: activeAttempt, persistentGuidance: $persistentGuidance) {
+            scroll.scrollTo(SteeringTakeoverView.guidanceAnchor, anchor: .top)
+        }
+        claimRecovery
+        if let path = worktreePath { worktreeRow(path: path) }
+
         PromptInspectorCard(
             ui: ui,
             task: task,
@@ -186,6 +231,15 @@ struct TaskInspector: View {
             showRawPrompt: $showRawPrompt
         )
         revise
+    }
+
+    var hasRadarWarning: Bool {
+        guard let report = store.collisionReport else { return false }
+        return report.unreadableTasks.contains(task.id) || !report.overlaps(for: task.id).isEmpty
+    }
+
+    private var collisionRadar: some View {
+        CollisionRadarView(store: store, ui: ui, taskID: task.id)
     }
 
     @ViewBuilder
@@ -208,28 +262,29 @@ struct TaskInspector: View {
         if let conflict = integrationConflict, let runID = store.selectedRunID {
             ConflictResolverView(store: store, ui: ui, runID: runID, task: task, conflict: conflict, canResolve: runIsLive)
                 .id(conflict.expectedAttempt)
-            if runIsLive && store.backendCapabilities.contains(.persistentGuidance) { guidanceEditor }
         } else if task.status == "failed" && runIsLive {
             VStack(alignment: .leading, spacing: 12) {
                 Callout(tint: .red, symbol: "exclamationmark.triangle.fill") {
                     Text("执行失败")
                         .font(.callout.weight(.semibold))
                     Text(task.result ?? "没有记录原因。")
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.system(size: Typo.Size.callout, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .lineLimit(10)
                 }
-                guidanceEditor
+                TextField("本次重试反馈（可选）", text: $retryFeedback, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...5)
                 if task.isNative { modelCatalogStatus }
                 HStack {
                     if task.isNative {
                         ModelMenu(title: "模型", models: models, selection: $retryChoice, allowInherit: true)
                     }
                     Spacer()
-                    Button(guidanceText.isEmpty ? "重试" : "带反馈重试") {
+                    Button(retryFeedbackText.isEmpty ? "重试" : "带反馈重试") {
                         guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
-                        let submitted = guidanceText
+                        let submitted = retryFeedbackText
                         Task {
                             guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
                             let accepted = await store.retryTask(
@@ -238,86 +293,59 @@ struct TaskInspector: View {
                                 choice: task.isNative ? retryChoice : .inherit,
                                 feedback: submitted.isEmpty ? nil : submitted
                             )
-                            if accepted, guidanceText == submitted { guidance = "" }
+                            if accepted, retryFeedbackText == submitted { retryFeedback = "" }
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(activeAttempt == nil || store.isPerformingAction)
                 }
             }
-        } else if task.status == "queued" && task.isNative && runIsLive {
-            VStack(alignment: .leading, spacing: 12) {
+            .padding(Space.m)
+            .tileSurface(cornerRadius: Radius.card)
+        } else if canSelectModel && isAwaitingModel {
+            VStack(alignment: .leading, spacing: Space.m) {
                 Callout(tint: .orange, symbol: "cpu") {
-                    Text(isAwaitingModel ? "等待你选择模型" : "执行模型")
-                        .font(.callout.weight(.semibold))
-                    Text(requestedModelLabel.map { "该次尝试已选择\($0)。" }
-                         ?? (store.modelPolicy?.requireChoice == true ? "领取任务前需要选定模型。" : "可以在任务被领取前指定本次模型。"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text("等待你选择模型").font(.callout.weight(.semibold))
+                    Text("领取任务前需要选定模型。").font(.caption).foregroundStyle(.secondary)
                 }
-                modelCatalogStatus
-                ModelMenu(title: "推理深度", models: RoleModelPreference.efforts(for: task.agent),
-                          selection: $queuedEffort, allowInherit: true, inheritTitle: "沿用节点设置")
-                HStack {
-                    ModelMenu(title: "模型", models: models, selection: $queuedChoice, allowInherit: false)
-                    Spacer()
-                    Button("确认") {
-                        guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
-                        Task {
-                            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
-                            await store.selectModelForTask(taskID: task.id, expectedAttempt: number, choice: queuedChoice, effort: queuedEffort)
-                        }
+                modelSelectionControls
+            }
+            .padding(Space.m)
+            .tileSurface(cornerRadius: Radius.card)
+        }
+    }
+
+    private var canSelectModel: Bool {
+        task.status == "queued" && task.isNative && runIsLive
+    }
+
+    private var modelSelectionControls: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            if let requestedModelLabel {
+                Text("该次尝试已选择\(requestedModelLabel)。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            modelCatalogStatus
+            ModelMenu(title: "推理深度", models: RoleModelPreference.efforts(for: task.agent),
+                      selection: $queuedEffort, allowInherit: true, inheritTitle: "沿用节点设置")
+            HStack {
+                ModelMenu(title: "模型", models: models, selection: $queuedChoice, allowInherit: false)
+                Spacer()
+                Button("确认") {
+                    guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
+                    Task {
+                        guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
+                        await store.selectModelForTask(taskID: task.id, expectedAttempt: number, choice: queuedChoice, effort: queuedEffort)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(activeAttempt == nil || store.isPerformingAction || !queuedModelAvailable)
                 }
-            }
-        }
-        if task.canSteer(in: snapshot), store.backendCapabilities.contains(.persistentGuidance) {
-            if store.backendCapabilities.contains(.steer) {
-                DisclosureGroup("持续指导") { guidanceEditor }.font(.callout)
-            } else {
-                guidanceEditor
+                .buttonStyle(.borderedProminent)
+                .disabled(activeAttempt == nil || store.isPerformingAction || !queuedModelAvailable)
             }
         }
     }
 
-    private var guidanceText: String {
-        guidance.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var guidanceEditor: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            TextField(task.status == "failed" && integrationConflict == nil ? "指导或本次重试反馈（可选）" : "补充任务指导（可选）",
-                      text: $guidance, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(1...5)
-            if store.backendCapabilities.contains(.persistentGuidance) {
-                persistentGuidanceButton
-            }
-        }
-    }
-
-    private var persistentGuidanceButton: some View {
-        Button("发送持续指导") {
-            guard let runID = store.selectedRunID else { return }
-            let submitted = guidanceText
-            Task {
-                guard store.selectedRunID == runID, store.selectedTaskID == task.id,
-                      let receipt = await store.sendGuidance(taskID: task.id, text: submitted),
-                      store.selectedRunID == runID else { return }
-                if guidanceText == submitted { guidance = "" }
-                switch receipt.outcome {
-                case "queued_for_next_attempt": ui.toast = .init(message: "已保存指导，代理下次领取时读取")
-                case "delivered_in_flight": ui.toast = .init(message: "已将指导发往当前尝试")
-                case "requires_revise_or_retry": ui.toast = .init(message: "已保存指导，重试或返工时生效")
-                default: ui.toast = .init(message: "已保存任务指导")
-                }
-            }
-        }
-        .buttonStyle(.link)
-        .disabled(guidanceText.isEmpty || store.isPerformingAction)
+    private var retryFeedbackText: String {
+        retryFeedback.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: Work Progress / Output
@@ -346,7 +374,7 @@ struct TaskInspector: View {
                         Task { await store.refreshSelectedTaskDetails() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11))
+                            .font(.system(size: Typo.Size.caption))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
@@ -362,9 +390,6 @@ struct TaskInspector: View {
                     Text("任务已领取，等待交付")
                         .font(.callout.weight(.medium))
                     Spacer(minLength: 4)
-                    if let wt = liveWork?.worktreePath, liveWork?.worktreeExists == true {
-                        worktreeButtons(path: wt)
-                    }
                 }
 
                 if let model = requestedModelLabel {
@@ -401,7 +426,7 @@ struct TaskInspector: View {
                 } else if task.isIntegrator {
                     if let cmd = (store.savedRunConfig?.check ?? store.selectedRun?.checkCommand), !cmd.isEmpty {
                         Text(PipelinePresets.displayCommand(cmd))
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.system(size: Typo.Size.callout, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
                     if let stream = checkLogStream {
@@ -438,34 +463,25 @@ struct TaskInspector: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(12)
+            .padding(Space.m)
             .tileSurface(cornerRadius: Radius.card)
+        }
+    }
 
-            if runIsLive, let runID = store.selectedRunID {
-                Button("停止此任务", role: .destructive) {
-                    let number = activeAttempt?.number
-                    Task {
-                        guard store.selectedRunID == runID, store.selectedTaskID == task.id,
-                              store.selectedTask?.status == "claimed",
-                              store.taskAttempts[task.id]?.last?.number == number else { return }
-                        await store.cancelTask(task.id)
+    @ViewBuilder
+    private var claimRecovery: some View {
+        if task.status == "claimed", runIsLive, let runID = store.selectedRunID, let attempt = activeAttempt {
+            if let claim = store.reclaimedWorktrees[task.id], claim.task.attempt == attempt.number {
+                Button("复制新领取凭据和工作树") {
+                    if let data = try? JSONEncoder().encode(claim) {
+                        ui.copy(String(decoding: data, as: UTF8.self), feedback: "已复制第 \(attempt.number) 次领取凭据")
                     }
                 }
-                .disabled(store.isPerformingAction)
-                if let attempt = activeAttempt {
-                    if let claim = store.reclaimedWorktrees[task.id], claim.task.attempt == attempt.number {
-                        Button("复制新领取凭据和工作树") {
-                            if let data = try? JSONEncoder().encode(claim) {
-                                ui.copy(String(decoding: data, as: UTF8.self), feedback: "已复制第 \(attempt.number) 次领取凭据")
-                            }
-                        }
-                        .help("外部编码代理可在保留的工作树继续，使用新凭据调用 finish_code")
-                    }
-                    ClaimRecoveryView(store: store, runID: runID, task: task, attempt: attempt)
-                        .id(attempt.number)
-                        .id(runID)
-                }
+                .help("外部编码代理可在保留的工作树继续，使用新凭据调用 finish_code")
             }
+            ClaimRecoveryView(store: store, runID: runID, task: task, attempt: attempt)
+                .id(attempt.number)
+                .id(runID)
         }
     }
 
@@ -561,7 +577,7 @@ struct TaskInspector: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(12)
+            .padding(Space.m)
             .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         }
     }
@@ -619,7 +635,7 @@ struct TaskInspector: View {
                         .padding(.vertical, 9)
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, Space.m)
                 .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
         case .text(let text):
@@ -630,7 +646,7 @@ struct TaskInspector: View {
                     .lineSpacing(3.5)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(12)
+                    .padding(Space.m)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
@@ -661,9 +677,6 @@ struct TaskInspector: View {
                         Text("保留的工作树现场")
                             .font(.callout.weight(.medium))
                         Spacer()
-                        if let wt = liveWork.worktreePath {
-                            worktreeButtons(path: wt)
-                        }
                     }
 
                     if !liveWork.touchedFiles.isEmpty {
@@ -694,7 +707,7 @@ struct TaskInspector: View {
                         LogBox(text: log, height: 180)
                     }
                 }
-                .padding(12)
+                .padding(Space.m)
                 .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             } else if task.isIntegrator, let stream = checkLogStream {
                 VStack(alignment: .leading, spacing: 10) {
@@ -706,7 +719,7 @@ struct TaskInspector: View {
                         showsOutcome: true
                     )
                 }
-                .padding(12)
+                .padding(Space.m)
                 .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
         }
@@ -770,6 +783,8 @@ struct TaskInspector: View {
                     .disabled(feedback.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isPerformingAction)
                 }
             }
+            .padding(Space.m)
+            .tileSurface(cornerRadius: Radius.card)
         }
     }
 
@@ -796,31 +811,46 @@ struct TaskInspector: View {
             .compactMap { byID[$0] }
     }
 
-    @ViewBuilder
-    private func worktreeButtons(path: String) -> some View {
-        HStack(spacing: 4) {
-            Button {
-                Platform.reveal(path)
-            } label: {
-                Image(systemName: "folder")
-                    .font(.system(size: 12))
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("在访达中打开工作树")
+    var worktreePath: String? {
+        if task.status == "completed",
+           case .gitChange(let change) = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role) {
+            return change.worktree
+        }
+        guard let liveWork, liveWork.taskID == task.id, liveWork.worktreeExists,
+              liveWork.attempt == (store.taskAttempts[task.id]?.last?.number ?? 1) else { return nil }
+        return liveWork.worktreePath
+    }
 
-            Button {
-                Platform.openTerminal(at: path)
-            } label: {
-                Image(systemName: "terminal")
-                    .font(.system(size: 12))
-                    .frame(width: 22, height: 22)
+    private func worktreeRow(path: String) -> some View {
+        HStack(spacing: Space.s) {
+            Image(systemName: "folder").accessibilityHidden(true)
+            Text(verbatim: path.abbreviatingHome)
+                .font(Typo.mono)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(path)
+                .accessibilityLabel("工作树路径")
+                .accessibilityValue(path)
+            Button { Platform.reveal(path) } label: {
+                Label("在 Finder 中显示工作树", systemImage: "arrow.up.forward.square")
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
+            .help("在 Finder 中显示工作树")
+            Button { ui.copy(path, feedback: "已复制工作区路径") } label: {
+                Label("复制路径", systemImage: "doc.on.doc")
+            }
+            .help("复制完整路径")
+            Button { Platform.openTerminal(at: path) } label: {
+                Label("在终端中打开工作树", systemImage: "terminal")
+            }
             .help("在终端中打开工作树")
         }
+        .foregroundStyle(.secondary)
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .padding(Space.m)
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     private var models: [String] {
@@ -945,7 +975,7 @@ struct ElapsedBadge: View {
         let mins = elapsed / 60
         let secs = elapsed % 60
         return Text(String(format: "%02d:%02d", mins, secs))
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .font(.system(size: Typo.Size.caption, weight: .medium, design: .monospaced))
             .foregroundStyle(.secondary)
     }
 }
@@ -958,11 +988,11 @@ struct LiveTouchedFileList: View {
             ForEach(files.prefix(12)) { file in
                 HStack(spacing: 7) {
                     Text(badge(file.kind).text)
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .font(.system(size: Typo.Size.caption, weight: .bold, design: .monospaced))
                         .foregroundStyle(badge(file.kind).color)
                         .frame(width: 14)
                     Text(file.path)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.system(size: Typo.Size.callout, design: .monospaced))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -1006,8 +1036,6 @@ struct CommitCard: View {
                 }
                 Spacer()
                 iconButton("doc.on.doc", help: "复制完整提交号") { ui.copy(change.commit, feedback: "已复制完整提交号") }
-                iconButton("folder", help: "在访达中显示工作树") { Platform.reveal(change.worktree) }
-                iconButton("terminal", help: "在终端中打开工作树") { Platform.openTerminal(at: change.worktree) }
             }
 
             if task.isIntegrator {
@@ -1026,14 +1054,14 @@ struct CommitCard: View {
                 .buttonStyle(.link)
                 .font(.callout)
         }
-        .padding(12)
+        .padding(Space.m)
         .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     private func iconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 12))
+                .font(.system(size: Typo.Size.callout))
                 .frame(width: 22, height: 22)
                 .contentShape(Rectangle())
         }

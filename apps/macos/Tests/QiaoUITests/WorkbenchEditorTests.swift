@@ -98,7 +98,10 @@ struct WorkbenchEditorTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
         defaults.set(helper.path, forKey: BackendLocator.userDefaultsKey)
         let repo = root.appendingPathComponent("repo")
-        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        // TMPDIR can be inside the checkout. Give this Swift fixture its own repository boundary.
+        let git = try Process.run(URL(fileURLWithPath: "/usr/bin/git"), arguments: ["init", "--quiet", repo.path])
+        git.waitUntilExit()
+        try #require(git.terminationStatus == 0)
         try Data().write(to: repo.appendingPathComponent("Package.swift"))
         let store = WorkbenchStore(customStorageRoot: root.appendingPathComponent("Qiao"), preferences: defaults)
         let ui = UIState()
