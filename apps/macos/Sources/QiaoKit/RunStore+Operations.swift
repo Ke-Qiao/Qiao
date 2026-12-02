@@ -295,6 +295,9 @@ extension WorkbenchStore {
         defer { finishAction() }
 
         let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "run")
+        let canonicalDB = ProjectRunsScanner.canonicalPath(dbPath)
+        creatingDatabasePaths.insert(canonicalDB)
+        defer { creatingDatabasePaths.remove(canonicalDB) }
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: dbPath))
         defer { Task { await client.close() } }
         let submitted = requireModelChoice ? pipeline : pipelineWithModelPreferences(pipeline)
@@ -353,6 +356,9 @@ extension WorkbenchStore {
             : nil
 
         let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "run")
+        let canonicalDB = ProjectRunsScanner.canonicalPath(dbPath)
+        creatingDatabasePaths.insert(canonicalDB)
+        defer { creatingDatabasePaths.remove(canonicalDB) }
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: dbPath))
         defer { Task { await client.close() } }
 
@@ -446,6 +452,9 @@ extension WorkbenchStore {
         defer { finishAction() }
 
         let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "inbox")
+        let canonicalDB = ProjectRunsScanner.canonicalPath(dbPath)
+        creatingDatabasePaths.insert(canonicalDB)
+        defer { creatingDatabasePaths.remove(canonicalDB) }
         let client = QiaoIPCClient(executableURL: bin, databaseURL: URL(fileURLWithPath: dbPath))
         do {
             // Standalone MCP inboxes accept one text instruction.
@@ -493,6 +502,11 @@ extension WorkbenchStore {
             throw error
         }
 
+        // Discovery or another Open command may have registered the same file while IPC was in flight.
+        if let existing = runs.first(where: { ProjectRunsScanner.canonicalPath($0.databasePath) == canonicalTarget }) {
+            selectedRunID = existing.id
+            return
+        }
         let inferredTitle = snap.tasks.compactMap {
             ParsedTaskInstruction.parse($0.instruction).userRequest
         }.first.map { String($0.prefix(48)) } ?? url.deletingPathExtension().lastPathComponent

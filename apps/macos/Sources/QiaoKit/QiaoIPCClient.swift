@@ -303,6 +303,7 @@ public actor QiaoIPCClient {
     public let executableURL: URL
     public let databaseURL: URL
     private let catalogConfiguration: ModelCatalogConfiguration
+    private let workerProxyConfiguration: WorkerProxyConfiguration
 
     private var process: Process?
     private var stdinHandle: FileHandle?
@@ -315,11 +316,13 @@ public actor QiaoIPCClient {
 
     public init(
         executableURL: URL, databaseURL: URL,
-        catalogConfiguration: ModelCatalogConfiguration = .load()
+        catalogConfiguration: ModelCatalogConfiguration = .load(),
+        workerProxyConfiguration: WorkerProxyConfiguration = .load()
     ) {
         self.executableURL = executableURL
         self.databaseURL = databaseURL
         self.catalogConfiguration = catalogConfiguration
+        self.workerProxyConfiguration = workerProxyConfiguration
     }
 
     public func close() {
@@ -848,7 +851,8 @@ public actor QiaoIPCClient {
         }
         let proc = Process()
         proc.executableURL = executableURL
-        proc.environment = catalogConfiguration.environment(inheriting: ProcessInfo.processInfo.environment)
+        let environment = catalogConfiguration.environment(inheriting: ProcessInfo.processInfo.environment)
+        proc.environment = try workerProxyConfiguration.environment(inheriting: environment)
         proc.arguments = ["--db", databaseURL.path(percentEncoded: false), "api"]
 
         let inPipe = Pipe()

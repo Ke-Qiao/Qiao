@@ -4,6 +4,7 @@ import os
 
 public enum ProjectRunsScanError: Error, LocalizedError, Sendable, Equatable {
     case unsupportedSubcommand
+    case requiresProject
     case missingDirectory(String)
     case executionFailed(String)
 
@@ -11,6 +12,8 @@ public enum ProjectRunsScanError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .unsupportedSubcommand:
             return "当前 qiao 版本不支持 project-runs 子命令。"
+        case .requiresProject:
+            return "当前 qiao 版本仅支持按项目扫描。"
         case .missingDirectory(let path):
             return "目录不存在：\(path)"
         case .executionFailed(let message):
@@ -54,14 +57,14 @@ public enum ProjectRunsScanner {
         return standardized.count > 1 && standardized.hasSuffix("/") ? String(standardized.dropLast()) : standardized
     }
 
-    /// Invokes `qiao project-runs --project <canonical> --library <canonical>` on a background utility task.
+    /// An omitted project requests a single scan of the entire library.
     public static func scan(
         executableURL: URL,
-        projectPath: String,
+        projectPath: String?,
         libraryPath: String,
         catalogConfiguration: ModelCatalogConfiguration = .load()
     ) async throws -> ProjectRunsOverviewWire {
-        let canonicalProject = canonicalPath(projectPath)
+        let canonicalProject = projectPath.map(canonicalPath)
         let canonicalLibrary = canonicalPath(libraryPath)
         return try await Task.detached(priority: .utility) {
             try scanSync(
@@ -75,12 +78,12 @@ public enum ProjectRunsScanner {
 
     private static func scanSync(
         executableURL: URL,
-        canonicalProject: String,
+        canonicalProject: String?,
         canonicalLibrary: String,
         catalogConfiguration: ModelCatalogConfiguration
     ) throws -> ProjectRunsOverviewWire {
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: canonicalProject, isDirectory: &isDir), isDir.boolValue else {
+        if let canonicalProject, !(FileManager.default.fileExists(atPath: canonicalProject, isDirectory: &isDir) && isDir.boolValue) {
             throw ProjectRunsScanError.missingDirectory(canonicalProject)
         }
         guard FileManager.default.fileExists(atPath: canonicalLibrary, isDirectory: &isDir), isDir.boolValue else {
@@ -90,11 +93,7 @@ public enum ProjectRunsScanner {
         let proc = Process()
         proc.executableURL = executableURL
         proc.environment = catalogConfiguration.environment(inheriting: ProcessInfo.processInfo.environment)
-        proc.arguments = [
-            "project-runs",
-            "--project", canonicalProject,
-            "--library", canonicalLibrary
-        ]
+        proc.arguments = ["project-runs", "--library", canonicalLibrary] + (canonicalProject.map { ["--project", $0] } ?? [])
 
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -124,6 +123,10 @@ public enum ProjectRunsScanner {
 
         let stderrText = String(decoding: stderrData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard proc.terminationStatus == 0 else {
+            if canonicalProject == nil, stderrText.contains("--project"),
+               stderrText.localizedStandardContains("required") {
+                throw ProjectRunsScanError.requiresProject
+            }
             if stderrText.localizedStandardContains("unrecognized subcommand")
                 || stderrText.localizedStandardContains("unexpected argument") {
                 throw ProjectRunsScanError.unsupportedSubcommand

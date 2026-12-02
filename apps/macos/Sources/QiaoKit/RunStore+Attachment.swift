@@ -522,6 +522,12 @@ extension WorkbenchStore {
 
     public func startBackgroundMonitorIfNeeded() {
         guard !isPreview, persistsIndex, monitorTask == nil else { return }
+        libraryWatcher = ManagedRunsWatcher(directory: managedRunsRootURL) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.monitorTask != nil else { return }
+                await self.runBackgroundMonitorTick()
+            }
+        }
         monitorTask = Task { [weak self] in
             // Perform one initial sweep shortly after startup so sidebar & unregistered runs populate promptly
             try? await Task.sleep(for: .seconds(2))
@@ -538,6 +544,20 @@ extension WorkbenchStore {
 
     public func runBackgroundMonitorTick(overrideDataSource: (any RunStatusMonitorDataSource)? = nil) async {
         guard persistsIndex else { return }
+        // A watch event during a scan schedules one follow-up; never merge two stale snapshots.
+        guard !monitorTickInProgress else {
+            monitorTickRequested = true
+            return
+        }
+        monitorTickInProgress = true
+        defer { monitorTickInProgress = false }
+        repeat {
+            monitorTickRequested = false
+            await performBackgroundMonitorTick(overrideDataSource: overrideDataSource)
+        } while monitorTickRequested && !Task.isCancelled
+    }
+
+    private func performBackgroundMonitorTick(overrideDataSource: (any RunStatusMonitorDataSource)?) async {
         if overrideDataSource == nil { await refreshExternalAgentProjects(force: false) }
         let source: any RunStatusMonitorDataSource
         if let overrideDataSource {
@@ -558,6 +578,7 @@ extension WorkbenchStore {
         let output = await statusMonitor.performTick(
             runs: baseline,
             managedLibraryPath: runsFolder.path(percentEncoded: false),
+            externalProjectPaths: externalAgentProjects.map(\.projectPath),
             ignoredDiscoveredDatabases: ignoredDiscoveredDatabases,
             activeViewedRunIDs: viewed,
             isAppActive: RunAttentionNotifier.isApplicationActive,
@@ -570,7 +591,8 @@ extension WorkbenchStore {
         for (id, usage) in output.cachedUsagesByRunID {
             cachedRunUsages[id] = usage
         }
-        discoveredProjectRuns = output.discoveredByProjectKey
+        let indexBeforeMerge = runs
+        applyDiscoveredRuns(output.discoveredByProjectKey)
 
         if output.didMutateRuns {
             // Operator edits and live pane updates can arrive while a background scan is suspended.
@@ -589,9 +611,9 @@ extension WorkbenchStore {
             }
             if merged != runs {
                 runs = merged
-                savePersistedRuns()
             }
         }
+        if runs != indexBeforeMerge { savePersistedRuns() }
         if !output.attentionEvents.isEmpty {
             RunAttentionNotifier.shared.deliverPreEvaluatedEvents(output.attentionEvents)
         }

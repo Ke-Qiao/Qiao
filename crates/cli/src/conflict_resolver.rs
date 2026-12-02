@@ -46,7 +46,12 @@ pub(crate) fn resolve_conflict(
         Some(resolver) => {
             validate_resolver(&inbox, &resolver)?;
             if let Some(model) = &resolver.model {
-                qiao_agents::models::ensure_available(&resolver.agent, model)?;
+                qiao_agents::models::ensure_available_with_proxy(
+                    &resolver.agent,
+                    model,
+                    &crate::config::worker_proxy()?,
+                    &|| Ok(false),
+                )?;
             }
             ConflictResolution::Agent(resolver)
         }
@@ -100,8 +105,9 @@ fn run_resolver(
     validate_resolver(inbox, resolver)?;
     let token = task.token.as_deref().context("missing integration claim")?;
     let cancel = || inbox.claim_should_stop(task.id, token);
+    let proxy = crate::config::worker_proxy()?;
     if let Some(model) = &resolver.model {
-        qiao_agents::models::ensure_available_cancellable(&resolver.agent, model, &cancel)?;
+        qiao_agents::models::ensure_available_with_proxy(&resolver.agent, model, &proxy, &cancel)?;
     }
     let mut ours = Vec::new();
     let mut theirs = Vec::new();
@@ -148,6 +154,7 @@ fn run_resolver(
             model: resolver.model.as_deref(),
             reasoning_effort: resolver.reasoning_effort.as_deref(),
             timeouts,
+            worker_proxy: Some(&proxy),
             ..Default::default()
         },
         &cancel,

@@ -4,6 +4,22 @@ import Testing
 @testable import QiaoKit
 @testable import QiaoUI
 
+@Test @MainActor func sidebarShowsProjectsAndStandaloneInboxesAwaitingImport() throws {
+    let store = WorkbenchStore(preview: true)
+    let project = "/repos/FirstCLIProject"
+    let item = DiscoveredProjectRun(canonicalDatabasePath: "/managed/first/run.sqlite", projectPath: project,
+                                    base: "abc", branch: nil, status: "pending", taskCounts: [:])
+    let inbox = DiscoveredProjectRun(canonicalDatabasePath: "/managed/inbox.sqlite", projectPath: nil,
+                                     base: nil, branch: nil, status: "running", taskCounts: [:])
+    store.discoveredProjectRuns = [project: [item], "__standalone__": [inbox]]
+    let sidebar = SidebarView(store: store, ui: UIState())
+    #expect(store.runs.isEmpty)
+    let group = try #require(sidebar.projectGroups.first { $0.key == project })
+    #expect(group.name == "FirstCLIProject" && group.runs.isEmpty)
+    #expect(store.discoveredProjectRuns[group.key] == [item])
+    #expect(sidebar.projectGroups.first { $0.isStandalone }?.name == "独立收件箱")
+}
+
 @Suite
 struct ComposerInboxRoleTests {
     @Test @MainActor func allowsOnlyRoutableMCPRoles() throws {

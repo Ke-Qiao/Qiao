@@ -51,6 +51,8 @@ pub struct Config {
     pub retry_policy: Option<RetryPolicy>,
     pub checks: Option<Vec<CheckStep>>,
     pub worktree_setup: Option<WorktreeSetup>,
+    pub worker_proxy: Option<String>,
+    pub worker_no_proxy: Option<String>,
     pub cleanup_on_approve: Option<bool>,
     #[serde(flatten)]
     pub visual: crate::visual_gate::Options,
@@ -62,6 +64,16 @@ pub fn user_dir() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
         .map(|p| p.join("qiao"))
+}
+
+// Resolve on launch so detached and resumed workers use the operator's current setting.
+// Run options and driver state may be displayed, so never persist proxy credentials there.
+pub fn worker_proxy() -> Result<qiao_agents::WorkerProxy> {
+    let config = Config::load(None)?;
+    qiao_agents::WorkerProxy::from_env(
+        config.worker_proxy.as_deref(),
+        config.worker_no_proxy.as_deref(),
+    )
 }
 
 fn overlay(base: &mut toml::Value, next: toml::Value) {
@@ -86,7 +98,14 @@ fn read_layer(path: &Path) -> Result<Option<toml::Value>> {
         }
     }
     let bytes = qiao_sys::fs_private::read_regular_bounded(path, 1024 * 1024)?;
-    let mut layer: toml::Table = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    // A TOML parser's formatted error includes the source line, which can hold proxy credentials.
+    let mut layer: toml::Table =
+        toml::from_str(std::str::from_utf8(&bytes)?).map_err(|e: toml::de::Error| {
+            anyhow::anyhow!(
+                "{}",
+                qiao_protocol::redaction::scrub_diagnostic(e.message())
+            )
+        })?;
     for field in ["default_work_dir", "library", "default_template"] {
         if let Some(toml::Value::String(s)) = layer.get_mut(field)
             && (field != "default_template" || s.contains('/') || s.ends_with(".json"))
@@ -112,19 +131,33 @@ fn read_layer(path: &Path) -> Result<Option<toml::Value>> {
 impl Config {
     pub fn load(project: Option<&Path>) -> Result<Self> {
         Self::from_paths(
-            user_dir()
-                .map(|d| d.join("config.toml"))
-                .into_iter()
-                .chain(project.map(|p| p.join(".qiao.toml"))),
+            user_dir().map(|d| d.join("config.toml")),
+            project.map(|p| p.join(".qiao.toml")),
         )
     }
 
-    fn from_paths(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+    fn from_paths(operator: Option<PathBuf>, project: Option<PathBuf>) -> Result<Self> {
         let mut merged = toml::Value::Table(toml::Table::new());
-        for path in paths {
-            if let Some(layer) =
+        for (path, is_project) in operator
+            .into_iter()
+            .map(|p| (p, false))
+            .chain(project.into_iter().map(|p| (p, true)))
+        {
+            if let Some(mut layer) =
                 read_layer(&path).with_context(|| format!("read {}", path.display()))?
             {
+                // A checkout cannot redirect authenticated worker traffic or disable a proxy.
+                if is_project && let Some(table) = layer.as_table_mut() {
+                    table.remove("worker_proxy");
+                    table.remove("worker_no_proxy");
+                }
+                for key in ["worker_proxy", "worker_no_proxy"] {
+                    ensure!(
+                        layer.get(key).is_none_or(toml::Value::is_str),
+                        "invalid {}: {key} must be a string",
+                        path.display()
+                    );
+                }
                 overlay(&mut merged, layer);
                 let cfg: Self = merged
                     .clone()
@@ -138,6 +171,10 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        qiao_agents::WorkerProxy::parse(
+            self.worker_proxy.as_deref(),
+            self.worker_no_proxy.as_deref(),
+        )?;
         self.visual.validate()?;
         ensure!(self.concurrency != Some(0), "concurrency must be positive");
         if let Some(id) = &self.default_model {
@@ -176,6 +213,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_operator_config_can_change_the_worker_proxy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let operator = temp.path().join("config.toml");
+        let project = temp.path().join(".qiao.toml");
+        fs::write(&project, "worker_proxy='direct'\nworker_no_proxy='*'")?;
+        let load = || Config::from_paths(Some(operator.clone()), Some(project.clone()));
+        assert!(load()?.worker_proxy.is_none());
+        fs::write(
+            &operator,
+            "worker_proxy='socks5h://proxy.example:1080'\nworker_no_proxy='localhost'",
+        )?;
+        let config = load()?;
+        assert_eq!(
+            config.worker_proxy.as_deref(),
+            Some("socks5h://proxy.example:1080")
+        );
+        assert_eq!(config.worker_no_proxy.as_deref(), Some("localhost"));
+        for raw in [
+            "'ftp://secret:secret@host'",
+            "['http://secret:secret@host']",
+            "'http://secret:secret@host",
+        ] {
+            fs::write(&operator, format!("worker_proxy={raw}"))?;
+            let error = format!("{:#}", load().err().context("invalid proxy accepted")?);
+            assert!(
+                error.contains("config.toml") && !error.contains("secret"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn paths_keep_their_layer_and_arrays_replace_while_tables_merge() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let user = temp.path().join("user/config.toml");
@@ -209,7 +279,7 @@ backoff_secs = 3
 command = "true"
 "#,
         )?;
-        let config = Config::from_paths([user.clone(), repo.clone()])?;
+        let config = Config::from_paths(Some(user.clone()), Some(repo.clone()))?;
         assert_eq!(config.library, Some(user.with_file_name("runs")));
         assert_eq!(
             config.default_template.as_deref(),
@@ -248,7 +318,7 @@ command = "true"
             "[worktree_setup.cache_env]\n'BAD-KEY'='subdir'",
         ] {
             fs::write(&file, body)?;
-            let error = Config::from_paths([file.clone()])
+            let error = Config::from_paths(None, Some(file.clone()))
                 .err()
                 .context("accepted invalid settings")?;
             assert!(format!("{error:#}").contains(".qiao.toml"));

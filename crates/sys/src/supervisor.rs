@@ -11,7 +11,7 @@
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use qiao_protocol::lineage::{CleanupStatus, ContainmentLevel};
-use qiao_protocol::redaction::diagnostic_tail;
+use qiao_protocol::redaction::{diagnostic_tail, scrub_diagnostic};
 use std::{
     path::Path,
     pin::Pin,
@@ -64,7 +64,7 @@ impl InvocationOutcome {
             .exit_error
             .as_deref()
             .unwrap_or("agent CLI result failed");
-        Err(diagnostic_error(reason, &error, &self.stderr_tail))
+        Err(worker_error(reason, &error, &self.stderr_tail))
     }
 }
 
@@ -78,7 +78,7 @@ fn diagnostic_error(reason: &str, report: &str, stderr: &str) -> anyhow::Error {
         } else {
             budget / 2
         };
-        details = diagnostic_tail(report, limit);
+        details = network_diagnostic(report, limit);
     }
     if !stderr.is_empty() {
         let label = if details.is_empty() {
@@ -88,7 +88,7 @@ fn diagnostic_error(reason: &str, report: &str, stderr: &str) -> anyhow::Error {
         };
         if details.len() + label.len() < budget {
             details.push_str(label);
-            details.push_str(&diagnostic_tail(stderr, budget - details.len()));
+            details.push_str(&network_diagnostic(stderr, budget - details.len()));
         }
     }
     if details.is_empty() {
@@ -100,6 +100,116 @@ fn diagnostic_error(reason: &str, report: &str, stderr: &str) -> anyhow::Error {
 
 pub fn reported_error(reason: &str, message: &str) -> anyhow::Error {
     diagnostic_error(reason, message, "")
+}
+
+const PROXY_HINT: &str =
+    "check worker_proxy in config.toml or Qiao Settings → 代理与服务 → Worker 代理";
+
+fn worker_error(reason: &str, report: &str, stderr: &str) -> anyhow::Error {
+    if !reason.contains(PROXY_HINT) && (has_proxy_failure(stderr) || has_proxy_failure(report)) {
+        diagnostic_error(&format!("{reason}; {PROXY_HINT}"), report, stderr)
+    } else {
+        diagnostic_error(reason, report, stderr)
+    }
+}
+
+fn has_proxy_failure(text: &str) -> bool {
+    text.lines()
+        .any(|line| network_failure(line).is_some_and(|(_, via_proxy)| via_proxy))
+}
+
+// Return the byte offset of the cause and whether this line implicates the proxy.
+fn network_failure(line: &str) -> Option<(usize, bool)> {
+    let lower = line.to_ascii_lowercase();
+    for term in [
+        "proxy connection failed",
+        "failed to connect to proxy",
+        "http connect failed",
+        "proxy authentication required",
+        "proxyconnect",
+        "tunnel connection failed",
+        "direct ip access is not allowed",
+        "could not resolve proxy",
+    ] {
+        if let Some(index) = lower.find(term) {
+            return Some((index, true));
+        }
+    }
+    let via_proxy = lower.contains("proxy");
+    for term in [
+        "connection refused",
+        "econnrefused",
+        "certificate verify failed",
+        "certificate verification failed",
+        "invalid peer certificate",
+        "could not resolve host",
+        "failed to lookup address",
+        "temporary failure in name resolution",
+        "getaddrinfo",
+        "enotfound",
+    ] {
+        if let Some(index) = lower.find(term) {
+            return Some((index, via_proxy));
+        }
+    }
+    if ["failed", "failure", "error"]
+        .iter()
+        .any(|term| lower.contains(term))
+    {
+        for term in ["dns", "tls", "ssl"] {
+            if let Some(index) = lower.find(term) {
+                return Some((index, via_proxy));
+            }
+        }
+    }
+    if ["http", "status", "bad request", "forbidden", "proxy"]
+        .iter()
+        .any(|term| lower.contains(term))
+    {
+        for (index, _) in lower.match_indices('4') {
+            let bytes = lower.as_bytes();
+            if matches!(bytes.get(index..index + 3), Some(b"400" | b"403" | b"407"))
+                && (index == 0 || !bytes[index - 1].is_ascii_digit())
+                && !bytes.get(index + 3).is_some_and(u8::is_ascii_digit)
+            {
+                return Some((index, via_proxy || &bytes[index..index + 3] == b"407"));
+            }
+        }
+    }
+    None
+}
+
+// A retry footer can bury the actual network error thousands of bytes above the end.
+// Scrub the full stream first, then reserve part of the tail for that line.
+fn network_diagnostic(raw: &str, limit: usize) -> String {
+    let clean = scrub_diagnostic(raw);
+    let clean = clean.trim();
+    let tail = &clean[clean.ceil_char_boundary(clean.len().saturating_sub(limit))..];
+    if limit == 0 || tail.len() == clean.len() {
+        return tail.to_owned();
+    }
+    let cause = clean
+        .lines()
+        .filter_map(|line| {
+            network_failure(line).map(|(offset, via_proxy)| (line, offset, via_proxy))
+        })
+        .max_by_key(|(_, _, via_proxy)| *via_proxy);
+    let Some((line, offset, _)) = cause else {
+        return tail.to_owned();
+    };
+    let size = 512.min(limit);
+    let start = line.ceil_char_boundary(offset.saturating_sub(160.min(size / 3)));
+    let end = line.floor_char_boundary((start + size).min(line.len()));
+    let cause = &line[start..end];
+    if tail.contains(cause) {
+        return tail.to_owned();
+    }
+    if cause.len() + 1 >= limit {
+        return cause.to_owned();
+    }
+    let tail_limit = limit - cause.len() - 1;
+    let tail = &tail[tail.ceil_char_boundary(tail.len().saturating_sub(tail_limit))..];
+    format!("{tail}\n{cause}")
 }
 
 // An early CLI error can close stdin before a long prompt fits in the pipe. Drain the
@@ -243,7 +353,9 @@ pub fn check_cancel(cancel: &dyn Fn() -> Result<bool>) -> Result<()> {
 pub fn failure_hint(stdout: &[u8], stderr: &[u8]) -> &'static str {
     let text = [stdout, stderr].map(|bytes| String::from_utf8_lossy(bytes).to_lowercase());
     let has = |words: &[&str]| text.iter().any(|s| words.iter().any(|w| s.contains(w)));
-    if has(&[
+    if has_proxy_failure(&text[1]) {
+        PROXY_HINT
+    } else if has(&[
         "unauthorized",
         "not logged in",
         "authentication",
@@ -466,9 +578,9 @@ pub async fn collect_with_timeouts(
     #[cfg(target_os = "macos")]
     let cleanup = CleanupStatus::VerifiedEmpty;
 
-    let stderr_tail = diagnostic_tail(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
+    let stderr_tail = network_diagnostic(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
     let (stdout, exit_error) =
-        result.map_err(|e| diagnostic_error(&format!("{e:#}"), "", &stderr_tail))?;
+        result.map_err(|e| worker_error(&format!("{e:#}"), "", &stderr_tail))?;
     check_cancel(cancel)?;
     Ok(InvocationOutcome {
         stdout,
@@ -928,9 +1040,9 @@ pub async fn collect_with_timeouts(
     if !wait_task.is_finished() {
         let _ = tokio::time::timeout(Duration::from_secs(2), wait_task).await;
     }
-    let stderr_tail = diagnostic_tail(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
+    let stderr_tail = network_diagnostic(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
     let (stdout, exit_error) =
-        result.map_err(|e| diagnostic_error(&format!("{e:#}"), "", &stderr_tail))?;
+        result.map_err(|e| worker_error(&format!("{e:#}"), "", &stderr_tail))?;
     check_cancel(cancel)?;
     Ok(InvocationOutcome {
         stdout,
@@ -944,6 +1056,60 @@ pub async fn collect_with_timeouts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_errors_keep_the_cause_after_scrubbing_and_add_a_settings_hint() {
+        for cause in [
+            "Proxy connection failed",
+            "HTTP CONNECT failed",
+            "Direct IP access is not allowed",
+            "HTTP 400",
+            "HTTP/1.1 403 Forbidden",
+            "HTTP 407",
+            "connection refused",
+            "TLS handshake failed",
+            "DNS lookup error",
+        ] {
+            let raw = format!(
+                "proxy socks5h://private-user:sk-private@proxy.test:1080: {cause}\n{}",
+                "reconnecting…\n".repeat(400)
+            );
+            let captured = network_diagnostic(&raw, DIAGNOSTIC_LIMIT);
+            for (stderr, report) in [
+                (captured.as_str(), "stream disconnected"),
+                ("", captured.as_str()),
+            ] {
+                let error = worker_error("agent CLI result failed", report, stderr).to_string();
+                assert!(
+                    error.len() <= DIAGNOSTIC_LIMIT && !error.contains("private"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains(PROXY_HINT) && error.contains(cause),
+                    "{error}"
+                );
+            }
+        }
+        assert!(
+            !worker_error("invalid CLI result", "", "usage error")
+                .to_string()
+                .contains(PROXY_HINT)
+        );
+        for cause in [
+            "HTTP 403",
+            "connection refused",
+            "TLS handshake failed",
+            "DNS lookup error",
+        ] {
+            let stderr = format!("{cause}\n{}", "retrying\n".repeat(190));
+            let report = "turn.failed without further information ".repeat(60);
+            let error = worker_error("failed", &report, &stderr).to_string();
+            assert!(
+                error.contains(cause) && !error.contains(PROXY_HINT),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn print_mode_login_and_billing_failures_have_redacted_hints() {

@@ -149,7 +149,9 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         return URL(fileURLWithPath: projectPath).lastPathComponent
     }
 
-    public var projectGroupKey: String {
+    public var projectGroupKey: String { Self.projectGroupKey(for: projectPath) }
+
+    static func projectGroupKey(for projectPath: String?) -> String {
         guard let projectPath, !projectPath.isEmpty else { return "__standalone__" }
         return (projectPath as NSString).standardizingPath
     }
@@ -471,6 +473,8 @@ public final class WorkbenchStore {
     public var isShowingRunOverviewLog = false
 
     // Background Monitor & Unregistered Run Discovery (N2.1 + N2.4)
+    public static let autoImportManagedRunsKey = "io.qiao.autoImportManagedRuns"
+    public var autoImportManagedRuns: Bool { preferences.object(forKey: Self.autoImportManagedRunsKey) as? Bool ?? true }
     public var discoveredProjectRuns: [String: [DiscoveredProjectRun]] = [:]
     public var ignoredDiscoveredDatabases: Set<String> = []
     public var externalAgentProjects: [ExternalAgentProject] = []
@@ -516,6 +520,10 @@ public final class WorkbenchStore {
     var activeClient: QiaoIPCClient?
     var pollTask: Task<Void, Never>?
     var monitorTask: Task<Void, Never>?
+    @ObservationIgnored var libraryWatcher: ManagedRunsWatcher?
+    @ObservationIgnored var monitorTickInProgress = false
+    @ObservationIgnored var monitorTickRequested = false
+    @ObservationIgnored var creatingDatabasePaths: Set<String> = []
     let statusMonitor = RunStatusMonitor()
     let storageRootURL: URL
     let preferences: UserDefaults
@@ -567,6 +575,7 @@ public final class WorkbenchStore {
         pollTask = nil
         monitorTask?.cancel()
         monitorTask = nil
+        libraryWatcher = nil
         if let client = activeClient {
             activeClient = nil
             if isPerformingAction { retiredClients.append(client) }
@@ -619,6 +628,7 @@ public final class WorkbenchStore {
     public func refreshExecutableLocation() {
         let located = BackendLocator.resolve(customPath: preferences.string(forKey: BackendLocator.userDefaultsKey))
         if located != resolvedExecutableURL {
+            statusMonitor.reset()
             backendCapabilities = Set(BackendCapability.allCases)
             resetHubClient()
             backendVersion = nil

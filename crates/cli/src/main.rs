@@ -144,10 +144,10 @@ enum Action {
     },
     /// Read the original pipeline from the run database.
     PipelineTemplate,
-    /// List runs for one Git project in the selected run library.
+    /// List runs in the selected library, optionally filtered by Git project.
     ProjectRuns {
         #[arg(long)]
-        project: PathBuf,
+        project: Option<PathBuf>,
         #[arg(long)]
         library: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "json")]
@@ -639,11 +639,12 @@ fn library_or_default(path: Option<PathBuf>) -> Result<PathBuf> {
     path.map_or_else(setup::default_library, Ok)
 }
 
-fn project_library(project: &Path, library: Option<PathBuf>) -> Result<PathBuf> {
+fn project_library(project: Option<&Path>, library: Option<PathBuf>) -> Result<PathBuf> {
     match library {
         Some(lib) => Ok(lib),
         None => {
-            let cfg = config::Config::load(Some(&git::project_root(project)?))?;
+            let root = project.map(git::project_root).transpose()?;
+            let cfg = config::Config::load(root.as_deref())?;
             library_or_default(cfg.library.or(cfg.default_work_dir))
         }
     }
@@ -767,15 +768,19 @@ fn main() -> Result<ExitCode> {
             library,
             format,
         } => {
-            let library = project_library(&project, library)?;
+            let library = project_library(project.as_deref(), library)?;
             output::show(
-                &project_runs::list(&project, &library)?,
+                &project_runs::list(project.as_deref(), &library)?,
                 format,
                 Some("runs"),
                 &["database", "status", "request_summary", "latest_activity"],
             )
         }
-        Action::Models { agent } => print_json(&qiao_agents::models::catalog(&agent)?),
+        Action::Models { agent } => print_json(&qiao_agents::models::catalog_with_proxy(
+            &agent,
+            &config::worker_proxy()?,
+            &|| Ok(false),
+        )?),
         Action::ModelPolicy { mode } => {
             let policy = if let Some(mode) = mode {
                 let mut inbox = backend::existing(&db)?;

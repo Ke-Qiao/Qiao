@@ -424,6 +424,7 @@ fn native_output(
     setup: Option<&crate::config::WorktreeSetup>,
 ) -> Result<String> {
     let agent = task.agent.as_str();
+    let proxy = crate::config::worker_proxy()?;
     let token = task.token.as_deref().context("missing claim receipt")?;
     let cancel = || inbox.claim_should_stop(task.id, token);
     let model = inbox.claimed_model(task.id, token)?;
@@ -443,7 +444,7 @@ fn native_output(
         u64::from(DEFAULT_NATIVE_WALL_TIMEOUT_SECS),
     );
     if let Some(id) = &model {
-        qiao_agents::models::ensure_available_cancellable(agent, id, &cancel)
+        qiao_agents::models::ensure_available_with_proxy(agent, id, &proxy, &cancel)
             .map_err(classify_native_error)?;
     }
     let run_native = |cwd: &Path,
@@ -478,6 +479,7 @@ fn native_output(
                 timeouts,
                 codex_cargo_target_dir,
                 cache_env,
+                worker_proxy: Some(&proxy),
                 ..Default::default()
             },
             &poll,

@@ -69,7 +69,7 @@ pub(super) enum Operation {
     Doctor,
     Inventory,
     ProjectRuns {
-        project: PathBuf,
+        project: Option<PathBuf>,
         library: Option<PathBuf>,
     },
     Models {
@@ -290,10 +290,14 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::Doctor => to_value(qiao_agents::discover())?,
         Operation::Inventory => to_value(inventory::inspect(db)?)?,
         Operation::ProjectRuns { project, library } => {
-            let library = crate::project_library(&project, library)?;
-            to_value(crate::project_runs::list(&project, &library)?)?
+            let library = crate::project_library(project.as_deref(), library)?;
+            to_value(crate::project_runs::list(project.as_deref(), &library)?)?
         }
-        Operation::Models { agent } => to_value(qiao_agents::models::catalog(&agent)?)?,
+        Operation::Models { agent } => to_value(qiao_agents::models::catalog_with_proxy(
+            &agent,
+            &crate::config::worker_proxy()?,
+            &|| Ok(false),
+        )?)?,
         Operation::ModelPolicy => to_value(Inbox::open_read_only(db)?.model_policy()?)?,
         Operation::SetModelPolicy { require_choice } => {
             let mut inbox = backend::existing(db)?;

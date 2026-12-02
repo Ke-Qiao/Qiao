@@ -111,7 +111,7 @@ struct SidebarView: View {
 
     private let collapsedRunLimit = 5
 
-    private struct ProjectGroup: Identifiable {
+    struct ProjectGroup: Identifiable {
         let key: String
         let name: String
         let projectPath: String?
@@ -150,7 +150,7 @@ struct SidebarView: View {
         store.runs.filter { $0.isArchived && matchesSearchAndFilter($0) }
     }
 
-    private var projectGroups: [ProjectGroup] {
+    var projectGroups: [ProjectGroup] {
         var buckets: [String: [RunRecord]] = [:]
         var metadataByKey: [String: (name: String, projectPath: String?)] = [:]
         var order: [String] = []
@@ -164,13 +164,12 @@ struct SidebarView: View {
             buckets[key]?.append(run)
         }
         if !isFiltering {
-            for run in store.runs where !run.isArchived {
-                let key = run.projectGroupKey
-                if buckets[key] == nil, !(store.discoveredProjectRuns[key]?.isEmpty ?? true) {
-                    order.append(key)
-                    buckets[key] = []
-                    metadataByKey[key] = (run.projectDisplayName, run.projectPath)
-                }
+            for key in store.discoveredProjectRuns.keys.sorted() where buckets[key] == nil {
+                guard let item = store.discoveredProjectRuns[key]?.first else { continue }
+                let name = item.projectPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "独立收件箱"
+                order.append(key)
+                buckets[key] = []
+                metadataByKey[key] = (name, item.projectPath)
             }
         }
         return order.compactMap { key in
@@ -257,7 +256,7 @@ struct SidebarView: View {
                 .padding(.bottom, 16)
             }
             .overlay {
-                if store.runs.isEmpty && store.externalAgentProjects.isEmpty {
+                if store.runs.isEmpty && store.externalAgentProjects.isEmpty && store.discoveredProjectRuns.isEmpty {
                     Text("还没有运行")
                         .font(.callout)
                         .foregroundStyle(.tertiary)
@@ -834,7 +833,7 @@ private struct ProjectHeaderRow: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("尚未导入的项目运行")
                 .font(.callout.weight(.semibold))
-            Text("以下运行数据库位于应用目录中并绑定了 \(name)，但尚未纳入侧边栏。")
+            Text(isStandalone ? "这些独立收件箱位于应用运行目录中。" : "以下运行位于应用运行目录中，属于项目 \(name)。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

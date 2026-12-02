@@ -316,7 +316,7 @@ private actor MockMonitorDataSource: RunStatusMonitorDataSource {
     private(set) var peakConcurrentInspections: Int = 0
 
     func setOverview(_ overview: ProjectRunsOverviewWire, for project: String) {
-        overviewsByProject[project] = overview
+        overviewsByProject[ProjectRunsScanner.canonicalPath(project)] = overview
     }
 
     func setDetails(_ details: FineInspectedRun, for db: String) {
@@ -327,8 +327,9 @@ private actor MockMonitorDataSource: RunStatusMonitorDataSource {
         fineInspectionDelayMs = ms
     }
 
-    func scanProjectRuns(projectPath: String, libraryPath: String) async throws -> ProjectRunsOverviewWire {
+    func scanProjectRuns(projectPath: String?, libraryPath: String) async throws -> ProjectRunsOverviewWire {
         scanCalls += 1
+        guard let projectPath else { throw ProjectRunsScanError.requiresProject }
         let canonical = ProjectRunsScanner.canonicalPath(projectPath)
         if let found = overviewsByProject[canonical] ?? overviewsByProject[projectPath] {
             return found
@@ -547,7 +548,7 @@ struct RunStatusMonitorTests {
 struct ProjectRunsScannerTests {
 
     @Test("Scans real qiao project-runs with canonicalized /var -> /private/var paths and matches runs")
-    func liveProjectRunsScan() async throws {
+    @MainActor func liveProjectRunsScan() async throws {
         guard let qiaoURL = BackendLocator.resolve() else {
             return
         }
@@ -556,7 +557,7 @@ struct ProjectRunsScannerTests {
         let rawRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("qiao-scanner-test-\(UUID().uuidString)", isDirectory: true)
         let repoDir = rawRoot.appendingPathComponent("repo", isDirectory: true)
-        let libraryDir = rawRoot.appendingPathComponent("runs-lib", isDirectory: true)
+        let libraryDir = rawRoot.appendingPathComponent("Runs", isDirectory: true)
         try fm.createDirectory(at: repoDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: libraryDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: rawRoot) }
@@ -597,6 +598,19 @@ struct ProjectRunsScannerTests {
         #expect(overview.unbound == 1)
         #expect(Set(overview.runs.compactMap(\.requestSummary)) == ["First run", "Second run"])
         #expect(overview.runs.allSatisfy { $0.createdAt != nil && $0.latestActivity != nil && $0.approved == false })
+
+        let all = try await ProjectRunsScanner.scan(executableURL: qiaoURL, projectPath: nil, libraryPath: libraryDir.path)
+        #expect(all.project == nil && all.runs.count == 3)
+        #expect(all.runs.filter { $0.project == ProjectRunsScanner.canonicalPath(repoDir.path) }.count == 2)
+        let standalone = try #require(all.runs.first { $0.project == nil })
+        #expect(standalone.database == ProjectRunsScanner.canonicalPath(unboundDB.path))
+        #expect(standalone.base == nil && standalone.branch == nil)
+
+        let prefs = try #require(UserDefaults(suiteName: UUID().uuidString))
+        let store = WorkbenchStore(customStorageRoot: rawRoot, preferences: prefs)
+        await store.runBackgroundMonitorTick(overrideDataSource: LiveRunStatusDataSource(executableURL: qiaoURL))
+        #expect(Set(store.runs.map(\.databasePath)) == Set(all.runs.map(\.database)))
+        #expect(store.runs.allSatisfy(\.isUnread) && store.selectedRunID == nil)
 
         let scannedCanonicalDBs = Set(overview.runs.map { ProjectRunsScanner.canonicalPath($0.database) })
         #expect(scannedCanonicalDBs.contains(ProjectRunsScanner.canonicalPath(run1DB.path)))

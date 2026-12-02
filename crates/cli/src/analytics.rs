@@ -402,7 +402,8 @@ pub struct Analytics {
 }
 
 pub fn project(project: &Path, library: &Path) -> Result<Analytics> {
-    let scan = project_runs::scan(project, library, |_, db, _| {
+    let project = crate::git::project(project)?.root;
+    let scan = project_runs::scan(Some(&project), library, |_, db, _| {
         db.consistent_read(|| {
             let history = History::read(db)?;
             Ok((
@@ -483,7 +484,7 @@ pub fn project(project: &Path, library: &Path) -> Result<Analytics> {
         })
         .collect();
     Ok(Analytics {
-        project: scan.project,
+        project,
         library: scan.library,
         summary,
         groups,
