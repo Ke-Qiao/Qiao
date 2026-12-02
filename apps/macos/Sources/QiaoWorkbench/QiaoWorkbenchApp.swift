@@ -18,7 +18,7 @@ final class QiaoAppDelegate: NSObject, NSApplicationDelegate {
 struct QiaoWorkbenchApp: App {
     @NSApplicationDelegateAdaptor(QiaoAppDelegate.self) private var appDelegate
     @AppStorage(QiaoAppearanceMode.storageKey) private var appearanceRaw = QiaoAppearanceMode.system.rawValue
-    @AppStorage("io.qiao.showMenuBarCompanion") private var showMenuBarCompanion = true
+    @AppStorage(MenuBarCompanionPreference.storageKey) private var showMenuBarCompanion = true
     @State private var store = WorkbenchStore()
     @State private var ui = UIState()
     @State private var notifier = RunAttentionNotifier.shared
@@ -53,7 +53,7 @@ struct QiaoWorkbenchApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands { QiaoCommands() }
 
-        MenuBarExtra(isInserted: $showMenuBarCompanion) {
+        MenuBarExtra(isInserted: MenuBarCompanionPreference.deduplicatedBinding($showMenuBarCompanion)) {
             MenuBarCompanionView(store: store, ui: ui)
                 .applyQiaoAppearance(appearanceRaw)
         } label: {

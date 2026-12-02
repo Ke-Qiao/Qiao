@@ -41,8 +41,28 @@ struct MenuBarRunSummary {
     }
 }
 
+public enum MenuBarCompanionPreference {
+    public static let storageKey = "io.qiao.showMenuBarCompanion"
+
+    /// Prevents `MenuBarExtra` KVO write-backs of an unchanged visibility value from
+    /// writing back to `@AppStorage` / `UserDefaults` and causing an infinite
+    /// `NSUserDefaultsDidChangeNotification` -> `AppGraph` main-thread update loop.
+    @MainActor
+    public static func deduplicatedBinding(_ source: Binding<Bool>) -> Binding<Bool> {
+        Binding(
+            get: { source.wrappedValue },
+            set: { newValue in
+                guard source.wrappedValue != newValue else { return }
+                source.wrappedValue = newValue
+            }
+        )
+    }
+}
+
 public struct MenuBarCompanionLabel: View {
     let store: WorkbenchStore
+    @MainActor private static var bridgeCache: [Int: NSImage] = [:]
+
     public init(store: WorkbenchStore) { self.store = store }
 
     public var body: some View {
@@ -53,14 +73,21 @@ public struct MenuBarCompanionLabel: View {
     }
 
     // A single template image keeps the bridge and count legible in either menu bar appearance.
+    // Cached per displayed count bucket (0...99, 100 == "99+") so SwiftUI sees a stable NSImage
+    // reference instead of re-allocating and re-laying out the status item on unrelated updates.
+    @MainActor
     static func bridge(count: Int) -> NSImage {
-        let text = (count > 99 ? "99+" : "\(count)") as NSString
+        let bucket = max(0, min(count, 100))
+        if let cached = bridgeCache[bucket] {
+            return cached
+        }
+        let text = (bucket > 99 ? "99+" : "\(bucket)") as NSString
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold),
             .foregroundColor: NSColor.black
         ]
-        let badgeWidth = count > 0 ? max(13, ceil(text.size(withAttributes: attributes).width) + 5) : 0
-        let size = NSSize(width: count > 0 ? 23 + badgeWidth : 20, height: 18)
+        let badgeWidth = bucket > 0 ? max(13, ceil(text.size(withAttributes: attributes).width) + 5) : 0
+        let size = NSSize(width: bucket > 0 ? 23 + badgeWidth : 20, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             NSColor.black.setStroke()
             let spans = NSBezierPath()
@@ -74,7 +101,7 @@ public struct MenuBarCompanionLabel: View {
                             controlPoint1: NSPoint(x: x, y: 12.5), controlPoint2: NSPoint(x: x + 8, y: 12.5))
             }
             spans.stroke()
-            if count > 0 {
+            if bucket > 0 {
                 let badge = NSRect(x: 22, y: 2, width: badgeWidth, height: 14)
                 NSBezierPath(roundedRect: badge, xRadius: 5, yRadius: 5).stroke()
                 let label = text.size(withAttributes: attributes)
@@ -84,6 +111,7 @@ public struct MenuBarCompanionLabel: View {
             return true
         }
         image.isTemplate = true
+        bridgeCache[bucket] = image
         return image
     }
 }

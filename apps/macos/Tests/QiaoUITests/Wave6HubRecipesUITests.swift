@@ -1,6 +1,7 @@
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
+import SwiftUI
 import Testing
 @testable import QiaoKit
 @testable import QiaoUI
@@ -168,6 +169,33 @@ struct Wave6HubRecipesUITests {
         ready.activeReviewRevision = nil
         review.updateStatus(snapshot: ready, driver: nil, models: nil, sessions: nil)
         #expect(MenuBarRunSummary(runs: [review]).attention.isEmpty)
+    }
+
+    @Test func menuBarBindingDeduplicatesWritesAndBridgeImageCachesByCount() {
+        var stored = true
+        var writes = 0
+        let raw = Binding(
+            get: { stored },
+            set: { newValue in
+                stored = newValue
+                writes += 1
+            }
+        )
+        let dedup = MenuBarCompanionPreference.deduplicatedBinding(raw)
+        dedup.wrappedValue = true
+        dedup.wrappedValue = true
+        #expect(writes == 0 && stored == true)
+        dedup.wrappedValue = false
+        #expect(writes == 1 && stored == false)
+        dedup.wrappedValue = false
+        #expect(writes == 1 && stored == false)
+        dedup.wrappedValue = true
+        #expect(writes == 2 && stored == true)
+
+        #expect(MenuBarCompanionLabel.bridge(count: 0) === MenuBarCompanionLabel.bridge(count: 0))
+        #expect(MenuBarCompanionLabel.bridge(count: 3) === MenuBarCompanionLabel.bridge(count: 3))
+        #expect(MenuBarCompanionLabel.bridge(count: 100) === MenuBarCompanionLabel.bridge(count: 250))
+        #expect(MenuBarCompanionLabel.bridge(count: 0) !== MenuBarCompanionLabel.bridge(count: 1))
     }
 }
 
