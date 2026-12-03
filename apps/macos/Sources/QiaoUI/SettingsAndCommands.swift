@@ -84,7 +84,7 @@ public enum QiaoSettingsCategory: String, CaseIterable, Identifiable, Sendable {
 
 enum SettingsSearchTopic: CaseIterable {
     case workers, menuBar
-    case appearance, launch, topology, motion, backend, adapters, mcp, models, discovery, notifications, storage, templates, about
+    case appearance, launch, motion, backend, adapters, mcp, models, discovery, notifications, storage, templates, about
 
     private var keywords: String {
         switch self {
@@ -92,7 +92,6 @@ enum SettingsSearchTopic: CaseIterable {
         case .menuBar: "常规 菜单栏 常驻 微控 menu bar companion"
         case .appearance: "常规 外观 浅色 深色 跟随系统 appearance theme light dark"
         case .launch: "常规 启动时打开 默认页 主页 上次运行 launch destination last run home"
-        case .topology: "常规 管线 拓扑 方向 横向 左到右 DAG pipeline"
         case .motion: "常规 减弱动态效果 动画 脉冲 reduce motion animation"
         case .backend: "常规 后端引擎 qiao 可执行文件 路径 自动检测 backend executable path cargo"
         case .adapters: "代理与服务 编码代理 运行时 后台执行器 环境诊断 重新检测 连接 安装 AGY CLI agy-cli Antigravity Claude Code Codex Aider agent doctor runtime"
@@ -166,7 +165,7 @@ public struct QiaoSettingsView: View {
                 .overlay(Palette.hairline)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: Space.l) {
                     if isSearching {
                         searchResultsBody
                     } else {
@@ -188,8 +187,9 @@ public struct QiaoSettingsView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 18)
+                .padding(.horizontal, Space.xl)
+                .padding(.top, Space.l)
+                .padding(.bottom, Space.xl)
             }
         }
         .frame(minWidth: 760, idealWidth: 820, minHeight: 540, idealHeight: 600)
@@ -234,8 +234,8 @@ public struct QiaoSettingsView: View {
     // MARK: - Top Navigation Bar (Category Pills + Search Box)
 
     private var topNavigationBar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 4) {
+        HStack(spacing: Space.m) {
+            HStack(spacing: Space.xs) {
                 ForEach(QiaoSettingsCategory.allCases) { category in
                     let isActive = !isSearching && selectedCategory == category
                     Button {
@@ -243,12 +243,12 @@ public struct QiaoSettingsView: View {
                         selectedCategory = category
                     } label: {
                         Text(category.rawValue)
-                            .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+                            .font(Typo.body.weight(isActive ? .semibold : .regular))
                             .foregroundStyle(isActive ? Color.primary : Color.secondary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, Space.m)
+                            .padding(.vertical, Space.xs)
                             .background(
-                                isActive ? Color.primary.opacity(0.10) : Color.clear,
+                                isActive ? Palette.sidebarSelection : Color.clear,
                                 in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                             )
                             .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
@@ -257,29 +257,29 @@ public struct QiaoSettingsView: View {
                 }
             }
 
-            Spacer(minLength: 12)
+            Spacer(minLength: Space.m)
 
             // Search box ("查找设置")
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Typo.callout.weight(.medium))
                     .foregroundStyle(.tertiary)
                 TextField("查找设置", text: $searchQuery)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(Typo.body)
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
+                            .font(Typo.callout)
                             .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, Space.s)
+            .padding(.vertical, Space.xs)
             .frame(width: 196)
             .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .overlay {
@@ -287,8 +287,8 @@ public struct QiaoSettingsView: View {
                     .strokeBorder(Palette.tileStroke, lineWidth: 0.6)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 11)
+        .padding(.horizontal, Space.l)
+        .padding(.vertical, Space.m)
         .background(Palette.canvas)
     }
 
@@ -361,9 +361,9 @@ public struct QiaoSettingsView: View {
                     subtitle: "留空时依次查找应用内置、当前 Cargo 工作区与系统 PATH"
                 ) {
                     let resolved = store.resolvedExecutableURL?.path(percentEncoded: false).abbreviatingHome ?? "未找到可执行文件"
-                    HStack(spacing: 8) {
+                    HStack(spacing: Space.s) {
                         Text(resolved)
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(Typo.callout.monospaced())
                             .foregroundStyle(store.resolvedExecutableURL == nil ? Color.red : Color.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -436,13 +436,13 @@ public struct QiaoSettingsView: View {
                     } : nil,
                     subtitle: store.selectedRun == nil ? "选中具体运行后可生成绑定该运行账本的精确命令" : nil
                 ) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Space.s) {
                         SettingsSegmentedPill(
                             options: [("cli", "命令行"), ("json", "JSON")],
                             selection: $mcpCopyFormat
                         )
                         Text(sampleCommand)
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(Typo.callout.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -530,7 +530,7 @@ public struct QiaoSettingsView: View {
             SettingsSectionGroup(title: "模型目录解析") {
                 SettingsRow(
                     title: "模型目录来源",
-                    subtitle: "新启动的后台执行器将采用此目录配置；运行中的执行器保持启动时快照"
+                    subtitle: "新启动的执行器将使用此目录"
                 ) {
                     SettingsSegmentedPill(
                         options: [
@@ -548,10 +548,10 @@ public struct QiaoSettingsView: View {
                         title: draftCatalog.source == .magpie ? "Magpie CLI 路径" : "自定义目录 JSON 文件",
                         subtitle: catalogError
                     ) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: Space.s) {
                             TextField("输入绝对路径…", text: $draftCatalog.path)
                                 .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 12, design: .monospaced))
+                                .font(Typo.callout.monospaced())
                                 .frame(width: 240)
                             SettingsActionPill(title: "选择…") {
                                 let title = draftCatalog.source == .magpie ? "选择 Magpie 可执行文件" : "选择模型目录 JSON"
@@ -568,7 +568,7 @@ public struct QiaoSettingsView: View {
                         title: "未应用的更改",
                         subtitle: catalogError ?? "点击右侧「应用」保存并刷新模型解析预览"
                     ) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: Space.s) {
                             SettingsActionPill(title: "还原") {
                                 draftCatalog = savedCatalog
                                 catalogError = nil
@@ -599,7 +599,7 @@ public struct QiaoSettingsView: View {
                         subtitle: role == "agy-cli" ? "读取本机 AGY CLI 提供的模型" : nil,
                         leadingIcon: { RoleGlyph(agent: role, size: 24) }
                     ) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: Space.s) {
                             catalogCapsule(for: role)
                             if case .ok(let catalog) = catalogPreviews[role], !catalog.models.isEmpty {
                                 SettingsActionPill(title: expandedCatalogs.contains(role) ? "收起" : "全部 \(catalog.models.count) 项") {
@@ -613,13 +613,13 @@ public struct QiaoSettingsView: View {
                         }
                     }
                     if expandedCatalogs.contains(role), case .ok(let catalog) = catalogPreviews[role] {
-                        FlowLayout(spacing: 6) {
+                        FlowLayout(spacing: Space.xs) {
                             ForEach(catalog.models, id: \.self) { model in
-                                Text(model).font(.caption.monospaced()).textSelection(.enabled)
-                                    .padding(.horizontal, 9).padding(.vertical, 4).background(Palette.well, in: Capsule())
+                                Text(model).font(Typo.mono).textSelection(.enabled)
+                                    .padding(.horizontal, Space.s).padding(.vertical, Space.xs).background(Palette.well, in: Capsule())
                             }
                         }
-                        .padding(14)
+                        .padding(Space.m)
                     }
                 }
             }
@@ -836,16 +836,24 @@ private struct RolePreferenceRow: View {
 
     var body: some View {
         SettingsRow(title: RoleStyle.name(role), leadingIcon: { RoleGlyph(agent: role, size: 24) }) {
-            VStack(alignment: .trailing, spacing: 6) {
-                ModelMenu(title: "模型", models: models, selection: Binding(
-                    get: { preference.model.map(ModelSelectionChoice.specific) ?? .nativeDefault },
-                    set: { preference.model = $0.specificValue }), allowInherit: false)
-                ModelMenu(title: "推理深度", models: RoleModelPreference.efforts(for: role), selection: Binding(
-                    get: { preference.effort.map(ModelSelectionChoice.specific) ?? .nativeDefault },
-                    set: { preference.effort = $0.specificValue }), allowInherit: false)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.xl) { preferenceMenus }
+                VStack(alignment: .trailing, spacing: Space.xs) { preferenceMenus }
             }
         }
         .onChange(of: preference) { _, new in if !preview { new.save(for: role) } }
+    }
+
+    @ViewBuilder
+    private var preferenceMenus: some View {
+        ModelMenu(title: "模型", models: models, selection: Binding(
+            get: { preference.model.map(ModelSelectionChoice.specific) ?? .nativeDefault },
+            set: { preference.model = $0.specificValue }), allowInherit: false, fillsWidth: true)
+            .frame(width: 224, alignment: .leading)
+        ModelMenu(title: "推理深度", models: RoleModelPreference.efforts(for: role), selection: Binding(
+            get: { preference.effort.map(ModelSelectionChoice.specific) ?? .nativeDefault },
+            set: { preference.effort = $0.specificValue }), allowInherit: false, fillsWidth: true)
+            .frame(width: 160, alignment: .trailing)
     }
 }
 
@@ -889,20 +897,20 @@ private struct StorageCleanupSection: View {
                 SettingsRow(title: "已回收 \(size(result.reclaimedBytes))", subtitle: "移除了 \(result.worktrees) 棵工作树。") { EmptyView() }
                 details(skipped: result.skipped, errors: result.errors)
             }
-            if let error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+            if let error { Text(error).font(Typo.caption).foregroundStyle(.red).padding(Space.m) }
         }
         .task { await refresh() }
         .sheet(isPresented: $showingWizard) {
             if let preview {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("确认清理运行产物").font(.headline)
+                VStack(alignment: .leading, spacing: Space.m) {
+                    Text("确认清理运行产物").font(Typo.title)
                     Text("\(preview.candidates.count) 个运行预计可回收 \(size(preview.plannedBytes))。确认后会重新检查运行状态和锁。")
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: Space.s) {
                             ForEach(preview.candidates) { item in
                                 DisclosureGroup {
                                     ForEach(item.report.plannedWorktrees + item.report.plannedRefs + item.report.plannedLogs, id: \.self) {
-                                        Text($0).font(.caption.monospaced()).textSelection(.enabled)
+                                        Text($0).font(Typo.mono).textSelection(.enabled)
                                     }
                                 } label: {
                                     Text("\(item.title) · \(item.group.rawValue) · \(size(item.report.plannedBytes))")
@@ -930,7 +938,7 @@ private struct StorageCleanupSection: View {
                         .disabled(preview.candidates.isEmpty)
                     }
                 }
-                .padding(20).frame(width: 530, height: 350)
+                .padding(Space.xl).frame(width: 530, height: 350)
                 .disabled(cleaning).interactiveDismissDisabled(cleaning)
             }
         }
@@ -943,7 +951,7 @@ private struct StorageCleanupSection: View {
                 ForEach(skipped.keys.sorted(), id: \.self) { Text("\($0) · \(skipped[$0] ?? "")") }
                 ForEach(errors.keys.sorted(), id: \.self) { Text("\($0) · \(errors[$0] ?? "")").foregroundStyle(.red) }
             }
-            .font(.caption).textSelection(.enabled).padding(8)
+            .font(Typo.caption).textSelection(.enabled).padding(Space.s)
         }
     }
 
@@ -991,7 +999,7 @@ private struct TemplateManagementSection: View {
                     .fixedSize()
                 }
             }
-            if let error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+            if let error { Text(error).font(Typo.caption).foregroundStyle(.red).padding(Space.m) }
         }
         .onAppear { store.templateStore.reload() }
         .sheet(item: $editing) { item in
@@ -1021,12 +1029,12 @@ struct SettingsSectionGroup<Content: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.s) {
             if let title, !title.isEmpty {
                 Text(title)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Typo.callout.weight(.medium))
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 4)
+                    .padding(.leading, Space.xs)
             }
 
             _VariadicView.Tree(SettingsCardLayout()) {
@@ -1042,6 +1050,8 @@ struct SettingsSectionGroup<Content: View>: View {
 }
 
 private struct SettingsCardLayout: _VariadicView_MultiViewRoot {
+    @Environment(\.displayScale) private var displayScale
+
     @ViewBuilder
     func body(children: _VariadicView.Children) -> some View {
         VStack(spacing: 0) {
@@ -1050,7 +1060,7 @@ private struct SettingsCardLayout: _VariadicView_MultiViewRoot {
                 if index < children.count - 1 {
                     Rectangle()
                         .fill(Palette.hairline)
-                        .frame(height: 1)
+                        .frame(height: 1 / displayScale)
                 }
             }
         }
@@ -1102,20 +1112,20 @@ struct SettingsRow<Leading: View, Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
+        HStack(alignment: .center, spacing: Space.l) {
             if let leadingIcon {
                 leadingIcon()
             }
 
-            VStack(alignment: .leading, spacing: 3.5) {
+            VStack(alignment: .leading, spacing: Space.xs) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(Typo.bodyEmphasis)
                     .foregroundStyle(.primary)
 
                 if let actionLinkTitle, let onActionLink {
                     Button(action: onActionLink) {
                         Text(actionLinkTitle)
-                            .font(.system(size: 12))
+                            .font(Typo.callout)
                             .foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(.plain)
@@ -1123,27 +1133,28 @@ struct SettingsRow<Leading: View, Trailing: View>: View {
 
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 12, design: isMonospacedSubtitle ? .monospaced : .default))
+                        .font(isMonospacedSubtitle ? Typo.callout.monospaced() : Typo.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.middle)
                 }
             }
 
-            Spacer(minLength: 16)
+            Spacer(minLength: Space.l)
 
             trailing()
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 13)
-        .frame(minHeight: 48)
+        .padding(.horizontal, Space.l)
+        .padding(.vertical, Space.s)
+        .frame(minHeight: 44)
     }
 }
 
 struct SettingsSegmentedPill<Value: Hashable>: View {
     let options: [(value: Value, label: String)]
     @Binding var selection: Value
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var reduceFlowMotion = false
 
     var body: some View {
         let trackShape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
@@ -1152,19 +1163,19 @@ struct SettingsSegmentedPill<Value: Hashable>: View {
                 let isSelected = selection == option.value
                 let itemShape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 Button {
-                    withAnimation(.snappy(duration: 0.14)) {
+                    withAnimation(reduceMotion || reduceFlowMotion ? nil : .snappy(duration: 0.14)) {
                         selection = option.value
                     }
                 } label: {
                     Text(option.label)
-                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .font(Typo.callout.weight(isSelected ? .semibold : .regular))
                         .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, Space.m)
+                        .padding(.vertical, Space.xs)
                         .background {
                             if isSelected {
                                 itemShape
-                                    .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Palette.tile)
+                                    .fill(Palette.tile)
                                     .overlay {
                                         itemShape.strokeBorder(Palette.tileStroke, lineWidth: 0.5)
                                     }
@@ -1176,7 +1187,7 @@ struct SettingsSegmentedPill<Value: Hashable>: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(2.5)
+        .padding(2)
         .background(Palette.well, in: trackShape)
         .overlay {
             trackShape.strokeBorder(Palette.hairline, lineWidth: 0.6)
@@ -1206,14 +1217,14 @@ private struct SettingsActionPill: View {
         let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12, weight: prominent ? .semibold : .medium))
+                .font(Typo.callout.weight(prominent ? .semibold : .medium))
                 .foregroundStyle(prominent ? Color.accentColor : Color.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.xs)
                 .background(
                     prominent
-                        ? Color.accentColor.opacity(hovering ? 0.18 : 0.12)
-                        : (hovering ? Color.primary.opacity(0.09) : Palette.well),
+                        ? Color.accentColor.opacity(hovering ? Tint.fill : Tint.subtle)
+                        : (hovering ? Palette.sidebarSelection : Palette.well),
                     in: shape
                 )
                 .overlay {
@@ -1231,18 +1242,18 @@ private struct SettingsStatusCapsule: View {
     let text: String
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Space.xs) {
             Circle()
                 .fill(ok ? Color.green : Color.secondary.opacity(0.55))
-                .frame(width: 6.5, height: 6.5)
+                .frame(width: 6, height: 6)
             Text(text)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.88))
+                .font(Typo.callout.weight(.medium))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.xs)
         .background(Palette.well, in: Capsule())
         .overlay {
             Capsule().strokeBorder(Palette.tileStroke, lineWidth: 0.6)
@@ -1255,16 +1266,16 @@ private struct SettingsStaticBadge: View {
     let text: String
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: Space.xs) {
             Image(systemName: symbol)
-                .font(.system(size: 11, weight: .medium))
+                .font(Typo.sectionHeader)
                 .foregroundStyle(.secondary)
             Text(text)
-                .font(.system(size: 12, weight: .medium))
+                .font(Typo.callout.weight(.medium))
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, Space.s)
+        .padding(.vertical, Space.xs)
         .background(Palette.well, in: Capsule())
         .overlay {
             Capsule().strokeBorder(Palette.hairline, lineWidth: 0.6)
@@ -1280,7 +1291,7 @@ private struct SettingsCopyIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 12, weight: .medium))
+                .font(Typo.callout.weight(.medium))
                 .foregroundStyle(copied ? Color.green : Color.secondary)
                 .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
@@ -1331,6 +1342,7 @@ public extension View {
 public struct QiaoCommands: Commands {
     @FocusedValue(\.qiaoCommandContext) private var context
     @FocusedValue(\.diffFindUI) private var diffUI
+    @FocusedValue(\.sidebarRunNavigation) private var sidebarRunNavigation
 
     public init() {}
 
@@ -1365,6 +1377,12 @@ public struct QiaoCommands: Commands {
             }
             .keyboardShortcut("f")
             .disabled(context?.hasSidebar != true && sheet == nil)
+            Button("上一个运行") { sidebarRunNavigation?.previous?() }
+                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                .disabled(sidebarRunNavigation?.previous == nil)
+            Button("下一个运行") { sidebarRunNavigation?.next?() }
+                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                .disabled(sidebarRunNavigation?.next == nil)
             if let context {
                 let active = context.ui.activeWorkspace(primaryStore: context.store)
                 Button("回到主页") {
