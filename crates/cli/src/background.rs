@@ -524,6 +524,8 @@ pub fn read_log(db: &Path) -> Result<Option<File>> {
 }
 
 pub fn start(db: &Path, opts: &RunOptions, resuming: bool) -> Result<DriverStatus> {
+    // The detached driver inherits QIAO_WORKER_* and applies the policy when spawning native
+    // workers. Proxy credentials must stay out of command-line arguments and saved RunOptions.
     let mut child = Command::new(std::env::current_exe()?);
     child
         .arg("--db")

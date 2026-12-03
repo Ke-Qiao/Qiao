@@ -64,6 +64,110 @@ fn init_rust_repo(root: &Path) -> Result<()> {
 }
 
 #[test]
+fn worker_proxy_reaches_foreground_and_detached_codex_inventory_and_failure_records() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_rust_repo(&repo)?;
+    let config = temp.path().join("config/qiao");
+    fs::create_dir_all(&config)?;
+    let proxy = "socks5h://fixture-user:fixture-password@proxy.example:1080";
+    fs::write(
+        config.join("config.toml"),
+        format!("worker_proxy='{proxy}'\nworker_no_proxy='config.example'"),
+    )?;
+    let binary = temp.path().join("codex");
+    script(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+test "$1" = mcp
+if test "$EXPECTED_MODE" = direct; then
+    test -z "${HTTP_PROXY+x}${http_proxy+x}${HTTPS_PROXY+x}${https_proxy+x}${ALL_PROXY+x}${all_proxy+x}"
+else
+    for actual in "$HTTP_PROXY" "$HTTPS_PROXY" "$http_proxy" "$https_proxy"; do test "$actual" = "$EXPECTED_URL"; done
+    test "$no_proxy" = "operator.example" && test "$NO_PROXY" = "$no_proxy"
+fi
+echo "HTTP CONNECT failed with HTTP 407 for $EXPECTED_URL" >&2
+exit 42
+"#,
+    )?;
+    let pipeline = temp.path().join("pipeline.json");
+    fs::write(
+        &pipeline,
+        r#"{"nodes":[{"id":"code","agent":"codex","instruction":"implement"}]}"#,
+    )?;
+    for action in ["drive", "start"] {
+        let db = temp.path().join(format!("{action}.sqlite"));
+        let qiao = || {
+            let mut cmd = Command::new(qiao_bin());
+            cmd.arg("--db")
+                .arg(&db)
+                .env("XDG_CONFIG_HOME", config.parent().unwrap())
+                .env("QIAO_CODEX_BIN", &binary)
+                .env("EXPECTED_URL", proxy)
+                .env("QIAO_WORKER_NO_PROXY", "operator.example")
+                .envs(
+                    [
+                        "HTTP_PROXY",
+                        "HTTPS_PROXY",
+                        "http_proxy",
+                        "https_proxy",
+                        "ALL_PROXY",
+                        "all_proxy",
+                    ]
+                    .map(|k| (k, "http://parent.example")),
+                );
+            if action == "start" {
+                cmd.env("QIAO_WORKER_PROXY", "direct")
+                    .env("EXPECTED_MODE", "direct");
+            } else {
+                cmd.env_remove("QIAO_WORKER_PROXY")
+                    .env("EXPECTED_MODE", "custom");
+            }
+            cmd
+        };
+        run_ok(
+            qiao()
+                .arg("pipeline")
+                .arg("--file")
+                .arg(&pipeline)
+                .arg("--project")
+                .arg(&repo)
+                .arg("change"),
+        )?;
+        let out = qiao()
+            .arg(action)
+            .arg("--work-dir")
+            .arg(temp.path().join(action))
+            .output()?;
+        if action == "start" {
+            ensure!(out.status.success(), "background launch failed");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let driver: Value = serde_json::from_str(&run_ok(qiao().arg("driver"))?)?;
+                if driver["state"] == "failed" {
+                    break;
+                }
+                ensure!(Instant::now() < deadline, "waiting for the detached worker");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            assert!(!run_ok(qiao().arg("run-config"))?.contains("fixture-password"));
+        } else {
+            assert!(!out.status.success());
+        }
+        let attempts = run_ok(qiao().args(["attempts", "1", "--format", "json"]))?;
+        assert!(
+            attempts.contains("HTTP CONNECT failed with HTTP 407")
+                && attempts.contains("worker_proxy"),
+            "{attempts}"
+        );
+        assert!(!attempts.contains("fixture-user") && !attempts.contains("fixture-password"));
+    }
+    Ok(())
+}
+
+#[test]
 fn drive_propagates_cache_env_and_timeout_overrides_end_to_end() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let repo = dir.path().join("repo");

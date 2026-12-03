@@ -25,7 +25,8 @@ impl SecretPatterns {
     }
 
     fn scrub_text<'a>(&self, text: &'a str, depth: u8) -> Cow<'a, str> {
-        let mut view = Cow::Borrowed(text);
+        // Remove URL userinfo before token masks can consume the '@' delimiter.
+        let mut view = mask_url_credentials(text).map_or(Cow::Borrowed(text), Cow::Owned);
         if self.pem
             && let Some(pem) = mask_pem(&view)
         {
@@ -476,24 +477,39 @@ pub fn redact_receipts(text: &str) -> String {
     out
 }
 
-// CLIs also print HTTP headers, credential flags and URLs that are not dotenv or JSON.
+fn mask_url_credentials(raw: &str) -> Option<String> {
+    if !raw.contains('@') {
+        return None;
+    }
+    let delimiter =
+        |c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '<' | '>' | '\\' | '`');
+    let mut out = Mask::default();
+    let mut start = 0;
+    for part in raw.split_inclusive(delimiter) {
+        if let Some(at) = part.rfind('@') {
+            let userinfo = &part[..at];
+            // Some network clients print the authenticated authority without the scheme.
+            let bare = userinfo.split_once(':').is_some_and(|(user, _)| {
+                !user.is_empty()
+                    && user
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '%'))
+            });
+            if raw[..start].ends_with("://") || bare {
+                out.span(raw, start, start + at, "[REDACTED:url_credentials]");
+            }
+        }
+        start += part.len();
+    }
+    out.finish(raw)
+}
+
+// CLIs also print HTTP headers and credential flags that are not dotenv or JSON.
 fn mask_diagnostic_fields(raw: &str) -> Option<String> {
     let b = raw.as_bytes();
     let mut mask = Mask::default();
     let mut i = 0;
     while i < b.len() {
-        if b[i..].starts_with(b"://") {
-            i += 3;
-            let authority = raw[i..]
-                .split(['/', '?', '#', '"', '\'', ' ', '\n', '\t'])
-                .next()
-                .unwrap_or("");
-            if let Some(at) = authority.rfind('@') {
-                mask.span(raw, i, i + at, "[REDACTED:url_credentials]");
-                i += at + 1;
-            }
-            continue;
-        }
         if !matches!(b[i], b':' | b'=' | b' ' | b'\t') {
             i += 1;
             continue;
@@ -605,6 +621,9 @@ mod diagnostic_tests {
             "Authorization: Basic hidden",
             "--api-key 'hidden value'",
             "https://me:hidden@example.org",
+            "socks5h://hidden-user:sk-hidden@example.org:1080",
+            "http://hidden:p'ass@example.org",
+            "proxy connection failed for hidden-user:hidden@proxy.test",
             "X-API-Key: hidden",
             "AWS_SECRET_ACCESS_KEY=hidden",
             r#"{"Authorization": "Basic hidden"}"#,
@@ -618,5 +637,7 @@ mod diagnostic_tests {
         }
         assert_eq!(diagnostic_tail("前缀结尾", 4), "尾");
         assert_eq!(diagnostic_tail("ascii", 0), "");
+        let public = r#"{"url":"https://example.org","mail":"public@example.org"}"#;
+        assert_eq!(scrub_diagnostic(public), public);
     }
 }

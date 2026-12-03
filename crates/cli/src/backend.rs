@@ -76,7 +76,12 @@ pub(crate) fn model_choice<'a>(
     );
     Ok(match model {
         Some(model) => {
-            qiao_agents::models::ensure_available(&inbox.get(task)?.agent, model)?;
+            qiao_agents::models::ensure_available_with_proxy(
+                &inbox.get(task)?.agent,
+                model,
+                &crate::config::worker_proxy()?,
+                &|| Ok(false),
+            )?;
             ModelChoice::Set(model)
         }
         None if default_model => ModelChoice::Default,

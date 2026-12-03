@@ -1027,7 +1027,8 @@ public struct CheckLogPageWire: Codable, Sendable, Equatable {
 
 public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
     public let database: String
-    public let base: String
+    public let project: String?
+    public let base: String?
     public let branch: String?
     public let status: String
     public let taskCounts: [String: UInt64]
@@ -1041,7 +1042,8 @@ public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
 
     public init(
         database: String,
-        base: String,
+        project: String? = nil,
+        base: String?,
         branch: String?,
         status: String,
         taskCounts: [String: UInt64],
@@ -1054,6 +1056,7 @@ public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
         approved: Bool? = nil
     ) {
         self.database = database
+        self.project = project
         self.base = base
         self.branch = branch
         self.status = status
@@ -1068,7 +1071,7 @@ public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case database
+        case database, project
         case base
         case branch
         case status
@@ -1092,7 +1095,7 @@ public struct ProjectRunWire: Codable, Sendable, Equatable, Hashable {
 }
 
 public struct ProjectRunsOverviewWire: Codable, Sendable, Equatable {
-    public let project: String
+    public let project: String?
     public let library: String
     public let runs: [ProjectRunWire]
     public let skipped: Int
@@ -1101,7 +1104,7 @@ public struct ProjectRunsOverviewWire: Codable, Sendable, Equatable {
     public let truncated: Bool
 
     public init(
-        project: String,
+        project: String?,
         library: String,
         runs: [ProjectRunWire],
         skipped: Int = 0,

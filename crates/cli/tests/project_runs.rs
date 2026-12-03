@@ -16,14 +16,13 @@ use std::{
     process::Command,
 };
 
-fn overview(project: &Path, library: &Path) -> Result<Value> {
-    let output = Command::new(env!("CARGO_BIN_EXE_qiao"))
-        .arg("project-runs")
-        .arg("--project")
-        .arg(project)
-        .arg("--library")
-        .arg(library)
-        .output()?;
+fn overview(project: Option<&Path>, library: &Path) -> Result<Value> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_qiao"));
+    cmd.arg("project-runs").arg("--library").arg(library);
+    if let Some(project) = project {
+        cmd.arg("--project").arg(project);
+    }
+    let output = cmd.output()?;
     ensure!(
         output.status.success(),
         "{}",
@@ -90,11 +89,11 @@ fn project_runs_filters_the_library_and_samples_real_mcp_connections() -> Result
     fs::write(work.join(".git"), "gitdir: elsewhere")?;
     submit(&root.join("a/deeper/hidden.db"), &project)?;
     let missing = root.join("new-library");
-    assert!(overview(&project, &missing).is_err());
+    assert!(overview(Some(&project), &missing).is_err());
     assert!(!missing.exists());
 
     fs::create_dir(project.join("subdir"))?;
-    let view = overview(&project.join("subdir"), &root)?;
+    let view = overview(Some(&project.join("subdir")), &root)?;
     assert_eq!(view["project"], json!(project.canonicalize()?));
     assert_eq!(view["skipped"], 2);
     assert_eq!(view["other_projects"], 1);
@@ -109,6 +108,7 @@ fn project_runs_filters_the_library_and_samples_real_mcp_connections() -> Result
     let runs = view["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2);
     for run in runs {
+        assert_eq!(run["project"], view["project"]);
         assert!(run["created_at"].as_str().unwrap().ends_with('Z'));
         assert_eq!(run["approved"], false);
         let summary = run["request_summary"].as_str().unwrap();
@@ -143,8 +143,87 @@ fn project_runs_filters_the_library_and_samples_real_mcp_connections() -> Result
         assert!(!rendered.contains(secret));
     }
     agy.close();
-    assert_eq!(overview(&project, &root)?["runs"][0]["live_sessions"], 0);
+    assert_eq!(
+        overview(Some(&project), &root)?["runs"][0]["live_sessions"],
+        0
+    );
     // Polling an idle run does not allocate a background directory.
     assert!(!first.with_file_name("desktop.sqlite.driver").exists());
+    Ok(())
+}
+
+#[test]
+fn library_wide_cli_and_api_list_bound_and_unbound_runs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let project = control::project(temp.path())?.canonicalize()?;
+    let other_project = control::project(other.path())?.canonicalize()?;
+    let library = temp.path().canonicalize()?.join("Runs");
+    let first = library.join("first/run.sqlite");
+    let second = library.join("second/run.sqlite");
+    for (db, repo) in [(&first, &project), (&second, &other_project)] {
+        control::request(
+            db,
+            json!({
+                "op":"submit", "project":repo, "request":"Run inspection",
+                "pipeline":{"nodes":[{"id":"plan","agent":"agy","instruction":"private plan instruction"}]}
+            }),
+        )?;
+    }
+    // The recorded identity survives a project move. Discovery only needs the library.
+    fs::rename(&other_project, other.path().join("moved"))?;
+    let standalone = library.join("standalone.db");
+    Inbox::open(&standalone)?.enqueue("agy", "private standalone task")?;
+    let aliased = other.path().join("aliased.db");
+    Inbox::open(&aliased)?;
+    fs::hard_link(&aliased, library.join("alias.db"))?;
+    symlink(&standalone, library.join("link.sqlite"))?;
+
+    let view = overview(None, &library)?;
+    let config = temp.path().join("config");
+    fs::create_dir_all(config.join("qiao"))?;
+    fs::write(config.join("qiao/config.toml"), "library = '../../Runs'\n")?;
+    let default_library = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("project-runs")
+        .current_dir(&library)
+        .env("XDG_CONFIG_HOME", config)
+        .output()?;
+    assert!(default_library.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&default_library.stdout)?,
+        view
+    );
+
+    let unused = library.join("unused.db");
+    let ipc = control::request(&unused, json!({"op":"project_runs","library":library}))?;
+    assert_eq!(ipc, view);
+    assert!(!unused.exists());
+    assert_eq!(view.get("project"), Some(&Value::Null));
+    assert_eq!(view["library"], json!(library));
+    assert_eq!(view["unbound"], 1);
+    assert_eq!(view["other_projects"], 0);
+    assert_eq!(view["skipped"], 2);
+    assert_eq!(view["truncated"], false);
+    let runs = view["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    for (db, expected) in [
+        (first, Some(project)),
+        (second, Some(other_project)),
+        (standalone, None),
+    ] {
+        let row = runs.iter().find(|r| r["database"] == json!(db)).unwrap();
+        assert_eq!(row.get("project"), Some(&json!(expected)));
+        if expected.is_some() {
+            assert!(row["base"].is_string());
+            assert_eq!(row["branch"], "refs/heads/main");
+        } else {
+            assert_eq!(row.get("base"), Some(&Value::Null));
+            assert_eq!(row.get("branch"), Some(&Value::Null));
+            assert_eq!(row["task_counts"], json!({"queued":1}));
+        }
+    }
+    let rendered = view.to_string();
+    assert!(!rendered.contains("private plan instruction"));
+    assert!(!rendered.contains("private standalone task"));
     Ok(())
 }

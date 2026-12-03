@@ -1,7 +1,7 @@
-//! Read-only overview of a project in one operator-selected run library.
+//! Read-only discovery within one operator-selected run library.
 use crate::{background, git};
 use anyhow::{Context, Result, ensure};
-use qiao_core::{Inbox, activity::RunUsage};
+use qiao_core::{Inbox, activity::RunUsage, pipeline::Project};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -17,7 +17,6 @@ const DATABASE_LIMIT: usize = 128;
 
 #[derive(Serialize)]
 pub struct Overview<T> {
-    pub project: PathBuf,
     pub library: PathBuf,
     pub runs: Vec<T>,
     pub skipped: usize,
@@ -27,11 +26,19 @@ pub struct Overview<T> {
 }
 
 #[derive(Serialize)]
-pub struct Run {
+pub struct Listing {
+    project: Option<PathBuf>,
+    #[serde(flatten)]
+    overview: Overview<Run>,
+}
+
+#[derive(Serialize)]
+struct Run {
     #[serde(flatten)]
     metadata: qiao_core::view::ProjectRunMetadata,
     database: PathBuf,
-    base: String,
+    project: Option<PathBuf>,
+    base: Option<String>,
     branch: Option<String>,
     status: &'static str,
     task_counts: BTreeMap<String, u64>,
@@ -97,7 +104,8 @@ impl<T> Overview<T> {
     fn inspect(
         &mut self,
         path: PathBuf,
-        read: &impl Fn(&Path, &Inbox, qiao_core::pipeline::Project) -> Result<T>,
+        project: Option<&Path>,
+        read: &impl Fn(&Path, &Inbox, Option<Project>) -> Result<T>,
     ) -> Result<()> {
         let metadata = fs::symlink_metadata(&path)?;
         ensure!(
@@ -105,26 +113,33 @@ impl<T> Overview<T> {
             "expected an unaliased database"
         );
         let db = Inbox::open_read_only_with_timeout(&path, Duration::from_millis(20))?;
-        let Some(pinned) = db.project()? else {
-            self.unbound += 1;
-            return Ok(());
-        };
-        // Pipelines submitted by the backend pin their canonical project root.
-        if pinned.root != self.project {
-            self.other_projects += 1;
-            return Ok(());
+        let pinned = db.project()?;
+        if let Some(filter) = project {
+            match &pinned {
+                None => {
+                    self.unbound += 1;
+                    return Ok(());
+                }
+                Some(pinned) if pinned.root != filter => {
+                    self.other_projects += 1;
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
+        let unbound = pinned.is_none();
         self.runs.push(read(&path, &db, pinned)?);
+        self.unbound += usize::from(unbound);
         Ok(())
     }
 }
 
+/// When supplied, `project` is the canonical Git root used when the run was submitted.
 pub fn scan<T>(
-    project: &Path,
+    project: Option<&Path>,
     library: &Path,
-    read: impl Fn(&Path, &Inbox, qiao_core::pipeline::Project) -> Result<T>,
+    read: impl Fn(&Path, &Inbox, Option<Project>) -> Result<T>,
 ) -> Result<Overview<T>> {
-    let project = git::project(project)?.root;
     ensure!(
         fs::symlink_metadata(library)
             .context("open run library")?
@@ -133,7 +148,6 @@ pub fn scan<T>(
     );
     let library = library.canonicalize()?;
     let mut result = Overview {
-        project,
         library: library.clone(),
         runs: Vec::new(),
         skipped: 0,
@@ -159,33 +173,62 @@ pub fn scan<T>(
     databases.sort();
     result.truncated |= databases.len() > DATABASE_LIMIT;
     for path in databases.into_iter().take(DATABASE_LIMIT) {
-        if result.inspect(path, &read).is_err() {
+        if result.inspect(path, project, &read).is_err() {
             result.skipped += 1;
         }
     }
     Ok(result)
 }
 
-pub fn list(project: &Path, library: &Path) -> Result<Overview<Run>> {
-    let mut result = scan(project, library, |path, db, pinned| {
+pub fn list(project: Option<&Path>, library: &Path) -> Result<Listing> {
+    let project = project.map(git::project).transpose()?.map(|p| p.root);
+    let mut overview = scan(project.as_deref(), library, |path, db, pinned| {
         let (status, task_counts) = db.task_counts()?;
+        let (project, base, branch) = match pinned {
+            Some(p) => (Some(p.root), Some(p.base), p.branch),
+            None => (None, None, None),
+        };
         Ok(Run {
             metadata: db.project_run_metadata()?,
             driver_state: background::status(path).ok().map(|s| s.state),
             live_sessions: qiao_mcp::sessions::live_count(path).ok(),
             usage: db.usage().ok(),
             database: path.to_owned(),
-            base: pinned.base,
-            branch: pinned.branch,
+            project,
+            base,
+            branch,
             status,
             task_counts,
         })
     })?;
-    result.runs.sort_by(|a, b| {
+    overview.runs.sort_by(|a, b| {
         b.metadata
             .latest_activity
             .cmp(&a.metadata.latest_activity)
             .then_with(|| a.database.cmp(&b.database))
     });
-    Ok(result)
+    Ok(Listing { project, overview })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_wide_discovery_shares_one_database_limit_across_directories() -> Result<()> {
+        let library = tempfile::tempdir()?;
+        for child in ["a", "b"] {
+            let dir = library.path().join(child);
+            fs::create_dir(&dir)?;
+            for i in 0..DATABASE_LIMIT / 2 {
+                fs::write(dir.join(format!("{i}.db")), b"invalid")?;
+            }
+        }
+        Inbox::open(&library.path().join("z.sqlite"))?;
+        let overview = list(None, library.path())?.overview;
+        assert!(overview.truncated);
+        assert_eq!(overview.skipped, DATABASE_LIMIT);
+        assert!(overview.runs.is_empty());
+        Ok(())
+    }
 }

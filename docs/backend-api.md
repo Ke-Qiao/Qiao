@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | `doctor` | 无 | 返回 Codex、Claude、AGY CLI（`agy-cli`）的 `[{id,executable}]`。完整工具、登录和运行库诊断见下方的 `qiao doctor` 命令 |
 | `inventory` | 无 | 本机工具、运行绑定的 `project`、执行器 `driver` 及逐角色的任务和 MCP 会话。选择尚未创建的数据库时，可先查看本机工具 |
-| `project_runs` | `project`、可选 `library` | 返回该项目在指定运行库中的 `runs`、跳过数量和 `truncated`。排序和字段见「查看同一项目的多个运行」 |
+| `project_runs` | 可选 `project`、`library` | 返回运行库中的 `runs`、跳过数量和 `truncated`。传入 `project` 可按项目筛选。排序和字段见「查看运行库」 |
 | `context_capsule` | 无 | 当前运行保存的脱敏会话胶囊。未传入胶囊或旧库中没有胶囊时返回 `null` |
 | `playbook_read` | `project` | 项目守则的 `{path,markdown}`。文件缺失时 `markdown` 为 `null` |
 | `playbook_distill` | `project`、`library`、可选布尔 `write` | 返回完整的拟议 Markdown、候选规则和扫描计数。显式传入 `write:true` 才写回项目 |
@@ -160,6 +160,19 @@ SCCACHE_DIR = "sccache"
 - 字符串命令经 `/bin/sh -c` 解释。数组按原样传给程序，可保留空格和空参数。运行级 `check` 或 `-- <程序> <参数>` 最高优先。否则先用该 `integrator` 节点的 `checks`，再用运行配置的 `checks`。例如 `{"id":"test","agent":"integrator","needs":["code"],"instruction":"verify","checks":[{"name":"lint","command":["make","lint"]}]}`。每组 1–64 步，按顺序执行，首个失败即停止。每一步的名称、命令和退出结果写入同一份 `qiao-check.log`。
 - 每步可以单独指定空闲和总时限，单位为秒，范围 1–86400。启动时的显式超时覆盖步骤，未指定的维度继承节点、适配器及内置默认值。环境覆盖见后文。后台保存生效的检查和设置钩子，`resume` 沿用上次启动参数。
 - 新建的编码或集成工作树会在工作树中运行 `worktree_setup.command`。集成钩子在合并后、第一项检查前执行，失败会留下日志并终止本次尝试。配置文件可以用 `worktree_setup = "命令"` 简写。项目中的命令以启动者权限执行。缓存映射为新目录命名，例如 `SCCACHE_DIR = "sccache"` 会指向项目专用缓存下的子目录。目录位于源码和工作树之外，映射拒绝绝对路径及 `..`。已有外层环境值（包括 `CARGO_TARGET_DIR`）优先。禁用构建缓存时跳过映射。
+
+### 原生工作进程代理
+
+操作者可以在 `~/.config/qiao/config.toml` 中设置下列字段。仓库的 `.qiao.toml` 无权设置工作进程代理。环境变量 `QIAO_WORKER_PROXY` 和 `QIAO_WORKER_NO_PROXY` 分别覆盖对应字段。桌面设置通过这些环境变量传给新启动的后端。
+
+```toml
+worker_proxy = "http://127.0.0.1:8080"
+worker_no_proxy = "localhost,127.0.0.1,::1"
+```
+
+- 默认的 `inherit` 保留已有的代理环境变量。显式选择 `direct` 时，Qiao 在原生工作进程中移除大小写两种形式的 `HTTP_PROXY`、`HTTPS_PROXY` 和 `ALL_PROXY`。
+- 自定义 URL 支持 `http`、`https`、`socks5` 和 `socks5h`。Qiao 将其写入大小写两种形式的 `HTTP_PROXY` 和 `HTTPS_PROXY`。配置了 `worker_no_proxy` 时，也会设置 `NO_PROXY` 和 `no_proxy`。
+- 遇到代理或网络错误时，任务结果保留经过脱敏的具体错误和设置入口。Qiao 不会因连接失败自动改为直连。
 
 ## 合并冲突与继续集成
 
@@ -428,11 +441,15 @@ qiao --db "$DB" create-pr --project "$PROJECT" --task 3 --expect "$COMMIT" --rev
 
 使用 `qiao sessions --library <Runs>` 或 `qiao inventory --library <Runs>` 可汇总整个库的在线连接。同一库连接只计一次。
 
-## 查看同一项目的多个运行
+## 查看运行库
 
-桌面客户端可发送 IPC 请求 `{"op":"project_runs","project":"<Git 项目>","library":"<运行库目录>"}`，也可执行 `qiao project-runs --project <Git 项目> --library <运行库目录>` 并读取标准输出的 JSON。该命令只读，查找库目录及一级运行子目录中的 `.sqlite`、`.sqlite3` 和 `.db`，按项目根目录筛选。各窗口对具体运行的操作仍使用各自的 `--db … api` 连接。
+执行 `qiao project-runs --library <运行库目录>`，或发送 IPC 请求 `{"op":"project_runs","library":"<运行库目录>"}`，可一次列出库中所有项目及未绑定项目的运行。查询只读，查找库目录及一级运行子目录中的 `.sqlite`、`.sqlite3` 和 `.db`。传入 CLI 参数 `--project <Git 项目>` 或 IPC 字段 `project` 时，只返回该项目的运行。省略 `library` 时，先读取配置中的 `library` 或 `default_work_dir`，再回退到默认运行库。仅在传入项目时加载项目配置。
 
-`runs` 按最新活动时间 `latest_activity` 倒序排列，同一时间按数据库路径排序。`created_at` 与 `latest_activity` 使用 UTC，旧库中未知时间为 `null`。`request_summary` 是脱敏后最多 160 个字符的请求摘要，`approved` 表示是否已有最终批准回执。每条含 `database`、Git 基线 `base`、分支 `branch`、运行 `status`、各状态任务数 `task_counts`、后台状态 `driver_state`、在线 MCP 会话数 `live_sessions` 以及与 `usage` 接口同格式的用量。后三项各自采样，暂时无法读取的项返回 `null`。合法但属于其他项目、尚未绑定项目的库分别计入 `other_projects`、`unbound`，无法读取的条目计入 `skipped`。一次最多枚举 4096 个目录项、检查 128 个候选库；`truncated` 为 true 时可选更小的目录查询。
+扫描以 SQLite 只读模式打开候选数据库。对于启用 WAL 日志模式的库，SQLite 可能在旁边创建 `-wal` 和 `-shm` 辅助文件。各窗口对具体运行的操作仍使用各自的 `--db … api` 连接。
+
+顶层 `project` 是筛选所用的项目根目录，全库查询时为 `null`。每条运行的 `project` 是提交时记录的 Git 根目录，未绑定运行的 `project`、`base` 和 `branch` 均为 `null`。`unbound` 统计未绑定运行。`other_projects` 统计因项目不同被过滤的运行，全库查询时为 0。`skipped` 统计无法读取的条目。一次最多枚举 4096 个目录项、检查 128 个候选库。`truncated` 为 true 时可选更小的目录查询。
+
+`runs` 按最新活动时间 `latest_activity` 倒序排列，同一时间按数据库路径排序。`created_at` 与 `latest_activity` 使用 UTC，旧库中未知时间为 `null`。`request_summary` 是脱敏后最多 160 个字符的请求摘要，`approved` 表示是否已有最终批准回执。每条含数据库路径 `database`、Git 基线 `base`、分支 `branch`、运行状态 `status`、各状态任务数 `task_counts`、后台状态 `driver_state`、在线 MCP 会话数 `live_sessions` 以及与 `usage` 接口同格式的用量。后三项各自采样，暂时无法读取的项返回 `null`。
 
 ## 会话胶囊与项目守则
 

@@ -261,10 +261,16 @@ fn operator_models(path: &Path, agent: &str) -> Result<Vec<String>> {
 }
 
 pub fn catalog(agent: &str) -> Result<ModelCatalog> {
-    catalog_with_cancel(agent, &|| Ok(false))
+    catalog_with_proxy(agent, &crate::WorkerProxy::from_env(None, None)?, &|| {
+        Ok(false)
+    })
 }
 
-fn catalog_with_cancel(agent: &str, cancel: &dyn Fn() -> Result<bool>) -> Result<ModelCatalog> {
+pub fn catalog_with_proxy(
+    agent: &str,
+    proxy: &crate::WorkerProxy,
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<ModelCatalog> {
     process::check_cancel(cancel)?;
     let (source, mut models) = if !qiao_protocol::NATIVE_AGENT_IDS.contains(&agent) {
         ("host", Vec::new())
@@ -289,6 +295,7 @@ fn catalog_with_cancel(agent: &str, cancel: &dyn Fn() -> Result<bool>) -> Result
             ("magpie", cached_magpie(Path::new(&binary), agent, cancel)?)
         } else if let Some(binary) = discovery::executable(agent) {
             let mut cmd = Command::new(binary);
+            proxy.apply(&mut cmd);
             if agent == "agy-cli" {
                 let bytes = cli_output(&mut cmd, &["models"], b"", cancel)
                     .context("reading the native Antigravity model catalog")?;
@@ -344,8 +351,22 @@ pub fn ensure_available_cancellable(
     model: &str,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<()> {
+    ensure_available_with_proxy(
+        agent,
+        model,
+        &crate::WorkerProxy::from_env(None, None)?,
+        cancel,
+    )
+}
+
+pub fn ensure_available_with_proxy(
+    agent: &str,
+    model: &str,
+    proxy: &crate::WorkerProxy,
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<()> {
     validate_model_id(model)?;
-    let catalog = catalog_with_cancel(agent, cancel)?;
+    let catalog = catalog_with_proxy(agent, proxy, cancel)?;
     ensure!(
         catalog.models.iter().any(|id| id == model),
         "model is not listed for {agent} in its {} catalog",

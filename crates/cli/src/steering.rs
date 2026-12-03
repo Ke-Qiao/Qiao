@@ -460,7 +460,12 @@ pub(crate) fn takeover(db: &Path, op: Takeover) -> Result<Value> {
     if let Some(model) = target.model
         && backend::is_local(Some(&inbox), target.agent)?
     {
-        qiao_agents::models::ensure_available(target.agent, model)?;
+        qiao_agents::models::ensure_available_with_proxy(
+            target.agent,
+            model,
+            &crate::config::worker_proxy()?,
+            &|| Ok(false),
+        )?;
     }
     let _guard = takeover_guard(db, &mut inbox, &initial, &target, op.force_stop)?;
     let state = inbox.operator_attempt(op.task, op.expected_attempt)?;

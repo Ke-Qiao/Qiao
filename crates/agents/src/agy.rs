@@ -10,11 +10,14 @@ pub(super) async fn command(
     edit: bool,
     model: Option<&str>,
     effort: Option<&str>,
+    proxy: &crate::WorkerProxy,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<Command> {
     // 1.5.8 fixed deny rules for eager MCP tools. 1.5.18 fixed file URI permission checks.
+    let mut probe = Command::new(binary);
+    proxy.apply(&mut probe);
     let version = process::invoke(
-        Command::new(binary).arg("--version"),
+        probe.arg("--version"),
         project,
         b"",
         process::ExecutionTimeouts::wall_only(Duration::from_secs(10)),
@@ -150,6 +153,7 @@ mod tests {
             &binary,
             r#"#!/bin/sh
 set -eu
+test "$HTTP_PROXY" = https://proxy.example:8888
 if [ "$1" = --version ]; then cat version; exit; fi
 printf '%s\n' "$@" > args
 cat > prompt
@@ -161,6 +165,7 @@ printf '%s\n' '{"event":"init"}' '{"event":"step_update","step_update":{"step_ty
             .enable_all()
             .build()?;
         let prompt = "--model\n\"hello\"\n{\"event\":\"user\"}";
+        let proxy = crate::WorkerProxy::parse(Some("https://proxy.example:8888"), None)?;
         let run = |edit, observe: &dyn Fn(&qiao_protocol::activity::Observation) -> Result<()>| {
             rt.block_on(execute(
                 ("agy-cli", &binary),
@@ -169,6 +174,7 @@ printf '%s\n' '{"event":"init"}' '{"event":"step_update","step_update":{"step_ty
                 edit,
                 ExecutionOptions {
                     model: Some("official-model"),
+                    worker_proxy: Some(&proxy),
                     reasoning_effort: Some("high"),
                     ..Default::default()
                 },

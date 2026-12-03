@@ -26,6 +26,7 @@ fn format_reasoning_effort_config(effort: &str) -> Result<String> {
     Ok(format!("model_reasoning_effort=\"{effort}\""))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn command(
     binary: &Path,
     project: &Path,
@@ -34,10 +35,12 @@ pub(super) async fn command(
     reasoning_effort: Option<&str>,
     cargo_target_dir: Option<&Path>,
     cache_env: &[(String, std::path::PathBuf)],
+    proxy: &crate::WorkerProxy,
     cancel: &dyn Fn() -> Result<bool>,
 ) -> Result<Command> {
     // External MCP tools run outside the model's shell sandbox. Disable each configured name.
     let mut list = Command::new(binary);
+    proxy.apply(&mut list);
     let features = [
         "--disable",
         "apps",

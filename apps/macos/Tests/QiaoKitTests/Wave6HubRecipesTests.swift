@@ -194,7 +194,7 @@ struct Wave6HubRecipesTests {
         struct Sample: RunStatusMonitorDataSource {
             let overview: ProjectRunsOverviewWire
             let details: FineInspectedRun?
-            func scanProjectRuns(projectPath: String, libraryPath: String) async throws -> ProjectRunsOverviewWire { overview }
+            func scanProjectRuns(projectPath: String?, libraryPath: String) async throws -> ProjectRunsOverviewWire { overview }
             func inspectRunDetails(databasePath: String) async throws -> FineInspectedRun {
                 guard let details else { throw QiaoAPIError(code: "operation_failed", message: "database is busy") }
                 return details

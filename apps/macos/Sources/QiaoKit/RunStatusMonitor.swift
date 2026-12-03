@@ -6,8 +6,8 @@ import os
 public struct DiscoveredProjectRun: Sendable, Equatable, Hashable, Identifiable {
     public var id: String { canonicalDatabasePath }
     public let canonicalDatabasePath: String
-    public let projectPath: String
-    public let base: String
+    public let projectPath: String?
+    public let base: String?
     public let branch: String?
     public let status: String
     public let taskCounts: [String: UInt64]
@@ -15,11 +15,12 @@ public struct DiscoveredProjectRun: Sendable, Equatable, Hashable, Identifiable 
     public var latestActivity: String?
     public var createdAt: String?
     public var approved: Bool?
+    public var driverState: String?
 
     public init(
         canonicalDatabasePath: String,
-        projectPath: String,
-        base: String,
+        projectPath: String?,
+        base: String?,
         branch: String?,
         status: String,
         taskCounts: [String: UInt64]
@@ -72,7 +73,7 @@ public struct FineInspectedRun: Sendable, Equatable {
 }
 
 public protocol RunStatusMonitorDataSource: Sendable {
-    func scanProjectRuns(projectPath: String, libraryPath: String) async throws -> ProjectRunsOverviewWire
+    func scanProjectRuns(projectPath: String?, libraryPath: String) async throws -> ProjectRunsOverviewWire
     func inspectRunDetails(databasePath: String) async throws -> FineInspectedRun
 }
 
@@ -85,7 +86,7 @@ public struct LiveRunStatusDataSource: RunStatusMonitorDataSource {
         self.catalogConfiguration = catalogConfiguration
     }
 
-    public func scanProjectRuns(projectPath: String, libraryPath: String) async throws -> ProjectRunsOverviewWire {
+    public func scanProjectRuns(projectPath: String?, libraryPath: String) async throws -> ProjectRunsOverviewWire {
         try await ProjectRunsScanner.scan(
             executableURL: executableURL,
             projectPath: projectPath,
@@ -174,6 +175,7 @@ public final class RunStatusMonitor {
 
     private var wasNeedingIntervention: Set<UUID> = []
     private var seededInterventionIDs: Set<UUID> = []
+    private var requiresProjectFilter = false
     private var cycleCounter: Int = 0
     private var tracker: RunAttentionTracker
 
@@ -182,6 +184,8 @@ public final class RunStatusMonitor {
     }
 
     public func reset() {
+        isProjectRunsSupported = true
+        requiresProjectFilter = false
         signaturesByCanonicalDB.removeAll()
         cachedUsagesByRunID.removeAll()
         wasNeedingIntervention.removeAll()
@@ -195,6 +199,7 @@ public final class RunStatusMonitor {
     public func performTick(
         runs: [RunRecord],
         managedLibraryPath: String,
+        externalProjectPaths: [String] = [],
         ignoredDiscoveredDatabases: Set<String>,
         activeViewedRunIDs: Set<UUID>,
         isAppActive: Bool,
@@ -225,139 +230,89 @@ public final class RunStatusMonitor {
         let allRegisteredCanonicalDBs = Set(runs.map { ProjectRunsScanner.canonicalPath($0.databasePath) })
         let canonicalIgnored = Set(ignoredDiscoveredDatabases.map { ProjectRunsScanner.canonicalPath($0) })
 
-        var tier1ByProject: [String: (rawProjectPath: String, groupKey: String, runs: [RunRecord])] = [:]
-        var fallbackQueue: [RunRecord] = []
-
-        for run in candidates {
-            if isProjectRunsSupported,
-               !run.isImported,
-               let projectPath = run.projectPath, !projectPath.isEmpty,
-               Self.isDatabaseInsideManagedLibrary(dbPath: run.databasePath, canonicalLibrary: canonicalLibrary) {
-                let canonicalProj = ProjectRunsScanner.canonicalPath(projectPath)
-                var entry = tier1ByProject[canonicalProj] ?? (projectPath, run.projectGroupKey, [])
-                entry.runs.append(run)
-                tier1ByProject[canonicalProj] = entry
-            } else {
-                fallbackQueue.append(run)
-            }
-        }
-
-        // Also scan projects that only have settled/active runs if they have a valid managed project path,
-        // so CLI-created unregistered runs in the same project are still discovered!
-        for run in runs where !run.isArchived {
-            if isProjectRunsSupported,
-               let projectPath = run.projectPath, !projectPath.isEmpty {
-                let canonicalProj = ProjectRunsScanner.canonicalPath(projectPath)
-                if tier1ByProject[canonicalProj] == nil {
-                    tier1ByProject[canonicalProj] = (projectPath, run.projectGroupKey, [])
-                }
-            }
-        }
-
         var mutableRuns = runs
         var didMutateRuns = false
         var fineInspectionTargets: [RunRecord] = []
         var pendingSignatures: [UUID: (path: String, signature: RunCoarseSignature)] = [:]
         var discoveredByProjectKey: [String: [DiscoveredProjectRun]] = [:]
 
-        // --- Tier 1: Coarse scan per project via `qiao project-runs` ---
-        if isProjectRunsSupported && !tier1ByProject.isEmpty {
-            for (canonicalProj, bucket) in tier1ByProject {
-                do {
-                    let overview = try await dataSource.scanProjectRuns(
-                        projectPath: bucket.rawProjectPath,
-                        libraryPath: canonicalLibrary
-                    )
-                    if overview.truncated {
-                        Self.logger.debug("project-runs overview truncated for project \(canonicalProj, privacy: .public)")
-                    }
-
-                    var overviewByCanonicalDB: [String: ProjectRunWire] = [:]
-                    for item in overview.runs {
-                        let cdb = ProjectRunsScanner.canonicalPath(item.database)
-                        overviewByCanonicalDB[cdb] = item
-
-                        // N2.4: Detect unregistered runs in this project
-                        if !allRegisteredCanonicalDBs.contains(cdb) && !canonicalIgnored.contains(cdb) {
-                            var discovered = DiscoveredProjectRun(
-                                canonicalDatabasePath: cdb,
-                                projectPath: overview.project,
-                                base: item.base,
-                                branch: item.branch,
-                                status: item.status,
-                                taskCounts: item.taskCounts
-                            )
-                            discovered.requestSummary = item.requestSummary
-                            discovered.latestActivity = item.latestActivity
-                            discovered.createdAt = item.createdAt
-                            discovered.approved = item.approved
-                            discoveredByProjectKey[bucket.groupKey, default: []].append(discovered)
-                        }
-                    }
-
-                    for run in bucket.runs {
-                        let cdb = ProjectRunsScanner.canonicalPath(run.databasePath)
-                        guard let sampled = overviewByCanonicalDB[cdb] else {
-                            if overview.truncated {
-                                fallbackQueue.append(run)
-                            }
-                            continue
-                        }
-
-                        // Preserve previous sampled values when `driverState` / `liveSessions` / `usage` are nil
-                        let prevSig = signaturesByCanonicalDB[cdb]
-                        var mergedSig = RunCoarseSignature(
-                            status: sampled.status,
-                            taskCounts: sampled.taskCounts,
-                            driverState: sampled.driverState ?? prevSig?.driverState,
-                            liveSessions: sampled.liveSessions ?? prevSig?.liveSessions
-                        )
-                        let hasQueuedTasks = (sampled.taskCounts["queued"] ?? 0) > 0
-                        if hasQueuedTasks { mergedSig.latestActivity = sampled.latestActivity ?? prevSig?.latestActivity }
-                        mergedSig.approved = sampled.approved ?? prevSig?.approved
-                        if let usage = sampled.usage {
-                            cachedUsagesByRunID[run.id] = usage
-                        }
-
-                        if let idx = mutableRuns.firstIndex(where: { $0.id == run.id }) {
-                            var updated = mutableRuns[idx]
-                            updated.lastKnownStatus = sampled.status
-                            updated.isApproved = sampled.approved ?? updated.isApproved
-                            updated.sidebarStatus.completed = sampled.taskCounts["completed"] ?? 0
-                            updated.sidebarStatus.claimed = sampled.taskCounts["claimed"] ?? 0
-                            updated.sidebarStatus.total = sampled.taskCounts.values.reduce(0, +)
-                            if let driver = sampled.driverState { updated.sidebarStatus.driverState = driver }
-                            if updated != mutableRuns[idx] {
-                                mutableRuns[idx] = updated
-                                didMutateRuns = true
-                            }
-                        }
-
-                        // Without model or per-role session facts in the overview, revisit queued
-                        // tasks periodically. This also advances the notification grace timer.
-                        let recheckQueued = hasQueuedTasks && runFallbackThisTick
-                        if prevSig != mergedSig || recheckQueued {
-                            pendingSignatures[run.id] = (cdb, mergedSig)
-                            fineInspectionTargets.append(run)
-                        }
-                    }
-                } catch ProjectRunsScanError.unsupportedSubcommand {
-                    isProjectRunsSupported = false
-                    fallbackQueue.append(contentsOf: bucket.runs)
-                } catch {
-                    // Transient scan error or missing library folder before first run is created
-                }
-            }
-        } else if !isProjectRunsSupported {
-            for (_, bucket) in tier1ByProject {
-                fallbackQueue.append(contentsOf: bucket.runs)
+        // New helpers return all projects (including standalone inboxes) in one bounded scan.
+        let overviews = await scanOverviews(library: canonicalLibrary, runs: runs,
+                                           externalProjectPaths: externalProjectPaths, dataSource: dataSource)
+        // Match older sidebar records that name the same repository through a symlink.
+        let knownProjects = Set(runs.compactMap(\.projectPath))
+        let displayedPaths = Dictionary(knownProjects.sorted().map { (ProjectRunsScanner.canonicalPath($0), $0) },
+                                        uniquingKeysWith: { first, _ in first })
+        var samples: [String: ProjectRunWire] = [:]
+        for overview in overviews {
+            if overview.truncated { Self.logger.debug("project-runs overview truncated") }
+            for item in overview.runs {
+                let cdb = ProjectRunsScanner.canonicalPath(item.database)
+                guard Self.isDatabaseInsideManagedLibrary(canonicalDB: cdb, canonicalLibrary: canonicalLibrary),
+                      samples[cdb] == nil else { continue }
+                samples[cdb] = item
+                guard !allRegisteredCanonicalDBs.contains(cdb), !canonicalIgnored.contains(cdb) else { continue }
+                // Older filtered responses carry the project only at the top level.
+                let root = item.project ?? overview.project
+                let project = root.map { displayedPaths[$0] ?? $0 }
+                var discovered = DiscoveredProjectRun(
+                    canonicalDatabasePath: cdb, projectPath: project, base: item.base,
+                    branch: item.branch, status: item.status, taskCounts: item.taskCounts
+                )
+                discovered.requestSummary = item.requestSummary
+                discovered.latestActivity = item.latestActivity
+                discovered.createdAt = item.createdAt
+                discovered.approved = item.approved
+                discovered.driverState = item.driverState
+                discoveredByProjectKey[RunRecord.projectGroupKey(for: project), default: []].append(discovered)
             }
         }
 
-        if runFallbackThisTick {
-            let existingIDs = Set(fineInspectionTargets.map(\.id))
-            for fb in fallbackQueue where !existingIDs.contains(fb.id) {
-                fineInspectionTargets.append(fb)
+        let truncated = overviews.contains(where: \.truncated)
+        for run in candidates {
+            let cdb = ProjectRunsScanner.canonicalPath(run.databasePath)
+            guard let sampled = samples[cdb] else {
+                let useFallback = !isProjectRunsSupported || truncated || run.isImported
+                    || (requiresProjectFilter && run.projectPath == nil)
+                    || !Self.isDatabaseInsideManagedLibrary(canonicalDB: cdb, canonicalLibrary: canonicalLibrary)
+                if useFallback && runFallbackThisTick { fineInspectionTargets.append(run) }
+                continue
+            }
+            // Preserve previous sampled values when `driverState` / `liveSessions` / `usage` are nil
+            let prevSig = signaturesByCanonicalDB[cdb]
+            var mergedSig = RunCoarseSignature(
+                status: sampled.status,
+                taskCounts: sampled.taskCounts,
+                driverState: sampled.driverState ?? prevSig?.driverState,
+                liveSessions: sampled.liveSessions ?? prevSig?.liveSessions
+            )
+            let hasQueuedTasks = (sampled.taskCounts["queued"] ?? 0) > 0
+            if hasQueuedTasks { mergedSig.latestActivity = sampled.latestActivity ?? prevSig?.latestActivity }
+            mergedSig.approved = sampled.approved ?? prevSig?.approved
+            if let usage = sampled.usage {
+                cachedUsagesByRunID[run.id] = usage
+            }
+
+            if let idx = mutableRuns.firstIndex(where: { $0.id == run.id }) {
+                var updated = mutableRuns[idx]
+                updated.lastKnownStatus = sampled.status
+                updated.isApproved = sampled.approved ?? updated.isApproved
+                updated.sidebarStatus.completed = sampled.taskCounts["completed"] ?? 0
+                updated.sidebarStatus.claimed = sampled.taskCounts["claimed"] ?? 0
+                updated.sidebarStatus.total = sampled.taskCounts.values.reduce(0, +)
+                if let driver = sampled.driverState { updated.sidebarStatus.driverState = driver }
+                if updated != mutableRuns[idx] {
+                    mutableRuns[idx] = updated
+                    didMutateRuns = true
+                }
+            }
+
+            // Without model or per-role session facts in the overview, revisit queued
+            // tasks periodically. This also advances the notification grace timer.
+            let recheckQueued = hasQueuedTasks && runFallbackThisTick
+            if prevSig != mergedSig || recheckQueued {
+                pendingSignatures[run.id] = (cdb, mergedSig)
+                fineInspectionTargets.append(run)
             }
         }
 
@@ -417,6 +372,38 @@ public final class RunStatusMonitor {
 
     // MARK: - Private Helpers
 
+    private func scanOverviews(library: String, runs: [RunRecord], externalProjectPaths: [String],
+                               dataSource: any RunStatusMonitorDataSource) async -> [ProjectRunsOverviewWire] {
+        guard isProjectRunsSupported else { return [] }
+        if !requiresProjectFilter {
+            do {
+                return [try await dataSource.scanProjectRuns(projectPath: nil, libraryPath: library)]
+            } catch ProjectRunsScanError.requiresProject {
+                requiresProjectFilter = true
+            } catch ProjectRunsScanError.unsupportedSubcommand {
+                isProjectRunsSupported = false
+                return []
+            } catch {
+                return []
+            }
+        }
+
+        let paths = runs.compactMap(\.projectPath) + externalProjectPaths
+        let projects = Set(paths.filter { !$0.isEmpty }.map(ProjectRunsScanner.canonicalPath))
+        var overviews: [ProjectRunsOverviewWire] = []
+        for project in projects.sorted() {
+            do {
+                overviews.append(try await dataSource.scanProjectRuns(projectPath: project, libraryPath: library))
+            } catch ProjectRunsScanError.unsupportedSubcommand {
+                isProjectRunsSupported = false
+                break
+            } catch {
+                continue // A missing or inaccessible project should not hide other projects.
+            }
+        }
+        return overviews
+    }
+
     private static func inspectBounded(
         targets: [RunRecord],
         maxConcurrency: Int,
@@ -457,9 +444,8 @@ public final class RunStatusMonitor {
         }
     }
 
-    private static func isDatabaseInsideManagedLibrary(dbPath: String, canonicalLibrary: String) -> Bool {
+    private static func isDatabaseInsideManagedLibrary(canonicalDB: String, canonicalLibrary: String) -> Bool {
         guard !canonicalLibrary.isEmpty else { return false }
-        let canonicalDB = ProjectRunsScanner.canonicalPath(dbPath)
         let prefix = canonicalLibrary.hasSuffix("/") ? canonicalLibrary : (canonicalLibrary + "/")
         return canonicalDB.hasPrefix(prefix)
     }

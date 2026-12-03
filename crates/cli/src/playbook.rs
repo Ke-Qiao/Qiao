@@ -303,7 +303,8 @@ fn replace(dir: &File, text: &str) -> Result<()> {
 }
 
 pub fn distill(project: &Path, library: &Path, write: bool) -> Result<Proposal> {
-    let scan = project_runs::scan(project, library, |_, db, _| {
+    let project = git::project(project)?.root;
+    let scan = project_runs::scan(Some(&project), library, |_, db, _| {
         db.consistent_read(|| candidates(db))
     })?;
     let scanned_runs = scan.runs.len();
@@ -317,14 +318,14 @@ pub fn distill(project: &Path, library: &Path, write: bool) -> Result<Proposal> 
     recurring.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let candidates: Vec<_> = recurring.into_iter().map(|(_, line)| line).collect();
     let locked = if write {
-        let dir = directory(&scan.project, true)?.context("missing playbook directory")?;
+        let dir = directory(&project, true)?.context("missing playbook directory")?;
         Some(Flock::lock(dir, FlockArg::LockExclusive).map_err(|(_, e)| e)?)
     } else {
         None
     };
     let existing = match &locked {
         Some(dir) => read_file(dir)?,
-        None => directory(&scan.project, false)?
+        None => directory(&project, false)?
             .map(|d| read_file(&d))
             .transpose()?
             .flatten(),
@@ -339,7 +340,7 @@ pub fn distill(project: &Path, library: &Path, write: bool) -> Result<Proposal> 
         written = true;
     }
     Ok(Proposal {
-        path: scan.project.join(".qiao").join(NAME),
+        path: project.join(".qiao").join(NAME),
         markdown,
         candidates,
         omitted_candidates,

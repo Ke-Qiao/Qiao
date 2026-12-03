@@ -83,7 +83,7 @@ public enum QiaoSettingsCategory: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum SettingsSearchTopic: CaseIterable {
-    case workers, menuBar
+    case workers, menuBar, workerProxy
     case appearance, launch, motion, backend, adapters, mcp, models, discovery, notifications, storage, templates, about
 
     private var keywords: String {
@@ -95,9 +95,10 @@ enum SettingsSearchTopic: CaseIterable {
         case .motion: "常规 减弱动态效果 动画 脉冲 reduce motion animation"
         case .backend: "常规 后端引擎 qiao 可执行文件 路径 自动检测 backend executable path cargo"
         case .adapters: "代理与服务 编码代理 运行时 后台执行器 环境诊断 重新检测 连接 安装 AGY CLI agy-cli Antigravity Claude Code Codex Aider agent doctor runtime"
+        case .workerProxy: "代理与服务 Worker 代理 跟随环境 直连 忽略环境代理 自定义代理 跳过代理 网络 HTTP HTTPS SOCKS5 SOCKS5H NO_PROXY config.toml"
         case .mcp: "代理与服务 MCP 接入服务 服务器 运行库 连接命令 配置 编码 规划 汇报 复制 AGY JSON library setup server"
         case .models: "模型 模型目录 来源 可选模型 应用 还原 角色 默认 偏好 推理深度 Magpie CLI JSON Codex Claude AGY agy-cli model catalog effort"
-        case .discovery: "会话发现 自动读取 本机 项目 会话扫描 只读 Codex Claude Antigravity AGY session discovery project"
+        case .discovery: "会话发现 自动读取 本机 项目 会话扫描 自动导入 运行 侧栏 未导入 Runs 只读 Codex Claude Antigravity AGY session discovery project"
         case .notifications: "通知与数据 提醒 角标 程序坞 数据库 访达 模板 存储 需我处理 待选模型 待合入 已中断 集成失败 notification dock badge finder storage"
         case .storage: "通知与数据 存储 磁盘 空间 工作树 清理 预演 回收 Runs storage cleanup gc worktree"
         case .templates: "通知与数据 模板管理 管线 预设 重命名 编辑 复制 导出 删除 template rename duplicate export JSON"
@@ -123,6 +124,7 @@ public struct QiaoSettingsView: View {
     @AppStorage("io.qiao.reduceFlowMotion") private var reduceFlowMotion = false
     @AppStorage("io.qiao.showMenuBarCompanion") private var showMenuBarCompanion = true
     @AppStorage(BackendLocator.userDefaultsKey) private var customExecutablePath = ""
+    @AppStorage(WorkbenchStore.autoImportManagedRunsKey) private var autoImportManagedRuns = true
     @AppStorage(WorkbenchStore.externalDiscoveryEnabledKey) private var externalDiscoveryEnabled = true
     @AppStorage(RunAttentionNotifier.notificationsEnabledKey) private var notificationsEnabled = true
     @AppStorage(RunAttentionNotifier.dockBadgeEnabledKey) private var dockBadgeEnabled = true
@@ -421,6 +423,12 @@ public struct QiaoSettingsView: View {
             }
         }
 
+        if matches(.workerProxy) {
+            WorkerProxySettings {
+                if !store.isPreview { applyBackendConfiguration(to: store) }
+            }
+        }
+
         if showMCP {
             let sampleCommand = store.mcpCommandString(forRole: "agy")
                 ?? "\(store.resolvedExecutableURL?.path(percentEncoded: false).abbreviatingHome ?? "qiao") --db <运行数据库> mcp --agent agy"
@@ -684,6 +692,16 @@ public struct QiaoSettingsView: View {
             let roots = ExternalAgentDiscovery.SearchRoots()
             let claudeProjects = roots.claudeDirectory.appendingPathComponent("projects", isDirectory: true)
             let fm = FileManager.default
+
+            SettingsSectionGroup(title: "运行发现") {
+                SettingsRow(title: "自动导入运行到侧栏", subtitle: "发现 Qiao 运行目录中的新运行时自动添加；关闭后可在项目的「未导入」列表中选择。") {
+                    SettingsBooleanPill(isOn: $autoImportManagedRuns)
+                        .accessibilityLabel("自动导入运行到侧栏")
+                        .onChange(of: autoImportManagedRuns) { _, _ in
+                            Task { await store.runBackgroundMonitorTick() }
+                        }
+                }
+            }
 
             SettingsSectionGroup(title: "主页与侧栏会话聚合") {
                 SettingsRow(
@@ -1191,6 +1209,94 @@ struct SettingsSegmentedPill<Value: Hashable>: View {
         .background(Palette.well, in: trackShape)
         .overlay {
             trackShape.strokeBorder(Palette.hairline, lineWidth: 0.6)
+        }
+    }
+}
+
+private struct WorkerProxySettings: View {
+    let applied: () -> Void
+    @State private var saved = WorkerProxyConfiguration.load()
+    @State private var draft = WorkerProxyConfiguration.load()
+    @State private var error: String?
+    @State private var revealAddress = false
+
+    var body: some View {
+        SettingsSectionGroup(title: "Worker 网络") {
+            SettingsRow(
+                title: "Worker 代理",
+                actionLinkTitle: saved.mode == nil ? nil : "恢复默认",
+                onActionLink: saved.mode == nil ? nil : { apply(WorkerProxyConfiguration()) },
+                subtitle: saved.mode == nil
+                    ? "当前使用环境或 config.toml 的配置。"
+                    : "设置用于下次启动的本机后台执行器。"
+            ) {
+                SettingsSegmentedPill(
+                    options: [(.inherit, "跟随环境"), (.direct, "直连（忽略环境代理）"), (.custom, "自定义代理")],
+                    selection: Binding<WorkerProxyConfiguration.Mode>(
+                        get: { draft.mode ?? .inherit }, set: { draft.mode = $0 }
+                    )
+                )
+            }
+
+            if draft.mode == .custom {
+                SettingsRow(title: "代理地址", subtitle: "支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H") {
+                    let containsCredentials = URLComponents(string: draft.url)?.user != nil
+                    HStack(spacing: Space.s) {
+                        Group {
+                            if containsCredentials && !revealAddress {
+                                SecureField("http://127.0.0.1:7890", text: $draft.url)
+                            } else {
+                                TextField("http://127.0.0.1:7890", text: $draft.url)
+                            }
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .font(Typo.mono)
+                        .accessibilityLabel("代理地址")
+                        .help("完整代理地址会保存在本机 Qiao 偏好设置中。")
+                        if containsCredentials {
+                            Button {
+                                revealAddress.toggle()
+                            } label: {
+                                Image(systemName: revealAddress ? "eye.slash" : "eye")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(revealAddress ? "隐藏代理地址" : "显示代理地址")
+                        }
+                    }
+                    .frame(maxWidth: 300)
+                }
+                SettingsRow(title: "NO_PROXY", subtitle: "用逗号分隔跳过代理的地址。留空沿用已有配置。") {
+                    TextField("localhost,127.0.0.1", text: $draft.noProxy)
+                        .textFieldStyle(.roundedBorder)
+                        .font(Typo.mono)
+                        .accessibilityLabel("NO_PROXY")
+                        .frame(maxWidth: 300)
+                }
+            }
+
+            if draft != saved {
+                SettingsRow(title: "未应用的更改", subtitle: error ?? "应用后，下次启动的本机后台执行器会使用此设置。") {
+                    HStack(spacing: Space.s) {
+                        SettingsActionPill(title: "还原") { draft = saved }
+                        SettingsActionPill(title: "应用", prominent: true) { apply(draft) }
+                    }
+                }
+            }
+        }
+        .onChange(of: draft) { _, _ in error = nil }
+        .onChange(of: draft.mode) { _, _ in revealAddress = false }
+    }
+
+    private func apply(_ configuration: WorkerProxyConfiguration) {
+        do {
+            try configuration.save()
+            saved = .load()
+            draft = saved
+            revealAddress = false
+            error = nil
+            applied()
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 }

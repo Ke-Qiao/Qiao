@@ -5,10 +5,12 @@ mod discovery;
 pub mod models;
 mod observer;
 mod process;
+mod proxy;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use claude::ClaudeToolsProfile;
 pub use discovery::{Agent, desktop_app, discover, doctor, executable};
+pub use proxy::WorkerProxy;
 use qiao_protocol::activity::Observation;
 pub use qiao_sys::supervisor::ExecutionTimeouts;
 use std::{path::Path, time::Duration};
@@ -27,6 +29,7 @@ pub struct ExecutionOptions<'a> {
     pub timeouts: ExecutionTimeouts,
     pub codex_cargo_target_dir: Option<&'a Path>,
     pub cache_env: &'a [(String, std::path::PathBuf)],
+    pub worker_proxy: Option<&'a WorkerProxy>,
     pub claude_tools_profile: Option<ClaudeToolsProfile>,
 }
 
@@ -38,6 +41,7 @@ impl Default for ExecutionOptions<'_> {
             timeouts: DEFAULT_AGENT_TIMEOUTS,
             codex_cargo_target_dir: None,
             cache_env: &[],
+            worker_proxy: None,
             claude_tools_profile: None,
         }
     }
@@ -213,6 +217,14 @@ async fn execute(
     if let Some(effort) = options.reasoning_effort {
         qiao_protocol::validate_agent_reasoning_effort(agent, effort)?;
     }
+    let env_proxy;
+    let proxy = match options.worker_proxy {
+        Some(proxy) => proxy,
+        None => {
+            env_proxy = WorkerProxy::from_env(None, None)?;
+            &env_proxy
+        }
+    };
     let mut cmd = match agent {
         "codex" => {
             codex::command(
@@ -223,6 +235,7 @@ async fn execute(
                 options.reasoning_effort,
                 options.codex_cargo_target_dir,
                 options.cache_env,
+                proxy,
                 cancel,
             )
             .await?
@@ -245,6 +258,7 @@ async fn execute(
                 edit,
                 options.model,
                 options.reasoning_effort,
+                proxy,
                 cancel,
             )
             .await?
@@ -258,6 +272,7 @@ async fn execute(
         cmd.env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_REPLACE_OBJECTS", "1");
     }
+    proxy.apply(&mut cmd);
     let agy_input;
     let input = if agent == "agy-cli" {
         agy_input = agy::prompt(instruction)?;
@@ -346,6 +361,10 @@ fi
             &binary,
             r#"#!/bin/sh
 set -eu
+for proxy in "$HTTP_PROXY" "$HTTPS_PROXY" "$http_proxy" "$https_proxy"; do
+  test "$proxy" = socks5h://proxy.example:1234
+done
+test "$NO_PROXY" = localhost && test "$no_proxy" = localhost
 case "$1" in
   mcp) for arg in "$@"; do test "$arg" != "--model"; done
        printf '[{"name":"calendar-demo"}]\n'; exit ;;
@@ -366,6 +385,8 @@ printf "%s\n" "$result"
             .enable_all()
             .build()
             .unwrap();
+        let proxy =
+            WorkerProxy::parse(Some("socks5h://proxy.example:1234"), Some("localhost")).unwrap();
         for agent in ["codex", "claude"] {
             for edit in [false, true] {
                 let prompt = "-h\nDo not treat `quotes` as shell syntax";
@@ -380,6 +401,7 @@ printf "%s\n" "$result"
                             edit,
                             ExecutionOptions {
                                 model: selected,
+                                worker_proxy: Some(&proxy),
                                 ..Default::default()
                             },
                             &|| Ok(false),
@@ -618,6 +640,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
                 None,
                 None,
                 &[],
+                &WorkerProxy::default(),
                 &|| Ok(false),
             ))
         };
@@ -657,6 +680,7 @@ case "$1" in
   --version) echo '1.5.21'; exit 0;;
 esac
 if test "$(cat exit-code)" = 0; then cat >/dev/null; else exec 0<&-; fi
+echo 'HTTP CONNECT failed at http://private-user:private-password@proxy.test with HTTP 407' >&2
 printf '%06000d\nAPI_KEY=private-stderr\nlast stderr line\n' 0 >&2
 case "$1" in
   exec) echo '{"type":"turn.failed","error":{"message":"Bearer private-turn denied by provider"}}';;
@@ -690,6 +714,14 @@ exit "$(cat exit-code)"
                     .to_string();
                 assert!(
                     error.contains("denied by provider") && error.contains("last stderr line"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("HTTP CONNECT failed") && error.contains("HTTP 407"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("worker_proxy") && error.contains("Settings"),
                     "{error}"
                 );
                 assert!(error.contains("[REDACTED:") && !error.contains("private-"));

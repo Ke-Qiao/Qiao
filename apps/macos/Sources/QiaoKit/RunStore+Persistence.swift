@@ -77,6 +77,11 @@ extension WorkbenchStore {
     // MARK: - Sidebar Management, Metadata Sync & Persistence
 
     public func removeRunFromSidebar(_ id: UUID) {
+        guard let record = runs.first(where: { $0.id == id }) else { return }
+        let database = ProjectRunsScanner.canonicalPath(record.databasePath)
+        if database.hasPrefix(ProjectRunsScanner.canonicalPath(managedRunsRootURL.path) + "/") {
+            ignoreDiscoveredDatabase(database)
+        }
         runs.removeAll { $0.id == id }
         savePersistedRuns()
         if selectedRunID == id {
@@ -122,6 +127,48 @@ extension WorkbenchStore {
             }
         }
         savePersistedRuns()
+    }
+
+    func applyDiscoveredRuns(_ groups: [String: [DiscoveredProjectRun]]) {
+        // Selection, manual imports and ignore decisions may have changed during the scan.
+        let registered = Set(runs.map { ProjectRunsScanner.canonicalPath($0.databasePath) }).union(creatingDatabasePaths)
+        let eligible = groups.compactMapValues { items -> [DiscoveredProjectRun]? in
+            let visible = items.filter {
+                !registered.contains($0.canonicalDatabasePath) && !ignoredDiscoveredDatabases.contains($0.canonicalDatabasePath)
+            }
+            return visible.isEmpty ? nil : visible
+        }
+        guard autoImportManagedRuns else {
+            discoveredProjectRuns = eligible
+            return
+        }
+        discoveredProjectRuns = [:]
+        let newlyDiscovered = eligible.values.flatMap { $0 }.sorted {
+            if $0.latestActivity != $1.latestActivity { return ($0.latestActivity ?? "") > ($1.latestActivity ?? "") }
+            return $0.canonicalDatabasePath < $1.canonicalDatabasePath
+        }
+        let newRecords = newlyDiscovered.map { item in
+            let database = URL(fileURLWithPath: item.canonicalDatabasePath)
+            let stem = database.deletingPathExtension().lastPathComponent
+            let folder = database.deletingLastPathComponent()
+            let fallbackTitle = ["run", "inbox", "tasks"].contains(stem) ? folder.lastPathComponent : stem
+            var record = RunRecord(
+                title: item.requestSummary ?? fallbackTitle, databasePath: item.canonicalDatabasePath,
+                workDirPath: folder.appendingPathComponent("\(stem)-worktrees").path,
+                projectPath: item.projectPath, checkCommand: [],
+                lastKnownStatus: item.status, isApproved: item.approved == true, isImported: true
+            )
+            if let raw = item.createdAt, let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) {
+                record.createdAt = date
+            }
+            record.sidebarStatus.completed = item.completedTasks
+            record.sidebarStatus.claimed = item.taskCounts["claimed"] ?? 0
+            record.sidebarStatus.total = item.totalTasks
+            record.sidebarStatus.driverState = item.driverState
+            record.isUnread = record.needsAttention || ["pending", "running"].contains(item.status)
+            return record
+        }
+        runs.insert(contentsOf: newRecords, at: 0)
     }
 
     public func ignoreDiscoveredDatabase(_ canonicalDatabasePath: String) {
@@ -387,7 +434,7 @@ extension WorkbenchStore {
               let decoded = try? JSONDecoder().decode([String].self, from: data) else {
             return
         }
-        ignoredDiscoveredDatabases = Set(decoded)
+        ignoredDiscoveredDatabases = Set(decoded.map(ProjectRunsScanner.canonicalPath))
     }
 
     func saveIgnoredDatabases() {
