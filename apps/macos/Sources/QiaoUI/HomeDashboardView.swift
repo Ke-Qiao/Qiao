@@ -7,6 +7,7 @@ struct HomeLaunchDraft {
     private(set) var projectPath: String?
     private(set) var suggestion = RepositoryCheckSuggestion()
     var checkCommand = ""
+    var dispatch = DispatchWire.autoDefaults
 
     @MainActor mutating func selectProject(_ path: String, in store: WorkbenchStore) {
         projectPath = path
@@ -16,15 +17,19 @@ struct HomeLaunchDraft {
 
     fileprivate var project: String? { projectPath.flatMap { $0.isEmpty ? nil : $0 } }
     private var arguments: [String] { project == nil ? [] : PipelinePresets.tokenizeCommand(checkCommand) }
-    var canLaunch: Bool {
-        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        if let first = arguments.first { return !first.isEmpty }
-        return project == nil || suggestion.configurationFile != nil
+    var launchIssue: String? {
+        if request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "先描述你要完成的事情。" }
+        if project != nil && dispatch.agents.isEmpty { return "请在派发设置中至少选择一个编码助手。" }
+        if project != nil && (arguments.first?.isEmpty ?? (suggestion.configurationFile == nil)) {
+            return "请填写集成检查命令，或在仓库中提供检查配置。"
+        }
+        return nil
     }
 
     @MainActor func launch(in store: WorkbenchStore) async throws {
-        guard canLaunch else { throw QiaoAPIError(code: "incomplete_draft", message: "请填写任务目标和集成检查。") }
+        if let launchIssue { throw QiaoAPIError(code: "incomplete_draft", message: launchIssue) }
         try await store.createAutoOrchestratedRun(title: "", request: request, projectPath: project,
+                                                 dispatch: dispatch.overrideForAutoRun(hasProject: project != nil),
                                                  checkCommand: arguments, autoStartDriver: true)
     }
 
@@ -319,6 +324,8 @@ struct HomeDashboardView: View {
             Divider().opacity(0.6)
 
             if !selectedProjectPath.isEmpty {
+                AutoDispatchSettings(dispatch: $draft.dispatch)
+
                 HStack(spacing: Space.s) {
                     Label("集成检查", systemImage: "checkmark.shield")
                         .labelStyle(CompactLabelStyle())
@@ -414,12 +421,11 @@ struct HomeDashboardView: View {
 
     private func launchAutonomous() {
         guard !isLaunching else { return }
-        guard draft.canLaunch else {
+        if let issue = draft.launchIssue {
+            launchError = issue
             if draft.request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                launchError = "先描述你要完成的事情。"
                 focusedField = .request
-            } else {
-                launchError = "请填写集成检查命令，或在仓库中提供检查配置。"
+            } else if !draft.dispatch.agents.isEmpty {
                 focusedField = .check
             }
             return

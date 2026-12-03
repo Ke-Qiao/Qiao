@@ -254,7 +254,7 @@ MainActor.assumeIsolated {
             let store = DemoData.makeStore(.welcome)
             render("6-welcome-\(suffix)", size: size, dark: dark) { QiaoRootView(store: store, ui: UIState()) }
         }
-        // 7. Composer sheet (with Auto-Orchestrate + default inline horizontal custom pipeline editor)
+        // 7. New run composer with the default autonomous workflow
         do {
             let store = DemoData.makeStore(.welcome)
             render("7-composer-\(suffix)", size: CGSize(width: 880, height: 760), dark: dark, window: false) {

@@ -84,11 +84,12 @@ private struct SubmitOpPayload: Encodable, Sendable {
     var pipeline: PipelineWire?
     var request: String
     let project: String?
+    var dispatch: DispatchWire?
     var contextCapsule: ContextCapsuleWire?
     var disablePlaybook: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case op, pipeline, request, project, contextCapsule = "context_capsule", disablePlaybook = "disable_playbook"
+        case op, pipeline, request, project, dispatch, contextCapsule = "context_capsule", disablePlaybook = "disable_playbook"
     }
 }
 
@@ -431,10 +432,16 @@ public actor QiaoIPCClient {
 
     public func submitAuto(
         request: String,
-        projectPath: String?, contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false
+        projectPath: String?, dispatch: DispatchWire? = nil,
+        contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false
     ) async throws -> [String: Int64] {
-        try await submit(SubmitOpPayload(op: "submit_auto", request: request, project: projectPath,
-                                         contextCapsule: contextCapsule, disablePlaybook: disablePlaybook ? true : nil))
+        do {
+            return try await submit(SubmitOpPayload(op: "submit_auto", request: request, project: projectPath, dispatch: dispatch,
+                                                    contextCapsule: contextCapsule, disablePlaybook: disablePlaybook ? true : nil))
+        } catch let error as QiaoAPIError where dispatch != nil && error.code == "invalid_request"
+            && (error.isUnsupportedOperation || error.message.hasPrefix("unknown field `dispatch`")) {
+            throw QiaoAPIError(code: "unsupported_dispatch", message: "请更新 Qiao 后端，以使用所选的助手和子任务上限。")
+        }
     }
 
     // Rust rejects unknown fields before dispatch. Only this rejection is safe to retry.

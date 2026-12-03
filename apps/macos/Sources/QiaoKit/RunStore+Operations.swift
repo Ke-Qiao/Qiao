@@ -338,6 +338,7 @@ extension WorkbenchStore {
         title: String,
         request: String,
         projectPath: String?,
+        dispatch: DispatchWire? = nil,
         checkCommand: [String],
         previewOptions: PreviewGateOptions = .init(),
         requireModelChoice: Bool = false,
@@ -357,7 +358,7 @@ extension WorkbenchStore {
         defer { Task { await client.close() } }
 
         do {
-            _ = try await client.submitAuto(request: request, projectPath: normalizedProject,
+            _ = try await client.submitAuto(request: request, projectPath: normalizedProject, dispatch: dispatch,
                                             contextCapsule: contextCapsule, disablePlaybook: disablePlaybook)
         } catch {
             if Self.isUnsupportedOperationError(error) {

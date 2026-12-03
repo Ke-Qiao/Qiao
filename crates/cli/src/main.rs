@@ -746,6 +746,7 @@ fn main() -> Result<ExitCode> {
             api::Operation::SubmitAuto {
                 project,
                 request,
+                dispatch: None,
                 context_capsule: capsule.as_deref().map(playbook::capsule_file).transpose()?,
                 disable_playbook,
             },

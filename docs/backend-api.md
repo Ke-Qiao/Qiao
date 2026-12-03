@@ -37,7 +37,7 @@
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
 | `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填）、可选 `context_capsule` 和 `disable_playbook` | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
-| `submit_auto` | `request`（需求文字）、可选 `project`、`context_capsule` 和 `disable_playbook` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)，原生 AGY 规划节点按目标发布分工和依赖。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行。 |
+| `submit_auto` | `request`（需求文字）、可选 `project`、`dispatch`、`context_capsule` 和 `disable_playbook` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)。可用 `"dispatch":{"agents":["claude"],"max_tasks":1}` 限制规划节点能派给哪些助手、最多创建几项子任务。省略时沿用模板默认值。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行，此时传入派工限制会报错。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
 | `start` | 可选 `project`、`work_dir`、正整数 `concurrency`、`check` 或 `checks`、`worktree_setup`、`check_idle_timeout_secs`、`check_wall_timeout_secs`、`snapshot_command`、`snapshot_dir`、`preview_command` | 启动后台驱动并返回取得锁的进程状态。可省略已绑定的项目。集成任务需要一条命令或一组检查。单条命令保持 argv 边界，例如 `["cargo","test","--offline"]`。多步格式见下方项目配置。 |
 | `run_config` | 无 | 已保存的启动参数，含绝对路径 `project`、`work_dir` 和原样的 `check`，以及生效的可选并发、超时、`checks`、`worktree_setup` 和视觉预览设置。未启动过返回 `null`。 |

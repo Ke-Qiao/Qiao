@@ -1,9 +1,12 @@
 //! Versioned local IPC for trusted desktop clients. A connection is bound to
 //! one run by the spawning process. Dropping the pipe does not stop a driver.
 use crate::{RunOptions, backend, background, check_log, inventory};
-use anyhow::{Result, ensure};
-use qiao_core::review::{DeliveryMode, DeliveryOptions};
-use qiao_core::{Inbox, pipeline::Pipeline};
+use anyhow::{Context, Result, ensure};
+use qiao_core::{
+    Inbox,
+    pipeline::{Dispatch, Pipeline},
+    review::{DeliveryMode, DeliveryOptions},
+};
 use serde::Deserialize;
 use serde_json::{Value, json, to_value};
 use std::io::{self, BufRead, Read, Write};
@@ -105,6 +108,7 @@ pub(super) enum Operation {
     SubmitAuto {
         request: String,
         project: Option<PathBuf>,
+        dispatch: Option<Dispatch>,
         context_capsule: Option<qiao_core::capsule::ContextCapsule>,
         #[serde(default)]
         disable_playbook: bool,
@@ -333,10 +337,19 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::SubmitAuto {
             request,
             project,
+            dispatch,
             context_capsule,
             disable_playbook,
         } => {
             let mut pipeline = crate::templates::auto(project.is_some())?;
+            if let Some(dispatch) = dispatch {
+                let limits = pipeline
+                    .nodes
+                    .iter_mut()
+                    .find_map(|node| node.dispatch.as_mut())
+                    .context("automatic dispatch settings require a project")?;
+                *limits = dispatch;
+            }
             pipeline.set_handoff(context_capsule, disable_playbook)?;
             to_value(backend::submit(db, pipeline, &request, project.as_deref())?)?
         }

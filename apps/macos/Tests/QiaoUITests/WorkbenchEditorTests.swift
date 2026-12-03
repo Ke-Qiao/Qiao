@@ -104,10 +104,14 @@ struct WorkbenchEditorTests {
         let ui = UIState()
         var draft = HomeLaunchDraft()
         draft.selectProject(repo.path, in: store)
-        #expect(!draft.canLaunch && draft.checkCommand == "swift test")
+        #expect(draft.launchIssue != nil && draft.checkCommand == "swift test")
         draft.request = "Ship this\nwith checks."
         draft.checkCommand = "make 'two words'"
-        #expect(draft.canLaunch)
+        #expect(draft.launchIssue == nil)
+        draft.dispatch = DispatchWire(agents: [], maxTasks: 1)
+        #expect(draft.launchIssue != nil)
+        draft.dispatch.agents = ["claude"]
+        #expect(draft.launchIssue == nil)
         draft.customize(in: ui)
         #expect(ui.prefilledOrchestrationMode == "custom" && ui.prefilledRequest == draft.request)
         #expect(ui.prefilledProjectPath == repo.path && ui.prefilledCheck == ["make", "two words"] && store.runs.isEmpty)
@@ -121,9 +125,12 @@ struct WorkbenchEditorTests {
         }
         #expect(trace.compactMap { $0["op"] as? String } == ["submit_auto", "start"])
         #expect(trace[0]["request"] as? String == draft.request && trace[0]["project"] as? String == repo.path)
+        let dispatch = try #require(trace[0]["dispatch"] as? [String: Any])
+        #expect(dispatch["agents"] as? [String] == ["claude"] && dispatch["max_tasks"] as? Int == 1)
         #expect(trace[1]["work_dir"] as? String == run.workDirPath && trace[1]["check"] as? [String] == run.checkCommand)
         draft.selectProject("", in: store)
-        #expect(draft.checkCommand.isEmpty && draft.canLaunch)
+        draft.dispatch.agents = []
+        #expect(draft.checkCommand.isEmpty && draft.launchIssue == nil)
         await store.detach()
     }
 }

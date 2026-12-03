@@ -4,8 +4,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum ComposerOrchestrationMode: String, CaseIterable, Identifiable {
-    case customPipeline = "custom"
     case autoDesign = "auto"
+    case customPipeline = "custom"
     case singleTask = "single"
 
     var id: String { rawValue }
@@ -21,7 +21,7 @@ enum ComposerOrchestrationMode: String, CaseIterable, Identifiable {
     var summary: String {
         switch self {
         case .customPipeline: return "在下方横向画布直接查看、增删阶段或切换协作预设。"
-        case .autoDesign: return "只需描述你想做的事，程序自动设计角色分工与阶段拓扑。"
+        case .autoDesign: return "描述目标，由 Qiao 拆分任务并选择助手。"
         case .singleTask: return "让本机代理执行一项文本任务，或交给 MCP 会话领取。"
         }
     }
@@ -33,11 +33,6 @@ enum ComposerOrchestrationMode: String, CaseIterable, Identifiable {
         case .singleTask: return "tray"
         }
     }
-}
-
-private enum BuiltinPresetKind: String, Equatable {
-    case team
-    case dispatch
 }
 
 struct ComposerSheet: View {
@@ -59,13 +54,13 @@ struct ComposerSheet: View {
     @State private var usePlaybook = true
     @State private var title = ""
     @State private var projectPath = ""
-    @State private var mode: ComposerOrchestrationMode = .customPipeline
+    @State private var mode: ComposerOrchestrationMode = .autoDesign
+    @State private var autoDispatch = DispatchWire.autoDefaults
 
-    // Inline horizontal custom pipeline state (displayed directly in Composer by default)
+    // Inline horizontal custom pipeline state
     @State private var editorModel = PipelineEditorModel(pipeline: PipelinePresets.teamPipeline)
     @State private var selectedNodeIndex = 0
     @State private var validationState: PipelineValidationState = .valid(stages: 4)
-    @State private var activeBuiltinPreset: BuiltinPresetKind? = .team
     @State private var activeRecipe: RecipeWire?
     @State private var selectedSavedTemplateID: UUID?
     @State private var importedFileName: String?
@@ -92,6 +87,10 @@ struct ComposerSheet: View {
 
     fileprivate var minimumSize: CGSize { appendingTo == nil ? CGSize(width: 650, height: 440) : CGSize(width: 450, height: 300) }
     fileprivate var initialSize: CGSize { appendingTo == nil ? CGSize(width: 880, height: 760) : CGSize(width: 560, height: 400) }
+    var initialOrchestrationMode: ComposerOrchestrationMode {
+        if initialPipeline != nil { return .customPipeline }
+        return initialMode.flatMap(ComposerOrchestrationMode.init(rawValue:)) ?? .autoDesign
+    }
     private func close() { if let closeSheet { closeSheet() } else { dismiss() } }
 
     var body: some View {
@@ -170,18 +169,12 @@ struct ComposerSheet: View {
             if !initialRequest.isEmpty {
                 request = initialRequest
             }
-            if let initialMode, let parsed = ComposerOrchestrationMode(rawValue: initialMode) {
-                mode = parsed
-            } else {
-                // Default directly to inline custom pipeline editor per user preference
-                mode = .customPipeline
-            }
+            mode = initialOrchestrationMode
             if let initialProjectPath, !initialProjectPath.isEmpty {
                 setProject(URL(fileURLWithPath: initialProjectPath))
             }
             if let initialPipeline {
                 loadPipeline(initialPipeline)
-                activeBuiltinPreset = nil
             }
             if let initialCheck { checkOverride = PipelinePresets.displayCommand(initialCheck) }
             if let initialPreviewOptions { previewCommands = PreviewCommandDraft(initialPreviewOptions) }
@@ -195,13 +188,7 @@ struct ComposerSheet: View {
         }
         .onChange(of: projectPath) { _, path in ui?.prefilledProjectPath = path.isEmpty ? nil : path }
         .onChange(of: editorModel) { _, newValue in
-            // If user edits nodes after picking a preset, clear strict preset highlight if diverged
             let wire = newValue.toPipelineWire()
-            if activeBuiltinPreset == .team && wire != PipelinePresets.teamPipeline {
-                activeBuiltinPreset = nil
-            } else if activeBuiltinPreset == .dispatch && wire != PipelinePresets.dynamicDispatchPipeline() {
-                activeBuiltinPreset = nil
-            }
             if let savedID = selectedSavedTemplateID,
                let saved = store.templateStore.templates.first(where: { $0.id == savedID }),
                saved.pipeline != wire {
@@ -369,7 +356,6 @@ struct ComposerSheet: View {
                         symbol: item.symbol,
                         title: item.title,
                         summary: item.summary,
-                        badge: item == .autoDesign ? "新" : nil,
                         isSelected: mode == item
                     ) {
                         mode = item
@@ -382,6 +368,9 @@ struct ComposerSheet: View {
                 inlineCustomPipelineSection
             case .autoDesign:
                 autoDesignPreviewCard
+                if !projectPath.isEmpty {
+                    AutoDispatchSettings(dispatch: $autoDispatch)
+                }
             case .singleTask:
                 singleRoleStrip
             }
@@ -403,18 +392,10 @@ struct ComposerSheet: View {
                         symbol: "person.2",
                         title: "并行协作",
                         subtitle: "4 阶段",
-                        isSelected: activeBuiltinPreset == .team && selectedSavedTemplateID == nil && importedFileName == nil
+                        isSelected: activeRecipe == nil && selectedSavedTemplateID == nil && importedFileName == nil
+                            && currentCustomPipeline == PipelinePresets.teamPipeline
                     ) {
-                        loadBuiltinPreset(.team)
-                    }
-
-                    PresetPillButton(
-                        symbol: "arrow.triangle.branch",
-                        title: "按需派发",
-                        subtitle: "动态子任务",
-                        isSelected: activeBuiltinPreset == .dispatch && selectedSavedTemplateID == nil && importedFileName == nil
-                    ) {
-                        loadBuiltinPreset(.dispatch)
+                        loadTeamPreset()
                     }
 
                     ForEach(store.templateStore.templates) { saved in
@@ -423,7 +404,6 @@ struct ComposerSheet: View {
                             isSelected: selectedSavedTemplateID == saved.id,
                             onSelect: {
                                 activeRecipe = nil
-                                activeBuiltinPreset = nil
                                 importedFileName = nil
                                 selectedSavedTemplateID = saved.id
                                 loadPipeline(saved.pipeline)
@@ -507,7 +487,6 @@ struct ComposerSheet: View {
                             pipeline: editorModel.toPipelineWire()
                         )
                         selectedSavedTemplateID = saved.id
-                        activeBuiltinPreset = nil
                         importedFileName = nil
                         presetSaveNotice = "已存为「\(saved.meta.name)」"
                         isShowingSavePresetPopover = false
@@ -530,10 +509,10 @@ struct ComposerSheet: View {
             ("wand.and.stars", "规划与执行", "AGY 自行安排步骤"),
             ("text.document", "交付结果", "在任务详情查看文本")
         ] : [
-            ("text.magnifyingglass", "解析意图", "读取你的目标与仓库结构"),
-            ("wand.and.stars", "自主编排", "自动生成角色节点与横向依赖"),
-            ("arrow.triangle.branch", "并行推进", "按阶段调度 Agent 与隔离工作树"),
-            ("checkmark.seal", "审阅合入", "汇总验证结果与代码变更")
+            ("wand.and.stars", "拆分任务", "AGY CLI 安排分工和先后顺序"),
+            ("arrow.triangle.branch", "执行子任务", "助手分别完成代码改动"),
+            ("checkmark.seal", "集成检查", "合并改动并运行测试"),
+            ("text.document", "汇报结果", "AGY CLI 总结改动与测试结果")
         ]
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -541,7 +520,7 @@ struct ComposerSheet: View {
                 Image(systemName: "sparkles")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                Text(projectPath.isEmpty ? "AGY 将根据目标规划并交付文本结果" : "AGY 将根据目标选择编码角色并安排依赖")
+                Text(projectPath.isEmpty ? "AGY CLI 将根据目标规划并交付文本结果" : "AGY CLI 将根据目标拆分并分配任务")
                     .font(.callout.weight(.semibold))
             }
 
@@ -578,11 +557,6 @@ struct ComposerSheet: View {
                     }
                 }
             }
-
-            Text("由本机 AGY CLI 执行，可在运行详情查看进度。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(16)
         .background(Palette.tile, in: shape)
@@ -802,6 +776,9 @@ struct ComposerSheet: View {
                 ? nil
                 : (appendingTo != nil ? "请选择 AGY，或输入有效的 MCP 角色 ID。" : "请选择可用代理，或输入有效的 MCP 角色 ID。")
         }
+        if mode == .autoDesign && !projectPath.isEmpty && autoDispatch.agents.isEmpty {
+            return "请在派发设置中至少选择一个编码助手。"
+        }
         if mode == .customPipeline {
             switch validationState {
             case .checking: return "正在校验管线…"
@@ -819,7 +796,6 @@ struct ComposerSheet: View {
     private func loadRecipe(_ recipe: RecipeWire) {
         mode = .customPipeline
         activeRecipe = recipe
-        activeBuiltinPreset = nil
         selectedSavedTemplateID = nil
         importedFileName = nil
         checkOverride = nil
@@ -827,17 +803,11 @@ struct ComposerSheet: View {
         loadPipeline(recipe.pipeline)
     }
 
-    private func loadBuiltinPreset(_ kind: BuiltinPresetKind) {
+    private func loadTeamPreset() {
         activeRecipe = nil
-        activeBuiltinPreset = kind
         selectedSavedTemplateID = nil
         importedFileName = nil
-        switch kind {
-        case .team:
-            loadPipeline(PipelinePresets.teamPipeline)
-        case .dispatch:
-            loadPipeline(PipelinePresets.dynamicDispatchPipeline())
-        }
+        loadPipeline(PipelinePresets.teamPipeline)
         selectedNodeIndex = 0
     }
 
@@ -854,7 +824,6 @@ struct ComposerSheet: View {
         do {
             let imported = try PipelineTemplateStore.importPipeline(from: url)
             activeRecipe = nil
-            activeBuiltinPreset = nil
             selectedSavedTemplateID = nil
             importedFileName = url.deletingPathExtension().lastPathComponent
             loadPipeline(imported)
@@ -891,6 +860,7 @@ struct ComposerSheet: View {
                         title: title,
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
+                        dispatch: autoDispatch.overrideForAutoRun(hasProject: !projectPath.isEmpty),
                         checkCommand: projectPath.isEmpty ? [] : PipelinePresets.tokenizeCommand(checkCommand),
                         previewOptions: previewOptions,
                         requireModelChoice: requireModelChoice,
@@ -929,6 +899,59 @@ extension View {
                        content: @escaping () -> ComposerSheet?) -> some View {
         background(ComposerSheetPresenter(isPresented: isPresented, isSuspended: isSuspended, onDismiss: onDismiss, content: content)
             .frame(width: 0, height: 0))
+    }
+}
+
+extension DispatchWire {
+    func overrideForAutoRun(hasProject: Bool) -> DispatchWire? {
+        hasProject && self != .autoDefaults ? self : nil
+    }
+}
+
+struct AutoDispatchSettings: View {
+    @Binding var dispatch: DispatchWire
+    @State private var isExpanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 14) {
+                    Text("编码助手")
+                    ForEach(DispatchWire.autoDefaults.agents, id: \.self) { agent in
+                        Toggle(RoleStyle.name(agent), isOn: Binding(
+                            get: { dispatch.agents.contains(agent) },
+                            set: { enabled in
+                                dispatch.agents = DispatchWire.autoDefaults.agents.filter {
+                                    $0 == agent ? enabled : dispatch.agents.contains($0)
+                                }
+                            }
+                        ))
+                    }
+                }
+                .toggleStyle(.checkbox)
+                Stepper("最多拆成 \(dispatch.maxTasks) 个编码子任务", value: $dispatch.maxTasks, in: 1...8)
+                    .fixedSize()
+                Text("规划和汇报由 AGY CLI 负责，只有编码子任务计入上限。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 6)
+        } label: {
+            HStack(spacing: 8) {
+                Text("派发设置")
+                if dispatch.agents.isEmpty {
+                    Label("请至少选择一个编码助手", systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if !isExpanded && dispatch != .autoDefaults {
+                    Text("\(dispatch.agents.map(RoleStyle.name).joined(separator: "、")) · 最多 \(dispatch.maxTasks) 项")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .font(.callout)
     }
 }
 
@@ -1011,7 +1034,6 @@ private struct ModeCard: View {
     let symbol: String
     let title: String
     let summary: String
-    var badge: String? = nil
     let isSelected: Bool
     let select: () -> Void
 
@@ -1021,21 +1043,10 @@ private struct ModeCard: View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         Button(action: select) {
             VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
-                    Image(systemName: symbol)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                        .frame(height: 18)
-                    Spacer()
-                    if let badge {
-                        Text(badge)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    }
-                }
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .frame(height: 18)
                 Text(title)
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.primary)

@@ -336,10 +336,6 @@ struct HorizontalPipelineEditorWorkspace: View {
                     model = PipelineEditorModel(pipeline: PipelinePresets.teamPipeline)
                     selectedIndex = 0
                 }
-                Button("载入「按需派发」基底") {
-                    model = PipelineEditorModel(pipeline: PipelinePresets.dynamicDispatchPipeline())
-                    selectedIndex = 0
-                }
                 if !store.templateStore.templates.isEmpty {
                     Divider()
                     ForEach(store.templateStore.templates) { saved in

@@ -353,6 +353,8 @@ struct QiaoKitIntegrationTests {
         #expect(run.checkCommand == ["swift", "test"])
         let client = QiaoIPCClient(executableURL: try #require(store.resolvedExecutableURL),
                                    databaseURL: URL(fileURLWithPath: run.databasePath))
+        let dispatch = try #require(try await client.pipelineTemplate()?.nodes.first?.dispatch)
+        #expect(dispatch.agents == DispatchWire.autoDefaults.agents && dispatch.maxTasks == DispatchWire.autoDefaults.maxTasks)
         let snapshot = try await client.snapshot()
         #expect(snapshot.tasks.contains { ParsedTaskInstruction.parse($0.instruction).isDispatchPlanner })
         #expect(try await client.modelPolicy().requireChoice)

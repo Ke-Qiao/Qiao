@@ -167,6 +167,21 @@ struct Phase1DesktopTests {
         #expect(RunAttentionTracker.pendingAttentionBadgeCount(for: [run]) == 1)
     }
 
+    @Test func newRunUsesAutoUnlessAnExplicitModeOrPipelineIsProvided() {
+        let store = WorkbenchStore(preview: true)
+        #expect(ComposerSheet(store: store).initialOrchestrationMode == .autoDesign)
+        #expect(ComposerSheet(store: store, initialMode: "single").initialOrchestrationMode == .singleTask)
+        #expect(ComposerSheet(store: store, initialMode: "custom").initialOrchestrationMode == .customPipeline)
+        #expect(ComposerSheet(store: store, initialPipeline: PipelinePresets.teamPipeline).initialOrchestrationMode == .customPipeline)
+    }
+
+    @Test func onlyCustomProjectDispatchSettingsOverrideAutoPlanning() {
+        #expect(DispatchWire.autoDefaults.overrideForAutoRun(hasProject: true) == nil)
+        let limited = DispatchWire(agents: ["claude"], maxTasks: 1)
+        #expect(limited.overrideForAutoRun(hasProject: true) == limited)
+        #expect(limited.overrideForAutoRun(hasProject: false) == nil)
+    }
+
     @Test func settingsSearchMatchesControlsAndToolDetailsStayConcise() throws {
         #expect(QiaoSettingsCategory.allCases == [.general, .agents, .workers, .models, .discovery, .notifications, .about])
         #expect(SettingsSearchTopic.workers.matches("配对") && SettingsSearchTopic.menuBar.matches("菜单栏"))

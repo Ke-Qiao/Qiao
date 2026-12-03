@@ -125,8 +125,10 @@ struct Wave5CapsuleFlightTests {
             my %reply = (v => 1, id => $envelope->{id});
             if ($r->{op} eq 'analytics' && $r->{project} eq 'broken') {
                 $reply{error} = { code => 'operation_failed', message => 'invalid library' };
+            } elsif ($r->{op} eq 'submit_auto' && $r->{request} eq 'Unknown operation') {
+                $reply{error} = { code => 'invalid_request', message => 'unknown variant submit_auto' };
             } elsif ($r->{op} =~ /^submit/) {
-                my $field = exists($r->{context_capsule}) ? 'context_capsule' : exists($r->{disable_playbook}) ? 'disable_playbook' : undef;
+                my ($field) = grep { exists $r->{$_} } qw(context_capsule disable_playbook dispatch);
                 if ($field) {
                     $reply{error} = { code => 'invalid_request', message => 'unknown field ' . chr(96) . $field . chr(96) };
                 } else { $reply{result} = {task => 1}; }
@@ -157,13 +159,19 @@ struct Wave5CapsuleFlightTests {
         }
         let draft = ContextCapsuleWire(sourceAgent: "agy", sourceSessionID: "s", sourceTitle: "t",
                                        distilledSummary: "Carry this decision. Bearer legacy-secret", constraints: ["Keep order"])
+        let limit = DispatchWire(agents: ["claude"], maxTasks: 1)
+        for goal in ["Unknown field", "Unknown operation"] {
+            await #expect(throws: QiaoAPIError(code: "unsupported_dispatch", message: "请更新 Qiao 后端，以使用所选的助手和子任务上限。")) {
+                try await client.submitAuto(request: goal, projectPath: root.path, dispatch: limit)
+            }
+        }
         #expect(try await client.submitAuto(request: "Go", projectPath: nil, contextCapsule: draft, disablePlaybook: true) == ["task": 1])
         await client.close()
         let log = try String(contentsOf: db.appendingPathExtension("requests"), encoding: .utf8)
         let frames = try log.split(separator: "\n").map { try #require(try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
         #expect(frames.filter { $0["op"] as? String == "timeline" }.count == 1)
         let last = try #require(frames.last)
-        #expect(last["context_capsule"] == nil && last["disable_playbook"] == nil)
+        #expect(last["context_capsule"] == nil && last["disable_playbook"] == nil && last["dispatch"] == nil)
         let request = try #require(last["request"] as? String)
         #expect(request.contains("Carry this decision") && request.contains("Keep order") && !request.contains("legacy-secret"))
     }
@@ -190,7 +198,8 @@ struct Wave5CapsuleFlightTests {
         try await store.createPipelineRun(title: "One", pipeline: PipelinePresets.teamPipeline, request: "Custom",
                                           projectPath: repo.path, checkCommand: [], contextCapsule: capsule, autoStartDriver: false)
         let first = try #require(store.selectedRun)
-        try await store.createAutoOrchestratedRun(title: "Two", request: "Auto", projectPath: repo.path, checkCommand: [],
+        let limit = DispatchWire(agents: ["claude"], maxTasks: 1)
+        try await store.createAutoOrchestratedRun(title: "Two", request: "Auto", projectPath: repo.path, dispatch: limit, checkCommand: [],
                                                    contextCapsule: capsule, disablePlaybook: true, autoStartDriver: false)
         let second = try #require(store.selectedRun)
         for (run, bookEnabled) in [(first, true), (second, false)] {
@@ -199,6 +208,10 @@ struct Wave5CapsuleFlightTests {
             #expect(try await client.contextCapsule() == capsule)
             let template = try #require(try await client.pipelineTemplate())
             #expect(template.contextCapsule == capsule && (template.disablePlaybook ?? false) == !bookEnabled)
+            if run.id == second.id {
+                let dispatch = try #require(template.nodes.first?.dispatch)
+                #expect(dispatch.agents == limit.agents && dispatch.maxTasks == limit.maxTasks)
+            }
             let snapshot = try await client.snapshot()
             let instructions = snapshot.tasks.map(\.instruction).joined()
             #expect(instructions.contains("Edited draft") && instructions.contains("Handwritten rule") == bookEnabled)

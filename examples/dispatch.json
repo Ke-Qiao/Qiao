@@ -4,7 +4,7 @@
       "id": "plan",
       "agent": "agy-cli",
       "role": "plan",
-      "instruction": "Assign only the work this request needs. Choose among Codex, Claude and Antigravity CLI according to the request and the available roles. Give a prerequisite a task id and reference it in needs when a later worker requires its changes. Leave independent tasks parallel. Put the shared interface and acceptance criteria in the summary.",
+      "instruction": "Assign only the work this request needs. Choose workers from the allowed agents in the dispatch contract. Give a prerequisite a task id and reference it in needs when a later worker requires its changes. Leave independent tasks parallel. Put the shared interface and acceptance criteria in the summary.",
       "dispatch": { "agents": ["codex", "claude", "agy-cli"], "max_tasks": 3 }
     },
     {

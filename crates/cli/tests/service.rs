@@ -30,6 +30,72 @@ fn wait_for(mut check: impl FnMut() -> Result<bool>) -> Result<()> {
 }
 
 #[test]
+fn submit_auto_enforces_custom_dispatch_limits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("run.sqlite");
+    let repo = project(root.path())?;
+    let submit = |project: Option<&std::path::Path>, agents: &[&str], max_tasks: usize| {
+        request(
+            &db,
+            json!({"op":"submit_auto","project":project,"request":"Fix settings",
+                            "dispatch":{"agents":agents,"max_tasks":max_tasks}}),
+        )
+    };
+    assert!(
+        submit(None, &["claude"], 1)
+            .unwrap_err()
+            .to_string()
+            .contains("require a project")
+    );
+    assert!(
+        submit(Some(&repo), &[], 1)
+            .unwrap_err()
+            .to_string()
+            .contains("at least one allowed role")
+    );
+    assert!(
+        submit(Some(&repo), &["claude"], 0)
+            .unwrap_err()
+            .to_string()
+            .contains("max_tasks")
+    );
+
+    let ids = submit(Some(&repo), &["claude"], 1)?;
+    let template = request(&db, json!({"op":"pipeline_template"}))?;
+    let dispatch = &template["nodes"][0]["dispatch"];
+    assert_eq!(dispatch["agents"], json!(["claude"]));
+    assert_eq!(dispatch["max_tasks"], 1);
+    let mut inbox = Inbox::open(&db)?;
+    let id = ids["plan"].as_i64().unwrap();
+    let plan = inbox.claim_attempt("agy-cli", id, 1)?.unwrap();
+    assert!(
+        plan.instruction
+            .contains("Return 1–1 tasks. Choose each agent from [claude].")
+    );
+    let token = plan.token.unwrap();
+    let worker = |agent| json!({"agent":agent,"instruction":"Fix the settings window"});
+    let mut publish = |tasks: Vec<Value>| {
+        let result = json!({"summary":"Settings only","tasks":tasks});
+        inbox.finish(id, &token, &result.to_string()).map(|_| ())
+    };
+    assert!(
+        publish(vec![worker("codex")])
+            .unwrap_err()
+            .to_string()
+            .contains("not permitted")
+    );
+    assert!(
+        publish(vec![worker("claude"), worker("claude")])
+            .unwrap_err()
+            .to_string()
+            .contains("1–1 tasks")
+    );
+    publish(vec![worker("claude")])?;
+    assert_eq!(inbox.dispatch_plan(id)?.unwrap().tasks.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn submit_auto_uses_the_goal_with_or_without_a_project() -> Result<()> {
     let root = tempfile::tempdir()?;
     // Exercise the public AGY headless protocol with a deterministic worker.
@@ -78,6 +144,12 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","usage":{
     let db = root.path().join("coding.sqlite");
     let goal = json!({"op":"submit_auto","request":"Update the settings window","project":repo});
     let ids = request(&db, goal.clone())?;
+    let template = request(&db, json!({"op":"pipeline_template"}))?;
+    assert_eq!(
+        template["nodes"][0]["dispatch"]["agents"],
+        json!(["codex", "claude", "agy-cli"])
+    );
+    assert_eq!(template["nodes"][0]["dispatch"]["max_tasks"], 3);
     assert!(request(&db, goal).is_err());
     request(
         &db,

@@ -42,6 +42,8 @@ extension Decoder {
 }
 
 public struct DispatchWire: Codable, Sendable, Equatable, Hashable {
+    public static let autoDefaults = DispatchWire(agents: TaskWire.nativeAgents, maxTasks: 3)
+
     public var agents: [String]
     public var maxTasks: Int
     public var workerAllowTakeover: Bool?
