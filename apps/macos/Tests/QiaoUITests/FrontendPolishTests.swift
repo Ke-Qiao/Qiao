@@ -64,6 +64,36 @@ struct FrontendPolishTests {
         #expect(HomeDashboardView.environmentProblems(in: Array(items.prefix(1))).isEmpty)
     }
 
+    @Test func homeShowsThePipelineOnlyBeforeTheFirstRunOrDiscoveredProject() throws {
+        let store = WorkbenchStore(preview: true)
+        let home = HomeDashboardView(store: store, ui: UIState())
+        #expect(home.showsPipelineEmblem)
+
+        let project = try #require(DemoData.makeStore(.welcome).externalAgentProjects.first)
+        store.externalAgentProjects = [project]
+        #expect(!home.showsPipelineEmblem)
+        store.runs = [record("R")]
+        #expect(!home.showsPipelineEmblem)
+        store.externalAgentProjects = []
+        #expect(!home.showsPipelineEmblem)
+    }
+
+    @Test func activityCanReadAttemptHistoryWithTheInspectorClosed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = QiaoIPCClient(executableURL: try #require(BackendLocator.resolve()),
+                                   databaseURL: root.appendingPathComponent("run.sqlite"))
+        let task = try await client.enqueue(agent: "agy", instruction: "Activity history fixture")
+        let store = WorkbenchStore(preview: true)
+        store.activeClient = client
+        store.snapshot = try await client.snapshot()
+        await store.loadActivityAttempts(taskID: task.id)
+        #expect(store.taskAttempts[task.id]?.map(\.number) == [1])
+        #expect(store.selectedTaskID == nil)
+        await client.close()
+    }
+
     @Test func selectingAnExternalSessionLeavesTheRunAndKeepsDraftsPerSession() {
         let store = DemoData.makeStore(.welcome)
         let ui = UIState()

@@ -40,14 +40,14 @@ struct AgentActivityTimeline: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.s) {
             HStack(spacing: 6) {
                 SectionLabel("实时动态（第 \(stream.attempt) 次尝试）")
                 if let attempt { AttemptDurationLabel(attempt: attempt) }
                 Spacer()
                 if let usage = stream.usage, usage.hasAnyReportedField {
                     Text(UsageFormatter.attemptSummary(usage))
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(Typo.mono)
                         .foregroundStyle(.secondary)
                         .help(UsageFormatter.cacheBreakdownTooltip(usage))
                 }
@@ -62,11 +62,12 @@ struct AgentActivityTimeline: View {
                 LazyVStack(alignment: .leading, spacing: 5) {
                     ForEach(expanded ? stream.events[...] : stream.events.suffix(12)) { event in
                         let mapped = Self.mapKind(event.kind)
-                        HStack(spacing: 8) {
+                        HStack(spacing: Space.s) {
                             Text(TimeFormat.date(event.timestamp).map(TimeFormat.clock) ?? "")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 52, alignment: .leading)
+                                .font(Typo.mono)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
 
                             Image(systemName: mapped.symbol)
                                 .font(.system(size: 11, weight: .medium))
@@ -74,7 +75,7 @@ struct AgentActivityTimeline: View {
                                 .frame(width: 14)
 
                             Text(Self.summary(for: event))
-                                .font(.system(size: 12))
+                                .font(Typo.callout)
                                 .foregroundStyle(event.kind == "turn_failed" ? .red : .primary)
                                 .lineLimit(expanded ? nil : 1)
 
@@ -94,8 +95,8 @@ struct AgentActivityTimeline: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(10)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+                .padding(Space.m)
+                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
         }
     }

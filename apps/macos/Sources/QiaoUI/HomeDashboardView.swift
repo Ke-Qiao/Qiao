@@ -45,6 +45,8 @@ struct HomeDashboardView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     @State private var draft = HomeLaunchDraft()
     @State private var isLaunching = false
@@ -237,19 +239,22 @@ struct HomeDashboardView: View {
 
     // MARK: - 1. Hero Header with Horizontal Pipeline Strip
 
+    var showsPipelineEmblem: Bool { store.runs.isEmpty && store.externalAgentProjects.isEmpty }
+
     private var heroHeader: some View {
-        HStack(alignment: .center, spacing: 20) {
-            VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: Space.l) {
+            VStack(alignment: .leading, spacing: Space.xs) {
                 Text("把一次改动交给一个团队")
                     .font(Typo.display)
                 Text("直接描述目标由程序自主设计编排，或在下方接续本机已有的 Codex、Claude 与 AGY 项目会话。")
-                    .font(.callout)
+                    .font(Typo.callout)
                     .foregroundStyle(.secondary)
             }
-
-            Spacer(minLength: 16)
-
-            horizontalPipelineEmblem
+            if showsPipelineEmblem {
+                Spacer(minLength: 0)
+                horizontalPipelineEmblem
+                    .accessibilityHidden(true)
+            }
         }
     }
 
@@ -305,10 +310,7 @@ struct HomeDashboardView: View {
     // MARK: - 2. Quick Goal Launcher Card
 
     private var quickLaunchCard: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
-        let selectedProjectPath = draft.projectPath ?? ""
-
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Space.m) {
             TextField(
                 "描述你要完成的事情（例如：重构鉴权中间件并补齐集成测试），可直接交由程序自主设计编排…",
                 text: $draft.request,
@@ -318,12 +320,12 @@ struct HomeDashboardView: View {
             .textFieldStyle(.plain)
             .font(.system(size: 14))
             .focused($focusedField, equals: .request)
-            .padding(.horizontal, 4)
+            .padding(.horizontal, Space.xs)
             .padding(.top, 2)
 
             Divider().opacity(0.6)
 
-            if !selectedProjectPath.isEmpty {
+            if draft.project != nil {
                 AutoDispatchSettings(dispatch: $draft.dispatch)
 
                 HStack(spacing: Space.s) {
@@ -337,7 +339,7 @@ struct HomeDashboardView: View {
                         .font(.callout.monospaced())
                         .focused($focusedField, equals: .check)
                         .padding(.horizontal, Space.s)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, Space.xs)
                         .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 }
             }
@@ -348,75 +350,83 @@ struct HomeDashboardView: View {
                     .foregroundStyle(.orange)
                     .textSelection(.enabled)
             }
-            HStack(spacing: 10) {
-                Menu {
-                    Button("不绑定 Git 仓库（独立运行）") {
-                        draft.selectProject("", in: store)
-                    }
-                    if !availableProjectPaths.isEmpty {
-                        Divider()
-                        ForEach(availableProjectPaths, id: \.self) { path in
-                            Button(URL(fileURLWithPath: path).lastPathComponent + "  (\(path.abbreviatingHome))") {
-                                draft.selectProject(path, in: store)
-                            }
-                        }
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.m) {
+                    projectControls
+                    Spacer(minLength: 0)
+                    launchActions
+                }
+                VStack(alignment: .leading, spacing: Space.s) {
+                    projectControls
+                    launchActions.frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+            .controlSize(.regular)
+        }
+        .disabled(isLaunching)
+        .padding(Space.l)
+        .tileSurface(cornerRadius: Radius.panel)
+    }
+
+    private var projectControls: some View {
+        HStack(spacing: Space.s) {
+            Menu {
+                Button("不绑定 Git 仓库（独立运行）") { draft.selectProject("", in: store) }
+                if !availableProjectPaths.isEmpty {
                     Divider()
-                    Button("选择其他仓库文件夹…") {
-                        if let url = Platform.chooseDirectory(title: "选择 Git 仓库") {
-                            draft.selectProject(url.path(percentEncoded: false), in: store)
+                    ForEach(availableProjectPaths, id: \.self) { path in
+                        Button(URL(fileURLWithPath: path).lastPathComponent + "  (\(path.abbreviatingHome))") {
+                            draft.selectProject(path, in: store)
                         }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: selectedProjectPath.isEmpty ? "tray" : "folder")
-                            .font(.system(size: 11))
-                        Text(selectedProjectPath.isEmpty ? "未选择仓库" : URL(fileURLWithPath: selectedProjectPath).lastPathComponent)
-                            .font(.system(size: 12, weight: .medium))
                     }
                 }
-                .controlSize(.small)
-                .fixedSize()
-
-                if draft.project != nil, store.backendCapabilities.contains(.analytics) {
-                    Button { showROI = true } label: {
-                        Image(systemName: "chart.bar.xaxis")
+                Divider()
+                Button("选择其他仓库文件夹…") {
+                    if let url = Platform.chooseDirectory(title: "选择 Git 仓库") {
+                        draft.selectProject(url.path(percentEncoded: false), in: store)
                     }
+                }
+            } label: {
+                Label(
+                    draft.project.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "未选择仓库",
+                    systemImage: draft.project == nil ? "tray" : "folder"
+                )
+                .font(Typo.callout)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+            .frame(maxWidth: 220, alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(draft.project?.abbreviatingHome ?? "选择 Git 仓库")
+
+            if draft.project != nil, store.backendCapabilities.contains(.analytics) {
+                Button { showROI = true } label: { Image(systemName: "chart.bar.xaxis") }
                     .buttonStyle(.borderless)
                     .help("查看此仓库的投入产出（ROI）")
                     .accessibilityLabel("项目 ROI")
-                }
-
-                Spacer(minLength: 8)
-
-                Button {
-                    draft.customize(in: ui)
-                } label: {
-                    Label("自定义编排…", systemImage: "point.3.connected.trianglepath.dotted")
-                }
-                .controlSize(.regular)
-
-                Button {
-                    launchAutonomous()
-                } label: {
-                    if isLaunching { ProgressView().controlSize(.small) }
-                    else { Label("自主编排", systemImage: "wand.and.stars") }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .keyboardShortcut(.return, modifiers: .command)
-                // Stay enabled: a disabled prominent button loses its bezel. Explain what is missing on click.
-                .disabled(store.isPerformingAction)
-                .help("让程序自主设计编排并立即开始 (⌘↩)")
             }
         }
-        .disabled(isLaunching)
-        .padding(16)
-        .background(Palette.tile, in: shape)
-        .overlay {
-            shape.strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+    }
+
+    private var launchActions: some View {
+        HStack(spacing: Space.s) {
+            Button { draft.customize(in: ui) } label: {
+                Label("自定义编排…", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            Button(action: launchAutonomous) {
+                Label {
+                    Text("自主编排")
+                } icon: {
+                    if isLaunching { ProgressView().controlSize(.mini) }
+                    else { Image(systemName: "wand.and.stars") }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(store.isPerformingAction)
+            .help("让程序自主设计编排并立即开始 (⌘↩)")
         }
-        .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
+        .fixedSize()
     }
 
     private func launchAutonomous() {
@@ -507,7 +517,7 @@ struct HomeDashboardView: View {
     private func filterPill(id: String, label: String) -> some View {
         let active = agentFilter == id
         return Button {
-            withAnimation(.snappy(duration: 0.16)) {
+            withAnimation(reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.16)) {
                 agentFilter = id
             }
         } label: {
@@ -641,7 +651,7 @@ struct HomeDashboardView: View {
             if project.sessions.count > 3 {
                 Divider().opacity(0.45)
                 Button {
-                    withAnimation(.snappy(duration: 0.18)) {
+                    withAnimation(reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.18)) {
                         if isExpanded {
                             expandedProjects.remove(project.id)
                         } else {

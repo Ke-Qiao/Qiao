@@ -125,6 +125,16 @@ extension WorkbenchStore {
         if selectedRunID != nil { await refreshEnvironmentDiagnostics() }
     }
 
+    /// Historical activity rows need archived results even when the inspector is closed.
+    public func loadActivityAttempts(taskID: Int64) async {
+        guard taskAttempts[taskID] == nil, let client = activeClient,
+              let cursor = snapshot?.cursor, !Task.isCancelled else { return }
+        guard let attempts = try? await client.attempts(task: taskID),
+              activeClient === client, snapshot?.cursor == cursor, !Task.isCancelled,
+              taskAttempts[taskID] == nil else { return }
+        taskAttempts[taskID] = attempts
+    }
+
     /// Loads review evidence for one task without changing the selection.
     public func loadReview(taskID: Int64) async {
         guard let activeClient,

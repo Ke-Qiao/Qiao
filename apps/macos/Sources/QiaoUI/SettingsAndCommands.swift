@@ -1384,6 +1384,11 @@ public struct QiaoCommands: Commands {
                     Button("回放") { active.ui.mode = .flight }
                         .keyboardShortcut("3")
                 }
+                Button(active.ui.isFlowFitToWidth ? "流程画布恢复 100%" : "流程画布适应宽度") {
+                    active.ui.isFlowFitToWidth.toggle()
+                }
+                .keyboardShortcut("0")
+                .disabled(active.ui.mode != .flow || active.store.selectedRun == nil || active.store.snapshot == nil)
                 Divider()
                 Button(active.ui.isShowingInspector ? "隐藏详情面板" : "显示详情面板") {
                     if active.ui.isShowingInspector {

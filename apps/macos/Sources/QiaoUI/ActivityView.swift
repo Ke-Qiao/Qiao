@@ -9,6 +9,12 @@ struct ActivityView: View {
     var onActivatePane: (() -> Void)? = nil
 
     @FocusState private var isFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
+
+    private var animation: Animation? {
+        reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.2, extraBounce: 0)
+    }
 
     /// Consecutive task creations collapse into one "plan created" entry.
     private enum Entry: Identifiable {
@@ -56,97 +62,7 @@ struct ActivityView: View {
                         dismissInspector()
                     }
             } else {
-                let tasks = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) })
-                let items = entries
-
-                VStack(alignment: .leading, spacing: 0) {
-                    filterBar
-                        .padding(.horizontal, 28)
-                        .padding(.top, 10)
-                        .padding(.bottom, 8)
-
-                    ScrollView {
-                        ZStack(alignment: .topLeading) {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    isFocused = true
-                                    dismissInspector()
-                                }
-
-                            if items.isEmpty {
-                                Text("当前筛选条件下没有事件")
-                                    .font(.callout)
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.horizontal, 32)
-                                    .padding(.top, 36)
-                            } else {
-                                LazyVStack(alignment: .leading, spacing: 0) {
-                                    ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
-                                        switch entry {
-                                        case .single(let event):
-                                            let linkedTask = event.taskID.flatMap { tasks[$0] }
-                                            ActivityRow(
-                                                timestamp: event.timestamp,
-                                                tint: tint(for: event),
-                                                isFirst: index == 0,
-                                                isLast: index == items.count - 1,
-                                                isSelected: linkedTask != nil && store.selectedTaskID == linkedTask?.id && ui.isShowingInspector,
-                                                tooltip: unknownEventTooltip(for: event),
-                                                onSelect: linkedTask.map { task in
-                                                    {
-                                                        onActivatePane?()
-                                                        isFocused = true
-                                                        withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                                                            ui.selectAgent(task.id, in: store)
-                                                        }
-                                                    }
-                                                }
-                                            ) {
-                                                sentence(for: event, task: linkedTask)
-                                            }
-                                        case .created(let batch):
-                                            ActivityRow(
-                                                timestamp: batch.first?.timestamp ?? "",
-                                                tint: Color.secondary.opacity(0.5),
-                                                isFirst: index == 0,
-                                                isLast: index == items.count - 1,
-                                                isSelected: false,
-                                                tooltip: nil,
-                                                onSelect: nil
-                                            ) {
-                                                HStack(spacing: 8) {
-                                                    HStack(spacing: 3) {
-                                                        ForEach(batch.compactMap { $0.taskID.flatMap { tasks[$0] } }) { task in
-                                                            Button {
-                                                                onActivatePane?()
-                                                                isFocused = true
-                                                                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                                                                    ui.selectAgent(task.id, in: store)
-                                                                }
-                                                            } label: {
-                                                                RoleGlyph(agent: task.agent, size: 18)
-                                                            }
-                                                            .buttonStyle(.plain)
-                                                            .help("查看 \(NodeNaming.title(for: task, cached: store.parsedInstruction(for: task)))")
-                                                        }
-                                                    }
-                                                    Text("计划已建立，共 \(batch.count) 项任务")
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                .frame(maxWidth: 680, alignment: .leading)
-                                .padding(.horizontal, 32)
-                                .padding(.top, 12)
-                                .padding(.bottom, 132)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 360, alignment: .topLeading)
-                    }
-                }
+                timeline
             }
         }
         .focusable()
@@ -154,58 +70,198 @@ struct ActivityView: View {
         .focusEffectDisabled()
         .onKeyPress(.escape) {
             guard ui.isShowingInspector else { return .ignored }
-            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+            withAnimation(animation) {
                 ui.dismissInspector(in: store)
             }
             return .handled
         }
     }
 
+    private var timeline: some View {
+        let tasks = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) })
+        let byTask = Dictionary(grouping: events, by: \.taskID)
+        let histories = tasks.mapValues { task in
+            ActivityTaskHistory(task: task, events: byTask[task.id] ?? [],
+                                attempts: store.taskAttempts[task.id] ?? [],
+                                feedbacks: store.parsedInstruction(for: task).feedbacks)
+        }
+        let items = entries
+        return VStack(alignment: .leading, spacing: 0) {
+            ScrollView(.horizontal) {
+                filterBar
+            }
+            .scrollIndicators(.hidden)
+            .frame(maxWidth: 820, alignment: .leading)
+            .padding(.horizontal, 28)
+            .padding(.vertical, Space.s)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if items.isEmpty {
+                        Text("当前筛选条件下没有事件")
+                            .font(Typo.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, Space.xl)
+                    }
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
+                        let first = index == 0
+                        let last = index == items.count - 1
+                        switch entry {
+                        case .single(let event):
+                            let task = event.taskID.flatMap { tasks[$0] }
+                            ActivityRow(timestamp: event.timestamp, tint: tint(for: event),
+                                        isFirst: first, isLast: last,
+                                        isSelected: task != nil && task?.id == store.selectedTaskID && ui.isShowingInspector,
+                                        tooltip: unknownEventTooltip(for: event),
+                                        onSelect: task.map { task in { inspect(task) } }) {
+                                let detail = task.flatMap { task in
+                                    histories[task.id]?.detail(for: event, review: store.taskReviews[task.id],
+                                                               plan: store.dispatchPlans[task.id], approval: snapshot.approval)
+                                }
+                                sentence(for: event, task: task, detail: detail ?? ActivityDetail())
+                            }
+                        case .created(let batch):
+                            ActivityRow(timestamp: batch.first?.timestamp ?? "", tint: .secondary.opacity(0.5),
+                                        isFirst: first, isLast: last, isSelected: false, tooltip: nil, onSelect: nil) {
+                                HStack(spacing: Space.s) {
+                                    HStack(spacing: Space.xs) {
+                                        ForEach(batch.compactMap { $0.taskID.flatMap { tasks[$0] } }) { task in
+                                            Button { inspect(task) } label: { RoleGlyph(agent: task.agent, size: 18) }
+                                                .buttonStyle(.plain)
+                                                .help("查看 \(store.nodeTitle(for: task))")
+                                        }
+                                    }
+                                    Text("计划已建立，共 \(batch.count) 项任务")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: 820, alignment: .leading)
+                .padding(.horizontal, 28)
+                .padding(.vertical, Space.m)
+                .frame(maxWidth: .infinity, minHeight: 360, alignment: .topLeading)
+                .background {
+                    Color.clear.contentShape(Rectangle()).onTapGesture {
+                        isFocused = true
+                        dismissInspector()
+                    }
+                }
+            }
+        }
+        .task(id: snapshot.cursor) {
+            for task in snapshot.tasks {
+                guard !Task.isCancelled else { return }
+                if histories[task.id]?.needsAttemptHistory == true {
+                    await store.loadActivityAttempts(taskID: task.id)
+                }
+                if task.isIntegrator, task.status == "completed", !Task.isCancelled {
+                    await store.loadReview(taskID: task.id)
+                }
+            }
+        }
+        .id(store.selectedRunID)
+    }
+
+    private func inspect(_ task: TaskWire) {
+        onActivatePane?()
+        isFocused = true
+        withAnimation(animation) { ui.selectAgent(task.id, in: store) }
+    }
+
     private var filterBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Space.s) {
             ForEach(ActivityEventFilter.allCases) { item in
                 let active = ui.activityFilter == item
                 Button {
                     onActivatePane?()
                     isFocused = true
-                    withAnimation(.snappy(duration: 0.16)) {
+                    withAnimation(animation) {
                         ui.activityFilter = item
                     }
                 } label: {
                     Text(item.rawValue)
-                        .font(.system(size: 12, weight: active ? .semibold : .regular))
+                        .font(Typo.callout.weight(active ? .semibold : .regular))
                         .foregroundStyle(active ? Color.accentColor : Color.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, Space.m)
+                        .padding(.vertical, Space.xs)
                         .background(
-                            active ? Color.accentColor.opacity(0.12) : Palette.well,
+                            active ? Color.accentColor.opacity(Tint.fill) : Palette.well,
                             in: Capsule()
                         )
                 }
                 .buttonStyle(.plain)
             }
-            Spacer(minLength: 0)
         }
     }
 
     private func dismissInspector() {
         onActivatePane?()
         if ui.isShowingInspector {
-            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+            withAnimation(animation) {
                 ui.dismissInspector(in: store)
             }
         }
     }
 
-    @ViewBuilder
-    private func sentence(for event: RunEventWire, task: TaskWire?) -> some View {
-        HStack(spacing: 8) {
-            if let task {
-                RoleGlyph(agent: task.agent, size: 18)
+    private func sentence(for event: RunEventWire, task: TaskWire?, detail: ActivityDetail) -> some View {
+        let title = Text("\(Text(subject(task)).foregroundStyle(.primary).fontWeight(.medium))  \(Self.verb(event))")
+            .foregroundStyle(.secondary)
+
+        return HStack(alignment: .top, spacing: Space.s) {
+            if let task { RoleGlyph(agent: task.agent, size: 18) }
+            VStack(alignment: .leading, spacing: Space.xs) {
+                if detail.hasMetadata {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: Space.s) {
+                            title.fixedSize()
+                            Spacer(minLength: Space.s)
+                            metadata(detail)
+                        }
+                        VStack(alignment: .leading, spacing: Space.xs) {
+                            title
+                            metadata(detail)
+                        }
+                    }
+                } else {
+                    title
+                }
+                if let summary = detail.summary {
+                    Text(summary)
+                        .font(Typo.callout)
+                        .foregroundStyle(detail.isFailure ? Color.red.opacity(0.8) : Color.secondary)
+                        .lineLimit(1)
+                        .help(summary)
+                }
             }
-            Text("\(Text(subject(task)).foregroundStyle(.primary).fontWeight(.medium))  \(Self.verb(event))")
-                .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func metadata(_ detail: ActivityDetail) -> some View {
+        HStack(spacing: Space.s) {
+            if let commit = detail.commit {
+                CommitChip(commit: commit)
+            }
+            if detail.testsPassed {
+                Label("测试通过", systemImage: "checkmark.circle")
+                    .labelStyle(CompactLabelStyle())
+                    .font(Typo.caption.weight(.medium))
+                    .foregroundStyle(.green)
+            } else if let stat = detail.stat {
+                DiffStatLabel(insertions: stat.insertions, deletions: stat.deletions)
+            }
+            if let badge = detail.badge {
+                Text(badge)
+                    .font(Typo.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, 2)
+                    .background(Palette.well, in: Capsule())
+            }
+        }
+        .fixedSize()
     }
 
     private func subject(_ task: TaskWire?) -> String {
@@ -238,7 +294,7 @@ struct ActivityView: View {
             default: return StatusStyle.of(event.status).label
             }
         case "review_requested": return "被退回修改"
-        case "review_ready": return "已生成待合入候选（\(event.status)）"
+        case "review_ready": return "已生成待合入候选"
         case "candidate_invalidated": return "已使原合入候选失效"
         case "task_taken_over": return "已由另一执行者接手"
         case "follow_up_posted": return "收到了后续说明"
@@ -255,7 +311,7 @@ struct ActivityView: View {
         case "review_approved", "review_ready": return .green
         case "review_requested", "candidate_invalidated": return .orange
         case "run_cancelled": return .secondary
-        case "model_selected", "model_policy_changed": return .indigo
+        case "model_selected", "model_policy_changed": return .secondary
         case "snapshot": return Color.secondary.opacity(0.5)
         default: return StatusStyle.of(event.status).tint
         }
@@ -275,10 +331,10 @@ private struct ActivityRow<Content: View>: View {
     @State private var hovering = false
 
     var body: some View {
-        let rowBody = HStack(alignment: .top, spacing: 14) {
+        let rowBody = HStack(alignment: .top, spacing: Space.s) {
             Text(TimeFormat.date(timestamp).map(TimeFormat.clock) ?? "")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.tertiary)
+                .font(Typo.mono)
+                .foregroundStyle(.secondary)
                 .frame(width: 58, alignment: .trailing)
                 .padding(.top, 5)
 
@@ -299,18 +355,17 @@ private struct ActivityRow<Content: View>: View {
             if let onSelect {
                 let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 Button(action: onSelect) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Space.s) {
                         content
-                            .font(.callout)
-                        Spacer(minLength: 8)
-                        if hovering || isSelected {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
+                            .font(Typo.body)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: Typo.Size.caption2, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .opacity(hovering || isSelected ? 1 : 0)
+                            .accessibilityHidden(true)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, Space.xs)
                     .background(
                         isSelected ? Palette.sidebarSelection : (hovering ? Palette.sidebarHover : Color.clear),
                         in: shape
@@ -319,13 +374,13 @@ private struct ActivityRow<Content: View>: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering = $0 }
-                .padding(.bottom, 12)
+                .padding(.bottom, Space.m)
             } else {
                 content
-                    .font(.callout)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .padding(.bottom, 12)
+                    .font(Typo.body)
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, Space.xs)
+                    .padding(.bottom, Space.m)
 
                 Spacer(minLength: 0)
             }

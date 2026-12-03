@@ -278,10 +278,11 @@ public enum DemoData {
     // MARK: Scenarios
 
     private static func fillReview(_ store: WorkbenchStore, now: Date) {
+        let revisedBackendResult = backendChange
         let tasks: [[String: Any]] = [
             task(1, "agy", slug: "plan", "针对用户需求给出简明实现方案：共享接口、前端任务、后端任务与验收条件。", "completed", planText),
             task(2, "claude", slug: "frontend", "在当前独立工作目录中按共享接口实现前端任务，并说明修改的文件。", "completed", frontendChange),
-            task(3, "codex", slug: "backend", "在当前独立工作目录中按共享接口实现后端任务，并说明修改的文件。", "completed", backendChange,
+            task(3, "codex", slug: "backend", "在当前独立工作目录中按共享接口实现后端任务，并说明修改的文件。", "completed", revisedBackendResult,
                  feedback: (1, "未就绪时请返回 503 而不是 500，并保持响应体为 JSON。")),
             task(4, "integrator", slug: "test", "合并两个编码分支的候选提交，并运行操作者指定的集成校验命令。", "completed", integrationChange),
             task(5, "agy", slug: "report", "总结本次集成的改动、测试命令与结果，以及合入前需要核对的要点。", "completed", reportText)
@@ -318,7 +319,7 @@ public enum DemoData {
                 "usage": ["input_tokens": 11_400, "output_tokens": 1_320, "cache_read_tokens": 8_200, "cache_write_tokens": NSNull()]
             ],
             [
-                "number": 2, "status": "completed", "result": backendChange,
+                "number": 2, "status": "completed", "result": revisedBackendResult,
                 "requested_model": "gpt-5.3-codex", "model_selected": true,
                 "usage": ["input_tokens": NSNull(), "output_tokens": 2_170, "cache_read_tokens": NSNull(), "cache_write_tokens": NSNull()]
             ]
