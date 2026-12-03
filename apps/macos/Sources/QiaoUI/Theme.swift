@@ -296,10 +296,7 @@ enum NodeNaming {
         let result = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role)
         switch (task.status, result) {
         case ("completed", .gitChange(let change)) where task.isIntegrator:
-            if let stat = DiffStat.parse(change.diffstat) {
-                return "合并后的候选提交，共修改 \(stat.files) 个文件"
-            }
-            return "合并后的候选提交"
+            return integrationSummary(DiffStat.parse(change.diffstat))
         case ("completed", let parsedResult), ("failed", let parsedResult):
             if let brief = parsedResult.briefSummary { return humanize(brief) }
         case ("blocked", let parsedResult):
@@ -308,6 +305,11 @@ enum NodeNaming {
             break
         }
         return (parsed ?? ParsedTaskInstruction.parse(task.instruction)).displaySubtitle
+    }
+
+    static func integrationSummary(_ stat: DiffStat?) -> String {
+        guard let stat else { return "合并后的候选提交" }
+        return "合并后的候选提交，共修改 \(stat.files) 个文件"
     }
 
     static func humanize(_ text: String) -> String {
@@ -467,22 +469,17 @@ extension WorkbenchStore {
 
 // MARK: - Primitive Components
 
-extension EnvironmentValues {
-    @Entry var neutralRoleGlyphs = false
-}
-
 struct RoleGlyph: View {
     let agent: String
     var size: CGFloat = 24
-    @Environment(\.neutralRoleGlyphs) private var neutral
 
     var body: some View {
-        let tint = neutral ? Color.secondary : RoleStyle.tint(agent)
+        let tint = RoleStyle.tint(agent)
         Image(systemName: RoleStyle.symbol(agent))
             .font(.system(size: size * 0.44, weight: .semibold))
             .foregroundStyle(tint)
             .frame(width: size, height: size)
-            .background(neutral ? Palette.well : tint.opacity(0.13),
+            .background(tint.opacity(Tint.fill),
                         in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
             .accessibilityLabel(RoleStyle.name(agent))
     }

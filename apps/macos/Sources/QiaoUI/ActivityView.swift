@@ -65,7 +65,6 @@ struct ActivityView: View {
                 timeline
             }
         }
-        .environment(\.neutralRoleGlyphs, true)
         .focusable()
         .focused($isFocused)
         .focusEffectDisabled()
@@ -87,14 +86,14 @@ struct ActivityView: View {
                                 feedbacks: store.parsedInstruction(for: task).feedbacks)
         }
         let items = entries
-        return VStack(spacing: 0) {
+        return VStack(alignment: .leading, spacing: 0) {
             ScrollView(.horizontal) {
                 filterBar
             }
             .scrollIndicators(.hidden)
-            .padding(.horizontal, Space.xl)
+            .frame(maxWidth: 820, alignment: .leading)
+            .padding(.horizontal, 28)
             .padding(.vertical, Space.s)
-            .frame(maxWidth: 780)
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -139,10 +138,10 @@ struct ActivityView: View {
                         }
                     }
                 }
-                .padding(.horizontal, Space.xl)
+                .frame(maxWidth: 820, alignment: .leading)
+                .padding(.horizontal, 28)
                 .padding(.vertical, Space.m)
-                .frame(maxWidth: 780, alignment: .leading)
-                .frame(maxWidth: .infinity, minHeight: 360, alignment: .top)
+                .frame(maxWidth: .infinity, minHeight: 360, alignment: .topLeading)
                 .background {
                     Color.clear.contentShape(Rectangle()).onTapGesture {
                         isFocused = true

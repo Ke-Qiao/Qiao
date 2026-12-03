@@ -23,6 +23,7 @@ struct Phase2ActivityTests {
         #expect(history.needsAttemptHistory)
         #expect(history.detail(for: first).commit?.hasPrefix("b02e6d1") == true)
         #expect(history.detail(for: first).stat == DiffStat(files: 2, insertions: 16, deletions: 0))
+        #expect(history.detail(for: first).summary == "新增 /api/ready 路由，未就绪时返回 500。")
         #expect(history.detail(for: last).commit?.hasPrefix("c419e8b") == true)
         #expect(history.detail(for: request).summary == feedback.first?.feedback)
         #expect(history.detail(for: request).badge == "第 1 次尝试")
@@ -30,6 +31,22 @@ struct Phase2ActivityTests {
         let uncached = ActivityTaskHistory(task: task, events: events, attempts: [], feedbacks: feedback)
         #expect(uncached.detail(for: first) == ActivityDetail())
         #expect(uncached.detail(for: last) == history.detail(for: last))
+    }
+
+    @Test func integratorCompletionUsesTheFileCountFromEachAttempt() throws {
+        let original = GitChangeRecord(project: ProjectWire(root: "/repo", base: "base", branch: nil),
+                                       worktree: "/first", commit: "first", summary: "Combined worker changes",
+                                       diffstat: "", checkLog: nil)
+        let firstResult = String(decoding: try JSONEncoder().encode(original), as: UTF8.self)
+        let task = TaskWire(id: 1, agent: "integrator", instruction: "", status: "completed",
+                            token: nil, result: DemoData.integrationChange)
+        let first = event(1, "task_status", "completed"), last = event(3, "task_status", "completed")
+        let attempts = [AttemptWire(number: 1, status: "completed", result: firstResult),
+                        AttemptWire(number: 2, status: "completed", result: task.result)]
+        let history = ActivityTaskHistory(task: task, events: [first, event(2, "task_status", "queued"), last],
+                                          attempts: attempts, feedbacks: [])
+        #expect(history.detail(for: first) == ActivityDetail(summary: "合并后的候选提交", commit: "first"))
+        #expect(history.detail(for: last).summary == "合并后的候选提交，共修改 4 个文件")
     }
 
     @Test func passRequiresMatchingAttemptCommitAndCompleteCheckLog() throws {

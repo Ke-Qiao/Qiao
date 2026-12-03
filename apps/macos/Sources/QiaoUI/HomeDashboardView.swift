@@ -103,7 +103,6 @@ struct HomeDashboardView: View {
             .frame(maxWidth: 1020, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-        .environment(\.neutralRoleGlyphs, true)
         .background(Palette.canvas)
         .sheet(isPresented: $showROI) {
             if let project = draft.project { ROIDashboardView(store: store, project: project) }
@@ -389,6 +388,8 @@ struct HomeDashboardView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             }
+            .frame(maxWidth: 220, alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
             .help(draft.project?.abbreviatingHome ?? "选择 Git 仓库")
 
             if draft.project != nil, store.backendCapabilities.contains(.analytics) {

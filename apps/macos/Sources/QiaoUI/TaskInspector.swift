@@ -92,7 +92,6 @@ struct TaskInspector: View {
                 }
             }
         }
-        .environment(\.neutralRoleGlyphs, true)
         .transaction { transaction in
             if reduceMotion || appReduceMotion {
                 transaction.animation = nil

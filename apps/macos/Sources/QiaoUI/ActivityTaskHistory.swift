@@ -64,8 +64,9 @@ struct ActivityTaskHistory {
             let parsed = ParsedTaskResult.parse(raw: raw, agent: task.agent, status: event.status, role: task.role)
             switch parsed {
             case .gitChange(let change):
-                var detail = ActivityDetail(summary: Self.firstLine(change.summary), commit: change.commit,
-                                            stat: DiffStat.parse(change.diffstat))
+                let stat = DiffStat.parse(change.diffstat)
+                let summary = task.isIntegrator ? NodeNaming.integrationSummary(stat) : Self.firstLine(change.summary)
+                var detail = ActivityDetail(summary: summary, commit: change.commit, stat: stat)
                 if task.isIntegrator, let review, review.taskID == task.id, review.commit == change.commit,
                    attempt.map({ $0.number == review.attempt }) ?? current,
                    !review.logTruncated, let log = review.checkLog, case .passed = TestOutcome.parse(log) {
