@@ -4,7 +4,7 @@ import Testing
 @testable import QiaoUI
 
 @MainActor
-@Suite("Flow canvas sizing and branch alignment")
+@Suite("Flow canvas sizing and branch alignment", .serialized)
 struct Phase2FlowTests {
     @Test(arguments: [CGFloat(224), 256, 320])
     func defaultWindowKeepsRegularCardsAcrossSidebarWidths(sidebar: CGFloat) {
@@ -45,7 +45,7 @@ struct Phase2FlowTests {
     }
 
     @Test(arguments: [CGFloat(928), 970, 992])
-    func compactCardsThatFitAtActualSizeHideZoom(viewport: CGFloat) {
+    func compactCardsThatFitAtActualSizeHideZoom(viewport: CGFloat) async {
         let fit = FlowCanvasMetrics(viewportWidth: viewport, stages: 4, hasProject: true, fit: true)
         let full = FlowCanvasMetrics(viewportWidth: viewport, stages: 4, hasProject: true, fit: false)
         #expect(fit.isCompact && (152...168).contains(fit.tileWidth))
