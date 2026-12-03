@@ -1,3 +1,4 @@
+import AppKit
 import QiaoKit
 import SwiftUI
 
@@ -95,12 +96,27 @@ public struct QiaoRootView: View {
     }
 }
 
-// MARK: - Codex-Style Project-Grouped Sidebar
+// MARK: - Project-grouped sidebar
+
+struct SidebarRunNavigation: FocusedValueKey {
+    typealias Value = Self
+    let previous: (() -> Void)?
+    let next: (() -> Void)?
+}
+
+extension FocusedValues {
+    var sidebarRunNavigation: SidebarRunNavigation? {
+        get { self[SidebarRunNavigation.self] }
+        set { self[SidebarRunNavigation.self] = newValue }
+    }
+}
 
 struct SidebarView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     @State private var collapsedProjects: Set<String> = []
     @State private var expandedFullProjects: Set<String> = []
@@ -110,6 +126,15 @@ struct SidebarView: View {
     @FocusState private var isSearchFocused: Bool
 
     private let collapsedRunLimit = 5
+
+    init(store: WorkbenchStore, ui: UIState) {
+        self.store = store
+        self.ui = ui
+    }
+
+    private var disclosureAnimation: Animation? {
+        reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.18, extraBounce: 0)
+    }
 
     private struct ProjectGroup: Identifiable {
         let key: String
@@ -130,6 +155,17 @@ struct SidebarView: View {
 
     private var isFiltering: Bool {
         hasActiveSearch || ui.sidebarFilter != .all
+    }
+
+    private var showsPinned: Bool { isPinnedSectionExpanded || hasActiveSearch }
+    private var showsArchived: Bool { isArchivedSectionExpanded || hasActiveSearch }
+
+    private func isCollapsed(_ group: ProjectGroup) -> Bool {
+        !isFiltering && collapsedProjects.contains(group.key)
+    }
+
+    private func showsAllRuns(_ group: ProjectGroup) -> Bool {
+        isFiltering || expandedFullProjects.contains(group.key)
     }
 
     private func matchesSearchAndFilter(_ run: RunRecord) -> Bool {
@@ -213,11 +249,40 @@ struct SidebarView: View {
         !pinnedRuns.isEmpty || !projectGroups.isEmpty || !archivedRuns.isEmpty || !matchingExternalProjects.isEmpty
     }
 
+    var visibleRunIDs: [UUID] {
+        let projects = projectGroups.flatMap { visibleRuns(in: $0) }
+        return ((showsPinned ? pinnedRuns : []) + projects + (showsArchived ? archivedRuns : [])).map(\.id)
+    }
+
+    private func navigation(using proxy: ScrollViewProxy) -> SidebarRunNavigation? {
+        guard !isSearchFocused, ui.renamingRunID == nil, ui.deletingRun == nil,
+              !(ui.isPresentingComposer && !ui.isComposerSuspended), ui.presentedDiffUI == nil else { return nil }
+        let visible = visibleRunIDs
+        func action(_ direction: SidebarRunDirection) -> (() -> Void)? {
+            guard let id = direction.target(from: store.selectedRunID, in: visible) else { return nil }
+            return {
+                guard let window = NSApp.keyWindow, NSApp.modalWindow == nil,
+                      window.attachedSheet == nil, window.sheetParent == nil,
+                      !(window.firstResponder is NSText) else { return }
+                ui.selectSidebarRun(id, in: store)
+                proxy.scrollTo(id)
+            }
+        }
+        return SidebarRunNavigation(previous: action(.previous), next: action(.next))
+    }
+
     var body: some View {
+        ScrollViewReader { proxy in
+            sidebar
+                .focusedSceneValue(\.sidebarRunNavigation, navigation(using: proxy))
+        }
+    }
+
+    private var sidebar: some View {
         VStack(spacing: 0) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    VStack(spacing: 4) {
+                LazyVStack(alignment: .leading, spacing: Space.l) {
+                    VStack(spacing: Space.xs) {
                         HomeSidebarButton(isSelected: store.selectedRunID == nil && ui.selectedExternalSession == nil) {
                             ui.activePane = .primary
                             store.selectedRunID = nil
@@ -234,6 +299,9 @@ struct SidebarView: View {
                             isSearchFocused: $isSearchFocused
                         )
                         .padding(.top, 2)
+                    }
+                    .overlay(alignment: .bottom) {
+                        Divider().padding(.horizontal, Space.s).offset(y: Space.s)
                     }
 
                     if !pinnedRuns.isEmpty {
@@ -253,8 +321,8 @@ struct SidebarView: View {
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.top, 8)
-                .padding(.bottom, 16)
+                .padding(.top, Space.s)
+                .padding(.bottom, Space.l)
             }
             .overlay {
                 if store.runs.isEmpty && store.externalAgentProjects.isEmpty {
@@ -286,53 +354,36 @@ struct SidebarView: View {
     // MARK: Pinned Section
 
     private var pinnedSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                withAnimation(.snappy(duration: 0.18)) {
-                    isPinnedSectionExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Text("置顶")
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .rotationEffect(.degrees(isPinnedSectionExpanded ? 0 : -90))
-                }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: Space.xs) {
+            SidebarSectionHeader(title: "置顶", expanded: showsPinned, searching: hasActiveSearch) {
+                withAnimation(disclosureAnimation) { isPinnedSectionExpanded.toggle() }
             }
-            .buttonStyle(.plain)
+            if showsPinned { runRows(pinnedRuns, indented: false) }
+        }
+    }
 
-            if isPinnedSectionExpanded {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(pinnedRuns) { run in
-                        SidebarRunItem(
-                            store: store,
-                            ui: ui,
-                            run: run,
-                            subtitle: run.projectDisplayName,
-                            indented: false,
-                            onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
-                        )
-                    }
-                }
-            }
+    private func runRows(_ runs: [RunRecord], indented: Bool) -> some View {
+        ForEach(runs) { run in
+            SidebarRunItem(
+                store: store, ui: ui, run: run, subtitle: indented ? nil : run.projectDisplayName,
+                indented: indented, onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
+            )
+            .id(run.id)
         }
     }
 
     // MARK: Projects Section
 
     private var projectsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Space.xs) {
             Text("项目")
-                .font(.system(size: 11, weight: .medium))
+                .font(Typo.sectionHeader)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, Space.s)
+                .frame(minHeight: 20)
+                .accessibilityAddTraits(.isHeader)
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 ForEach(projectGroups) { group in
                     projectBlock(group)
                 }
@@ -342,16 +393,16 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func projectBlock(_ group: ProjectGroup) -> some View {
-        let isCollapsed = !isFiltering && collapsedProjects.contains(group.key)
-        let isExpandedAll = isFiltering || expandedFullProjects.contains(group.key)
-        let visibleRuns = visibleRuns(in: group, showAll: isExpandedAll)
+        let collapsed = isCollapsed(group)
+        let isExpandedAll = showsAllRuns(group)
 
         VStack(alignment: .leading, spacing: 2) {
             ProjectHeaderRow(
                 name: group.name,
                 searchQuery: trimmedSearchQuery,
                 isStandalone: group.isStandalone,
-                isCollapsed: isCollapsed,
+                isCollapsed: collapsed,
+                canCollapse: !isFiltering,
                 discoveredRuns: isFiltering ? [] : (store.discoveredProjectRuns[group.key] ?? []),
                 onImportDiscovered: { item in
                     await store.importDiscoveredRun(item)
@@ -360,8 +411,8 @@ struct SidebarView: View {
                     store.ignoreDiscoveredDatabase(item.canonicalDatabasePath)
                 },
                 onToggleCollapse: {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        if isCollapsed {
+                    withAnimation(disclosureAnimation) {
+                        if collapsed {
                             collapsedProjects.remove(group.key)
                         } else {
                             collapsedProjects.insert(group.key)
@@ -376,21 +427,11 @@ struct SidebarView: View {
                 }
             )
 
-            if !isCollapsed {
-                ForEach(visibleRuns) { run in
-                    SidebarRunItem(
-                        store: store,
-                        ui: ui,
-                        run: run,
-                        subtitle: nil,
-                        indented: true,
-                        onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
-                    )
-                }
-
+            if !collapsed {
+                runRows(visibleRuns(in: group), indented: true)
                 if !isFiltering && group.runs.count > collapsedRunLimit {
                     Button {
-                        withAnimation(.snappy(duration: 0.18)) {
+                        withAnimation(disclosureAnimation) {
                             if isExpandedAll {
                                 expandedFullProjects.remove(group.key)
                             } else {
@@ -399,10 +440,10 @@ struct SidebarView: View {
                         }
                     } label: {
                         Text(isExpandedAll ? "收起" : "展开显示")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.tertiary)
-                            .padding(.leading, 28)
-                            .padding(.vertical, 4)
+                            .font(Typo.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, Space.xl + Space.l + Space.s)
+                            .padding(.vertical, Space.xs)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                     }
@@ -415,85 +456,34 @@ struct SidebarView: View {
     // MARK: Archived Section
 
     private var archivedSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                withAnimation(.snappy(duration: 0.18)) {
-                    isArchivedSectionExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "archivebox")
-                        .font(.system(size: 11))
-                    Text("已归档")
-                    Text("\(archivedRuns.count)")
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .rotationEffect(.degrees((isArchivedSectionExpanded || hasActiveSearch) ? 0 : -90))
-                }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: Space.xs) {
+            SidebarSectionHeader(title: "已归档", count: archivedRuns.count, expanded: showsArchived, searching: hasActiveSearch) {
+                withAnimation(disclosureAnimation) { isArchivedSectionExpanded.toggle() }
             }
-            .buttonStyle(.plain)
-
-            if isArchivedSectionExpanded || hasActiveSearch {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(archivedRuns) { run in
-                        SidebarRunItem(
-                            store: store,
-                            ui: ui,
-                            run: run,
-                            subtitle: run.projectDisplayName,
-                            indented: false,
-                            onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
-                        )
-                    }
-                }
-            }
+            if showsArchived { runRows(archivedRuns, indented: false) }
         }
     }
 
     // MARK: External Local Agent Sessions Section
 
     private var externalProjectsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.snappy(duration: 0.18)) {
-                    isExternalSectionExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text("本机 Agent 会话")
-                    Text("\(matchingExternalProjects.count)")
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .rotationEffect(.degrees((isExternalSectionExpanded || hasActiveSearch) ? 0 : -90))
-                }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: Space.xs) {
+            SidebarSectionHeader(title: "本机 Agent 会话", count: matchingExternalProjects.count,
+                                 expanded: isExternalSectionExpanded || hasActiveSearch, searching: hasActiveSearch) {
+                withAnimation(disclosureAnimation) { isExternalSectionExpanded.toggle() }
             }
-            .buttonStyle(.plain)
 
             if isExternalSectionExpanded || hasActiveSearch {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(matchingExternalProjects.prefix(6)) { extProj in
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: Space.s) {
                                 Image(systemName: "folder.badge.gearshape")
-                                    .font(.system(size: 12))
+                                    .font(Typo.body)
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 16)
+                                    .frame(width: Space.l)
                                 HighlightedText(extProj.projectName, query: trimmedSearchQuery, baseWeight: .medium)
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(Typo.bodyEmphasis)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
@@ -503,13 +493,13 @@ struct SidebarView: View {
                                     Image(systemName: "plus")
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 18, height: 18)
+                                        .frame(width: 20, height: 20)
                                 }
                                 .buttonStyle(.plain)
                                 .help("在 \(extProj.projectName) 中新建运行")
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, Space.s)
+                            .frame(minHeight: 28)
 
                             ForEach(extProj.sessions.prefix(hasActiveSearch ? 4 : 2), id: \.listID) { session in
                                 SidebarExternalSessionItem(
@@ -536,8 +526,9 @@ struct SidebarView: View {
         }
     }
 
-    private func visibleRuns(in group: ProjectGroup, showAll: Bool) -> [RunRecord] {
-        guard !showAll, group.runs.count > collapsedRunLimit else {
+    private func visibleRuns(in group: ProjectGroup) -> [RunRecord] {
+        guard !isCollapsed(group) else { return [] }
+        guard !showsAllRuns(group), group.runs.count > collapsedRunLimit else {
             return group.runs
         }
         var slice = Array(group.runs.prefix(collapsedRunLimit))
@@ -557,6 +548,59 @@ struct SidebarView: View {
 
 // MARK: - Sidebar Rows
 
+private struct SidebarSectionHeader: View {
+    let title: String
+    var count: Int?
+    let expanded: Bool
+    let searching: Bool
+    let toggle: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        if searching {
+            label
+        } else {
+            Button(action: toggle) { label }
+                .buttonStyle(.plain)
+                .onHover { hovering = $0 }
+                .accessibilityValue(expanded ? "已展开" : "已收起")
+        }
+    }
+
+    private var label: some View {
+        HStack(spacing: Space.xs) {
+            Text(title)
+            if let count {
+                Text("\(count)").monospacedDigit().foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: Space.xs)
+            if !searching {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: Typo.Size.micro, weight: .medium))
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .accessibilityHidden(true)
+            }
+        }
+        .font(Typo.sectionHeader)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, Space.s)
+        .frame(minHeight: 20)
+        .sidebarRowSurface(hovering: hovering && !searching)
+        .contentShape(Rectangle())
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+private extension View {
+    func sidebarRowSurface(selected: Bool = false, hovering: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+        return background(selected ? Palette.sidebarSelection : hovering ? Palette.sidebarHover : .clear, in: shape)
+            .overlay {
+                if selected { shape.strokeBorder(Palette.tileStroke, lineWidth: 1).allowsHitTesting(false) }
+            }
+    }
+}
+
 private struct HomeSidebarButton: View {
     let isSelected: Bool
     let action: () -> Void
@@ -564,26 +608,24 @@ private struct HomeSidebarButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
+            HStack(spacing: Space.s) {
                 Image(systemName: isSelected ? "house.fill" : "house")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(Typo.bodyEmphasis)
                     .foregroundStyle(isSelected ? .primary : .secondary)
-                    .frame(width: 16)
+                    .frame(width: Space.l)
                 Text("主页")
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .font(Typo.body.weight(isSelected ? .semibold : .medium))
                     .foregroundStyle(.primary)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                isSelected ? Palette.sidebarSelection : (hovering ? Palette.sidebarHover : Color.clear),
-                in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-            )
+            .padding(.horizontal, Space.s)
+            .frame(minHeight: 28)
+            .sidebarRowSurface(selected: isSelected, hovering: hovering)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -600,10 +642,10 @@ private struct SidebarExternalSessionItem: View {
 
     var body: some View {
         Button(action: onSelect) {
-            HStack(spacing: 7) {
-                RoleGlyph(agent: session.agent, size: 16)
+            HStack(spacing: Space.s) {
+                RoleGlyph(agent: session.agent, size: Space.l)
                 HighlightedText(session.title, query: searchQuery, baseWeight: isSelected ? .medium : .regular)
-                    .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                    .font(Typo.body.weight(isSelected ? .medium : .regular))
                     .foregroundStyle(isSelected ? .primary : .secondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -618,13 +660,10 @@ private struct SidebarExternalSessionItem: View {
                         .help("活跃中")
                 }
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 8)
-            .padding(.vertical, 4)
-            .background(
-                isSelected ? Palette.sidebarSelection : (hovering ? Palette.sidebarHover : Color.clear),
-                in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-            )
+            .padding(.leading, Space.xl)
+            .padding(.trailing, Space.s)
+            .frame(minHeight: 28)
+            .sidebarRowSurface(selected: isSelected, hovering: hovering)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -650,22 +689,19 @@ private struct NewRunSidebarButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
+            HStack(spacing: Space.s) {
                 Image(systemName: "square.and.pencil")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(Typo.bodyEmphasis)
                     .foregroundStyle(.secondary)
-                    .frame(width: 16)
+                    .frame(width: Space.l)
                 Text("新建运行")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(Typo.bodyEmphasis)
                     .foregroundStyle(.primary)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                hovering ? Palette.sidebarHover : Color.clear,
-                in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-            )
+            .padding(.horizontal, Space.s)
+            .frame(minHeight: 28)
+            .sidebarRowSurface(hovering: hovering)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -753,6 +789,7 @@ private struct ProjectHeaderRow: View {
     let searchQuery: String
     let isStandalone: Bool
     let isCollapsed: Bool
+    let canCollapse: Bool
     let discoveredRuns: [DiscoveredProjectRun]
     let onImportDiscovered: (DiscoveredProjectRun) async -> Void
     let onIgnoreDiscovered: (DiscoveredProjectRun) -> Void
@@ -764,22 +801,14 @@ private struct ProjectHeaderRow: View {
     @State private var isShowingDiscoveredPopover = false
 
     var body: some View {
-        HStack(spacing: 7) {
-            Button(action: onToggleCollapse) {
-                HStack(spacing: 7) {
-                    Image(systemName: iconName)
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-                    HighlightedText(name, query: searchQuery, baseWeight: .medium)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
+        HStack(spacing: Space.s) {
+            if canCollapse {
+                Button(action: onToggleCollapse) { projectLabel }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(isCollapsed ? "已收起" : "已展开")
+            } else {
+                projectLabel
             }
-            .buttonStyle(.plain)
 
             if !discoveredRuns.isEmpty {
                 Button {
@@ -813,21 +842,35 @@ private struct ProjectHeaderRow: View {
                 .help("在 \(name) 中新建运行")
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(
-            hovering ? Palette.sidebarHover : Color.clear,
-            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
-        )
+        .padding(.horizontal, Space.s)
+        .frame(minHeight: 28)
+        .sidebarRowSurface(hovering: hovering)
         .onHover { hovering = $0 }
         .contextMenu {
             Button("在此项目新建运行", action: onNewRunInProject)
             if let onRevealProject {
                 Button("在访达中显示项目文件夹", action: onRevealProject)
             }
-            Divider()
-            Button(isCollapsed ? "展开项目" : "折叠项目", action: onToggleCollapse)
+            if canCollapse {
+                Divider()
+                Button(isCollapsed ? "展开项目" : "折叠项目", action: onToggleCollapse)
+            }
         }
+    }
+
+    private var projectLabel: some View {
+        HStack(spacing: Space.s) {
+            Image(systemName: iconName)
+                .font(Typo.body)
+                .foregroundStyle(.secondary)
+                .frame(width: Space.l)
+            HighlightedText(name, query: searchQuery, baseWeight: .medium)
+                .font(Typo.bodyEmphasis)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
     }
 
     private var discoveredRunsPopover: some View {
@@ -890,7 +933,7 @@ private struct ProjectHeaderRow: View {
     }
 
     private var iconName: String {
-        if hovering {
+        if hovering && canCollapse {
             return isCollapsed ? "chevron.right" : "chevron.down"
         }
         return isStandalone ? "tray" : "folder"
@@ -928,29 +971,27 @@ private struct SidebarRunItem: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-        HStack(spacing: 6) {
+        HStack(spacing: Space.xs) {
             if isRenaming {
                 inlineRenameField
+                    .padding(.leading, Space.l + Space.s)
             } else {
                 Button {
-                    ui.activePane = .primary
-                    store.selectedRunID = run.id
-                    store.markRunRead(run.id)
+                    ui.selectSidebarRun(run.id, in: store)
                 } label: {
-                    HStack(spacing: 7) {
-                        // Fixed status slot: every title starts at the same x, unread or not.
+                    HStack(spacing: Space.s) {
                         StatusDot(indicator: indicator)
+                            .frame(width: Space.l)
 
                         VStack(alignment: .leading, spacing: 1) {
                             HighlightedText(run.title, query: ui.sidebarSearchQuery, baseWeight: titleWeight)
-                                .font(.system(size: 13, weight: titleWeight))
+                                .font(Typo.body.weight(titleWeight))
                                 .foregroundStyle(.primary)
                                 .opacity(isSelected || run.isUnread ? 1.0 : 0.88)
                                 .lineLimit(1)
                             if let subtitle {
                                 HighlightedText(subtitle, query: ui.sidebarSearchQuery)
-                                    .font(.system(size: 11))
+                                    .font(Typo.caption)
                                     .foregroundStyle(.tertiary)
                                     .lineLimit(1)
                             }
@@ -962,20 +1003,21 @@ private struct SidebarRunItem: View {
                             trailingIndicators
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: subtitle == nil ? 28 : 38, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
 
                 if hovering {
                     hoverQuickActions
                 }
             }
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 8)
-        .padding(.vertical, 6)
-        .background(rowBackground, in: shape)
+        .padding(.leading, indented ? Space.xl : Space.s)
+        .padding(.trailing, Space.s)
+        .frame(minHeight: subtitle == nil ? 28 : 38)
+        .sidebarRowSurface(selected: isSelected, hovering: hovering || isRenaming)
         .onHover { hovering = $0 }
         .onChange(of: isRenaming, initial: true) { _, active in
             if active {
@@ -1173,12 +1215,6 @@ private struct SidebarRunItem: View {
             ui.closeSplit(in: store)
         }
         store.toggleArchiveRun(run.id)
-    }
-
-    private var rowBackground: Color {
-        if isSelected { return Palette.sidebarSelection }
-        if hovering || isRenaming { return Palette.sidebarHover }
-        return .clear
     }
 
     @ViewBuilder

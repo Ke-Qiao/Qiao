@@ -123,6 +123,18 @@ public enum SidebarRunFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum SidebarRunDirection {
+    case previous, next
+
+    func target(from selected: UUID?, in visible: [UUID]) -> UUID? {
+        guard let selected, let index = visible.firstIndex(of: selected) else {
+            return self == .next ? visible.first : visible.last
+        }
+        let neighbor = index + (self == .next ? 1 : -1)
+        return visible.indices.contains(neighbor) ? visible[neighbor] : nil
+    }
+}
+
 // D1: SplitPane MUST be @Observable so mutating `side` triggers immediate SwiftUI layout invalidation.
 @Observable
 @MainActor
@@ -246,6 +258,13 @@ public final class UIState {
         activePane = .primary
         if store.selectedRunID != nil { store.selectedRunID = nil }
         selectedExternalSession = session
+    }
+
+    func selectSidebarRun(_ id: UUID, in store: WorkbenchStore) {
+        activePane = .primary
+        closeExternalSession()
+        store.selectedRunID = id
+        store.markRunRead(id)
     }
 
     public func closeExternalSession() {

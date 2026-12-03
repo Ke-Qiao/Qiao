@@ -1077,6 +1077,7 @@ struct ModelMenu: View {
     let allowInherit: Bool
     var defaultTitle = "CLI 默认"
     var inheritTitle = "沿用上次"
+    var fillsWidth = false
 
     var body: some View {
         Picker(title, selection: $selection) {
@@ -1095,6 +1096,6 @@ struct ModelMenu: View {
             }
         }
         .pickerStyle(.menu)
-        .fixedSize()
+        .fixedSize(horizontal: !fillsWidth, vertical: true)
     }
 }

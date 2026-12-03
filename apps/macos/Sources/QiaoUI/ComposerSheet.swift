@@ -20,7 +20,7 @@ enum ComposerOrchestrationMode: String, CaseIterable, Identifiable {
 
     var summary: String {
         switch self {
-        case .customPipeline: return "在下方横向画布直接查看、增删阶段或切换协作预设。"
+        case .customPipeline: return "从模板开始，在横向画布中编辑阶段和依赖。"
         case .autoDesign: return "描述目标，由 Qiao 拆分任务并选择助手。"
         case .singleTask: return "让本机代理执行一项文本任务，或交给 MCP 会话领取。"
         }
@@ -39,6 +39,7 @@ struct ComposerSheet: View {
     @Bindable var store: WorkbenchStore
     var initialProjectPath: String? = nil
     var initialRequest: String = ""
+    var initialTitle: String = ""
     var initialMode: String? = nil
     var initialCheck: [String]? = nil
     var initialPreviewOptions: PreviewGateOptions? = nil
@@ -48,6 +49,8 @@ struct ComposerSheet: View {
     var appendingTo: RunRecord? = nil
     var closeSheet: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     @State private var request = ""
     @State private var capsule: ContextCapsuleWire?
@@ -91,30 +94,32 @@ struct ComposerSheet: View {
         if initialPipeline != nil { return .customPipeline }
         return initialMode.flatMap(ComposerOrchestrationMode.init(rawValue:)) ?? .autoDesign
     }
+    private var controlAnimation: Animation? {
+        reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.15, extraBounce: 0)
+    }
     private func close() { if let closeSheet { closeSheet() } else { dismiss() } }
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: Space.l) {
                     headerRow
 
-                    requestEditor
-
-                    if appendingTo == nil {
-                        if let draft = Binding($capsule) {
+                    field("任务目标") {
+                        requestEditor
+                        if appendingTo == nil, let draft = Binding($capsule) {
                             ContextCapsuleCard(capsule: draft, remove: { capsule = nil })
                         }
-                        field("运行标题（可选）") {
-                            TextField("默认使用任务目标", text: $title).textFieldStyle(.roundedBorder)
-                        }
+                    }
+
+                    if appendingTo == nil {
                         if showsProjectField {
-                            field(mode == .autoDesign ? "目标仓库（可选）" : "仓库") {
+                            field(mode == .autoDesign ? "仓库（可选）" : "仓库") {
                                 projectPicker
-                            }
-                            if !projectPath.isEmpty {
-                                ProjectPlaybookControls(store: store, project: projectPath, enabled: $usePlaybook)
-                                    .id(projectPath)
+                                if !projectPath.isEmpty {
+                                    ProjectPlaybookControls(store: store, project: projectPath, enabled: $usePlaybook)
+                                        .id(projectPath)
+                                }
                             }
                         }
 
@@ -128,13 +133,7 @@ struct ComposerSheet: View {
                             }
                         }
 
-                        if mode != .singleTask {
-                            DisclosureGroup("更多运行选项", isExpanded: $showsAdvanced) {
-                                advancedOptions
-                                    .padding(.top, 10)
-                            }
-                            .font(.callout)
-                        }
+                        advancedOptions
                     } else {
                         field("接单角色") {
                             singleRoleStrip
@@ -148,21 +147,32 @@ struct ComposerSheet: View {
                             .textSelection(.enabled)
                     }
                 }
-                .padding(20)
+                .padding(.horizontal, Space.xl)
+                .padding(.top, Space.l)
+                .padding(.bottom, Space.xxl)
             }
 
             Divider()
 
             footerBar
         }
+        .background(Palette.canvas)
         .frame(minWidth: minimumSize.width, idealWidth: initialSize.width, maxWidth: .infinity,
                minHeight: minimumSize.height, idealHeight: initialSize.height, maxHeight: .infinity)
+        .transaction { transaction in
+            if reduceMotion || appReduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
         .disabled(isSubmitting)
         .interactiveDismissDisabled(isSubmitting)
         .onAppear {
             guard !didInitialize else { return }
             didInitialize = true
             capsule = initialCapsule
+            title = initialTitle
+            showsAdvanced = !initialTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if appendingTo != nil { singleAgent = "agy" }
             store.templateStore.reload()
 
@@ -202,7 +212,7 @@ struct ComposerSheet: View {
     private var headerRow: some View {
         HStack(alignment: .firstTextBaseline) {
             Text(appendingTo.map { "向「\($0.title)」追加任务" } ?? "新建运行")
-                .font(.title2.weight(.semibold))
+                .font(Typo.display)
             Spacer()
         }
     }
@@ -225,31 +235,32 @@ struct ComposerSheet: View {
 
         return ZStack(alignment: .topLeading) {
             TextEditor(text: $request)
-                .font(.system(size: 15))
-                .lineSpacing(3.5)
+                .font(.system(size: Typo.Size.title))
+                .lineSpacing(Space.xs)
                 .scrollContentBackground(.hidden)
                 .focused($requestFocused)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
+                .accessibilityLabel("任务目标")
+                .padding(Space.s)
             if request.isEmpty {
                 Text(placeholderText)
-                    .font(.system(size: 15))
-                    .lineSpacing(3.5)
+                    .font(.system(size: Typo.Size.title))
+                    .lineSpacing(Space.xs)
                     .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, Space.s + 5)
+                    .padding(.vertical, Space.s)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
         .frame(height: appendingTo == nil ? 84 : 132)
-        .background(Color(nsColor: .textBackgroundColor), in: shape)
+        .background(Palette.tile, in: shape)
         .overlay {
             shape.strokeBorder(
                 requestFocused ? Color.accentColor.opacity(0.65) : Palette.tileStroke,
                 lineWidth: requestFocused ? 1.5 : 0.6
             )
         }
-        .animation(.snappy(duration: 0.15), value: requestFocused)
+        .animation(controlAnimation, value: requestFocused)
     }
 
     // MARK: - Repository Picker (with Discovered Local Projects Quick Menu)
@@ -273,25 +284,33 @@ struct ComposerSheet: View {
     private var projectPicker: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         let hasAGYCoding = mode == .customPipeline && currentCustomPipeline.nodes.contains { $0.agent == "agy" && $0.role == "code" }
-        return HStack(spacing: 12) {
+        return HStack(spacing: Space.m) {
             Image(systemName: projectPath.isEmpty ? "folder.badge.plus" : "folder.fill")
-                .font(.system(size: 17))
+                .font(.system(size: Typo.Size.title))
                 .foregroundStyle(projectPath.isEmpty ? Color.secondary : Color.accentColor)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
                 Text(
                     projectPath.isEmpty
-                        ? (mode == .autoDesign ? "未绑定仓库（可选，绑定后支持工作树隔离与自动测试）" : "选择一个 Git 仓库")
+                        ? "选择一个 Git 仓库"
                         : URL(fileURLWithPath: projectPath).lastPathComponent
                 )
-                .font(.callout.weight(.medium))
-                Text(projectPath.isEmpty
-                    ? (hasAGYCoding ? "AGY 编码需要绑定 Git 仓库，才能创建隔离工作树" : "支持拖拽文件夹至此，或从本机已有 Agent 项目快速选择")
-                    : projectPath.abbreviatingHome)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                .font(Typo.bodyEmphasis)
+                Group {
+                    if !projectPath.isEmpty {
+                        Text(projectPath.abbreviatingHome)
+                    } else if hasAGYCoding {
+                        Text("AGY 编码需要绑定 Git 仓库，才能创建隔离工作树")
+                    } else if mode == .autoDesign {
+                        Text("拖入仓库文件夹以启用隔离工作树和集成测试")
+                    } else {
+                        Text("拖入仓库文件夹，或从本机项目中选择")
+                    }
+                }
+                .font(Typo.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
             }
             Spacer()
 
@@ -329,9 +348,9 @@ struct ComposerSheet: View {
             }
             .controlSize(.small)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(isDropTargeted ? Color.accentColor.opacity(0.08) : Palette.well, in: shape)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
+        .background(isDropTargeted ? Color.accentColor.opacity(Tint.subtle) : Palette.well, in: shape)
         .overlay {
             if isDropTargeted {
                 shape.strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
@@ -349,14 +368,15 @@ struct ComposerSheet: View {
     // MARK: - Orchestration Mode & Inline Workspace
 
     private var orchestrationSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: Space.m) {
+            HStack(spacing: Space.s) {
                 ForEach(ComposerOrchestrationMode.allCases) { item in
                     ModeCard(
                         symbol: item.symbol,
                         title: item.title,
                         summary: item.summary,
-                        isSelected: mode == item
+                        isSelected: mode == item,
+                        animation: controlAnimation
                     ) {
                         mode = item
                     }
@@ -378,15 +398,12 @@ struct ComposerSheet: View {
     }
 
     private var inlineCustomPipelineSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Space.s) {
             // Quick preset bar directly above the inline horizontal canvas
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s) {
                     RecipeGalleryView(store: store, project: projectPath.isEmpty ? nil : projectPath,
                                       selected: activeRecipe?.pipeline == currentCustomPipeline ? activeRecipe : nil, load: loadRecipe)
-                    Text("快速基底：")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
 
                     PresetPillButton(
                         symbol: "person.2",
@@ -422,16 +439,12 @@ struct ComposerSheet: View {
                     }
 
                     if let importedFileName {
-                        HStack(spacing: 5) {
-                            Image(systemName: "doc.badge.gearshape")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.accentColor)
-                            Text("导入：\(importedFileName)")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.accentColor.opacity(0.1), in: Capsule())
+                        Label("已导入 · \(importedFileName)", systemImage: "doc.badge.gearshape")
+                            .font(Typo.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, Space.s)
+                            .padding(.vertical, Space.xs)
+                            .background(Palette.well, in: Capsule())
                     }
 
                     if let presetSaveNotice {
@@ -466,9 +479,9 @@ struct ComposerSheet: View {
 
     private var savePresetPopover: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("保存当前横向管线为预设")
-                .font(.callout.weight(.semibold))
-            TextField("预设名称（如：前后端双轨审查）", text: $presetDraftName)
+            Text("保存管线模板")
+                .font(Typo.bodyEmphasis)
+            TextField("模板名称", text: $presetDraftName)
                 .textFieldStyle(.roundedBorder)
             TextField("简短说明（可选）", text: $presetDraftSummary)
                 .textFieldStyle(.roundedBorder)
@@ -638,33 +651,56 @@ struct ComposerSheet: View {
     }
 
     private var advancedOptions: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if showsCheckField, store.backendCapabilities.contains(.previewArtifacts) {
-                PreviewCommandFields(draft: $previewCommands)
+        DisclosureGroup(isExpanded: $showsAdvanced) {
+            VStack(alignment: .leading, spacing: Space.m) {
+                field("运行标题（可选）") {
+                    TextField("默认使用任务目标", text: $title)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("运行标题")
+                }
+                if mode != .singleTask {
+                    if showsCheckField, store.backendCapabilities.contains(.previewArtifacts) {
+                        PreviewCommandFields(draft: $previewCommands)
+                    }
+                    Toggle("提交后立即启动后台执行器", isOn: $startImmediately)
+                        .disabled(mode == .customPipeline && !currentCustomPipeline.needsDriver)
+                    Toggle("执行前由我确认各代理所用模型", isOn: $requireModelChoice)
+                }
             }
-            Toggle("提交后立即启动后台执行器", isOn: $startImmediately)
-                .disabled(mode == .customPipeline && !currentCustomPipeline.needsDriver)
-            Toggle("执行前由我确认各代理所用模型", isOn: $requireModelChoice)
+            .padding(.top, Space.s)
+        } label: {
+            HStack(spacing: Space.s) {
+                Text("更多运行选项")
+                    .font(Typo.bodyEmphasis)
+                if !showsAdvanced && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(title)
+                        .font(Typo.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
         }
-        .font(.callout)
+        .font(Typo.callout)
     }
 
     // MARK: - Footer
 
     private var footerBar: some View {
-        HStack(spacing: 12) {
-            Text("⌘↩ 开始")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-
-            if let reason = submitDisabledReason {
+        let reason = submitDisabledReason
+        let bezel = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+        return HStack(spacing: Space.m) {
+            if let reason {
                 Label(reason, systemImage: "info.circle")
-                    .font(.caption)
+                    .font(Typo.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("⌘↩ 开始")
+                    .font(Typo.caption)
+                    .foregroundStyle(.secondary)
             }
 
-            Spacer()
+            Spacer(minLength: Space.s)
 
             Button("取消", role: .cancel) { close() }
                 .keyboardShortcut(.cancelAction)
@@ -691,14 +727,27 @@ struct ComposerSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(submitDisabledReason != nil)
+            .disabled(reason != nil)
+            .background {
+                if reason != nil {
+                    bezel.fill(Palette.well)
+                }
+            }
+            .overlay {
+                if reason != nil {
+                    bezel.strokeBorder(Palette.hairline, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .fixedSize()
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 13)
+        .padding(.horizontal, Space.xl)
+        .padding(.vertical, Space.m)
+        .background(Palette.inspector)
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Space.s) {
             SectionLabel(title)
             content()
         }
@@ -914,8 +963,8 @@ struct AutoDispatchSettings: View {
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(spacing: Space.m) {
                     Text("编码助手")
                     ForEach(DispatchWire.autoDefaults.agents, id: \.self) { agent in
                         Toggle(RoleStyle.name(agent), isOn: Binding(
@@ -932,26 +981,29 @@ struct AutoDispatchSettings: View {
                 Stepper("最多拆成 \(dispatch.maxTasks) 个编码子任务", value: $dispatch.maxTasks, in: 1...8)
                     .fixedSize()
                 Text("规划和汇报由 AGY CLI 负责，只有编码子任务计入上限。")
-                    .font(.caption)
+                    .font(Typo.caption)
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 6)
+            .padding(.top, Space.s)
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: Space.s) {
                 Text("派发设置")
+                    .font(Typo.bodyEmphasis)
                 if dispatch.agents.isEmpty {
                     Label("请至少选择一个编码助手", systemImage: "exclamationmark.circle")
-                        .font(.caption)
+                        .font(Typo.caption)
                         .foregroundStyle(.orange)
                 } else if !isExpanded && dispatch != .autoDefaults {
                     Text("\(dispatch.agents.map(RoleStyle.name).joined(separator: "、")) · 最多 \(dispatch.maxTasks) 项")
-                        .font(.caption)
+                        .font(Typo.caption)
                         .foregroundStyle(.secondary)
                 }
             }
         }
-        .font(.callout)
+        .font(Typo.callout)
+        .padding(Space.m)
+        .tileSurface(cornerRadius: Radius.card)
     }
 }
 
@@ -1035,6 +1087,7 @@ private struct ModeCard: View {
     let title: String
     let summary: String
     let isSelected: Bool
+    let animation: Animation?
     let select: () -> Void
 
     @State private var hovering = false
@@ -1042,24 +1095,32 @@ private struct ModeCard: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         Button(action: select) {
-            VStack(alignment: .leading, spacing: 7) {
-                Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                    .frame(height: 18)
+            VStack(alignment: .leading, spacing: Space.xs) {
+                HStack {
+                    Image(systemName: symbol)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .font(.system(size: Typo.Size.title, weight: .medium))
+                .frame(height: 18)
                 Text(title)
-                    .font(.callout.weight(.semibold))
+                    .font(Typo.bodyEmphasis)
                     .foregroundStyle(.primary)
                 Text(summary)
-                    .font(.caption)
+                    .font(Typo.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2, reservesSpace: true)
                     .multilineTextAlignment(.leading)
             }
-            .padding(12)
+            .padding(Space.m)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                isSelected ? Color.accentColor.opacity(0.08) : (hovering ? Palette.well : Palette.tile),
+                hovering && !isSelected ? Palette.well : Palette.tile,
                 in: shape
             )
             .overlay {
@@ -1069,7 +1130,7 @@ private struct ModeCard: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .animation(.snappy(duration: 0.15), value: isSelected)
+        .animation(animation, value: isSelected)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -1086,30 +1147,29 @@ private struct PresetPillButton: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: Space.xs) {
                 Image(systemName: symbol)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(Typo.callout)
                     .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
                 Text(title)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(Typo.callout)
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
                 Text(subtitle)
-                    .font(.system(size: 11))
+                    .font(Typo.caption)
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                isSelected ? Color.accentColor.opacity(0.1) : (hovering ? Palette.well : Palette.tile),
-                in: shape
-            )
+            .padding(.horizontal, Space.s)
+            .padding(.vertical, Space.xs)
+            .background(hovering || isSelected ? Palette.well : Palette.tile, in: shape)
             .overlay {
-                shape.strokeBorder(isSelected ? Color.accentColor : Palette.hairline, lineWidth: isSelected ? 1.2 : 0.5)
+                shape.strokeBorder(isSelected ? Color.accentColor : Palette.hairline, lineWidth: isSelected ? 1 : 0.5)
             }
             .contentShape(shape)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -1120,40 +1180,18 @@ private struct SavedTemplateChip: View {
     let onReveal: () -> Void
     let onDelete: () -> Void
 
-    @State private var hovering = false
-
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-        Button(action: onSelect) {
-            HStack(spacing: 6) {
-                Image(systemName: template.meta.symbol)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                Text(template.meta.name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text("\(template.pipeline.nodes.count) 节点")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                isSelected ? Color.accentColor.opacity(0.1) : (hovering ? Palette.well : Palette.tile),
-                in: shape
-            )
-            .overlay {
-                shape.strokeBorder(isSelected ? Color.accentColor : Palette.hairline, lineWidth: isSelected ? 1.2 : 0.5)
-            }
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        PresetPillButton(
+            symbol: template.meta.symbol,
+            title: template.meta.name,
+            subtitle: "\(template.pipeline.nodes.count) 节点",
+            isSelected: isSelected,
+            action: onSelect
+        )
         .contextMenu {
             Button("在访达中显示 JSON", action: onReveal)
             Divider()
-            Button("删除预设", role: .destructive, action: onDelete)
+            Button("删除模板", role: .destructive, action: onDelete)
         }
     }
 }

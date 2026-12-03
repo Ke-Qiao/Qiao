@@ -235,7 +235,7 @@ struct NodePlacementEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Picker("运行节点约束 (runs_on)", selection: Binding(get: { mode }, set: select)) {
+            Picker("执行节点", selection: Binding(get: { mode }, set: select)) {
                 Text("本机").tag(Mode.local)
                 Text("自动池").tag(Mode.automatic)
                 Text("指定 OS 与标签").tag(Mode.matching)

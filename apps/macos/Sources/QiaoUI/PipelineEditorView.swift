@@ -24,6 +24,7 @@ struct EditorPipelineNode: Identifiable, Equatable, Sendable {
 }
 
 struct PipelineEditorModel: Equatable, Sendable {
+    let draftID = UUID()
     var nodes: [EditorPipelineNode]
     var autoHeal: AutoHealPolicyWire?
     private var lastEnabledPolicy: AutoHealPolicyWire?
@@ -31,6 +32,17 @@ struct PipelineEditorModel: Equatable, Sendable {
     var workerPool: WorkerPoolPolicyWire?
     private var sourcePipeline: PipelineWire
     private let originalUIDs: [String: UUID]
+
+    var hasCustomRunStrategy: Bool {
+        workerPool == .auto || (autoHeal?.maxRevisions ?? 0) > 0
+    }
+
+    var runStrategySummary: String {
+        let location = workerPool == .auto ? "自动分配" : "本机"
+        let retries = autoHeal?.maxRevisions ?? 0
+        let retry = retries > 0 ? "最多重试 \(retries) 次" : "关闭重试"
+        return "\(location) · \(retry)"
+    }
 
     init(pipeline: PipelineWire) {
         autoHeal = pipeline.autoHeal
@@ -252,6 +264,16 @@ enum PipelineValidationState: Equatable {
 
 // MARK: - Shared Horizontal Pipeline Canvas & Node Inspector (Used Inline in Composer + Standalone Editor)
 
+extension NodeNaming {
+    static func editorLabels(nodeID: String, agent: String) -> (title: String, subtitle: String) {
+        let role = RoleStyle.name(agent)
+        if let title = known[nodeID] {
+            return (title, "\(nodeID) · \(role)")
+        }
+        return (nodeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名" : nodeID, role)
+    }
+}
+
 private struct MiniNodeAnchorKey: PreferenceKey {
     static let defaultValue: [String: Anchor<CGRect>] = [:]
     static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
@@ -268,6 +290,9 @@ struct HorizontalPipelineEditorWorkspace: View {
     @Binding var validationState: PipelineValidationState
     @State private var catalogs: [String: ModelCatalogWire] = [:]
     @State private var catalogError: String?
+    @State private var runStrategyExpanded: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
     @FocusState private var canvasFocused: Bool
     var canvasHeight: CGFloat = 176
     var isCompactInline: Bool = false
@@ -286,14 +311,8 @@ struct HorizontalPipelineEditorWorkspace: View {
         VStack(spacing: 0) {
             canvasToolbar(draftWire: draftWire)
 
-            if store.backendCapabilities.contains(.hubNodes) {
-                Picker("执行位置", selection: Binding(get: { model.workerPool ?? .localOnly }, set: { model.workerPool = $0 })) {
-                    Text("本机").tag(WorkerPoolPolicyWire.localOnly)
-                    Text("自动分配").tag(WorkerPoolPolicyWire.auto)
-                }
-                .pickerStyle(.segmented).fixedSize().frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14).padding(.vertical, 6)
-                .help("池策略适用于未指定约束的节点。带有系统、标签或节点 ID 的阶段按自身约束匹配。")
+            if !isCompactInline {
+                executionLocationPicker
             }
             Divider()
 
@@ -302,7 +321,11 @@ struct HorizontalPipelineEditorWorkspace: View {
 
             Divider()
 
-            AutoHealSettingsStrip(model: $model)
+            if isCompactInline {
+                runStrategyDisclosure
+            } else {
+                AutoHealSettingsStrip(model: $model)
+            }
             Divider()
 
             nodeInspectorPane
@@ -325,6 +348,53 @@ struct HorizontalPipelineEditorWorkspace: View {
         }
     }
 
+    @ViewBuilder
+    private var executionLocationPicker: some View {
+        if store.backendCapabilities.contains(.hubNodes) {
+            Picker("执行位置", selection: Binding(get: { model.workerPool ?? .localOnly }, set: { model.workerPool = $0 })) {
+                Text("本机").tag(WorkerPoolPolicyWire.localOnly)
+                Text("自动分配").tag(WorkerPoolPolicyWire.auto)
+            }
+            .pickerStyle(.segmented).fixedSize().frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Space.l).padding(.vertical, Space.xs)
+            .help("池策略适用于未指定约束的节点。带有系统、标签或节点 ID 的阶段按自身约束匹配。")
+        }
+    }
+
+    private var runStrategyDisclosure: some View {
+        let expanded = Binding(get: { runStrategyExpanded ?? model.hasCustomRunStrategy }, set: { runStrategyExpanded = $0 })
+        return DisclosureGroup(isExpanded: expanded) {
+            executionLocationPicker
+            AutoHealSettingsStrip(model: $model)
+        } label: {
+            HStack(spacing: Space.s) {
+                Text("运行策略").font(Typo.bodyEmphasis)
+                if !expanded.wrappedValue {
+                    Text(model.runStrategySummary)
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, Space.s)
+                        .padding(.vertical, 2)
+                        .background(Palette.well, in: Capsule())
+                }
+            }
+        }
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
+        .onChange(of: model.draftID, initial: true) {
+            runStrategyExpanded = model.hasCustomRunStrategy
+        }
+        .onChange(of: model.hasCustomRunStrategy) {
+            if model.hasCustomRunStrategy { runStrategyExpanded = true }
+        }
+        .transaction { transaction in
+            if reduceMotion || appReduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
+    }
+
     private func canvasToolbar(draftWire: PipelineWire) -> some View {
         HStack(spacing: 10) {
             validationStatusBadge(nodeCount: draftWire.nodes.count)
@@ -332,7 +402,7 @@ struct HorizontalPipelineEditorWorkspace: View {
             Spacer(minLength: 8)
 
             Menu {
-                Button("载入「并行协作」基底") {
+                Button("载入「并行协作」模板") {
                     model = PipelineEditorModel(pipeline: PipelinePresets.teamPipeline)
                     selectedIndex = 0
                 }
@@ -350,14 +420,14 @@ struct HorizontalPipelineEditorWorkspace: View {
                     Button("从 JSON 文件导入…", action: onImportFile)
                 }
             } label: {
-                Label("载入基底", systemImage: "square.stack.3d.up")
+                Label("载入模板", systemImage: "square.stack.3d.up")
             }
             .controlSize(.small)
             .fixedSize()
 
             if let onSaveAsTemplate {
                 Button(action: onSaveAsTemplate) {
-                    Label("存为预设…", systemImage: "bookmark")
+                    Label("存为模板…", systemImage: "bookmark")
                 }
                 .controlSize(.small)
                 .fixedSize()
@@ -382,15 +452,18 @@ struct HorizontalPipelineEditorWorkspace: View {
         return ScrollViewReader { scroll in
             GeometryReader { proxy in
                 ScrollView([.horizontal, .vertical]) {
-                    HStack(alignment: .center, spacing: 36) {
-                        ForEach(Array(layout.columns.enumerated()), id: \.offset) { stageIdx, nodes in
-                            VStack(alignment: .center, spacing: 8) {
-                                Text("阶段 \(stageIdx + 1)")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
-                                    .frame(height: 16)
+                    Grid(alignment: .center, horizontalSpacing: Space.xxl, verticalSpacing: Space.s) {
+                        GridRow(alignment: .firstTextBaseline) {
+                            ForEach(layout.columns.indices, id: \.self) { stage in
+                                Text("阶段 \(stage + 1)")
+                            }
+                        }
+                        .font(Typo.sectionHeader)
+                        .foregroundStyle(.secondary)
 
-                                VStack(spacing: 10) {
+                        GridRow(alignment: .center) {
+                            ForEach(Array(layout.columns.enumerated()), id: \.offset) { _, nodes in
+                                FlowBranchLayout {
                                     ForEach(nodes) { node in
                                         miniNodeView(node)
                                             .id(node.id)
@@ -400,8 +473,8 @@ struct HorizontalPipelineEditorWorkspace: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 16)
+                    .padding(.horizontal, Space.l)
+                    .padding(.vertical, Space.s)
                     .frame(minWidth: proxy.size.width, minHeight: proxy.size.height, alignment: .center)
                     .backgroundPreferenceValue(MiniNodeAnchorKey.self) { anchors in
                         GeometryReader { geo in
@@ -469,6 +542,7 @@ struct HorizontalPipelineEditorWorkspace: View {
             let idx = Int(task.id - 1)
             let isSelected = idx == safeSelectedIndex
             let nodeID = idx < model.nodes.count ? model.nodes[idx].id : "\(task.id)"
+            let labels = NodeNaming.editorLabels(nodeID: nodeID, agent: task.agent)
             let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
 
             Button {
@@ -477,15 +551,15 @@ struct HorizontalPipelineEditorWorkspace: View {
                     canvasFocused = true
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: Space.s) {
                     RoleGlyph(agent: task.agent, size: 24)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(nodeID.trimmingCharacters(in: .whitespaces).isEmpty ? "未命名" : nodeID)
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        Text(labels.title)
+                            .font(Typo.callout.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text(RoleStyle.name(task.agent))
-                            .font(.system(size: 11))
+                        Text(labels.subtitle)
+                            .font(Typo.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }

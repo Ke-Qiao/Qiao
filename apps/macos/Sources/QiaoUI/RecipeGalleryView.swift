@@ -17,7 +17,7 @@ struct RecipeCatalog {
             // Rust rejects the whole repository catalog if any file is invalid.
             // A separate project-free request still returns the built-ins.
             let builtins = try await store.recipes(project: nil) ?? []
-            return Self(entries: builtins, error: "无法读取仓库配方：\(error.localizedDescription)")
+            return Self(entries: builtins, error: "无法读取仓库模板：\(error.localizedDescription)")
         }
     }
 }
@@ -42,12 +42,12 @@ struct RecipeCatalogContent<Content: View>: View {
         Group {
             if store.backendCapabilities.contains(.recipes) {
                 if completed != query {
-                    ProgressView("读取配方…").controlSize(.small)
+                    ProgressView("读取模板…").controlSize(.small)
                 } else {
                     if let error = catalog.error {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            Button("重新读取配方") { retry += 1 }
+                            Button("重新读取模板") { retry += 1 }
                         }
                     }
                     if !catalog.entries.isEmpty { content(catalog.entries) }
@@ -77,18 +77,18 @@ struct RecipeGalleryView: View {
 
     var body: some View {
         if store.backendCapabilities.contains(.recipes) {
-            Button("配方库", systemImage: "books.vertical") { showing.toggle() }
+            Button("模板", systemImage: "books.vertical") { showing.toggle() }
                 .controlSize(.small)
                 .popover(isPresented: $showing, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("配方库").font(.headline)
+                    VStack(alignment: .leading, spacing: Space.m) {
+                        Text("模板").font(Typo.title)
                         RecipeCatalogContent(store: store, project: project) { recipes in
                             ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 8) {
+                                LazyVStack(alignment: .leading, spacing: Space.s) {
                                     ForEach([RecipeWire.Source.repo, .builtin], id: \.self) { source in
                                         let group = recipes.filter { $0.source == source }
                                         if !group.isEmpty {
-                                            Text(source == .repo ? "仓库配方" : "内置配方")
+                                            Text(source == .repo ? "仓库模板" : "内置模板")
                                                 .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                                             ForEach(group) { recipe in recipeButton(recipe) }
                                         }
@@ -97,7 +97,7 @@ struct RecipeGalleryView: View {
                             }
                         }
                     }
-                    .padding(14).frame(width: 420, height: 420, alignment: .topLeading)
+                    .padding(Space.l).frame(width: 420, height: 420, alignment: .topLeading)
                 }
         }
     }
