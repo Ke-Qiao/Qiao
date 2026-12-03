@@ -1226,9 +1226,7 @@ private struct WorkerProxySettings: View {
                 title: "Worker 代理",
                 actionLinkTitle: saved.mode == nil ? nil : "恢复默认",
                 onActionLink: saved.mode == nil ? nil : { apply(WorkerProxyConfiguration()) },
-                subtitle: saved.mode == nil
-                    ? "当前使用环境或 config.toml 的配置。"
-                    : "设置用于下次启动的本机后台执行器。"
+                subtitle: "直连会忽略环境代理和临时代理 CA 证书。设置同步至 \(WorkerProxyConfiguration.operatorConfigURL.path.abbreviatingHome)，供 App 和 CLI 使用。"
             ) {
                 SettingsSegmentedPill(
                     options: [(.inherit, "跟随环境"), (.direct, "直连（忽略环境代理）"), (.custom, "自定义代理")],
@@ -1252,7 +1250,7 @@ private struct WorkerProxySettings: View {
                         .textFieldStyle(.roundedBorder)
                         .font(Typo.mono)
                         .accessibilityLabel("代理地址")
-                        .help("完整代理地址会保存在本机 Qiao 偏好设置中。")
+                        .help("完整代理地址会保存在本机偏好设置和仅当前用户可读写的 config.toml 中。")
                         if containsCredentials {
                             Button {
                                 revealAddress.toggle()
@@ -1274,8 +1272,11 @@ private struct WorkerProxySettings: View {
                 }
             }
 
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            }
             if draft != saved {
-                SettingsRow(title: "未应用的更改", subtitle: error ?? "应用后，下次启动的本机后台执行器会使用此设置。") {
+                SettingsRow(title: "未应用的更改", subtitle: "应用后，App 和 CLI 下次启动的 Worker 会使用此设置。") {
                     HStack(spacing: Space.s) {
                         SettingsActionPill(title: "还原") { draft = saved }
                         SettingsActionPill(title: "应用", prominent: true) { apply(draft) }

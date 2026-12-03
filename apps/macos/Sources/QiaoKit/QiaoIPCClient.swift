@@ -318,7 +318,7 @@ public actor QiaoIPCClient {
     public init(
         executableURL: URL, databaseURL: URL,
         catalogConfiguration: ModelCatalogConfiguration = .load(),
-        workerProxyConfiguration: WorkerProxyConfiguration = .load()
+        workerProxyConfiguration: WorkerProxyConfiguration = .launchOverride()
     ) {
         self.executableURL = executableURL
         self.databaseURL = databaseURL

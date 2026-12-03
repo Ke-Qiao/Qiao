@@ -19,24 +19,61 @@ public struct WorkerProxyConfiguration: Equatable, Sendable {
         self.noProxy = noProxy
     }
 
-    public static func load(from defaults: UserDefaults = .standard) -> Self {
+    public static var operatorConfigURL: URL { operatorConfigURL(environment: ProcessInfo.processInfo.environment) }
+
+    static func operatorConfigURL(environment: [String: String]) -> URL {
+        let directory: URL
+        if let path = environment["XDG_CONFIG_HOME"], path.hasPrefix("/") {
+            directory = URL(fileURLWithPath: path)
+        } else {
+            let home = environment["HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser
+            directory = home.appendingPathComponent(".config")
+        }
+        return directory.appendingPathComponent("qiao/config.toml")
+    }
+
+    public static func load(from defaults: UserDefaults = .standard, configFileURL: URL = operatorConfigURL) -> Self {
+        do {
+            if let config = try OperatorProxyFile.read(configFileURL)?.configuration { return config }
+        } catch { return Self() }
+        return legacyPreference(from: defaults)
+    }
+
+    /// Let qiao apply its normal environment-over-config precedence on every launch.
+    /// Only pre-sync desktop preferences still need to be passed to the child process.
+    public static func launchOverride(from defaults: UserDefaults = .standard, configFileURL: URL = operatorConfigURL) -> Self {
+        let legacy = legacyPreference(from: defaults)
+        guard legacy.mode != nil else { return Self() }
+        do {
+            return try OperatorProxyFile.read(configFileURL)?.configuration == nil ? legacy : Self()
+        } catch { return Self() }
+    }
+
+    private static func legacyPreference(from defaults: UserDefaults) -> Self {
+        // Older desktop releases saved only a preference. After the first sync, even deleting
+        // the CLI file or its proxy keys is authoritative.
         guard let saved = defaults.dictionary(forKey: defaultsKey) as? [String: String],
-              let mode = saved["mode"].flatMap(Mode.init(rawValue:)) else { return Self() }
+              saved["synced"] == nil, let mode = saved["mode"].flatMap(Mode.init(rawValue:)) else { return Self() }
         return Self(mode: mode, url: saved["url"] ?? "", noProxy: saved["noProxy"] ?? "")
     }
 
-    public func save(to defaults: UserDefaults = .standard) throws {
-        guard let mode else {
+    public func save(to defaults: UserDefaults = .standard, configFileURL: URL = Self.operatorConfigURL) throws {
+        let custom = mode == .custom ? try validatedCustomSettings() : nil
+        let file = try OperatorProxyFile.read(configFileURL)
+        if mode != nil || file != nil {
+            let document = try file ?? OperatorProxyFile("")
+            let updated = try document.updating(proxy: custom?.url ?? mode?.rawValue,
+                                                bypass: custom.flatMap { $0.noProxy.isEmpty ? nil : $0.noProxy })
+            try OperatorProxyFile.write(updated, to: configFileURL)
+        }
+        if let mode {
+            var entry = ["mode": mode.rawValue, "synced": "true"]
+            entry["url"] = custom?.url
+            entry["noProxy"] = custom?.noProxy
+            defaults.set(entry, forKey: Self.defaultsKey)
+        } else {
             defaults.removeObject(forKey: Self.defaultsKey)
-            return
         }
-        var entry = ["mode": mode.rawValue]
-        if mode == .custom {
-            let custom = try validatedCustomSettings()
-            entry["url"] = custom.url
-            entry["noProxy"] = custom.noProxy
-        }
-        defaults.set(entry, forKey: Self.defaultsKey)
     }
 
     func environment(inheriting base: [String: String]) throws -> [String: String] {
@@ -57,7 +94,7 @@ public struct WorkerProxyConfiguration: Equatable, Sendable {
 
     private func validatedCustomSettings() throws -> (url: String, noProxy: String) {
         let whitespaceOrControl = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
-        guard url.rangeOfCharacter(from: whitespaceOrControl) == nil, !url.contains("\\"),
+        guard url.rangeOfCharacter(from: whitespaceOrControl.union(CharacterSet(charactersIn: "\\\"<>\u{60}"))) == nil,
               let delimiter = url.range(of: "://"),
               url[delimiter.upperBound...].prefix(while: { !"/?#".contains($0) }).last != ":",
               let parts = URLComponents(string: url),

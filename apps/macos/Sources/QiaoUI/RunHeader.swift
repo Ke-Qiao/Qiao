@@ -131,6 +131,10 @@ struct RunHeader: View {
                     BatchModelPopover(store: store, runID: run.id)
                 }
             }
+            if let cooldown = store.driverStatus?.retryBanner(for: snapshot) {
+                AttentionLine(attention: .init(id: "cooldown", symbol: "clock.arrow.circlepath", tint: .orange,
+                                               text: cooldown, actionTitle: nil, action: nil))
+            }
             let alerts = attentions
             if alerts.count > 1 {
                 DisclosureGroup("需处理 \(alerts.count) 项", isExpanded: $showsAllAlerts) {
@@ -217,10 +221,14 @@ struct RunHeader: View {
         let state = store.driverStatus?.state ?? "idle"
         switch state {
         case "failed":
-            let error = store.driverStatus?.error?.split(whereSeparator: \.isNewline).first
+            let error = store.driverStatus?.failureSummary
+            let canResume = store.savedRunConfig != nil && snapshot.hasResumableLocalQueue
             alerts.append(Attention(id: "driver", symbol: "exclamationmark.octagon.fill", tint: .red,
                                     text: error.map { "后台执行器异常停止：\($0)" } ?? "后台执行器异常停止。",
-                                    actionTitle: "查看日志") { inspectDriverLog() })
+                                    actionTitle: canResume ? "恢复" : "查看日志") {
+                if canResume { Task { await store.resumeDriver() } }
+                else { inspectDriverLog() }
+            })
         case "interrupted":
             alerts.append(Attention(id: "driver", symbol: "bolt.horizontal.circle", tint: .orange,
                                     text: "后台执行器意外中断。", actionTitle: store.savedRunConfig == nil ? "查看日志" : "恢复") {

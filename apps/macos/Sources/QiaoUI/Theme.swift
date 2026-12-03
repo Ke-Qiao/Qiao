@@ -436,6 +436,11 @@ enum TimeFormat {
         clockFormatter.string(from: date)
     }
 
+    static func minute(_ date: Date) -> String {
+        date.formatted(.verbatim("\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+                                 timeZone: .autoupdatingCurrent, calendar: .autoupdatingCurrent))
+    }
+
     static func relative(_ date: Date, now: Date = Date()) -> String {
         if now.timeIntervalSince(date) < 45 { return "刚刚" }
         return relativeFormatter.localizedString(for: date, relativeTo: now)

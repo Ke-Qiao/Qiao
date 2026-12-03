@@ -28,6 +28,16 @@ pub struct Task {
     pub node_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<crate::retry::MergeConflict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_error_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_retries_used: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_retries_max: Option<u32>,
 }
 
 enum Failure<'a> {
@@ -59,7 +69,7 @@ pub struct ReadyTask {
 
 const APP_ID: i32 = i32::from_be_bytes(*b"QIAO");
 const SCHEMA_VERSION: i32 = 5;
-const DEPENDENCIES_READY: &str = "NOT EXISTS (
+pub(crate) const DEPENDENCIES_READY: &str = "NOT EXISTS (
     SELECT 1 FROM qiao_deps d JOIN inbox_tasks p ON p.id=d.parent_id
     WHERE d.child_id=t.id AND p.status<>'completed'
 )";
@@ -111,7 +121,7 @@ pub(crate) fn local_offers(conn: &Connection) -> Result<Vec<(i64, String, u32)>>
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn model_ready_predicate(conn: &Connection) -> Result<&'static str> {
+pub(crate) fn model_ready_predicate(conn: &Connection) -> Result<&'static str> {
     Ok(if crate::models::has_choices(conn)? {
         "NOT EXISTS(SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)"
     } else {
@@ -127,14 +137,11 @@ pub(crate) fn current_attempt_expr(conn: &Connection) -> Result<&'static str> {
     })
 }
 
-fn retry_due_predicate(conn: &Connection) -> Result<&'static str> {
-    Ok(if has_table(conn, "qiao_auto_retries")? {
-        "NOT EXISTS(SELECT 1 FROM qiao_auto_retries r WHERE r.task_id=t.id
-         AND r.failed_attempt=(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id)
-         AND r.ready_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER))"
-    } else {
-        "1"
-    })
+fn retry_due_predicate(conn: &Connection) -> Result<String> {
+    let deadline = crate::retry::deadline_expr(conn)?;
+    Ok(format!(
+        "{deadline} <= CAST(unixepoch('subsec')*1000 AS INTEGER)"
+    ))
 }
 pub(crate) fn managed_code_predicate(conn: &Connection) -> Result<String> {
     // Only an explicit operator reassignment can transfer the original local
@@ -482,10 +489,11 @@ impl Inbox {
         let attempt = current_attempt_expr(&self.conn)?;
         let model_ready = model_ready_predicate(&self.conn)?;
         let placement = crate::node_placement::local_filter(&self.conn)?;
+        let due = retry_due_predicate(&self.conn)?;
         Ok(Some(format!(
             "SELECT t.id, {key}, {attempt}, t.instruction, {managed} AS managed_code
             FROM inbox_tasks t WHERE t.agent=?1 AND t.status='queued'
-            AND {DEPENDENCIES_READY} AND {model_ready} AND {placement}"
+            AND {DEPENDENCIES_READY} AND {model_ready} AND {placement} AND {due}"
         )))
     }
 
@@ -572,13 +580,14 @@ impl Inbox {
 
     /// All ready MCP attempts, including services that use authenticated leased claims.
     pub fn external_ready_attempts(&self) -> Result<Vec<(i64, String, u32)>> {
+        let due = retry_due_predicate(&self.conn)?;
         let mut stmt = self.conn.prepare(&format!(
             "SELECT t.id,t.agent,
             (SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id) FROM inbox_tasks t
             JOIN qiao_run_services s ON s.service_id=t.agent
             WHERE json_extract(s.adapter_json,'$.transport')='mcp_stdio' AND t.status='queued'
             AND NOT EXISTS(SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id)
-            AND {DEPENDENCIES_READY} ORDER BY t.id"
+            AND {DEPENDENCIES_READY} AND {due} ORDER BY t.id"
         ))?;
         Ok(stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1278,7 +1287,7 @@ impl Inbox {
                 task.conflict = Some(conflict.clone());
             }
             if let Some(Failure::Transient(policy, class)) = failure
-                && crate::retry::schedule_transient(&tx, id, policy, class)?
+                && crate::retry::schedule_transient(&tx, id, &task.agent, policy, class, result)?
             {
                 let queued = read_task(&tx, id)?;
                 tx.commit()?;
@@ -1467,6 +1476,11 @@ pub(crate) fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         role: None,
         node_key: None,
         conflict: None,
+        retry_after_ms: None,
+        retry_error_class: None,
+        retry_reason: None,
+        auto_retries_used: None,
+        auto_retries_max: None,
     })
 }
 

@@ -423,21 +423,42 @@ fn clean(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn untouched(path: &Path, commit: &str) -> Result<bool> {
+    Ok(git(path, &["rev-parse", "HEAD"])? == commit
+        && git_bytes(
+            path,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored",
+                "--ignore-submodules=none",
+            ],
+        )?
+        .is_empty())
+}
+
+pub(crate) fn remove_untouched_worktree(
+    project: &Project,
+    db: &Path,
+    task: i64,
+    path: &Path,
+    initial_head: &str,
+) -> Result<bool> {
+    if cleanup_tree(project, db, task, path, true)?.is_none() || !untouched(path, initial_head)? {
+        return Ok(false);
+    }
+    git(
+        &project.root,
+        &["worktree", "remove", "--", path_arg(path)?],
+    )?;
+    Ok(true)
+}
+
 pub(crate) fn verify_review_tree(project: &Project, path: &Path, commit: &str) -> Result<()> {
     scratch(project, path)?;
     ensure!(
-        git(path, &["rev-parse", "HEAD"])? == commit
-            && git(
-                path,
-                &[
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                    "--ignored",
-                    "--ignore-submodules=none"
-                ]
-            )?
-            .is_empty(),
+        untouched(path, commit)?,
         "read-only reviewer modified its pinned worktree"
     );
     Ok(())
@@ -2193,6 +2214,54 @@ mod tests {
         git(&root, &["add", "base"])?;
         git(&root, &["commit", "-m", "Baseline"])?;
         Ok((temp, project(&root)?))
+    }
+
+    #[test]
+    fn empty_retry_cleanup_checks_owner_head_index_and_untracked_files() -> Result<()> {
+        let (temp, project) = fixture()?;
+        let inbox = qiao_core::Inbox::open(&temp.path().join("run.sqlite"))?;
+        let task = inbox.enqueue("codex", "work")?;
+        let tree = worktree(&project, &temp.path().join("attempt"))?;
+        bind_owner(&inbox, task.id, &tree)?;
+        let cleanup = || {
+            remove_untouched_worktree(
+                &project,
+                inbox.database_path()?,
+                task.id,
+                &tree,
+                &project.base,
+            )
+        };
+        assert!(
+            remove_untouched_worktree(
+                &project,
+                inbox.database_path()?,
+                task.id + 1,
+                &tree,
+                &project.base
+            )
+            .is_err()
+        );
+        fs::write(tree.join("base"), "edit")?;
+        assert!(!cleanup()?);
+        git(&tree, &["add", "base"])?;
+        assert!(!cleanup()?);
+        git(&tree, &["reset", "--hard", "HEAD"])?;
+        fs::write(tree.join("partial"), "untracked")?;
+        assert!(!cleanup()?);
+        fs::write(common_dir(&tree)?.join("info/exclude"), "partial\n")?;
+        assert!(!cleanup()?);
+        fs::remove_file(tree.join("partial"))?;
+        git(&tree, &["commit", "--allow-empty", "-m", "worker commit"])?;
+        assert!(!cleanup()?);
+        git(&tree, &["reset", "--hard", &project.base])?;
+        assert!(cleanup()?);
+        assert!(!tree.exists());
+        assert!(
+            !git(&project.root, &["worktree", "list", "--porcelain"])?
+                .contains(tree.to_str().unwrap())
+        );
+        Ok(())
     }
 
     #[test]

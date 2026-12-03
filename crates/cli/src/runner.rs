@@ -367,9 +367,14 @@ fn classify_native_error(error: anyhow::Error) -> anyhow::Error {
     if contains(&[
         "insufficient_quota",
         "insufficient credit",
+        "insufficient organization credit",
+        "credit balance is too low",
+        "payment required",
         "invalid api key",
         "unauthorized",
         "authentication failed",
+        "not logged in",
+        "please run /login",
         "permission denied",
         "unknown option",
         "unexpected argument",
@@ -384,6 +389,7 @@ fn classify_native_error(error: anyhow::Error) -> anyhow::Error {
             "rate_limit",
             "too many requests",
             "usage limit",
+            "hit your limit",
             "at capacity",
             "overloaded",
             "resource_exhausted",
@@ -551,7 +557,7 @@ fn native_output(
                 git::bind_owner(inbox, task.id, p)?;
                 inbox.record_local_worktree(task.id, token, p)
             })?;
-        let contract = git::contract_input(inbox, task.id, &dir)?;
+        let (contract, initial_head) = git::contract_input(inbox, task.id, &dir)?;
         let owned_cache_dir =
             if build_cache_dir.is_none() && (codex_share_build_cache || setup.is_some()) {
                 dir.parent()
@@ -578,12 +584,30 @@ fn native_output(
             None
         };
         git::setup_worktree(&setup, project, &dir, effective_cache, &cache_env, &cancel)?;
-        let summary = run_native(&dir, true, codex_cargo_target.as_deref(), &cache_env)
-            .with_context(|| format!("inspect retained worktree {}", dir.display()))?;
+        let summary =
+            run_native(&dir, true, codex_cargo_target.as_deref(), &cache_env).map_err(|error| {
+                if error.is::<qiao_core::pipeline::TransientClass>()
+                    && inbox
+                        .database_path()
+                        .and_then(|db| {
+                            git::remove_untouched_worktree(
+                                project,
+                                db,
+                                task.id,
+                                &dir,
+                                &initial_head,
+                            )
+                        })
+                        .unwrap_or(false)
+                {
+                    return error;
+                }
+                error.context(format!("inspect retained worktree {}", dir.display()))
+            })?;
         ensure!(!cancel()?, "run cancelled");
         let change = git::capture(project, &dir, &summary)?;
-        if let Some((gate, base)) = contract {
-            git::verify_contract_capture(gate, inbox, task.id, token, &base, &change)?;
+        if let Some(gate) = contract {
+            git::verify_contract_capture(gate, inbox, task.id, token, &initial_head, &change)?;
         }
         return Ok(serde_json::to_string(&change)?);
     }
@@ -1293,6 +1317,12 @@ mod tests {
                 Some(RateLimit),
             ),
             ("API Error: 529 overloaded_error", Some(RateLimit)),
+            (
+                "Claude: You've hit your limit · resets 9pm",
+                Some(RateLimit),
+            ),
+            ("usage limit reached", Some(RateLimit)),
+            ("rate_limit_error", Some(RateLimit)),
             ("RESOURCE_EXHAUSTED: please retry", Some(RateLimit)),
             ("HTTP 504 Gateway Timeout", Some(TransientNetwork)),
             ("stream disconnected before completion", Some(TransientNetwork)),
@@ -1301,6 +1331,7 @@ mod tests {
             ("invalid API key", None),
             ("insufficient credit", None),
             ("insufficient_quota", None),
+            ("HTTP 429 rate_limit_error: insufficient_quota", None),
             ("invalid dispatch result", None),
         ] {
             let error = classify_native_error(anyhow::anyhow!(detail));

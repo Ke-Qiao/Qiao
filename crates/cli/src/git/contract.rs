@@ -6,16 +6,11 @@ pub(crate) fn contract_input(
     inbox: &Inbox,
     id: i64,
     tree: &Path,
-) -> Result<Option<(ContractGate, String)>> {
-    inbox
-        .contract_gate(id)?
-        .map(|gate| {
-            Ok((
-                gate,
-                git(tree, &["rev-parse", "--verify", "HEAD^{commit}"])?,
-            ))
-        })
-        .transpose()
+) -> Result<(Option<ContractGate>, String)> {
+    Ok((
+        inbox.contract_gate(id)?,
+        git(tree, &["rev-parse", "--verify", "HEAD^{commit}"])?,
+    ))
 }
 
 pub(crate) fn verify_contract_capture(

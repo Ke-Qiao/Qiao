@@ -503,7 +503,7 @@ mod tests {
             "--preview-command",
             r#"["run","--probe"]"#,
         ])?;
-        let crate::Action::Start(opts) = cli.command else {
+        let crate::Action::Start { opts, .. } = cli.command else {
             unreachable!()
         };
         let wire = serde_json::to_value(&opts)?;

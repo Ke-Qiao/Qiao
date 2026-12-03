@@ -7,6 +7,9 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod provider_hint;
+pub use provider_hint::provider_retry_at_ms;
+
 /// Facts from the unmerged Git index, before anyone edits the retained worktree.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct MergeConflict {
@@ -848,6 +851,7 @@ impl Inbox {
             "failed"
         };
         requeue(&tx, id, attempt, archived_status, choice, effort)?;
+        bypass_current_cooldown(&tx, id, &agent, attempt + 1)?;
         if let Some(text) = feedback {
             Self::operator_guidance_in_tx(&tx, id, Some(attempt + 1), text)?;
         }
@@ -891,8 +895,10 @@ pub(crate) fn requeue(
 pub(crate) fn schedule_transient(
     tx: &rusqlite::Transaction,
     id: i64,
+    agent: &str,
     policy: &crate::pipeline::RetryPolicy,
     class: crate::pipeline::TransientClass,
+    error: &str,
 ) -> Result<bool> {
     if policy.max_retries == 0 || !policy.retry_on.contains(&class) {
         return Ok(false);
@@ -913,7 +919,20 @@ pub(crate) fn schedule_transient(
         [id],
         |r| r.get(0),
     )?;
-    let due = crate::state_machine::now_epoch_ms() + i64::from(policy.backoff_secs) * 1000;
+    let now = crate::state_machine::now_epoch_ms();
+    // SQLite uses the system timezone. Keep timezone lookup out of the pure parser.
+    let offset = tx.query_row(
+        "SELECT unixepoch(?1,'unixepoch','localtime') - ?1",
+        [now.div_euclid(1000)],
+        |r| r.get(0),
+    )?;
+    let cap = std::env::var("QIAO_MAX_AUTO_RETRY_DELAY_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(provider_hint::DEFAULT_MAX_DELAY_SECS);
+    let hint = provider_hint::parse_with_cap(error, now, offset, cap);
+    let backoff = now.saturating_add(policy.backoff_ms(used));
+    let due = hint.map_or(backoff, |at| backoff.max(at));
     tx.execute(
         "INSERT INTO qiao_auto_retries VALUES(?1,?2,?3,?4)",
         params![id, attempt, class.as_str(), due],
@@ -930,7 +949,162 @@ pub(crate) fn schedule_transient(
         model,
         ReasoningEffortChoice::Inherit,
     )?;
+    if class == crate::pipeline::TransientClass::RateLimit {
+        record_agent_cooldown(
+            tx,
+            agent,
+            due,
+            now,
+            error,
+            policy.backoff_secs > 1 || hint.is_some(),
+        )?;
+    }
     Ok(true)
+}
+
+pub(crate) fn short_reason(error: &str) -> String {
+    let clean = qiao_protocol::redaction::scrub_diagnostic(error);
+    let lines = clean.lines().map(str::trim).filter(|s| !s.is_empty());
+    let line = lines
+        .clone()
+        .rev()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            [
+                "usage limit",
+                "your limit",
+                "rate limit",
+                "rate_limit",
+                "try again",
+                "resets ",
+                "too many requests",
+                "retry-after",
+                "overloaded",
+                "at capacity",
+                "timed out",
+                "connection reset",
+                "disconnected",
+            ]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+        })
+        .or_else(|| lines.last())
+        .unwrap_or("");
+    let line = line
+        .strip_prefix("inspect retained worktree ")
+        .and_then(|tail| tail.split_once(": "))
+        .map_or(line, |(_, reason)| reason);
+    let line = line
+        .strip_prefix("Codex reported a failed turn: ")
+        .unwrap_or(line);
+    line.chars().take(240).collect()
+}
+
+fn record_agent_cooldown(
+    tx: &rusqlite::Transaction,
+    agent: &str,
+    due: i64,
+    now: i64,
+    reason: &str,
+    stagger: bool,
+) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS qiao_agent_cooldowns(
+        agent TEXT PRIMARY KEY, ready_at_ms INTEGER NOT NULL, error_class TEXT NOT NULL,
+        reason TEXT, updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS qiao_agent_cooldown_order(
+        agent TEXT NOT NULL, task_id INTEGER NOT NULL, stagger_ms INTEGER NOT NULL,
+        PRIMARY KEY(agent,task_id)) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS qiao_cooldown_new_sibling AFTER INSERT ON inbox_tasks
+        WHEN EXISTS(SELECT 1 FROM qiao_agent_cooldowns c WHERE c.agent=NEW.agent
+                    AND c.ready_at_ms+20000 > CAST(unixepoch('subsec')*1000 AS INTEGER))
+        BEGIN
+          INSERT INTO qiao_agent_cooldown_order(agent,task_id,stagger_ms)
+            SELECT agent,NEW.id,MIN(20000,MAX(stagger_ms)+2000) FROM qiao_agent_cooldown_order
+            WHERE agent=NEW.agent GROUP BY agent;
+        END",
+    )?;
+    // Keep the diagnostic and stagger attached to the winning (latest) reset.
+    let updated = tx.execute(
+        "INSERT INTO qiao_agent_cooldowns(agent,ready_at_ms,error_class,reason,updated_at_ms)
+        VALUES(?1,?2,'rate_limit',?3,?4) ON CONFLICT(agent) DO UPDATE SET
+        ready_at_ms=excluded.ready_at_ms,error_class=excluded.error_class,
+        reason=excluded.reason,updated_at_ms=excluded.updated_at_ms
+        WHERE excluded.ready_at_ms >= qiao_agent_cooldowns.ready_at_ms",
+        params![agent, due, short_reason(reason), now],
+    )?;
+    if updated != 0 {
+        tx.execute(
+            "DELETE FROM qiao_agent_cooldown_order WHERE agent=?1",
+            [agent],
+        )?;
+        if stagger {
+            // Persist queue order at scheduling time. A sibling's claim or completion
+            // cannot move another task's wakeup earlier.
+            tx.execute(
+                "INSERT INTO qiao_agent_cooldown_order(agent,task_id,stagger_ms)
+                SELECT agent,id,MIN(10,ROW_NUMBER() OVER (ORDER BY id)-1)*2000 FROM inbox_tasks
+                WHERE agent=?1 AND status IN ('queued','claimed')",
+                [agent],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn bypass_current_cooldown(
+    tx: &rusqlite::Transaction,
+    task: i64,
+    agent: &str,
+    attempt: u32,
+) -> Result<()> {
+    if !crate::inbox::has_table(tx, "qiao_agent_cooldowns")? {
+        return Ok(());
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS qiao_manual_retry_windows(
+        task_id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL, agent TEXT NOT NULL, through_ms INTEGER NOT NULL)")?;
+    tx.execute(
+        "INSERT OR REPLACE INTO qiao_manual_retry_windows(task_id,attempt,agent,through_ms)
+        SELECT ?1,?2,agent,ready_at_ms FROM qiao_agent_cooldowns WHERE agent=?3",
+        params![task, attempt, agent],
+    )?;
+    Ok(())
+}
+
+/// SQL for a task aliased 't'. Only refer to optional tables present in this run.
+pub(crate) fn agent_deadline_expr(conn: &rusqlite::Connection) -> Result<String> {
+    if !crate::inbox::has_table(conn, "qiao_agent_cooldowns")? {
+        return Ok("0".into());
+    }
+    let stagger = if crate::inbox::has_table(conn, "qiao_agent_cooldown_order")? {
+        " + COALESCE((SELECT o.stagger_ms FROM qiao_agent_cooldown_order o
+              WHERE o.agent=t.agent AND o.task_id=t.id),0)"
+    } else {
+        ""
+    };
+    let manual = if crate::inbox::has_table(conn, "qiao_manual_retry_windows")? {
+        let attempt = crate::inbox::current_attempt_expr(conn)?;
+        format!("AND NOT EXISTS(SELECT 1 FROM qiao_manual_retry_windows m
+             WHERE m.task_id=t.id AND m.agent=t.agent AND m.attempt={attempt} AND m.through_ms>=c.ready_at_ms)")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "COALESCE((SELECT CAST(c.ready_at_ms{stagger} AS INTEGER) FROM qiao_agent_cooldowns c
+               WHERE c.agent=t.agent {manual}),0)"
+    ))
+}
+
+pub(crate) fn deadline_expr(conn: &rusqlite::Connection) -> Result<String> {
+    let agent = agent_deadline_expr(conn)?;
+    if !crate::inbox::has_table(conn, "qiao_auto_retries")? {
+        return Ok(agent);
+    }
+    let attempt = crate::inbox::current_attempt_expr(conn)?;
+    Ok(format!(
+        "MAX({agent}, COALESCE((SELECT r.ready_at_ms FROM qiao_auto_retries r
+          WHERE r.task_id=t.id AND r.failed_attempt={attempt}-1),0))"
+    ))
 }
 
 impl Inbox {
@@ -951,12 +1125,22 @@ impl Inbox {
     }
 
     pub fn retry_wakeup_ms(&self) -> Result<Option<i64>> {
-        if !crate::inbox::has_table(&self.conn, "qiao_auto_retries")? {
+        let deadline = deadline_expr(&self.conn)?;
+        if deadline == "0" {
             return Ok(None);
         }
-        Ok(self.conn.query_row("SELECT MIN(r.ready_at_ms) FROM qiao_auto_retries r JOIN inbox_tasks t ON t.id=r.task_id
-            WHERE t.status='queued' AND r.failed_attempt=(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id)
-            AND r.ready_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER)", [], |r| r.get(0))?)
+        let deps = crate::inbox::DEPENDENCIES_READY;
+        let model = crate::inbox::model_ready_predicate(&self.conn)?;
+        let placement = crate::node_placement::local_filter(&self.conn)?;
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT MIN(due) FROM (SELECT {deadline} AS due FROM inbox_tasks t
+                WHERE t.status='queued' AND {deps} AND {model} AND {placement})
+             WHERE due > CAST(unixepoch('subsec')*1000 AS INTEGER)"
+            ),
+            [],
+            |r| r.get(0),
+        )?)
     }
 }
 
@@ -980,6 +1164,132 @@ pub(crate) fn refresh_blocked(tx: &rusqlite::Transaction<'_>, id: i64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exponential_backoff_starts_at_base_and_caps_growth() {
+        let mut policy = crate::pipeline::RetryPolicy::default_transient();
+        assert_eq!(
+            (0..8).map(|n| policy.backoff_ms(n)).collect::<Vec<_>>(),
+            [
+                5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000
+            ]
+        );
+        policy.backoff_secs = 1;
+        assert_eq!(policy.backoff_ms(0), 1000);
+        assert_eq!(policy.backoff_ms(50), 64_000);
+        policy.backoff_secs = 600;
+        assert_eq!(policy.backoff_ms(50), 600_000);
+    }
+
+    #[test]
+    fn shared_reset_survives_parallel_failures_reopen_and_manual_retry() -> Result<()> {
+        use crate::pipeline::TransientClass::RateLimit;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("shared.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let manual = db.enqueue("codex", "manual")?.id;
+        let prior = db.claim("codex")?.unwrap();
+        db.fail(manual, &prior.token.unwrap(), "permanent failure")?;
+        let first = db.enqueue("codex", "first")?.id;
+        let second = db.enqueue("codex", "second")?.id;
+        let sibling = db.enqueue("codex", "third")?.id;
+        let unrelated = db.enqueue("claude", "unaffected")?.id;
+        let one = db.claim("codex")?.unwrap();
+        let two = db.claim("codex")?.unwrap();
+        let now = crate::state_machine::now_epoch_ms();
+        db.fail_transient(first, &one.token.unwrap(),
+            "inspect retained worktree /tmp/private:\nCodex reported a failed turn\nYou've hit your usage limit. Try again in 3 minutes.", RateLimit)?;
+        db.fail_transient(
+            second,
+            &two.token.unwrap(),
+            "HTTP 429; Retry-After: 30",
+            RateLimit,
+        )?;
+        let late = db.enqueue("codex", "arrives during cooldown")?.id;
+        let view = Inbox::open_read_only(&path)?;
+        let (reset, reason): (i64, String) = view.conn.query_row(
+            "SELECT ready_at_ms,reason FROM qiao_agent_cooldowns WHERE agent='codex'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!((now + 180_000..=crate::state_machine::now_epoch_ms() + 180_000).contains(&reset));
+        assert_eq!(
+            reason,
+            "You've hit your usage limit. Try again in 3 minutes."
+        );
+        let expr = deadline_expr(&view.conn)?;
+        let deadlines = || -> Result<Vec<(i64, i64)>> {
+            Ok(view
+                .conn
+                .prepare(&format!(
+                    "SELECT t.id,{expr} FROM inbox_tasks t
+                WHERE t.status='queued' AND t.agent='codex' ORDER BY t.id"
+                ))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(
+            deadlines()?,
+            [
+                (first, reset),
+                (second, reset + 2000),
+                (sibling, reset + 4000),
+                (late, reset + 6000)
+            ]
+        );
+        assert_eq!(view.retry_wakeup_ms()?, Some(reset));
+        for _ in 0..9 {
+            db.enqueue("codex", "another late sibling")?;
+        }
+        assert_eq!(deadlines()?.last().unwrap().1, reset + 20_000);
+        assert!(db.claim_attempt("codex", sibling, 1)?.is_none());
+        assert!(db.claim("codex")?.is_none());
+        assert_eq!(db.claim("claude")?.unwrap().id, unrelated);
+        db.retry(manual, false)?;
+        assert_eq!(db.claim("codex")?.unwrap().id, manual);
+        assert!(!view.has_ready_task("codex")?);
+
+        // Advance the clock in stored deadlines. The first claim can proceed while
+        // the driver's next future wakeup remains the second task's stable slot.
+        let past = crate::state_machine::now_epoch_ms() - 50;
+        db.conn
+            .execute("UPDATE qiao_auto_retries SET ready_at_ms=0", [])?;
+        db.conn
+            .execute("UPDATE qiao_agent_cooldowns SET ready_at_ms=?1", [past])?;
+        assert_eq!(db.claim("codex")?.unwrap().id, first);
+        assert!(db.claim("codex")?.is_none());
+        assert_eq!(view.retry_wakeup_ms()?, Some(past + 2000));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_only_wakeup_requires_a_queued_task_with_ready_dependencies() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("agent_only.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let parent = db.enqueue("claude", "parent")?.id;
+        let child = db.enqueue("codex", "child")?.id;
+        db.conn.execute(
+            "INSERT INTO qiao_deps(parent_id,child_id) VALUES(?1,?2)",
+            params![parent, child],
+        )?;
+        // A five-column cooldown is independently readable without order or auto-retry tables.
+        db.conn.execute_batch("CREATE TABLE qiao_agent_cooldowns(agent TEXT PRIMARY KEY,
+            ready_at_ms INTEGER NOT NULL,error_class TEXT NOT NULL,reason TEXT,updated_at_ms INTEGER NOT NULL)")?;
+        let now = crate::state_machine::now_epoch_ms();
+        db.conn.execute(
+            "INSERT INTO qiao_agent_cooldowns VALUES('codex',?1,'rate_limit','wait',?2)",
+            params![now + 60_000, now],
+        )?;
+        let reader = Inbox::open_read_only(&path)?;
+        assert_eq!(reader.retry_wakeup_ms()?, None);
+        let claim = db.claim("claude")?.unwrap();
+        db.finish(parent, &claim.token.unwrap(), "complete")?;
+        assert_eq!(reader.retry_wakeup_ms()?, Some(now + 60_000));
+        assert!(db.claim("codex")?.is_none());
+        assert!(!crate::inbox::has_table(&reader.conn, "qiao_auto_retries")?);
+        Ok(())
+    }
 
     #[test]
     fn conflict_history_is_optional_on_v5_and_survives_requeue() -> Result<()> {
@@ -1130,8 +1440,10 @@ mod tests {
             )?;
             assert_eq!(task.status, "queued");
             assert!(db.retry_wakeup_ms()?.is_some());
-            db.conn
-                .execute("UPDATE qiao_auto_retries SET ready_at_ms=0", [])?;
+            db.conn.execute_batch(
+                "UPDATE qiao_auto_retries SET ready_at_ms=0;
+                UPDATE qiao_agent_cooldowns SET ready_at_ms=0",
+            )?;
         }
         let final_claim = db
             .claim_attempt("codex", id, DEFAULT_TRANSIENT_MAX_RETRIES + 1)?

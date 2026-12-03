@@ -224,6 +224,11 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
+    pub(crate) fn backoff_ms(&self, used: u32) -> i64 {
+        let base = i64::from(self.backoff_secs);
+        (base * (1 << used.min(6))).min(base.max(300)) * 1000
+    }
+
     pub fn default_transient() -> Self {
         Self {
             max_retries: DEFAULT_TRANSIENT_MAX_RETRIES,

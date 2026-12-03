@@ -83,11 +83,13 @@ fn worker_proxy_reaches_foreground_and_detached_codex_inventory_and_failure_reco
 set -eu
 test "$1" = mcp
 if test "$EXPECTED_MODE" = direct; then
-    test -z "${HTTP_PROXY+x}${http_proxy+x}${HTTPS_PROXY+x}${https_proxy+x}${ALL_PROXY+x}${all_proxy+x}"
+    test -z "${HTTP_PROXY+x}${http_proxy+x}${HTTPS_PROXY+x}${https_proxy+x}${ALL_PROXY+x}${all_proxy+x}${NO_PROXY+x}${no_proxy+x}"
 else
     for actual in "$HTTP_PROXY" "$HTTPS_PROXY" "$http_proxy" "$https_proxy"; do test "$actual" = "$EXPECTED_URL"; done
-    test "$no_proxy" = "operator.example" && test "$NO_PROXY" = "$no_proxy"
+    test -z "${ALL_PROXY+x}${all_proxy+x}"
+    test "$no_proxy" = "$EXPECTED_BYPASS" && test "$NO_PROXY" = "$no_proxy"
 fi
+test -z "${SSL_CERT_FILE+x}" && test "$GIT_SSL_CAINFO" = "/etc/ssl/corporate.pem"
 echo "HTTP CONNECT failed with HTTP 407 for $EXPECTED_URL" >&2
 exit 42
 "#,
@@ -97,8 +99,15 @@ exit 42
         &pipeline,
         r#"{"nodes":[{"id":"code","agent":"codex","instruction":"implement"}]}"#,
     )?;
-    for action in ["drive", "start"] {
-        let db = temp.path().join(format!("{action}.sqlite"));
+    for (action, flags) in [
+        ("drive", false),
+        ("start", false),
+        ("work", true),
+        ("drive", true),
+        ("start", true),
+    ] {
+        let name = format!("{action}-{flags}");
+        let db = temp.path().join(format!("{name}.sqlite"));
         let qiao = || {
             let mut cmd = Command::new(qiao_bin());
             cmd.arg("--db")
@@ -107,6 +116,18 @@ exit 42
                 .env("QIAO_CODEX_BIN", &binary)
                 .env("EXPECTED_URL", proxy)
                 .env("QIAO_WORKER_NO_PROXY", "operator.example")
+                .env(
+                    "EXPECTED_BYPASS",
+                    if flags {
+                        "flag.example"
+                    } else {
+                        "operator.example"
+                    },
+                )
+                .env("SSL_CERT_FILE", "/var/folders/x/T/ca.pem")
+                .env("GIT_SSL_CAINFO", "/etc/ssl/corporate.pem")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
                 .envs(
                     [
                         "HTTP_PROXY",
@@ -118,7 +139,10 @@ exit 42
                     ]
                     .map(|k| (k, "http://parent.example")),
                 );
-            if action == "start" {
+            if flags {
+                cmd.env("QIAO_WORKER_PROXY", "direct")
+                    .env("EXPECTED_MODE", "custom");
+            } else if action == "start" {
                 cmd.env("QIAO_WORKER_PROXY", "direct")
                     .env("EXPECTED_MODE", "direct");
             } else {
@@ -136,11 +160,20 @@ exit 42
                 .arg(&repo)
                 .arg("change"),
         )?;
-        let out = qiao()
-            .arg(action)
-            .arg("--work-dir")
-            .arg(temp.path().join(action))
-            .output()?;
+        let mut cmd = qiao();
+        cmd.arg(action);
+        if action == "work" {
+            cmd.args(["--agent", "codex", "--project"])
+                .arg(&repo)
+                .arg("--worktree");
+        } else {
+            cmd.arg("--work-dir");
+        }
+        cmd.arg(temp.path().join(&name));
+        if flags {
+            cmd.args(["--worker-proxy", proxy, "--worker-no-proxy", "flag.example"]);
+        }
+        let out = cmd.output()?;
         if action == "start" {
             ensure!(out.status.success(), "background launch failed");
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -153,6 +186,15 @@ exit 42
                 std::thread::sleep(Duration::from_millis(30));
             }
             assert!(!run_ok(qiao().arg("run-config"))?.contains("fixture-password"));
+            let saved = fs::read_to_string(
+                db.with_file_name(format!("{name}.sqlite.driver"))
+                    .join("state.json"),
+            )?;
+            for private in [proxy, "fixture-user", "fixture-password", "flag.example"] {
+                assert!(!saved.contains(private));
+            }
+            let state: Value = serde_json::from_str(&saved)?;
+            assert!(!state["launch"].to_string().contains("proxy.example"));
         } else {
             assert!(!out.status.success());
         }
@@ -164,6 +206,64 @@ exit 42
         );
         assert!(!attempts.contains("fixture-user") && !attempts.contains("fixture-password"));
     }
+    Ok(())
+}
+
+#[test]
+fn doctor_reports_inherited_proxy_without_credentials_and_only_warns_in_inherit_mode() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let config = temp.path().join("qiao/config.toml");
+    fs::create_dir(config.parent().unwrap())?;
+    let doctor = |mode: Option<&str>| -> Result<Value> {
+        let mut command = Command::new(qiao_bin());
+        command
+            .args(["doctor", "--library"])
+            .arg(temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env_remove("QIAO_WORKER_PROXY")
+            .env_remove("QIAO_WORKER_NO_PROXY");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            command.env_remove(key);
+        }
+        command
+            .env(
+                "ALL_PROXY",
+                "socks5h://fixture-user:fixture-secret@[::1]:52791/internal?token=fixture-query",
+            )
+            .env("NODE_EXTRA_CA_CERTS", "/var/folders/ide/T/fixture-ca.pem");
+        if let Some(mode) = mode {
+            command.env("QIAO_WORKER_PROXY", mode);
+        }
+        let output = run_ok(&mut command)?;
+        assert!(!output.contains("fixture-") && !output.contains("/internal"));
+        Ok(serde_json::from_str::<Value>(&output)?["worker_proxy"].clone())
+    };
+    let inherited = doctor(None)?;
+    assert_eq!(inherited["mode"], "inherit");
+    assert_eq!(inherited["source"], "default");
+    assert_eq!(inherited["inherited_proxy_detected"], true);
+    assert_eq!(inherited["inherited_proxy_host"], "socks5h://[::1]:52791");
+    assert_eq!(inherited["ephemeral_proxy_ca_detected"], true);
+    assert!(inherited["warning"].is_string());
+    fs::write(&config, "worker_proxy = 'direct'")?;
+    let direct = doctor(None)?;
+    assert_eq!(direct["source"], "config");
+    assert_eq!(direct["mode"], "direct");
+    assert!(direct.get("warning").is_none());
+    let custom = doctor(Some(
+        "http://fixture-operator:fixture-password@remote.example",
+    ))?;
+    assert_eq!(custom["source"], "env");
+    assert_eq!(custom["mode"], "custom");
+    assert!(custom.get("warning").is_none());
     Ok(())
 }
 

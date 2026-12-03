@@ -25,6 +25,19 @@ pub struct Snapshot {
     pub active_review_task_id: Option<i64>,
     pub can_enqueue: bool,
     pub review_gate_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_cooldowns: Vec<AgentCooldown>,
+}
+
+#[derive(Serialize)]
+pub struct AgentCooldown {
+    pub agent: String,
+    pub ready_at_ms: i64,
+    pub error_class: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -217,6 +230,27 @@ fn run_status<'a>(
 }
 
 impl Inbox {
+    fn agent_cooldowns(&self) -> Result<Vec<AgentCooldown>> {
+        if !crate::inbox::has_table(&self.conn, "qiao_agent_cooldowns")? {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .conn
+            .prepare(
+                "SELECT agent,ready_at_ms,error_class,reason FROM qiao_agent_cooldowns
+             WHERE ready_at_ms>?1 ORDER BY ready_at_ms,agent",
+            )?
+            .query_map([crate::state_machine::now_epoch_ms()], |r| {
+                Ok(AgentCooldown {
+                    agent: r.get(0)?,
+                    ready_at_ms: r.get(1)?,
+                    error_class: r.get(2)?,
+                    reason: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Compose independently transactional read APIs on this connection. A
     /// concurrent commit (even activity with no journal event) invalidates the sample.
     pub fn consistent_read<T>(&self, read: impl Fn() -> Result<T>) -> Result<T> {
@@ -245,23 +279,71 @@ impl Inbox {
             ("NULL", "")
         };
         let selection = if id.is_some() { "WHERE t.id=?1" } else { "" };
+        let deadline = crate::retry::deadline_expr(&self.conn)?;
+        // Run databases from before auto-retry have neither optional table.
+        let (retry_join, retry_fields) = if crate::inbox::has_table(
+            &self.conn,
+            "qiao_auto_retries",
+        )? {
+            ("LEFT JOIN qiao_auto_retries r ON t.status='queued' AND r.task_id=t.id
+              AND r.failed_attempt=(SELECT MAX(number) FROM qiao_attempts WHERE task_id=t.id)
+              LEFT JOIN qiao_attempts a ON a.task_id=r.task_id AND a.number=r.failed_attempt",
+             "r.ready_at_ms AS own_due,r.error_class AS own_class,a.result AS own_reason,
+              (SELECT COUNT(*) FROM qiao_auto_retries used WHERE used.task_id=t.id) AS retries_used")
+        } else {
+            (
+                "",
+                "NULL AS own_due,NULL AS own_class,NULL AS own_reason,0 AS retries_used",
+            )
+        };
+        let (cooldown_join, cooldown_fields) = if crate::inbox::has_table(
+            &self.conn,
+            "qiao_agent_cooldowns",
+        )? {
+            (
+                "LEFT JOIN qiao_agent_cooldowns cdown ON cdown.agent=t.agent AND t.status='queued'",
+                "cdown.error_class AS agent_class,cdown.reason AS agent_reason",
+            )
+        } else {
+            ("", "NULL AS agent_class,NULL AS agent_reason")
+        };
         let sql = format!(
-            "SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result,{diagnostic}
-            FROM inbox_tasks t {join} {selection} ORDER BY t.id"
+            "SELECT t.id,t.agent,t.instruction,t.status,NULL,t.result,{diagnostic},
+                    CASE WHEN t.status='queued' THEN {deadline} ELSE 0 END AS retry_due,
+                    {retry_fields},{cooldown_fields}
+             FROM inbox_tasks t {join} {retry_join} {cooldown_join} {selection} ORDER BY t.id"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(id), |r| {
-            Ok((
-                crate::inbox::task_from_row(r)?,
-                r.get::<_, Option<String>>(6)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (mut task, json) = row?;
-            task.conflict = json.map(|raw| serde_json::from_str(&raw)).transpose()?;
-            Ok(task)
-        })
-        .collect()
+        let mut rows = stmt.query(rusqlite::params_from_iter(id))?;
+        let now = crate::state_machine::now_epoch_ms();
+        let mut tasks = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut task = crate::inbox::task_from_row(row)?;
+            task.conflict = row
+                .get::<_, Option<String>>(6)?
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?;
+            let due: i64 = row.get("retry_due")?;
+            if due > now {
+                task.retry_after_ms = Some(due);
+                let own_due: Option<i64> = row.get("own_due")?;
+                let agent_class: Option<String> = row.get("agent_class")?;
+                if own_due == Some(due) || agent_class.is_none() {
+                    task.retry_error_class = row.get("own_class")?;
+                    task.retry_reason = row
+                        .get::<_, Option<String>>("own_reason")?
+                        .as_deref()
+                        .map(crate::retry::short_reason);
+                } else {
+                    task.retry_error_class = agent_class;
+                    task.retry_reason = row.get("agent_reason")?;
+                }
+                task.auto_retries_used = Some(row.get("retries_used")?);
+                task.auto_retries_max = Some(self.effective_retry_policy(task.id)?.max_retries);
+            }
+            tasks.push(task);
+        }
+        Ok(tasks)
     }
 
     pub fn project_run_metadata(&self) -> Result<ProjectRunMetadata> {
@@ -478,6 +560,8 @@ impl Inbox {
         let approval = self.approval()?;
         let candidate = self.active_review_candidate()?;
         let review_gate_passed = self.review_gate_passed()?;
+        let agent_cooldowns = self.agent_cooldowns()?;
+        let next_retry_at_ms = self.retry_wakeup_ms()?;
         let can_enqueue = status != "cancelled"
             && project.is_none()
             && edges.is_empty()
@@ -494,6 +578,8 @@ impl Inbox {
             active_review_task_id: candidate.map(|c| c.integrator_task_id),
             can_enqueue,
             review_gate_passed,
+            next_retry_at_ms,
+            agent_cooldowns,
         })
     }
 
@@ -612,6 +698,54 @@ impl Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_v5_task_retry_does_not_require_a_cooldown_table() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("run.sqlite");
+        let mut db = Inbox::open(&path)?;
+        let flow = serde_json::from_value(serde_json::json!({"nodes":[
+            {"id":"report","agent":"codex","role":"report","instruction":"report"}
+        ]}))?;
+        let id = db.submit_pipeline(&flow, "report", None)?["report"];
+        let claim = db.claim("codex")?.unwrap();
+        db.fail_transient(
+            id,
+            claim.token.as_deref().unwrap(),
+            "connection reset by peer",
+            crate::pipeline::TransientClass::TransientNetwork,
+        )?;
+        let due = crate::state_machine::now_epoch_ms() + 60_000;
+        // The original v5 auto-retry table had exactly four columns.
+        db.conn.execute_batch(
+            "DROP TABLE qiao_auto_retries;
+            CREATE TABLE qiao_auto_retries(task_id INTEGER,failed_attempt INTEGER,error_class TEXT,
+                ready_at_ms INTEGER,PRIMARY KEY(task_id,failed_attempt))",
+        )?;
+        db.conn.execute(
+            "INSERT INTO qiao_auto_retries VALUES(?1,1,'transient_network',?2)",
+            params![id, due],
+        )?;
+        drop(db);
+        let reader = Inbox::open_read_only(&path)?;
+        let snapshot = serde_json::to_value(reader.snapshot()?)?;
+        assert_eq!(snapshot["next_retry_at_ms"], due);
+        let task = &snapshot["tasks"][0];
+        assert_eq!(task["retry_after_ms"], due);
+        assert_eq!(task["retry_error_class"], "transient_network");
+        assert_eq!(task["retry_reason"], "connection reset by peer");
+        assert_eq!(task["auto_retries_used"], 1);
+        assert_eq!(
+            task["auto_retries_max"],
+            crate::pipeline::DEFAULT_TRANSIENT_MAX_RETRIES
+        );
+        assert!(snapshot.get("agent_cooldowns").is_none());
+        assert!(!crate::inbox::has_table(
+            &reader.conn,
+            "qiao_agent_cooldowns"
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn legacy_project_summary_reads_only_the_original_request() -> Result<()> {

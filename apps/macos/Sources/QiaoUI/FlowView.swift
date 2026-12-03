@@ -253,7 +253,8 @@ struct FlowView: View {
     // MARK: Stage Columns
 
     private func graph(_ layout: DAGLayoutResult, metrics: FlowCanvasMetrics, affected: Set<Int64>) -> some View {
-        Grid(alignment: .center, horizontalSpacing: metrics.columnGap, verticalSpacing: Space.s) {
+        let waiting = snapshot.tasksWaitingOnDependencies
+        return Grid(alignment: .center, horizontalSpacing: metrics.columnGap, verticalSpacing: Space.s) {
             GridRow(alignment: .firstTextBaseline) {
                 if snapshot.project != nil { Text("基线") }
                 ForEach(Array(layout.columns.enumerated()), id: \.offset) { index, nodes in
@@ -272,7 +273,7 @@ struct FlowView: View {
                 ForEach(Array(layout.columns.enumerated()), id: \.offset) { _, nodes in
                     FlowBranchLayout {
                         ForEach(nodes) { node in
-                            nodeView(node, affected: affected, metrics: metrics)
+                            nodeView(node, affected: affected, metrics: metrics, waiting: waiting)
                                 .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { [node.id: $0] }
                         }
                     }
@@ -312,7 +313,7 @@ struct FlowView: View {
     }
 
     @ViewBuilder
-    private func nodeView(_ node: DAGLayoutNode, affected: Set<Int64>, metrics: FlowCanvasMetrics) -> some View {
+    private func nodeView(_ node: DAGLayoutNode, affected: Set<Int64>, metrics: FlowCanvasMetrics, waiting: Set<Int64>) -> some View {
         switch node.kind {
         case .task(let task):
             let verdict = store.currentVerdict(for: task)
@@ -331,6 +332,7 @@ struct FlowView: View {
                 referenceNow: store.isPreview ? (store.events.last.flatMap { TimeFormat.date($0.timestamp) } ?? Date()) : Date(),
                 mcpOnline: store.sessions.contains { $0.agent == task.agent },
                 stalledByDriver: store.isStalledByDriver(task),
+                queuedState: QueuedLocalState(task: task, waitingOnDependencies: waiting, driverHalted: store.isDriverHalted),
                 width: metrics.tileWidth, compact: metrics.isCompact, animation: flowAnimation
             )
             .id("flow-node-\(task.id)")
@@ -534,6 +536,7 @@ private struct TaskTile: View {
     var referenceNow: Date = Date()
     let mcpOnline: Bool
     var stalledByDriver = false
+    let queuedState: QueuedLocalState?
     let width: CGFloat
     let compact: Bool
     let animation: Animation?
@@ -684,12 +687,25 @@ private struct TaskTile: View {
                         .font(Typo.caption)
                         .foregroundStyle(.secondary)
                 }
+            case ("queued", _):
+                if let queuedState {
+                    switch queuedState {
+                    case .cooldown(let wait):
+                        Text(wait.label).font(Typo.caption).foregroundStyle(.orange).help(wait.details)
+                    case .halted:
+                        Text(queuedState.label).font(Typo.caption).foregroundStyle(.orange)
+                    case .upstream:
+                        Text(queuedState.label).font(Typo.caption).foregroundStyle(.tertiary)
+                    case .ready:
+                        Text(queuedState.label).font(Typo.caption).foregroundStyle(.secondary)
+                    }
+                }
             case ("blocked", _):
                 Text("已暂停")
                     .font(Typo.caption)
                     .foregroundStyle(.tertiary)
             default:
-                Text("等待上游")
+                Text(StatusStyle.of(task.status).label)
                     .font(Typo.caption)
                     .foregroundStyle(.tertiary)
             }

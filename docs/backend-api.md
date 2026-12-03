@@ -163,16 +163,19 @@ SCCACHE_DIR = "sccache"
 
 ### 原生工作进程代理
 
-操作者可以在 `~/.config/qiao/config.toml` 中设置下列字段。仓库的 `.qiao.toml` 无权设置工作进程代理。环境变量 `QIAO_WORKER_PROXY` 和 `QIAO_WORKER_NO_PROXY` 分别覆盖对应字段。桌面设置通过这些环境变量传给新启动的后端。
+操作者可以在 `~/.config/qiao/config.toml` 中设置下列字段。设置了 `XDG_CONFIG_HOME` 时使用其下的 `qiao/config.toml`。仓库的 `.qiao.toml` 无权设置工作进程代理。环境变量 `QIAO_WORKER_PROXY` 和 `QIAO_WORKER_NO_PROXY` 分别覆盖对应字段。`qiao start`、`drive` 和 `work` 还接受优先级最高的 `--worker-proxy <inherit|direct|URL>` 和 `--worker-no-proxy <LIST>`。例如 `qiao start --worker-proxy direct` 可覆盖 IDE 注入的代理。后台启动通过子进程环境传递覆盖值。`state.json` 和 `run_config` 均不保存代理地址或凭据。后续 `resume` 读取当时的环境和操作者配置。
+
+在 Qiao 设置 → 代理与服务 → Worker 代理中保存设置，也会更新同一份操作者配置。恢复默认时移除对应键。桌面端创建的配置目录权限为 `0700`，配置文件权限为 `0600`。
 
 ```toml
 worker_proxy = "http://127.0.0.1:8080"
 worker_no_proxy = "localhost,127.0.0.1,::1"
 ```
 
-- 默认的 `inherit` 保留已有的代理环境变量。显式选择 `direct` 时，Qiao 在原生工作进程中移除大小写两种形式的 `HTTP_PROXY`、`HTTPS_PROXY` 和 `ALL_PROXY`。
-- 自定义 URL 支持 `http`、`https`、`socks5` 和 `socks5h`。Qiao 将其写入大小写两种形式的 `HTTP_PROXY` 和 `HTTPS_PROXY`。配置了 `worker_no_proxy` 时，也会设置 `NO_PROXY` 和 `no_proxy`。
+- 默认的 `inherit` 保留已有环境。显式选择 `direct` 时，Qiao 在原生工作进程中移除大小写两种形式的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`，并清除指向临时目录或文件名含 `proxy` 的证书覆盖。其他系统或企业 CA 路径仍然生效。
+- 自定义 URL 支持 `http`、`https`、`socks5` 和 `socks5h`。Qiao 将其写入大小写两种形式的 `HTTP_PROXY` 和 `HTTPS_PROXY`，清除 `ALL_PROXY` 和 `all_proxy`。替换继承的代理时也清理上述临时证书。配置了 `worker_no_proxy` 时会设置 `NO_PROXY` 和 `no_proxy`。
 - 遇到代理或网络错误时，任务结果保留经过脱敏的具体错误和设置入口。Qiao 不会因连接失败自动改为直连。
+- CLI 的 `qiao doctor` 返回 `worker_proxy` 对象。`mode` 为 `inherit`、`direct` 或 `custom`，`source` 为 `env`、`config` 或 `default`。`inherited_proxy_detected` 及 `ephemeral_proxy_ca_detected` 分别表示检测到宿主代理和临时 CA。`inherited_proxy_host` 只显示可解析的协议、主机和端口。在继承模式检测到回环代理或临时 CA 时，`warning` 给出提示。
 
 ## 合并冲突与继续集成
 
@@ -418,7 +421,7 @@ qiao --db "$DB" create-pr --project "$PROJECT" --task 3 --expect "$COMMIT" --rev
 | --- | --- |
 | `qiao setup cursor --library "$RUNS" --dry-run` | 在临时运行库校验工具，返回预览的 `config`、`config_path`、`library` 和 `smoke.tools`。 |
 | `qiao setup cursor --library "$RUNS" --write` | 在选定的私有运行库握手后合并宿主配置，成功时 `written` 为 true。默认调用也在选定库握手，仅 `--write` 写入宿主配置。 |
-| `qiao doctor --library "$RUNS" --check-auth` | 返回 `tools` 和 `runs`。`tools[]` 分别给出 Codex、Claude、AGY CLI（`agy-cli`）、Git、AGY 的 `id`、`executable`、`desktop_app`、`auth`。可省略的 `--check-auth` 启用本机 CLI 登录探测。`runs` 报告路径、状态及预期权限 `0700`。 |
+| `qiao doctor --library "$RUNS" --check-auth` | 返回 `tools`、`runs` 和上述 `worker_proxy` 诊断。`tools[]` 分别给出 Codex、Claude、AGY CLI（`agy-cli`）、Git、AGY 的 `id`、`executable`、`desktop_app`、`auth`。可省略的 `--check-auth` 启用本机 CLI 登录探测。`runs` 报告路径、状态及预期权限 `0700`。 |
 
 宿主使用 `qiao mcp --agent <角色> --library "$RUNS"` 连接整个运行库。每个运行位于 `$RUNS/<run>/run.sqlite`。一条连接提供以下九项工具。旧的单库 `--db` 和编码库 `--coding-library` 入口仍可使用。[MCP 字段和宿主示例](plugin.md)
 
@@ -651,7 +654,21 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 {"retry_policy":{"max_retries":1,"backoff_secs":5,"retry_on":["rate_limit","timeout","transient_network"],"fallback_models":["provider/backup"]}}
 ```
 
-`max_retries` 只计算此任务的自动重试次数。等待期间其他就绪任务可以占用名额。每次自动重试按顺序取一个备用模型，列表用完后继承最近选择。未配置策略或错误类别未匹配时，失败的尝试留待操作者处理。涉及 Magpie 的模型查询先读取 `magpie models <agent> --json`，兼容旧版针对该 Agent 的文本目录。成功结果按可执行文件和 Agent 在当前进程缓存 30 秒。
+`max_retries` 只计算此任务的自动重试次数。默认对限流和临时网络错误重试最多 5 次，基础等待时间为 5 秒。显式设置 `max_retries = 0` 可关闭自动重试。`retry_on` 决定可重试类别，每次重试按序选择备用模型，列表用完后继承最近选择。
+
+基础等待按尝试次数翻倍，倍数最多为 64，延迟上限为 300 秒或配置的基础等待时间，取较大值。提供方给出更晚的恢复时间时，执行器会等到该时间。支持本地钟点、相对时长、秒数形式的 `Retry-After` 和带时区的 ISO 时间。本地钟点已过或与当前钟点相同时，按次日处理；钟点后额外留出 15 秒。提供方提示的等待时长默认最多 6 小时，可用 `QIAO_MAX_AUTO_RETRY_DELAY_SECS` 调整。
+
+同一运行中，同一 Agent 的排队任务共用限流冷却。后台执行器会继续等待。冷却结束后，同一队列的任务依次多等 2 秒，最多错开 20 秒。基础等待不超过 1 秒且没有提供方提示时省略错峰。不同 Agent 可继续占用空出的名额。操作者手动重试失败任务时，仅这次尝试跳过现有的共享冷却。遇到临时故障时，若编码工作树仍处于此次尝试的初始提交且内容完全未改动，执行器会清理该工作树。失败详情保留在 `attempts`。
+
+`snapshot` 可返回 `next_retry_at_ms`（下一次符合依赖条件的唤醒时间）和 `agent_cooldowns`（每项含 `agent`、`ready_at_ms`、`error_class` 和可选 `reason`）。`snapshot.tasks[]` 和 `status` 可在排队任务上返回以下字段。所有时间均为 Unix 纪元毫秒。没有等待时省略这些字段和空冷却列表；旧版数据库可直接只读查询。
+
+| 字段 | 含义 |
+| --- | --- |
+| `retry_after_ms` | 该任务最早可再次调度的时间，已计入自身重试、共享冷却和错开启动的等待。 |
+| `retry_error_class`、`retry_reason` | 当前等待的错误类别及可用的提供方诊断。 |
+| `auto_retries_used`、`auto_retries_max` | 此任务已安排的自动重试次数及策略上限。仅受其他任务冷却影响时，已用次数可以为 0。 |
+
+涉及 Magpie 的模型查询先读取 `magpie models <agent> --json`，兼容旧版针对该 Agent 的文本目录。成功结果按可执行文件和 Agent 在当前进程缓存 30 秒。
 
 可在启动执行器时设置 `QIAO_ON_EXTERNAL_READY` 为可执行文件路径或 shell 命令。执行器观察到进入就绪状态的 MCP 尝试时传入 `QIAO_DB`（绝对路径）、`QIAO_TASK_ID`、`QIAO_AGENT` 和 `QIAO_ATTEMPT`。通知独立运行，限时 5 秒，退出状态不影响任务。新启动的执行器会通知当时已经就绪的尝试。
 

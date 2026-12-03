@@ -47,6 +47,7 @@ pub struct InvocationOutcome {
     pub stdout: Vec<u8>,
     stderr_tail: String,
     exit_error: Option<String>,
+    proxy_active: bool,
     pub containment: ContainmentLevel,
     pub cleanup: CleanupStatus,
 }
@@ -64,7 +65,14 @@ impl InvocationOutcome {
             .exit_error
             .as_deref()
             .unwrap_or("agent CLI result failed");
-        Err(worker_error(reason, &error, &self.stderr_tail))
+        let stdout = String::from_utf8_lossy(&self.stdout);
+        Err(worker_error(
+            reason,
+            &error,
+            &self.stderr_tail,
+            &stdout,
+            self.proxy_active,
+        ))
     }
 }
 
@@ -102,20 +110,65 @@ pub fn reported_error(reason: &str, message: &str) -> anyhow::Error {
     diagnostic_error(reason, message, "")
 }
 
-const PROXY_HINT: &str =
-    "check worker_proxy in config.toml or Qiao Settings → 代理与服务 → Worker 代理";
+const PROXY_HINT: &str = "check worker_proxy in ~/.config/qiao/config.toml, QIAO_WORKER_PROXY, or Qiao Settings → 代理与服务 → Worker 代理";
 
-fn worker_error(reason: &str, report: &str, stderr: &str) -> anyhow::Error {
-    if !reason.contains(PROXY_HINT) && (has_proxy_failure(stderr) || has_proxy_failure(report)) {
+fn worker_error(
+    reason: &str,
+    report: &str,
+    stderr: &str,
+    stdout: &str,
+    proxy_active: bool,
+) -> anyhow::Error {
+    if !reason.contains(PROXY_HINT)
+        && [report, stderr, stdout]
+            .iter()
+            .any(|s| has_proxy_failure(s, proxy_active))
+    {
         diagnostic_error(&format!("{reason}; {PROXY_HINT}"), report, stderr)
     } else {
         diagnostic_error(reason, report, stderr)
     }
 }
 
-fn has_proxy_failure(text: &str) -> bool {
+fn has_proxy_failure(text: &str, proxy_active: bool) -> bool {
     text.lines()
-        .any(|line| network_failure(line).is_some_and(|(_, via_proxy)| via_proxy))
+        .any(|line| network_failure(line).is_some_and(|(_, via_proxy)| via_proxy || proxy_active))
+}
+
+/// Read a variable for a native child that inherits its parent's environment.
+/// Command overrides, including explicit removals, take precedence.
+pub fn child_env(cmd: &Command, name: &str) -> Option<std::ffi::OsString> {
+    let entry = cmd.as_std().get_envs().find(|(key, _)| {
+        #[cfg(windows)]
+        {
+            key.to_str().is_some_and(|k| k.eq_ignore_ascii_case(name))
+        }
+        #[cfg(not(windows))]
+        {
+            *key == std::ffi::OsStr::new(name)
+        }
+    });
+    match entry {
+        Some((_, value)) => value.map(ToOwned::to_owned),
+        None => std::env::var_os(name),
+    }
+}
+
+fn proxy_active(cmd: Option<&Command>) -> bool {
+    [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .into_iter()
+    .filter_map(|name| match cmd {
+        Some(cmd) => child_env(cmd, name),
+        None => std::env::var_os(name),
+    })
+    .any(|v| !v.is_empty())
 }
 
 // Return the byte offset of the cause and whether this line implicates the proxy.
@@ -137,11 +190,15 @@ fn network_failure(line: &str) -> Option<(usize, bool)> {
     }
     let via_proxy = lower.contains("proxy");
     for term in [
+        "workspace routing discovery failed",
+        "error sending request",
+        "failed to connect",
+        "connection reset",
         "connection refused",
         "econnrefused",
-        "certificate verify failed",
-        "certificate verification failed",
-        "invalid peer certificate",
+        "certificate",
+        "tls",
+        "dns",
         "could not resolve host",
         "failed to lookup address",
         "temporary failure in name resolution",
@@ -152,17 +209,23 @@ fn network_failure(line: &str) -> Option<(usize, bool)> {
             return Some((index, via_proxy));
         }
     }
-    if ["failed", "failure", "error"]
-        .iter()
-        .any(|term| lower.contains(term))
+    if let Some(index) = lower.find("ssl")
+        && ["failed", "failure", "error"]
+            .iter()
+            .any(|term| lower.contains(term))
     {
-        for term in ["dns", "tls", "ssl"] {
-            if let Some(index) = lower.find(term) {
-                return Some((index, via_proxy));
-            }
-        }
+        return Some((index, via_proxy));
     }
-    if ["http", "status", "bad request", "forbidden", "proxy"]
+    if matches!(lower.trim(), "400" | "403" | "407")
+        || [
+            "http",
+            "status",
+            "bad request",
+            "forbidden",
+            "proxy",
+            "error",
+            "\"code\"",
+        ]
         .iter()
         .any(|term| lower.contains(term))
     {
@@ -351,9 +414,13 @@ pub fn check_cancel(cancel: &dyn Fn() -> Result<bool>) -> Result<()> {
 }
 
 pub fn failure_hint(stdout: &[u8], stderr: &[u8]) -> &'static str {
+    failure_hint_with_proxy(stdout, stderr, proxy_active(None))
+}
+
+fn failure_hint_with_proxy(stdout: &[u8], stderr: &[u8], proxy_active: bool) -> &'static str {
     let text = [stdout, stderr].map(|bytes| String::from_utf8_lossy(bytes).to_lowercase());
     let has = |words: &[&str]| text.iter().any(|s| words.iter().any(|w| s.contains(w)));
-    if has_proxy_failure(&text[1]) {
+    if text.iter().any(|s| has_proxy_failure(s, proxy_active)) {
         PROXY_HINT
     } else if has(&[
         "unauthorized",
@@ -370,11 +437,18 @@ pub fn failure_hint(stdout: &[u8], stderr: &[u8]) -> &'static str {
         "http 402",
         "api error: 402",
         "insufficient credit",
+        "insufficient_quota",
         "insufficient organization credit",
         "credit balance is too low",
     ]) {
         "check the configured model provider's billing or credit balance"
-    } else if has(&["usage limit", "at capacity", "overloaded"]) {
+    } else if has(&[
+        "usage limit",
+        "hit your limit",
+        "rate_limit_error",
+        "at capacity",
+        "overloaded",
+    ]) {
         "provider is rate-limited or temporarily at capacity"
     } else if has(&["rate limit", "quota"]) {
         "check the configured model's quota"
@@ -474,6 +548,7 @@ pub async fn collect_with_timeouts(
 
     check_cancel(cancel)?;
 
+    let proxy_active = proxy_active(Some(cmd));
     #[cfg(target_os = "linux")]
     let cgroup_leaf = linux_cgroup::CgroupLeaf::try_create()?;
 
@@ -537,7 +612,7 @@ pub async fn collect_with_timeouts(
         let exit_error = (!status.success()).then(|| {
             format!(
                 "agent CLI exited with {status}; {}",
-                failure_hint(&out, &stderr_bytes)
+                failure_hint_with_proxy(&out, &stderr_bytes, proxy_active)
             )
         });
         Ok((out, exit_error.or(delivery_error)))
@@ -582,12 +657,13 @@ pub async fn collect_with_timeouts(
 
     let stderr_tail = network_diagnostic(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
     let (stdout, exit_error) =
-        result.map_err(|e| worker_error(&format!("{e:#}"), "", &stderr_tail))?;
+        result.map_err(|e| worker_error(&format!("{e:#}"), "", &stderr_tail, "", proxy_active))?;
     check_cancel(cancel)?;
     Ok(InvocationOutcome {
         stdout,
         stderr_tail,
         exit_error,
+        proxy_active,
         containment,
         cleanup,
     })
@@ -814,6 +890,7 @@ pub async fn collect_with_timeouts(
     }
 
     check_cancel(cancel)?;
+    let proxy_active = proxy_active(Some(cmd));
     let std_cmd = cmd.as_std();
     let program = Path::new(std_cmd.get_program());
     let args: Vec<String> = std_cmd
@@ -1018,7 +1095,7 @@ pub async fn collect_with_timeouts(
         let exit_error = (exit_code != 0).then(|| {
             format!(
                 "agent CLI exited with code {exit_code}; {}",
-                failure_hint(&out, &stderr_bytes)
+                failure_hint_with_proxy(&out, &stderr_bytes, proxy_active)
             )
         });
         Ok((out, exit_error.or(delivery_error)))
@@ -1044,12 +1121,13 @@ pub async fn collect_with_timeouts(
     }
     let stderr_tail = network_diagnostic(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
     let (stdout, exit_error) =
-        result.map_err(|e| worker_error(&format!("{e:#}"), "", &stderr_tail))?;
+        result.map_err(|e| worker_error(&format!("{e:#}"), "", &stderr_tail, "", proxy_active))?;
     check_cancel(cancel)?;
     Ok(InvocationOutcome {
         stdout,
         stderr_tail,
         exit_error,
+        proxy_active,
         containment: ContainmentLevel::StrictJobObject,
         cleanup,
     })
@@ -1081,7 +1159,8 @@ mod tests {
                 (captured.as_str(), "stream disconnected"),
                 ("", captured.as_str()),
             ] {
-                let error = worker_error("agent CLI result failed", report, stderr).to_string();
+                let error =
+                    worker_error("agent CLI result failed", report, stderr, "", false).to_string();
                 assert!(
                     error.len() <= DIAGNOSTIC_LIMIT && !error.contains("private"),
                     "{error}"
@@ -1093,7 +1172,7 @@ mod tests {
             }
         }
         assert!(
-            !worker_error("invalid CLI result", "", "usage error")
+            !worker_error("invalid CLI result", "", "usage error", "", false)
                 .to_string()
                 .contains(PROXY_HINT)
         );
@@ -1105,7 +1184,7 @@ mod tests {
         ] {
             let stderr = format!("{cause}\n{}", "retrying\n".repeat(190));
             let report = "turn.failed without further information ".repeat(60);
-            let error = worker_error("failed", &report, &stderr).to_string();
+            let error = worker_error("failed", &report, &stderr, "", false).to_string();
             assert!(
                 error.contains(cause) && !error.contains(PROXY_HINT),
                 "{error}"
@@ -1126,6 +1205,42 @@ mod tests {
             ),
             "check the configured model provider's billing or credit balance"
         );
+        for message in [
+            "You've hit your limit",
+            "usage limit reached",
+            "rate_limit_error",
+            "overloaded_error",
+        ] {
+            assert_eq!(
+                failure_hint(message.as_bytes(), b""),
+                "provider is rate-limited or temporarily at capacity"
+            );
+        }
+        assert_eq!(
+            failure_hint(b"rate_limit_error: insufficient_quota", b""),
+            "check the configured model provider's billing or credit balance"
+        );
+        for cause in [
+            "workspace routing discovery failed",
+            "error sending request",
+            "failed to connect",
+            "TLS certificate error",
+            "DNS error",
+            "400",
+            "403",
+            "407",
+        ] {
+            assert_eq!(
+                failure_hint_with_proxy(cause.as_bytes(), b"", true),
+                PROXY_HINT,
+                "{cause}"
+            );
+            assert_eq!(
+                failure_hint_with_proxy(b"", cause.as_bytes(), true),
+                PROXY_HINT,
+                "{cause}"
+            );
+        }
     }
 
     #[cfg(unix)]

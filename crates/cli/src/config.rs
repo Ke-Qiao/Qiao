@@ -66,14 +66,70 @@ pub fn user_dir() -> Option<PathBuf> {
         .map(|p| p.join("qiao"))
 }
 
+// One invocation has one CLI policy, also used by foreground worker threads. Keep
+// these flags separate from serializable RunOptions and the shared process environment.
+#[derive(clap::Args)]
+pub struct WorkerProxyFlags {
+    /// Worker connection mode: inherit, direct, or a proxy URL.
+    #[arg(long)]
+    worker_proxy: Option<String>,
+    /// Comma-separated bypass list for a custom worker proxy.
+    #[arg(long, value_name = "LIST")]
+    worker_no_proxy: Option<String>,
+}
+
+static PROXY_FLAGS: std::sync::OnceLock<WorkerProxyFlags> = std::sync::OnceLock::new();
+
+impl WorkerProxyFlags {
+    pub fn install(self) -> Result<()> {
+        qiao_agents::WorkerProxy::parse(
+            self.worker_proxy.as_deref(),
+            self.worker_no_proxy.as_deref(),
+        )?;
+        PROXY_FLAGS
+            .set(self)
+            .map_err(|_| anyhow::anyhow!("worker proxy flags already set"))
+    }
+}
+
+pub fn forward_proxy_flags(cmd: &mut std::process::Command) {
+    if let Some(flags) = PROXY_FLAGS.get() {
+        if let Some(value) = &flags.worker_proxy {
+            cmd.env("QIAO_WORKER_PROXY", value);
+        }
+        if let Some(value) = &flags.worker_no_proxy {
+            cmd.env("QIAO_WORKER_NO_PROXY", value);
+        }
+    }
+}
+
 // Resolve on launch so detached and resumed workers use the operator's current setting.
 // Run options and driver state may be displayed, so never persist proxy credentials there.
 pub fn worker_proxy() -> Result<qiao_agents::WorkerProxy> {
     let config = Config::load(None)?;
-    qiao_agents::WorkerProxy::from_env(
+    let flags = PROXY_FLAGS.get();
+    qiao_agents::WorkerProxy::resolve(
         config.worker_proxy.as_deref(),
         config.worker_no_proxy.as_deref(),
+        flags.and_then(|f| f.worker_proxy.as_deref()),
+        flags.and_then(|f| f.worker_no_proxy.as_deref()),
     )
+}
+
+pub fn worker_proxy_diagnostic() -> Result<qiao_agents::ProxyDiagnostic> {
+    let config = Config::load(None)?;
+    let source = if env::var_os("QIAO_WORKER_PROXY").is_some() {
+        "env"
+    } else if config.worker_proxy.is_some() {
+        "config"
+    } else {
+        "default"
+    };
+    let proxy = qiao_agents::WorkerProxy::from_env(
+        config.worker_proxy.as_deref(),
+        config.worker_no_proxy.as_deref(),
+    )?;
+    Ok(proxy.diagnostic(source))
 }
 
 fn overlay(base: &mut toml::Value, next: toml::Value) {

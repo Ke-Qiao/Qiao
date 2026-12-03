@@ -527,6 +527,7 @@ pub fn start(db: &Path, opts: &RunOptions, resuming: bool) -> Result<DriverStatu
     // The detached driver inherits QIAO_WORKER_* and applies the policy when spawning native
     // workers. Proxy credentials must stay out of command-line arguments and saved RunOptions.
     let mut child = Command::new(std::env::current_exe()?);
+    crate::config::forward_proxy_flags(&mut child);
     child
         .arg("--db")
         .arg(db.canonicalize()?)

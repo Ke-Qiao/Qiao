@@ -488,9 +488,8 @@ struct TaskInspector: View {
     private var queuedWorkPreview: some View {
         let parents = parentTasks
         let readiness = store.queuedTaskReadiness.flatMap { $0.id == task.id ? $0 : nil }
-        let unfinishedParents = parents.filter { parent in
-            readiness?.waitingOn.contains(parent.id) ?? (parent.status != "completed")
-        }
+        let unfinishedParents = parents.filter { $0.status != "completed" }
+        let queuedState = QueuedLocalState(task: task, waitingOnDependencies: snapshot.tasksWaitingOnDependencies, driverHalted: store.isDriverHalted)
 
         VStack(alignment: .leading, spacing: 10) {
             SectionLabel("当前工作状态")
@@ -498,6 +497,14 @@ struct TaskInspector: View {
             VStack(alignment: .leading, spacing: 10) {
                 if snapshot.status == "cancelled" {
                     Text("运行已取消。")
+                } else if case .cooldown(let wait) = queuedState {
+                    Callout(tint: .orange, symbol: "clock.arrow.circlepath") {
+                        Text(wait.label).font(.callout.weight(.semibold))
+                        Text(wait.details).font(.callout).textSelection(.enabled)
+                        if store.isDriverHalted {
+                            Text("执行器已停止，恢复后才能继续重试。").font(.callout)
+                        }
+                    }
                 } else if !unfinishedParents.isEmpty {
                     Text("正在等待上游任务完成：")
                         .font(.callout.weight(.medium))
@@ -520,6 +527,10 @@ struct TaskInspector: View {
                             .buttonStyle(.plain)
                         }
                     }
+                } else if queuedState == .halted {
+                    Label("执行器已停止，恢复后将继续处理此任务。", systemImage: "pause.circle")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.orange)
                 } else if readiness?.awaitingModel ?? isAwaitingModel {
                     Text("等待选择执行模型。")
                 } else if readiness?.nextForRole == false && !task.isAGYCodingRole {
@@ -567,8 +578,7 @@ struct TaskInspector: View {
                     .buttonStyle(.link)
                     .font(.caption)
                 } else {
-                    let driverActive = ["running", "starting"].contains(store.driverStatus?.state ?? "idle")
-                    Text(driverActive ? "上游已就绪，后台执行器即将启动任务。" : "上游已就绪，启动后台执行器后将立即运行。")
+                    Text(queuedState?.label ?? "排队等待执行")
                         .font(.callout.weight(.medium))
                     Text(plannedTaskSummary)
                         .font(.caption)

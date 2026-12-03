@@ -60,6 +60,12 @@ struct RunInspector: View {
                     .help("关闭面板 (Esc)")
                 }
 
+                if let snapshot = store.snapshot, let message = store.driverStatus?.retryBanner(for: snapshot) {
+                    Callout(tint: .orange, symbol: "clock.arrow.circlepath") {
+                        Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
                 if let driver = store.driverStatus,
                    let errorText = driver.error?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !errorText.isEmpty {
@@ -80,6 +86,10 @@ struct RunInspector: View {
                             .foregroundStyle(.primary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
+                        if driver.state == "failed", store.savedRunConfig != nil, store.snapshot?.hasResumableLocalQueue == true {
+                            Button("恢复") { Task { await store.resumeDriver() } }
+                                .disabled(store.isPerformingAction)
+                        }
                     }
                 }
 

@@ -2,7 +2,7 @@
 #[path = "support/control.rs"]
 mod control;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use qiao_core::{Inbox, retry::ModelChoice};
 use serde_json::json;
 use std::{
@@ -312,7 +312,7 @@ echo '{"type":"turn.completed"}'
 }
 
 #[test]
-fn transient_retry_backs_off_without_holding_a_slot_and_uses_the_next_model() -> Result<()> {
+fn driver_waits_for_shared_cooldown_before_retrying_and_claiming_a_sibling() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let db = root.join("run.sqlite");
@@ -361,7 +361,7 @@ echo '{"type":"result","is_error":false,"subtype":"success","result":"done"}'
     );
     assert_eq!(
         fs::read_to_string(root.join("order"))?,
-        "primary\nsibling\nfallback\n"
+        "primary\nfallback\nsibling\n"
     );
     let inbox = Inbox::open_read_only(&db)?;
     let history = inbox.attempts(ids["flaky"].as_i64().unwrap())?;
@@ -371,7 +371,9 @@ echo '{"type":"result","is_error":false,"subtype":"success","result":"done"}'
     assert_eq!(history[1].requested_model.as_deref(), Some("fallback"));
     assert_eq!(history[1].status, "completed");
     assert!(history[1].started_at_ms.unwrap() - history[0].ended_at_ms.unwrap() >= 990);
-    assert_eq!(inbox.attempts(ids["sibling"].as_i64().unwrap())?.len(), 1);
+    let sibling = inbox.attempts(ids["sibling"].as_i64().unwrap())?;
+    assert_eq!(sibling.len(), 1);
+    assert!(sibling[0].started_at_ms.unwrap() - history[0].ended_at_ms.unwrap() >= 990);
     Ok(())
 }
 
@@ -674,6 +676,7 @@ esac
         .env("QIAO_MODEL_CATALOG", &catalog)
         .env_remove("QIAO_MAGPIE_BIN")
         .env("QIAO_CODEX_BIN", &worker)
+        .env("QIAO_MAX_AUTO_RETRY_DELAY_SECS", "1")
         .output()?;
     ensure!(
         drive.status.success(),
@@ -684,9 +687,203 @@ esac
     let history = inbox.attempts(ids["code"].as_i64().unwrap())?;
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].status, "failed");
-    assert!(history[0].result.as_deref().unwrap().contains("usage limit"));
+    let error = history[0].result.as_deref().unwrap();
+    assert!(error.contains("You’ve hit your usage limit. Try again at 9:07 PM."));
+    assert!(!error.contains("inspect retained worktree"), "{error}");
+    let removed = root.join("trees/1-codex-1");
+    assert!(!removed.exists());
+    let list = Command::new("git")
+        .current_dir(&repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()?;
+    assert!(list.status.success());
+    assert!(!String::from_utf8(list.stdout)?.contains("1-codex-1"));
     assert_eq!(history[1].status, "completed");
     assert_eq!(history[1].requested_model.as_deref(), Some("primary"));
     assert_eq!(history[1].requested_reasoning_effort.as_deref(), Some("ultra"));
+    Ok(())
+}
+
+#[test]
+fn coding_preflight_removes_only_untouched_transient_worktrees() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let project = control::project(root)?;
+    let worker = root.join("worker");
+    script(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+test "$1" = mcp
+message="usage limit reached"
+case "$SCENARIO" in
+  untracked) echo 'unfinished work' > partial.txt ;;
+  committed) git -c user.name=Test -c user.email=test@example.org -c commit.gpgSign=false commit --quiet --allow-empty -m partial ;;
+  permanent) message="invalid API key" ;;
+esac
+echo "$message" >&2
+exit 1
+"#,
+    )?;
+    for scenario in ["empty", "untracked", "committed", "permanent"] {
+        let db = root.join(format!("{scenario}.sqlite"));
+        let tree = root.join(scenario);
+        control::request(
+            &db,
+            json!({"op":"submit","project":project,"request":"code","pipeline":{
+                "nodes":[{"id":"code","agent":"codex","instruction":"code"}]
+            }}),
+        )?;
+        let outcome = Command::new(env!("CARGO_BIN_EXE_qiao"))
+            .arg("--db")
+            .arg(&db)
+            .args(["work", "--agent", "codex", "--project"])
+            .arg(&project)
+            .arg("--worktree")
+            .arg(&tree)
+            .env("QIAO_CODEX_BIN", &worker)
+            .env("SCENARIO", scenario)
+            .output()?;
+        let attempts = Inbox::open_read_only(&db)?.attempts(1)?;
+        let error = attempts[0]
+            .result
+            .as_deref()
+            .context("missing worker diagnostic")?;
+        assert_eq!(
+            tree.join(".git").exists(),
+            scenario != "empty",
+            "{scenario}: {error}"
+        );
+        assert_eq!(
+            error.contains("inspect retained worktree"),
+            scenario != "empty",
+            "{scenario}: {error}"
+        );
+        if scenario == "permanent" {
+            assert!(!outcome.status.success());
+            assert!(error.contains("invalid API key"));
+            assert_eq!(attempts.len(), 1);
+        } else {
+            assert!(
+                outcome.status.success(),
+                "{}",
+                String::from_utf8_lossy(&outcome.stderr)
+            );
+            assert!(error.contains("usage limit reached"));
+            assert_eq!(attempts[1].status, "queued");
+        }
+        if scenario == "untracked" {
+            assert_eq!(
+                fs::read_to_string(tree.join("partial.txt"))?,
+                "unfinished work\n"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_and_status_show_the_same_pending_retry_and_agent_cooldown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("run.sqlite");
+    control::request(
+        &db,
+        json!({"op":"submit","request":"report","pipeline":{
+            "retry_policy":{"max_retries":3,"backoff_secs":10,"retry_on":["rate_limit"]},
+            "nodes":[{"id":"first","agent":"codex","role":"report","instruction":"first"},
+                     {"id":"second","agent":"codex","role":"report","instruction":"second"},
+                     {"id":"third","agent":"claude","role":"report","instruction":"third"}]
+        }}),
+    )?;
+    let legacy = control::request(&db, json!({"op":"snapshot"}))?;
+    assert!(legacy.get("next_retry_at_ms").is_none() && legacy.get("agent_cooldowns").is_none());
+    assert!(legacy["tasks"][0].get("retry_after_ms").is_none());
+    let mut inbox = Inbox::open(&db)?;
+    let first = inbox.claim("codex")?.unwrap();
+    let reason = "You’ve hit your usage limit. Try again in 2 minutes.";
+    inbox.fail_transient(
+        first.id,
+        first.token.as_deref().unwrap(),
+        &format!("Codex reported a failed turn\n{reason}"),
+        qiao_core::pipeline::TransientClass::RateLimit,
+    )?;
+    let snap = control::request(&db, json!({"op":"snapshot"}))?;
+    let tasks = snap["tasks"].as_array().unwrap();
+    let first = &tasks[0];
+    assert_eq!(first["retry_error_class"], "rate_limit");
+    assert_eq!(first["retry_reason"], reason);
+    assert_eq!(first["auto_retries_used"], 1);
+    assert_eq!(first["auto_retries_max"], 3);
+    let due = first["retry_after_ms"].as_i64().unwrap();
+    assert!(due > qiao_core::state_machine::now_epoch_ms());
+    assert_eq!(snap["next_retry_at_ms"], due);
+    assert_eq!(snap["agent_cooldowns"][0]["agent"], "codex");
+    assert_eq!(snap["agent_cooldowns"][0]["reason"], reason);
+    assert_eq!(tasks[1]["retry_error_class"], "rate_limit");
+    assert_eq!(tasks[1]["auto_retries_used"], 0);
+    assert!(tasks[1]["retry_after_ms"].as_i64().unwrap() > due);
+    assert!(tasks[2].get("retry_after_ms").is_none());
+    let task = control::request(&db, json!({"op":"status","task":first["id"]}))?;
+    assert_eq!(task["retry_after_ms"], due);
+    Ok(())
+}
+
+#[test]
+fn zero_wait_driver_wakes_each_codex_task_at_its_persisted_deadline() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("run.sqlite");
+    let repo = control::project(temp.path())?;
+    control::request(
+        &db,
+        json!({"op":"submit","request":"two changes","project":repo,"pipeline":{
+            "retry_policy":{"max_retries":1,"backoff_secs":0,"retry_on":["rate_limit"]},
+            "nodes":[{"id":"first","agent":"codex","instruction":"first"},
+                     {"id":"second","agent":"codex","instruction":"second"}]
+        }}),
+    )?;
+    let worker = temp.path().join("codex");
+    script(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+test "$1" = mcp
+case "$PWD" in
+  */1-codex-1) echo 'usage limit reached. Retry-After: 2' >&2 ;;
+  *) echo 'invalid API key' >&2 ;;
+esac
+exit 1
+"#,
+    )?;
+    let driver = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .args(["drive", "--concurrency", "1", "--wait", "0", "--work-dir"])
+        .arg(temp.path().join("trees"))
+        .env("QIAO_CODEX_BIN", &worker)
+        .env("QIAO_MAX_AUTO_RETRY_DELAY_SECS", "2")
+        .spawn()?;
+    let reader = Inbox::open_read_only(&db)?;
+    wait_for(|| Ok(reader.retry_wakeup_ms()?.is_some()))?;
+    let first_due = reader.get(1)?.retry_after_ms.unwrap();
+    let second_due = reader.get(2)?.retry_after_ms.unwrap();
+    assert_eq!(second_due - first_due, 2000);
+    // Both final probes deliberately fail permanently. Their start times prove
+    // that a zero external wait did not stop drive at either internal deadline.
+    assert!(!driver.wait_with_output()?.status.success());
+    let first = reader.attempts(1)?;
+    let second = reader.attempts(2)?;
+    assert_eq!(first.len(), 2);
+    assert_eq!(second.len(), 1);
+    assert!(first[1].started_at_ms.unwrap() >= first_due);
+    assert!(second[0].started_at_ms.unwrap() >= second_due);
+    for attempt in [&first[1], &second[0]] {
+        assert!(
+            attempt
+                .result
+                .as_deref()
+                .unwrap()
+                .contains("invalid API key")
+        );
+    }
     Ok(())
 }

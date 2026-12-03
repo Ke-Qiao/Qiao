@@ -325,6 +325,8 @@ enum Action {
     },
     /// Execute the next ready native task. Pass a new worktree path for edits.
     Work {
+        #[command(flatten)]
+        proxy: config::WorkerProxyFlags,
         #[arg(long)]
         agent: String,
         #[arg(long)]
@@ -351,6 +353,8 @@ enum Action {
     },
     /// Run ready native workers in parallel. External roles claim tasks over MCP.
     Drive {
+        #[command(flatten)]
+        proxy: config::WorkerProxyFlags,
         #[command(flatten)]
         visual: visual_gate::Options,
         #[arg(long)]
@@ -406,7 +410,12 @@ enum Action {
     /// Stop scheduling and let running workers finish. Resume continues the same run.
     Stop,
     /// Start a detached driver for the selected run.
-    Start(RunOptions),
+    Start {
+        #[command(flatten)]
+        opts: RunOptions,
+        #[command(flatten)]
+        proxy: config::WorkerProxyFlags,
+    },
     /// Continue this run with its last background work directory and check command.
     Resume,
     /// Show this run's saved background settings, or null before its first start.
@@ -683,6 +692,7 @@ fn main() -> Result<ExitCode> {
             library,
         } => print_json(&serde_json::json!({
             "tools": qiao_agents::doctor(check_auth)?,
+            "worker_proxy": config::worker_proxy_diagnostic()?,
             "runs": setup::library_diagnostic(&library_or_default(library)?),
         })),
         Action::Setup {
@@ -997,10 +1007,12 @@ fn main() -> Result<ExitCode> {
             follow,
         } => output::check(&db, task, attempt, offset, limit, raw, follow),
         Action::Work {
+            proxy,
             agent,
             project,
             worktree,
         } => {
+            proxy.install()?;
             let mut inbox = Inbox::open(&db)?;
             let project = project_for(&inbox, &project)?;
             print_json(&runner::native(
@@ -1035,6 +1047,7 @@ fn main() -> Result<ExitCode> {
             )?)
         }
         Action::Drive {
+            proxy,
             visual,
             project,
             work_dir,
@@ -1044,6 +1057,7 @@ fn main() -> Result<ExitCode> {
             check_wall_timeout_secs,
             check,
         } => {
+            proxy.install()?;
             let project = driver_project(&Inbox::open(&db)?, project.as_deref())?;
             let mut options = RunOptions {
                 visual,
@@ -1094,7 +1108,10 @@ fn main() -> Result<ExitCode> {
         Action::DriverLog { lines, follow } => output::driver_log(&db, lines, follow),
         Action::Stop => print_json(&background::stop(&db)?),
         Action::Driver => print_json(&background::status(&db)?),
-        Action::Start(opts) => print_json(&backend::start(&db, &opts)?),
+        Action::Start { opts, proxy } => {
+            proxy.install()?;
+            print_json(&backend::start(&db, &opts)?)
+        }
         Action::Resume => print_json(&backend::resume(&db)?),
         Action::RunConfig => print_json(&background::saved_config(&db)?),
         Action::Service { resume } => background::serve_launch(&db, resume),

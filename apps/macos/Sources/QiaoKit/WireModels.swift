@@ -348,10 +348,20 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let role: String?
     public let nodeKey: String?
     public let conflict: MergeConflictWire?
+    public var retryAfterMs: Int64?
+    public var retryErrorClass: String?
+    public var retryReason: String?
+    public var autoRetriesUsed: UInt32?
+    public var autoRetriesMax: UInt32?
 
     enum CodingKeys: String, CodingKey {
         case id, agent, instruction, status, token, result, role, conflict
         case nodeKey = "node_key"
+        case retryAfterMs = "retry_after_ms"
+        case retryErrorClass = "retry_error_class"
+        case retryReason = "retry_reason"
+        case autoRetriesUsed = "auto_retries_used"
+        case autoRetriesMax = "auto_retries_max"
     }
 
     init(id: Int64, agent: String, instruction: String, status: String, token: String?, result: String?, role: String? = nil, nodeKey: String? = nil, conflict: MergeConflictWire? = nil) {
@@ -434,6 +444,19 @@ public struct ApprovalWire: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public struct AgentCooldownWire: Codable, Sendable, Equatable {
+    public let agent: String
+    public let readyAtMs: Int64
+    public let errorClass: String
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case agent, reason
+        case readyAtMs = "ready_at_ms"
+        case errorClass = "error_class"
+    }
+}
+
 public struct SnapshotWire: Codable, Sendable, Equatable {
     public let project: ProjectWire?
     public let tasks: [TaskWire]
@@ -445,6 +468,8 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
     public var activeReviewTaskID: Int64? = nil
     public var reviewGatePassed: Bool? = nil
     public var canEnqueue: Bool? = nil
+    public var nextRetryAtMs: Int64? = nil
+    public var agentCooldowns: [AgentCooldownWire] = []
 
     enum CodingKeys: String, CodingKey {
         case project, tasks, edges, status, cursor, approval
@@ -452,6 +477,8 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
         case activeReviewTaskID = "active_review_task_id"
         case reviewGatePassed = "review_gate_passed"
         case canEnqueue = "can_enqueue"
+        case nextRetryAtMs = "next_retry_at_ms"
+        case agentCooldowns = "agent_cooldowns"
     }
 
     public func approvalTask(events: [RunEventWire]) -> TaskWire? {
@@ -462,14 +489,37 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
         return integrators.count == 1 ? integrators.first : nil
     }
 
+    public var tasksWaitingOnDependencies: Set<Int64> {
+        let completed = Set(tasks.lazy.filter { $0.status == "completed" }.map(\.id))
+        return Set(edges.lazy.filter { !completed.contains($0.from) }.map(\.to))
+    }
+
     public var readyTasks: [TaskWire] {
         guard status != "cancelled", approval == nil else { return [] }
-        let completed = Set(tasks.lazy.filter { $0.status == "completed" }.map(\.id))
-        let blocked = Set(edges.lazy.filter { !completed.contains($0.from) }.map(\.to))
-        return tasks.filter { $0.status == "queued" && !blocked.contains($0.id) }
+        let blocked = tasksWaitingOnDependencies
+        let nowMs = Int64(Date.now.timeIntervalSince1970 * 1000)
+        return tasks.filter { $0.status == "queued" && !blocked.contains($0.id) && ($0.retryAfterMs ?? 0) <= nowMs }
     }
 
     public var readyExternalTasks: [TaskWire] { readyTasks.filter { $0.adapterKind == "mcp" } }
+}
+
+extension SnapshotWire {
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        project = try values.decodeIfPresent(ProjectWire.self, forKey: .project)
+        tasks = try values.decode([TaskWire].self, forKey: .tasks)
+        edges = try values.decode([EdgeWire].self, forKey: .edges)
+        status = try values.decode(String.self, forKey: .status)
+        cursor = try values.decode(Int64.self, forKey: .cursor)
+        approval = try values.decodeIfPresent(ApprovalWire.self, forKey: .approval)
+        activeReviewRevision = try values.decodeIfPresent(Int64.self, forKey: .activeReviewRevision)
+        activeReviewTaskID = try values.decodeIfPresent(Int64.self, forKey: .activeReviewTaskID)
+        reviewGatePassed = try values.decodeIfPresent(Bool.self, forKey: .reviewGatePassed)
+        canEnqueue = try values.decodeIfPresent(Bool.self, forKey: .canEnqueue)
+        nextRetryAtMs = try values.decodeIfPresent(Int64.self, forKey: .nextRetryAtMs)
+        agentCooldowns = try values.decodeIfPresent([AgentCooldownWire].self, forKey: .agentCooldowns) ?? []
+    }
 }
 
 // MARK: - Events, Attempts, Review & Driver Wire Models

@@ -10,7 +10,7 @@ mod proxy;
 use anyhow::{Context, Result, bail, ensure};
 pub use claude::ClaudeToolsProfile;
 pub use discovery::{Agent, desktop_app, discover, doctor, executable};
-pub use proxy::WorkerProxy;
+pub use proxy::{ProxyDiagnostic, WorkerProxy};
 use qiao_protocol::activity::Observation;
 pub use qiao_sys::supervisor::ExecutionTimeouts;
 use std::{path::Path, time::Duration};
@@ -664,6 +664,56 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
                     .to_string()
                     .contains("invalid Codex MCP server name")
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_routing_failure_on_stdout_uses_the_effective_proxy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let binary = temp.path().join("codex");
+        fs::write(
+            &binary,
+            r#"#!/bin/sh
+if test "$1" = mcp; then echo '[]'; exit 0; fi
+cat >/dev/null
+echo '{"type":"turn.failed","error":{"message":"workspace routing discovery failed"}}'
+exit "$(cat code)"
+"#,
+        )?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        for (mode, expected) in [
+            ("http://private-user:private-password@localhost:8010", true),
+            ("direct", false),
+        ] {
+            let proxy = WorkerProxy::parse(Some(mode), None)?;
+            for code in ["0", "1"] {
+                fs::write(temp.path().join("code"), code)?;
+                let err = runtime
+                    .block_on(execute(
+                        ("codex", &binary),
+                        temp.path(),
+                        "test",
+                        false,
+                        ExecutionOptions {
+                            worker_proxy: Some(&proxy),
+                            ..Default::default()
+                        },
+                        &|| Ok(false),
+                        WorkerHooks {
+                            on_start: &|_| Ok(()),
+                            on_activity: &|_| Ok(()),
+                        },
+                    ))
+                    .unwrap_err();
+                let message = format!("{err:#}");
+                assert!(message.contains("workspace routing discovery failed"));
+                assert_eq!(message.contains("check worker_proxy in ~/.config/qiao/config.toml, QIAO_WORKER_PROXY, or Qiao Settings → 代理与服务 → Worker 代理"), expected, "{message}");
+                assert!(!message.contains("private-"));
+            }
         }
         Ok(())
     }
