@@ -1091,6 +1091,99 @@ mod tests {
     }
 
     #[test]
+    fn default_transient_policy_retries_rate_limit_five_times_and_respects_overrides() -> Result<()>
+    {
+        use crate::pipeline::{
+            DEFAULT_TRANSIENT_MAX_RETRIES,
+            TransientClass::{RateLimit, Timeout, TransientNetwork},
+        };
+        let tmp = tempfile::tempdir()?;
+        let mut db = Inbox::open(&tmp.path().join("default.sqlite"))?;
+        let flow = serde_json::from_value(serde_json::json!({
+            "nodes":[{
+                "id":"code",
+                "agent":"codex",
+                "role":"report",
+                "model":"gpt-6.2-astra",
+                "reasoning_effort":"ultra",
+                "instruction":"implement"
+            }]
+        }))?;
+        let id = db.submit_pipeline(&flow, "request", None)?["code"];
+        assert!(db.task_retry_policy(id)?.is_none());
+        assert_eq!(
+            db.effective_retry_policy(id)?.max_retries,
+            DEFAULT_TRANSIENT_MAX_RETRIES
+        );
+        for attempt in 1..=DEFAULT_TRANSIENT_MAX_RETRIES {
+            let claim = db.claim_attempt("codex", id, attempt)?.unwrap();
+            let class = if attempt % 2 == 0 {
+                TransientNetwork
+            } else {
+                RateLimit
+            };
+            let task = db.fail_transient(
+                id,
+                claim.token.as_deref().unwrap(),
+                "You’ve hit your usage limit. Try again later.",
+                class,
+            )?;
+            assert_eq!(task.status, "queued");
+            assert!(db.retry_wakeup_ms()?.is_some());
+            db.conn
+                .execute("UPDATE qiao_auto_retries SET ready_at_ms=0", [])?;
+        }
+        let final_claim = db
+            .claim_attempt("codex", id, DEFAULT_TRANSIENT_MAX_RETRIES + 1)?
+            .unwrap();
+        let exhausted = db.fail_transient(
+            id,
+            final_claim.token.as_deref().unwrap(),
+            "still at capacity",
+            RateLimit,
+        )?;
+        assert_eq!(exhausted.status, "failed");
+        let history = db.attempts(id)?;
+        assert_eq!(history.len(), (DEFAULT_TRANSIENT_MAX_RETRIES + 1) as usize);
+        for attempt in &history {
+            assert_eq!(attempt.requested_model.as_deref(), Some("gpt-6.2-astra"));
+            assert_eq!(attempt.requested_reasoning_effort.as_deref(), Some("ultra"));
+        }
+
+        // Default policy does not auto-retry wall/idle timeouts.
+        let mut timeout_db = Inbox::open(&tmp.path().join("timeout.sqlite"))?;
+        let tid = timeout_db.submit_pipeline(&flow, "request", None)?["code"];
+        let tclaim = timeout_db.claim("codex")?.unwrap();
+        assert_eq!(
+            timeout_db
+                .fail_transient(tid, tclaim.token.as_deref().unwrap(), "timed out", Timeout)?
+                .status,
+            "failed"
+        );
+
+        // Explicit max_retries: 0 disables automatic retries even for rate limits.
+        let mut disabled_db = Inbox::open(&tmp.path().join("disabled.sqlite"))?;
+        let disabled_flow = serde_json::from_value(serde_json::json!({
+            "retry_policy":{"max_retries":0,"retry_on":["rate_limit"]},
+            "nodes":[{"id":"r","agent":"codex","role":"report","instruction":"test"}]
+        }))?;
+        let did = disabled_db.submit_pipeline(&disabled_flow, "request", None)?["r"];
+        let dclaim = disabled_db.claim("codex")?.unwrap();
+        assert_eq!(
+            disabled_db
+                .fail_transient(
+                    did,
+                    dclaim.token.as_deref().unwrap(),
+                    "Codex is at capacity",
+                    RateLimit
+                )?
+                .status,
+            "failed"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn existing_v5_attempts_survive_read_only_open_migration_retry_and_cancel() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("run.sqlite");

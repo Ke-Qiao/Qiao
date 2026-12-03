@@ -211,6 +211,9 @@ impl std::fmt::Display for TransientClass {
     }
 }
 
+pub const DEFAULT_TRANSIENT_MAX_RETRIES: u32 = 5;
+pub const DEFAULT_TRANSIENT_BACKOFF_SECS: u32 = 5;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryPolicy {
@@ -221,6 +224,18 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
+    pub fn default_transient() -> Self {
+        Self {
+            max_retries: DEFAULT_TRANSIENT_MAX_RETRIES,
+            backoff_secs: DEFAULT_TRANSIENT_BACKOFF_SECS,
+            retry_on: vec![
+                TransientClass::RateLimit,
+                TransientClass::TransientNetwork,
+            ],
+            fallback_models: Vec::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         for model in &self.fallback_models {
             crate::models::validate_model_id(model)?;
@@ -831,6 +846,12 @@ impl Inbox {
             .and_then(|n| n.retry_policy.as_ref())
             .or(template.retry_policy.as_ref())
             .cloned())
+    }
+
+    pub fn effective_retry_policy(&self, id: i64) -> Result<RetryPolicy> {
+        Ok(self
+            .task_retry_policy(id)?
+            .unwrap_or_else(RetryPolicy::default_transient))
     }
 
     pub fn task_conflict_resolver(&self, id: i64) -> Result<Option<ConflictResolver>> {

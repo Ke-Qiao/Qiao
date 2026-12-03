@@ -359,7 +359,7 @@ fn record_process(
 
 fn classify_native_error(error: anyhow::Error) -> anyhow::Error {
     use qiao_core::pipeline::TransientClass;
-    let detail = error.root_cause().to_string().to_ascii_lowercase();
+    let detail = format!("{error:#}").to_ascii_lowercase();
     let rate_limited = detail
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| word == "429");
@@ -383,10 +383,15 @@ fn classify_native_error(error: anyhow::Error) -> anyhow::Error {
             "rate-limit",
             "rate_limit",
             "too many requests",
+            "usage limit",
+            "at capacity",
+            "overloaded",
+            "resource_exhausted",
+            "resource exhausted",
+            "http 529",
+            "status 529",
         ]) {
         TransientClass::RateLimit
-    } else if contains(&["timed out", "timeout", "etimedout", "deadline exceeded"]) {
-        TransientClass::Timeout
     } else if contains(&[
         "connection reset",
         "connection refused",
@@ -400,11 +405,16 @@ fn classify_native_error(error: anyhow::Error) -> anyhow::Error {
         "temporarily unavailable",
         "bad gateway",
         "service unavailable",
+        "gateway timeout",
+        "stream disconnected",
         "http 502",
         "http 503",
+        "http 504",
         "transient_network",
     ]) {
         TransientClass::TransientNetwork
+    } else if contains(&["timed out", "timeout", "etimedout", "deadline exceeded"]) {
+        TransientClass::Timeout
     } else {
         return error;
     };
@@ -1275,10 +1285,20 @@ mod tests {
         use qiao_core::pipeline::TransientClass::*;
         for (detail, want) in [
             ("HTTP 429: Too many requests", Some(RateLimit)),
+            ("Codex is at capacity, please try again later", Some(RateLimit)),
+            (
+                "agent CLI exited with exit status: 1; check the CLI configuration, permissions and model availability\nCodex reported a failed turn\nYou’ve hit your usage limit. Try again at 9:07 PM.",
+                Some(RateLimit),
+            ),
+            ("API Error: 529 overloaded_error", Some(RateLimit)),
+            ("RESOURCE_EXHAUSTED: please retry", Some(RateLimit)),
+            ("HTTP 504 Gateway Timeout", Some(TransientNetwork)),
+            ("stream disconnected before completion", Some(TransientNetwork)),
             ("agent CLI timed out after 1.0s (idle limit)", Some(Timeout)),
             ("upstream connection reset by peer", Some(TransientNetwork)),
             ("invalid API key", None),
             ("insufficient credit", None),
+            ("insufficient_quota", None),
             ("invalid dispatch result", None),
         ] {
             let error = classify_native_error(anyhow::anyhow!(detail));
@@ -1286,7 +1306,16 @@ mod tests {
                 error
                     .downcast_ref::<qiao_core::pipeline::TransientClass>()
                     .copied(),
-                want
+                want,
+                "detail: {detail}"
+            );
+            let wrapped = error.context("inspect retained worktree /tmp/wt".to_owned());
+            assert_eq!(
+                wrapped
+                    .downcast_ref::<qiao_core::pipeline::TransientClass>()
+                    .copied(),
+                want,
+                "wrapped detail: {detail}"
             );
         }
     }

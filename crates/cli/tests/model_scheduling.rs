@@ -618,3 +618,75 @@ echo '{"type":"result","is_error":false,"subtype":"success","result":"done"}'
     assert!(!inbox.is_cancelled()?);
     Ok(())
 }
+
+#[test]
+fn default_retry_policy_auto_retries_codex_usage_limit_on_coding_task() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let repo = control::project(root)?;
+    let db = root.join("run.sqlite");
+    let ids = control::request(
+        &db,
+        json!({"op":"submit","project":repo,"request":"codex capacity retry","pipeline":{"nodes":[
+            {"id":"code","agent":"codex","model":"primary","reasoning_effort":"ultra","instruction":"make change"}
+        ]}}),
+    )?;
+    let worker = root.join("codex");
+    script(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+case "$1" in
+  mcp) echo '[]'; exit 0 ;;
+  exec)
+    cat >/dev/null
+    case " $* " in
+      *' --model primary '*) ;;
+      *) echo "missing model" >&2; exit 4 ;;
+    esac
+    case " $* " in
+      *'model_reasoning_effort="ultra"'*) ;;
+      *) echo "missing ultra effort" >&2; exit 5 ;;
+    esac
+    if test ! -f "$dir/seen"; then
+      echo 1 > "$dir/seen"
+      echo '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again at 9:07 PM."}}'
+      exit 1
+    fi
+    echo "retried ok" > retried.txt
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"done after retry"}}'
+    echo '{"type":"turn.completed"}'
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+    )?;
+    let catalog = root.join("catalog");
+    fs::write(&catalog, r#"{"codex":["primary"]}"#)?;
+    let drive = Command::new(env!("CARGO_BIN_EXE_qiao"))
+        .arg("--db")
+        .arg(&db)
+        .args(["drive", "--project"])
+        .arg(&repo)
+        .args(["--work-dir"])
+        .arg(root.join("trees"))
+        .env("QIAO_MODEL_CATALOG", &catalog)
+        .env_remove("QIAO_MAGPIE_BIN")
+        .env("QIAO_CODEX_BIN", &worker)
+        .output()?;
+    ensure!(
+        drive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drive.stderr)
+    );
+    let inbox = Inbox::open_read_only(&db)?;
+    let history = inbox.attempts(ids["code"].as_i64().unwrap())?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].status, "failed");
+    assert!(history[0].result.as_deref().unwrap().contains("usage limit"));
+    assert_eq!(history[1].status, "completed");
+    assert_eq!(history[1].requested_model.as_deref(), Some("primary"));
+    assert_eq!(history[1].requested_reasoning_effort.as_deref(), Some("ultra"));
+    Ok(())
+}

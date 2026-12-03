@@ -262,6 +262,8 @@ pub fn failure_hint(stdout: &[u8], stderr: &[u8]) -> &'static str {
         "credit balance is too low",
     ]) {
         "check the configured model provider's billing or credit balance"
+    } else if has(&["usage limit", "at capacity", "overloaded"]) {
+        "provider is rate-limited or temporarily at capacity"
     } else if has(&["rate limit", "quota"]) {
         "check the configured model's quota"
     } else {

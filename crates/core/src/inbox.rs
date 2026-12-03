@@ -1131,14 +1131,14 @@ impl Inbox {
                 && crate::state_machine::service_uses_local_worker(&self.conn, &agent)?,
             "automatic retries require a native agent"
         );
-        let policy = self.task_retry_policy(id)?;
+        let policy = self.effective_retry_policy(id)?;
         self.resolve(
             id,
             token,
             "failed",
             error,
             None,
-            policy.as_ref().map(|p| Failure::Transient(p, class)),
+            Some(Failure::Transient(&policy, class)),
             None,
         )
     }
