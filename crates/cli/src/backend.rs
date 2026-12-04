@@ -297,7 +297,7 @@ pub(super) fn launch(
     let inbox = existing(db)?;
     let project = driver_project(&inbox, options.project.as_deref())?;
     let mut opts = options.clone();
-    if !resuming {
+    if !resuming && opts.check.is_empty() && opts.checks.is_none() {
         opts.check_mode.get_or_insert_default();
     }
     opts.project = project.as_ref().map(|p| p.root.clone());
