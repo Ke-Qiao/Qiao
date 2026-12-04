@@ -1,6 +1,10 @@
 import QiaoKit
 import SwiftUI
 
+private extension EnvironmentValues {
+    @Entry var showsNativeLaunchDetails = true
+}
+
 struct TaskInspector: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
@@ -17,6 +21,7 @@ struct TaskInspector: View {
     @State private var queuedEffort: ModelSelectionChoice = .inherit
     @State private var isPromptExpanded = false
     @State private var showRawPrompt = false
+    @State private var webPreview: WebPreviewSource?
 
     private var liveWork: LiveTaskWorkSnapshot? {
         store.liveTaskWork[task.id]
@@ -85,6 +90,7 @@ struct TaskInspector: View {
                             InspectorChangesSection(store: store, ui: ui, task: task)
                         case .history:
                             InspectorHistorySection(store: store, task: task)
+                                .environment(\.showsNativeLaunchDetails, store.developerMode)
                         }
                     }
                     .padding(Space.l)
@@ -98,6 +104,7 @@ struct TaskInspector: View {
                 transaction.disablesAnimations = true
             }
         }
+        .findWebPreview(WebPreviewSource(store: store, task: task), available: $webPreview)
         .task(id: task.id) {
             if task.isReviewableGitTask {
                 await store.loadReview(taskID: task.id)
@@ -152,7 +159,7 @@ struct TaskInspector: View {
                 .padding(.top, 2)
             }
             Spacer(minLength: Space.xs)
-            if task.status == "claimed", runIsLive, let runID = store.selectedRunID {
+            if store.developerMode, task.status == "claimed", runIsLive, let runID = store.selectedRunID {
                 Menu {
                     Button("停止此任务", role: .destructive) {
                         let number = activeAttempt?.number
@@ -220,7 +227,7 @@ struct TaskInspector: View {
             scroll.scrollTo(SteeringTakeoverView.guidanceAnchor, anchor: .top)
         }
         claimRecovery
-        if let path = worktreePath { worktreeRow(path: path) }
+        if store.developerMode, let path = worktreePath { worktreeRow(path: path) }
 
         PromptInspectorCard(
             ui: ui,
@@ -259,8 +266,19 @@ struct TaskInspector: View {
     @ViewBuilder
     private var decisionBanner: some View {
         if let conflict = integrationConflict, let runID = store.selectedRunID {
-            ConflictResolverView(store: store, ui: ui, runID: runID, task: task, conflict: conflict, canResolve: runIsLive)
-                .id(conflict.expectedAttempt)
+            if store.developerMode {
+                ConflictResolverView(store: store, ui: ui, runID: runID, task: task, conflict: conflict, canResolve: runIsLive)
+                    .id(conflict.expectedAttempt)
+            } else {
+                Callout(tint: .orange, symbol: "arrow.triangle.branch") {
+                    Text(conflict.phase.title).font(.headline)
+                    DisclosureGroup("高级干预选项（开发者）") {
+                        ConflictResolverView(store: store, ui: ui, runID: runID, task: task,
+                                             conflict: conflict, canResolve: runIsLive)
+                            .id(conflict.expectedAttempt)
+                    }
+                }
+            }
         } else if task.status == "failed" && runIsLive {
             VStack(alignment: .leading, spacing: 12) {
                 Callout(tint: .red, symbol: "exclamationmark.triangle.fill") {
@@ -357,6 +375,9 @@ struct TaskInspector: View {
         case "queued":
             queuedWorkPreview
         case "completed":
+            if webPreview != nil {
+                WebPreviewButton(store: store, task: task, available: $webPreview)
+            }
             completedWorkView
         default:
             stoppedOrFailedWorkView
@@ -415,9 +436,8 @@ struct TaskInspector: View {
                         }
                     } else {
                         let base = snapshot.project?.shortBase ?? "HEAD"
-                        Text(liveWork?.worktreeExists == true
-                             ? "工作目录中尚未观察到相对基线 \(base) 的改动。"
-                             : "尚未找到本次尝试的工作目录。")
+                        let noChanges = store.developerMode ? "工作目录中尚未观察到相对基线 \(base) 的改动。" : "还没有文件改动。"
+                        Text(liveWork?.worktreeExists == true ? noChanges : "尚未找到本次尝试的工作目录。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -469,7 +489,7 @@ struct TaskInspector: View {
 
     @ViewBuilder
     private var claimRecovery: some View {
-        if task.status == "claimed", runIsLive, let runID = store.selectedRunID, let attempt = activeAttempt {
+        if showsClaimRecovery, let runID = store.selectedRunID, let attempt = activeAttempt {
             if let claim = store.reclaimedWorktrees[task.id], claim.task.attempt == attempt.number {
                 Button("复制新领取凭据和工作树") {
                     if let data = try? JSONEncoder().encode(claim) {
@@ -482,6 +502,10 @@ struct TaskInspector: View {
                 .id(attempt.number)
                 .id(runID)
         }
+    }
+
+    var showsClaimRecovery: Bool {
+        store.developerMode && task.status == "claimed" && runIsLive && store.selectedRunID != nil && activeAttempt != nil
     }
 
     @ViewBuilder
@@ -597,8 +621,8 @@ struct TaskInspector: View {
         switch parsed {
         case .gitChange(let change):
             VStack(alignment: .leading, spacing: 10) {
-                SectionLabel(task.isIntegrator ? "集成结果与候选提交" : "完成的工作")
-                CommitCard(ui: ui, task: task, change: change, review: store.taskReviews[task.id]) {
+                SectionLabel(task.isIntegrator && store.developerMode ? "集成结果与候选提交" : "完成的工作")
+                CommitCard(store: store, ui: ui, task: task, change: change, review: store.taskReviews[task.id]) {
                     ui.inspectorTab = .changes
                 }
             }
@@ -956,15 +980,18 @@ struct ClaimRecoveryView: View {
 
 struct NativeLaunchDetails: View {
     let process: NativeProcessWire
+    @Environment(\.showsNativeLaunchDetails) private var showsNativeLaunchDetails
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("启动时 PID · Qiao 工作进程 \(String(process.workerPID)) · 原生 CLI \(String(process.nativePID))")
-            Text("工作目录 · \(process.cwd)")
+        if showsNativeLaunchDetails {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("启动时 PID · Qiao 工作进程 \(String(process.workerPID)) · 原生 CLI \(String(process.nativePID))")
+                Text("工作目录 · \(process.cwd)")
+            }
+            .font(.caption.monospaced())
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
         }
-        .font(.caption.monospaced())
-        .foregroundStyle(.secondary)
-        .textSelection(.enabled)
     }
 }
 
@@ -1030,6 +1057,7 @@ struct LiveTouchedFileList: View {
 }
 
 struct CommitCard: View {
+    let store: WorkbenchStore
     let ui: UIState
     let task: TaskWire
     let change: GitChangeRecord
@@ -1038,16 +1066,21 @@ struct CommitCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                CommitChip(commit: change.commit)
-                if let stat = DiffStat.parse(change.diffstat) {
-                    DiffStatLabel(insertions: stat.insertions, deletions: stat.deletions)
-                    Text("\(stat.files) 个文件")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            let stat = DiffStat.parse(change.diffstat)
+            if store.developerMode || stat != nil {
+                HStack(spacing: 8) {
+                    if store.developerMode { CommitChip(commit: change.commit) }
+                    if let stat {
+                        if store.developerMode { DiffStatLabel(insertions: stat.insertions, deletions: stat.deletions) }
+                        Text("\(stat.files) 个文件")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if store.developerMode {
+                        iconButton("doc.on.doc", help: "复制完整提交号") { ui.copy(change.commit, feedback: "已复制完整提交号") }
+                    }
                 }
-                Spacer()
-                iconButton("doc.on.doc", help: "复制完整提交号") { ui.copy(change.commit, feedback: "已复制完整提交号") }
             }
 
             if task.isIntegrator {

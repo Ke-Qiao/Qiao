@@ -1,6 +1,17 @@
 import QiaoKit
 import SwiftUI
 
+extension SnapshotWire {
+    func standardStatusLabel(events: [RunEventWire]) -> String {
+        if approval != nil { return "已应用" }
+        if status == "completed" {
+            if reviewGatePassed == false { return "审查未通过" }
+            return approvalTask(events: events) == nil ? "已完成" : "待确认应用"
+        }
+        return RunStatusStyle.of(status: status, approved: false).label
+    }
+}
+
 struct RunView: View {
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
@@ -221,6 +232,8 @@ struct RunHeader: View {
         let status: String
         if store.isDriverHalted {
             status = store.driverStatus?.state == "failed" ? "执行器异常停止" : "执行器已中断"
+        } else if !store.developerMode {
+            status = snapshot.standardStatusLabel(events: store.events)
         } else if snapshot.status == "completed" && snapshot.reviewGatePassed == false {
             status = "审查未通过"
         } else {
@@ -286,7 +299,8 @@ struct RunHeader: View {
                 alerts.append(Attention(id: "mcp-\(task.id)", symbol: "antenna.radiowaves.left.and.right", tint: .orange,
                                         text: "「\(store.nodeTitle(for: task))」等待 \(RoleStyle.name(task.agent)) 连接。",
                                         actionTitle: "复制连接命令") {
-                    ui.copy(store.mcpCommandString(for: run, role: task.agent), feedback: "已复制 MCP 连接命令")
+                    let message = store.developerMode ? "已复制 MCP 连接命令" : "已复制连接命令"
+                    ui.copy(store.mcpCommandString(for: run, role: task.agent), feedback: message)
                 })
             }
         }
@@ -391,22 +405,28 @@ private struct MCPConnectionGuide: View {
 
     var body: some View {
         let online = store.sessions.contains { $0.agent == task.agent }
+        let agent = RoleStyle.name(task.agent)
         DisclosureGroup(isExpanded: $expanded) {
             HStack {
-                Text("打开 \(RoleStyle.name(task.agent)) 的 MCP 设置，粘贴配置并重新连接，即可领取任务 #\(task.id)。")
+                Text(store.developerMode
+                     ? "打开 \(agent) 的 MCP 设置，粘贴配置并重新连接，即可领取任务 #\(task.id)。"
+                     : "把连接设置粘贴到 \(agent) 的 MCP 设置中，重新连接后助手就能开始任务。")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if let config = store.onboardingMCPConfig(for: run, task: task) {
-                    Button("复制 MCP 配置") { ui.copy(config, feedback: "已复制 MCP 配置") }
-                        .controlSize(.small)
+                    Button(store.developerMode ? "复制 MCP 配置" : "复制连接设置") {
+                        ui.copy(config, feedback: store.developerMode ? "已复制 MCP 配置" : "已复制连接设置")
+                    }
+                    .controlSize(.small)
                 }
             }
             .padding(.top, 4)
         } label: {
             HStack(spacing: 6) {
                 Circle().fill(online ? Color.green : Color.orange).frame(width: 7, height: 7)
-                Text("\(RoleStyle.name(task.agent)) MCP · \(online ? "已连接" : "等待连接")")
+                let name = store.developerMode ? "\(agent) MCP" : agent
+                Text("\(name) · \(online ? "已连接" : "等待连接")")
                     .font(.callout.weight(.medium))
             }
         }

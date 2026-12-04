@@ -256,18 +256,22 @@ struct FlowView: View {
         let waiting = snapshot.tasksWaitingOnDependencies
         return Grid(alignment: .center, horizontalSpacing: metrics.columnGap, verticalSpacing: Space.s) {
             GridRow(alignment: .firstTextBaseline) {
-                if let project = snapshot.project { Text(project.workspaceKind == .folder ? "原文件夹" : "基线") }
+                if let project = snapshot.project {
+                    Text(store.developerMode && project.workspaceKind == .git ? "基线" : "原文件夹")
+                }
                 ForEach(Array(layout.columns.enumerated()), id: \.offset) { index, nodes in
                     Text(columnLabel(nodes, index: index, total: layout.columns.count))
                 }
-                if let project = snapshot.project { Text(project.workspaceKind == .folder ? "交付" : "合入") }
+                if let project = snapshot.project {
+                    Text(store.developerMode && project.workspaceKind == .git ? "合入" : "交付")
+                }
             }
             .font(Typo.sectionHeader)
             .foregroundStyle(.secondary)
 
             GridRow(alignment: .center) {
                 if let project = snapshot.project {
-                    PierCard(project: project, width: metrics.pierWidth)
+                    PierCard(project: project, width: metrics.pierWidth, developerMode: store.developerMode)
                         .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["pier": $0] }
                 }
                 ForEach(Array(layout.columns.enumerated()), id: \.offset) { _, nodes in
@@ -279,7 +283,7 @@ struct FlowView: View {
                     }
                 }
                 if let project = snapshot.project {
-                    GateCard(project: project, phase: gatePhase, width: metrics.gateWidth,
+                    GateCard(project: project, phase: gatePhase, width: metrics.gateWidth, developerMode: store.developerMode,
                              checkMode: store.savedRunConfig?.effectiveCheckMode ?? store.selectedRun?.checkMode ?? .auto)
                         .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["gate": $0] }
                 }
@@ -320,6 +324,7 @@ struct FlowView: View {
             let verdict = store.currentVerdict(for: task)
             TaskTile(
                 task: task,
+                developerMode: store.developerMode,
                 conflict: store.conflictPresentation(for: task)?.phase,
                 contract: store.contractPresentation(for: task),
                 verdict: verdict,
@@ -353,7 +358,8 @@ struct FlowView: View {
 
     @ViewBuilder
     private func tileMenu(_ task: TaskWire) -> some View {
-        if case .gitChange(let change) = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role) {
+        if store.developerMode,
+           case .gitChange(let change) = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role) {
             Button("复制提交号") { Platform.copy(change.commit) }
             Button("在访达中显示工作树") { Platform.reveal(change.worktree) }
             Button("在终端中打开工作树") { Platform.openTerminal(at: change.worktree) }
@@ -524,6 +530,7 @@ private struct EdgeLayer: View {
 
 private struct TaskTile: View {
     let task: TaskWire
+    let developerMode: Bool
     let conflict: ConflictPhase?
     let contract: ContractPresentation
     let verdict: ReviewVerdictWire?
@@ -582,8 +589,15 @@ private struct TaskTile: View {
                 }
             }
             Group {
-                if let verdict { ReviewVerdictPill(record: verdict) }
-                else { footer }
+                if let verdict {
+                    ReviewVerdictPill(record: verdict)
+                } else if !developerMode && task.status == "completed" {
+                    Text("已完成")
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    footer
+                }
             }
             .frame(minHeight: 18, alignment: .leading)
             .lineLimit(1)
@@ -788,10 +802,17 @@ private struct DispatchSlotTile: View {
 private struct PierCard: View {
     let project: ProjectWire
     let width: CGFloat
+    let developerMode: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            if project.workspaceKind == .folder {
+            if !developerMode {
+                Text(project.repoName)
+                    .font(Typo.callout.weight(.semibold))
+                    .lineLimit(1)
+                    .help(project.repoName)
+                Text("起始版本").font(Typo.caption).foregroundStyle(.secondary)
+            } else if project.workspaceKind == .folder {
                 Label(project.repoName, systemImage: "folder")
                     .font(Typo.callout.weight(.semibold))
                 Text("隔离副本").font(Typo.caption).foregroundStyle(.secondary)
@@ -836,6 +857,7 @@ private struct GateCard: View {
     let project: ProjectWire
     let phase: Phase
     let width: CGFloat
+    let developerMode: Bool
     let checkMode: CheckMode
 
     var body: some View {
@@ -875,7 +897,7 @@ private struct GateCard: View {
     }
 
     private var subtitleDesign: Font.Design {
-        if case .merged = phase { return .monospaced }
+        if developerMode, case .merged = phase { return .monospaced }
         return .default
     }
 
@@ -888,6 +910,13 @@ private struct GateCard: View {
     }
 
     private var title: String {
+        if !developerMode {
+            switch phase {
+            case .merged: return "已应用"
+            case .ready: return "待应用改动"
+            case .waiting, .awaitingReview, .unconfigured: return project.repoName
+            }
+        }
         if project.workspaceKind == .folder {
             return phase == .ready ? "等待交付" : project.repoName
         }
@@ -899,6 +928,22 @@ private struct GateCard: View {
     }
 
     private var subtitle: String {
+        if !developerMode {
+            switch phase {
+            case .merged(let receipt):
+                switch receipt.mode {
+                case "branch": return "已保存为独立新版本"
+                case "export": return "已另存为新文件夹"
+                case "apply", "ff-only": return "已保存到原文件夹"
+                case "squash": return "已保存到选定版本"
+                default: return project.repoName
+                }
+            case .ready: return "等待你确认"
+            case .awaitingReview: return "等待审查通过"
+            case .waiting: return "正在等待检查"
+            case .unconfigured: return "此工作流未设置检查"
+            }
+        }
         if project.workspaceKind == .folder {
             if case .merged(let receipt) = phase {
                 return receipt.mode == "export" ? "已另存为新文件夹" : "已应用到原文件夹"

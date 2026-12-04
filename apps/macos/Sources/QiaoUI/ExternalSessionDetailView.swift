@@ -60,20 +60,28 @@ struct ExternalSessionDetailView: View {
     var channel: any ExternalSessionChannel = UnavailableExternalSessionChannel()
 
     @State private var draft = ""
+    @State private var showsNotes = false
+    @State private var openingMessageID = UUID()
     @FocusState private var isComposerFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var canDeliver: Bool { channel.canDeliver(to: session) }
+    var showsReadOnlyFooter: Bool { !store.developerMode && !canDeliver }
+    static let readOnlyNotice = "此会话当前为只读浏览，继续对话请回到原软件"
+
+    private var sessionEntries: [ExternalSessionMessage] { ui.externalSessionDrafts[session.listID] ?? [] }
+    var localNotes: [ExternalSessionMessage] { sessionEntries.filter { $0.delivery == .draft } }
 
     private var referenceNow: Date {
         store.isPreview ? session.updatedAt.addingTimeInterval(600) : Date()
     }
 
-    private var messages: [ExternalSessionMessage] {
+    var messages: [ExternalSessionMessage] {
         var list: [ExternalSessionMessage] = []
         if let preview = session.summaryPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
-            list.append(ExternalSessionMessage(role: .origin, text: preview, date: session.updatedAt))
+            list.append(ExternalSessionMessage(id: openingMessageID, role: .origin, text: preview, date: session.updatedAt))
         }
-        return list + (ui.externalSessionDrafts[session.listID] ?? [])
+        return list + (showsReadOnlyFooter ? sessionEntries.filter { $0.delivery != .draft } : sessionEntries)
     }
 
     var body: some View {
@@ -88,7 +96,7 @@ struct ExternalSessionDetailView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.m) {
-                        if !canDeliver { relayNotice }
+                        if !canDeliver && !showsReadOnlyFooter { relayNotice }
                         if messages.isEmpty {
                             emptyTranscript
                         } else {
@@ -111,17 +119,23 @@ struct ExternalSessionDetailView: View {
                 }
                 .onChange(of: messages.last?.id) { _, last in
                     guard let last else { return }
-                    withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
                 }
             }
         }
         .background(Palette.canvas)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            composer
-                .padding(.horizontal, 28)
-                .padding(.bottom, 20)
-                .frame(maxWidth: 816)
-                .frame(maxWidth: .infinity)
+            Group {
+                if showsReadOnlyFooter {
+                    readOnlyFooter
+                } else {
+                    composer
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.bottom, 20)
+            .frame(maxWidth: 816)
+            .frame(maxWidth: .infinity)
         }
         .onExitCommand { ui.closeExternalSession() }
     }
@@ -187,19 +201,10 @@ struct ExternalSessionDetailView: View {
 
     private var actions: some View {
         HStack(spacing: Space.s) {
-            Button {
-                ui.openHandoff(from: session, in: store)
-            } label: {
-                Label("交给团队开工…", systemImage: "shippingbox")
+            if !showsReadOnlyFooter {
+                handoffButton
+                openOriginalButton
             }
-            .help("提炼这段会话的上下文，在 Qiao 新建一次多角色运行")
-
-            Button {
-                Task { await Platform.openExternalSession(session, in: store, ui: ui) }
-            } label: {
-                Label(session.openActionTitle, systemImage: "arrow.up.forward.app")
-            }
-            .help(session.openActionHelp)
 
             Menu {
                 Button("以标题新建 Qiao 运行…") {
@@ -219,6 +224,24 @@ struct ExternalSessionDetailView: View {
             .help("更多操作")
         }
         .controlSize(.regular)
+    }
+
+    private var handoffButton: some View {
+        Button {
+            ui.openHandoff(from: session, in: store)
+        } label: {
+            Label(showsReadOnlyFooter ? "交给团队开工" : "交给团队开工…", systemImage: "shippingbox")
+        }
+        .help("提炼这段会话的上下文，在 Qiao 新建一次多角色运行")
+    }
+
+    private var openOriginalButton: some View {
+        Button {
+            Task { await Platform.openExternalSession(session, in: store, ui: ui) }
+        } label: {
+            Label(showsReadOnlyFooter ? "在原软件继续聊" : session.openActionTitle, systemImage: "arrow.up.forward.app")
+        }
+        .help(session.openActionHelp)
     }
 
     // MARK: Transcript
@@ -242,12 +265,71 @@ struct ExternalSessionDetailView: View {
             Text("这个会话没有可读取的开场消息")
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.secondary)
-            Text("完整对话记录将在后端接入后显示。")
+            Text(showsReadOnlyFooter ? "可在原软件查看完整对话。" : "完整对话记录将在后端接入后显示。")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, Space.xxl)
+    }
+
+    // MARK: Read-only session and local notes
+
+    private var readOnlyFooter: some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            Divider()
+            Text(Self.readOnlyNotice)
+                .font(Typo.body)
+                .fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s) { readOnlyActions }
+                VStack(alignment: .leading, spacing: Space.s) { readOnlyActions }
+            }
+            DisclosureGroup("本机备忘草稿（不会发送给对方）", isExpanded: $showsNotes) {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    if !localNotes.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: Space.s) {
+                                ForEach(localNotes) { note in
+                                    HStack(alignment: .firstTextBaseline) {
+                                        Text(note.text)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Button("复制") { ui.copy(note.text, feedback: "已复制备忘") }
+                                        Button("删除", role: .destructive) { deleteDraft(note.id) }
+                                    }
+                                }
+                            }
+                            .padding(Space.s)
+                        }
+                        .frame(maxHeight: 120)
+                        .buttonStyle(.link)
+                    }
+                    TextField("写给自己看的备忘…", text: $draft, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textFieldStyle(.roundedBorder)
+                    Button("保存备忘") { saveNote() }
+                        .disabled(trimmedDraft.isEmpty)
+                }
+                .padding(.top, Space.xs)
+            }
+            .font(Typo.callout)
+        }
+        .padding(.top, Space.s)
+    }
+
+    @ViewBuilder
+    private var readOnlyActions: some View {
+        openOriginalButton.buttonStyle(.borderedProminent)
+        handoffButton.buttonStyle(.bordered)
+    }
+
+    private func saveNote() {
+        guard !trimmedDraft.isEmpty else { return }
+        ui.externalSessionDrafts[session.listID, default: []].append(
+            ExternalSessionMessage(role: .user, text: trimmedDraft, delivery: .draft)
+        )
+        draft = ""
     }
 
     // MARK: Composer
@@ -290,13 +372,13 @@ struct ExternalSessionDetailView: View {
     }
 
     private func submit() {
+        guard canDeliver else { saveNote(); return }
         let text = trimmedDraft
         guard !text.isEmpty else { return }
         let key = session.listID
-        let message = ExternalSessionMessage(role: .user, text: text, delivery: canDeliver ? .sending : .draft)
+        let message = ExternalSessionMessage(role: .user, text: text, delivery: .sending)
         ui.externalSessionDrafts[key, default: []].append(message)
         draft = ""
-        guard canDeliver else { return }
         let target = session
         let channel = channel
         Task {

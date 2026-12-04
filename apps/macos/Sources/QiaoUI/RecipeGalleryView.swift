@@ -4,6 +4,7 @@ import SwiftUI
 struct RecipeCatalog {
     var entries: [RecipeWire] = []
     var error: String?
+    var repositoryReadFailed = false
 
     @MainActor
     static func load(project: String?, from store: WorkbenchStore) async throws -> Self {
@@ -17,7 +18,7 @@ struct RecipeCatalog {
             // Rust rejects the whole repository catalog if any file is invalid.
             // A separate project-free request still returns the built-ins.
             let builtins = try await store.recipes(project: nil) ?? []
-            return Self(entries: builtins, error: "无法读取仓库模板：\(error.localizedDescription)")
+            return Self(entries: builtins, error: error.localizedDescription, repositoryReadFailed: true)
         }
     }
 }
@@ -39,15 +40,18 @@ struct RecipeCatalogContent<Content: View>: View {
 
     var body: some View {
         let query = Query(project: project, backend: store.hubConfigurationID, retry: retry)
+        let template = store.developerMode ? "模板" : StandardModeCopy.workflowTemplate
         Group {
             if store.backendCapabilities.contains(.recipes) {
                 if completed != query {
-                    ProgressView("读取模板…").controlSize(.small)
+                    ProgressView("读取\(template)…").controlSize(.small)
                 } else {
                     if let error = catalog.error {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            Button("重新读取模板") { retry += 1 }
+                            let source = store.developerMode ? "仓库" : "项目"
+                            Text(catalog.repositoryReadFailed ? "无法读取\(source)\(template)：\(error)" : error)
+                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            Button("重新读取\(template)") { retry += 1 }
                         }
                     }
                     if !catalog.entries.isEmpty { content(catalog.entries) }
@@ -77,18 +81,20 @@ struct RecipeGalleryView: View {
 
     var body: some View {
         if store.backendCapabilities.contains(.recipes) {
-            Button("模板", systemImage: "books.vertical") { showing.toggle() }
+            let template = store.developerMode ? "模板" : StandardModeCopy.workflowTemplate
+            Button(template, systemImage: "books.vertical") { showing.toggle() }
                 .controlSize(.small)
                 .popover(isPresented: $showing, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: Space.m) {
-                        Text("模板").font(Typo.title)
+                        Text(template).font(Typo.title)
                         RecipeCatalogContent(store: store, project: project) { recipes in
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: Space.s) {
                                     ForEach([RecipeWire.Source.repo, .builtin], id: \.self) { source in
                                         let group = recipes.filter { $0.source == source }
                                         if !group.isEmpty {
-                                            Text(source == .repo ? "仓库模板" : "内置模板")
+                                            let groupName = source == .repo ? (store.developerMode ? "仓库" : "项目") : "内置"
+                                            Text("\(groupName)\(template)")
                                                 .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                                             ForEach(group) { recipe in recipeButton(recipe) }
                                         }
@@ -127,7 +133,8 @@ struct RecipeGalleryView: View {
             .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.row))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help("载入「\(recipe.name)」到下方管线编辑器")
+        .buttonStyle(.plain)
+        .help(store.developerMode ? "载入「\(recipe.name)」到下方管线编辑器" : "使用\(StandardModeCopy.workflowTemplate)「\(recipe.name)」")
     }
 }
 

@@ -1,6 +1,29 @@
 import QiaoKit
 import SwiftUI
 
+extension RunUsageWire {
+    var standardSummary: String {
+        // The backend includes queued attempts. Only reported attempts confirm an assistant ran.
+        let reported = agents.reduce(Decimal.zero) { $0 + Decimal($1.reportedAttempts) }
+        guard reported > 0 else { return "AI 助手用量尚未上报" }
+        let allReported = agents.allSatisfy { $0.reportedAttempts == $0.attempts }
+        let calls = allReported ? "本次共调用 \(reported) 次 AI 助手" : "已有 \(reported) 次 AI 助手调用上报用量"
+        let counts = agents.flatMap { [$0.tokens.inputTokens, $0.tokens.outputTokens].compactMap { $0 } }
+        guard !counts.isEmpty else { return "\(calls) · token 数量未知" }
+
+        // Cache reads and writes are already included in input tokens.
+        let total = counts.reduce(Decimal.zero) { $0 + Decimal($1) }
+        let formatted = total.formatted(.number.notation(.compactName).locale(Locale(identifier: "en_US_POSIX")))
+        let complete = agents.allSatisfy { agent in
+            guard agent.tokens.inputTokens != nil, agent.tokens.outputTokens != nil else { return false }
+            guard let coverage = agent.fieldAttempts else { return agent.attempts == 1 && agent.reportedAttempts == 1 }
+            return coverage.inputTokens == agent.attempts && coverage.outputTokens == agent.attempts
+        }
+        let prefix = complete ? "约" : "已上报约"
+        return "\(calls) · \(prefix) \(formatted) tokens"
+    }
+}
+
 private struct RerunDestination: Equatable {
     let store: WorkbenchStore
     let ui: UIState
@@ -30,6 +53,7 @@ struct RunInspector: View {
 
     @State private var copied: String?
     @State private var evidence: ReviewCandidate?
+    @State private var showsUsageDetails = false
     @State private var isDriverLogExpanded = false
     @State private var didAutoExpandLog = false
 
@@ -102,7 +126,10 @@ struct RunInspector: View {
                         }
                     }
                     if let snapshot = store.snapshot {
-                        row("状态", store.isDriverHalted ? "已中断（执行器停止）" : RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label)
+                        let status = store.developerMode
+                            ? RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label
+                            : snapshot.standardStatusLabel(events: store.events)
+                        row("状态", store.isDriverHalted ? "已中断（执行器停止）" : status)
                     }
                     if let driver = store.driverStatus {
                         row("执行器", driverLabel(driver))
@@ -124,7 +151,7 @@ struct RunInspector: View {
                         Button("查看项目文件夹") { Platform.reveal(path) }
                     }
                     if let url = run.pullRequestURL { Link("查看草稿 PR", destination: url) }
-                    if let candidate = ReviewCandidate(approvedBranchIn: store), store.backendCapabilities.contains(.prDraft) {
+                    if store.developerMode, let candidate = ReviewCandidate(approvedBranchIn: store), store.backendCapabilities.contains(.prDraft) {
                         Button("证据链 PR 预览…") { evidence = candidate }
                     }
                 }
@@ -142,7 +169,8 @@ struct RunInspector: View {
                     runUsageSection(usage: usage)
                 }
 
-                if let role = store.snapshot?.tasks.first(where: { $0.adapterKind == "mcp" })?.agent ?? store.sessions.first?.agent {
+                if store.developerMode,
+                   let role = store.snapshot?.tasks.first(where: { $0.adapterKind == "mcp" })?.agent ?? store.sessions.first?.agent {
                     VStack(alignment: .leading, spacing: 10) {
                         SectionLabel("外部代理")
                         if store.sessions.isEmpty {
@@ -208,7 +236,7 @@ struct RunInspector: View {
 
                 if let snapshot = store.snapshot, !snapshot.tasks.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        SectionLabel("管线复用")
+                        SectionLabel(store.developerMode ? "管线复用" : "复用此工作流")
                         Button {
                             if rerunDestination?.opensMainWindow == true { openWindow(id: "main") }
                             (rerunDestination?.ui ?? ui).openRerun(run, in: rerunDestination?.store ?? store)
@@ -217,7 +245,9 @@ struct RunInspector: View {
                         }
                         .controlSize(.small)
                         HStack {
-                            Text("将本次运行的任务图拓扑与通用指令提取为可编辑模板。")
+                            Text(store.developerMode
+                                 ? "将本次运行的任务图拓扑与通用指令提取为可编辑模板。"
+                                 : "保存这次运行的步骤和指令，下次可以直接使用。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -225,7 +255,8 @@ struct RunInspector: View {
                             Button {
                                 ui.openTemplateExtractor(for: run, in: store)
                             } label: {
-                                Label("存为管线模板…", systemImage: "point.3.connected.trianglepath.dotted")
+                                Label(store.developerMode ? "存为管线模板…" : "存为\(StandardModeCopy.workflowTemplate)…",
+                                      systemImage: "point.3.connected.trianglepath.dotted")
                             }
                             .controlSize(.small)
                         }
@@ -268,54 +299,86 @@ struct RunInspector: View {
     private func runUsageSection(usage: RunUsageWire) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             SectionLabel("用量")
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(usage.agents.enumerated()), id: \.element.agent) { index, agent in
-                    if index > 0 {
-                        Divider().padding(.leading, 34)
-                    }
-                    let inputFormatted = UsageFormatter.formatFieldWithCoverage(
-                        value: agent.tokens.inputTokens,
-                        coveredAttempts: agent.fieldAttempts?.inputTokens,
-                        totalAttempts: agent.attempts
-                    )
-                    let outputFormatted = UsageFormatter.formatFieldWithCoverage(
-                        value: agent.tokens.outputTokens,
-                        coveredAttempts: agent.fieldAttempts?.outputTokens,
-                        totalAttempts: agent.attempts
-                    )
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 10) {
-                            RoleGlyph(agent: agent.agent, size: 22)
-                            Text(RoleStyle.name(agent.agent))
-                                .font(.callout.weight(.medium))
-                            Spacer()
-                            Text("\(agent.reportedAttempts)/\(agent.attempts) 次上报")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+            if store.developerMode {
+                usageDetails(usage)
+            } else {
+                Text(usage.standardSummary).font(.callout)
+                DisclosureGroup("查看用量明细", isExpanded: $showsUsageDetails) {
+                    usageDetails(usage)
+                    if showsUsageDetails, let snapshot = store.snapshot {
+                        let tasks = snapshot.tasks.filter(\.isNative)
+                        VStack(alignment: .leading, spacing: Space.s) {
+                            ForEach(tasks) { task in
+                                ForEach(store.taskAttempts[task.id] ?? [], id: \.number) { attempt in
+                                    if let tokens = attempt.usage, tokens.hasAnyReportedField {
+                                        Text("\(store.nodeTitle(for: task)) · 第 \(attempt.number) 次 · \(UsageFormatter.attemptSummary(tokens))")
+                                            .font(Typo.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
                         }
-                        HStack(spacing: 12) {
-                            Text("输入 \(inputFormatted)")
-                            Text("输出 \(outputFormatted)")
-                        }
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 32)
-
-                        if agent.tokens.cacheReadTokens != nil || agent.tokens.cacheWriteTokens != nil {
-                            Text("缓存读 \(UsageFormatter.formatCount(agent.tokens.cacheReadTokens)) · 写 \(UsageFormatter.formatCount(agent.tokens.cacheWriteTokens))（已含于输入）")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .padding(.leading, 32)
+                        .task(id: snapshot.cursor) {
+                            for task in tasks {
+                                guard !Task.isCancelled, store.selectedRunID == run.id else { return }
+                                await store.loadActivityAttempts(taskID: task.id)
+                            }
                         }
                     }
-                    .padding(.vertical, 9)
-                    .help(UsageFormatter.cacheBreakdownTooltip(agent.tokens))
                 }
+                .font(.callout)
             }
-            .padding(.horizontal, 12)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         }
+    }
+
+    private func usageDetails(_ usage: RunUsageWire) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(usage.agents.enumerated()), id: \.element.agent) { index, agent in
+                if index > 0 {
+                    Divider().padding(.leading, 34)
+                }
+                let inputFormatted = UsageFormatter.formatFieldWithCoverage(
+                    value: agent.tokens.inputTokens,
+                    coveredAttempts: agent.fieldAttempts?.inputTokens,
+                    totalAttempts: agent.attempts
+                )
+                let outputFormatted = UsageFormatter.formatFieldWithCoverage(
+                    value: agent.tokens.outputTokens,
+                    coveredAttempts: agent.fieldAttempts?.outputTokens,
+                    totalAttempts: agent.attempts
+                )
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 10) {
+                        RoleGlyph(agent: agent.agent, size: 22)
+                        Text(RoleStyle.name(agent.agent))
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Text("\(agent.reportedAttempts)/\(agent.attempts) 次上报")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 12) {
+                        Text("输入 \(inputFormatted)")
+                        Text("输出 \(outputFormatted)")
+                    }
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 32)
+
+                    if agent.tokens.cacheReadTokens != nil || agent.tokens.cacheWriteTokens != nil {
+                        Text("缓存读 \(UsageFormatter.formatCount(agent.tokens.cacheReadTokens)) · 写 \(UsageFormatter.formatCount(agent.tokens.cacheWriteTokens))（已含于输入）")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 32)
+                    }
+                }
+                .padding(.vertical, 9)
+                .help(UsageFormatter.cacheBreakdownTooltip(agent.tokens))
+            }
+        }
+        .padding(.horizontal, 12)
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     @ViewBuilder

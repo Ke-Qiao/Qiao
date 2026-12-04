@@ -1260,29 +1260,35 @@ private struct SidebarRunItem: View {
     }
 }
 
+enum BackendFooterStatus: String {
+    case ready = "后端就绪"
+    case halted = "执行器已停止"
+    case missing = "未找到 qiao"
+
+    static func visible(ready: Bool, halted: Bool, developerMode: Bool) -> Self? {
+        if halted { return .halted }
+        if !ready { return .missing }
+        return developerMode ? .ready : nil
+    }
+}
+
 private struct BackendFooter: View {
     let store: WorkbenchStore
 
     var body: some View {
-        let ready = store.resolvedExecutableURL != nil
-        let halted = ready && store.isDriverHalted
+        let status = BackendFooterStatus.visible(ready: store.resolvedExecutableURL != nil,
+                                                 halted: store.isDriverHalted,
+                                                 developerMode: store.developerMode)
         HStack(spacing: 8) {
-            Circle()
-                .fill(ready ? Color.green : Color.orange)
-                .frame(width: 6, height: 6)
-            Text(ready ? "后端就绪" : "未找到 qiao")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if halted {
-                // The CLI is fine but this run's driver is not; say so instead of a blanket green.
-                Text("·").font(.caption).foregroundStyle(.quaternary)
+            if let status {
                 Circle()
-                    .fill(Color.orange)
+                    .fill(status == .ready ? Color.green : .orange)
                     .frame(width: 6, height: 6)
-                Text("执行器已停止")
+                    .accessibilityHidden(true)
+                Text(status.rawValue)
                     .font(.caption)
-                    .foregroundStyle(.orange)
-                    .help("当前运行的后台执行器已停止，可在运行页恢复")
+                    .foregroundStyle(status == .halted ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                    .help(status == .halted ? "当前运行的后台执行器已停止，可在运行页恢复" : status.rawValue)
             }
             Spacer()
             SettingsLink {

@@ -149,7 +149,7 @@ public struct MenuBarCompanionView: View {
                                 HStack {
                                     Image(systemName: action.symbol).frame(width: 18).foregroundStyle(.orange)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(action.label)
+                                        Text(!store.developerMode && action.item.kind == .review ? "确认应用改动" : action.label)
                                         Text("\(action.run.title) · #\(action.item.taskID)").font(.caption)
                                             .lineLimit(1).foregroundStyle(.secondary)
                                     }
@@ -201,11 +201,13 @@ public struct MenuBarCompanionView: View {
             if store.backendCapabilities.contains(.recipes) {
                 Divider()
                 RecipeCatalogContent(store: store, project: project) { recipes in
-                    Menu(ui.isPresentingComposer ? "载入配方到当前草稿" : "从配方新建运行", systemImage: "books.vertical") {
+                    let template = store.developerMode ? "配方" : StandardModeCopy.workflowTemplate
+                    Menu(ui.isPresentingComposer ? "载入\(template)到当前草稿" : "从\(template)新建运行", systemImage: "books.vertical") {
                         ForEach([RecipeWire.Source.repo, .builtin], id: \.self) { source in
                             let group = recipes.filter { $0.source == source }
                             if !group.isEmpty {
-                                Section(source == .repo ? "仓库配方" : "内置配方") {
+                                let groupName = source == .repo ? (store.developerMode ? "仓库" : "项目") : "内置"
+                                Section("\(groupName)\(template)") {
                                     ForEach(group) { recipe in
                                         Button(recipe.name) {
                                             activateMain()

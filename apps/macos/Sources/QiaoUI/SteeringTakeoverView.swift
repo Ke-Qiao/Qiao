@@ -126,18 +126,22 @@ struct SteeringTakeoverView: View {
     }
 
     private var canSubmitPatch: Bool {
-        guard store.backendCapabilities.contains(.humanPatch),
+        guard store.developerMode, store.backendCapabilities.contains(.humanPatch),
               let path = task.interventionWorktree(attempt: attempt, live: store.liveTaskWork[task.id]) else { return false }
         return task.canSubmitHumanPatch(in: snapshot, attempt: attempt, path: path)
+    }
+
+    var showsTakeover: Bool {
+        store.developerMode && task.canTakeOver(in: snapshot) && store.backendCapabilities.contains(.takeover)
     }
 
     var body: some View {
         let history = store.taskGuidance[task.id] ?? []
         let hasGuidance = canSteer || canSendPersistentGuidance || !history.isEmpty
-        let expanded = draft.showsGuidance(hasHistory: !history.isEmpty, addressed: addressedFocus != nil)
-        let canTakeOver = task.canTakeOver(in: snapshot) && store.backendCapabilities.contains(.takeover)
+        let expanded = draft.showsGuidance(hasHistory: !history.isEmpty || !store.developerMode, addressed: addressedFocus != nil)
+        let guidanceTitle = store.developerMode ? (canSteer || !history.isEmpty ? "中途纠偏" : "持续指导") : "给 AI 补充说明"
         Group {
-            if hasGuidance || canTakeOver || canSubmitPatch {
+            if hasGuidance || showsTakeover || canSubmitPatch {
                 VStack(alignment: .leading, spacing: Space.m) {
                     HStack(spacing: Space.s) {
                         if hasGuidance {
@@ -148,7 +152,7 @@ struct SteeringTakeoverView: View {
                                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                                         .font(.system(size: Typo.Size.micro, weight: .semibold))
                                         .frame(width: Space.m)
-                                    Text(canSteer || !history.isEmpty ? "中途纠偏" : "持续指导")
+                                    Text(guidanceTitle)
                                         .font(Typo.bodyEmphasis)
                                     Spacer(minLength: 0)
                                 }
@@ -157,7 +161,7 @@ struct SteeringTakeoverView: View {
                             .buttonStyle(.plain)
                             .accessibilityValue(expanded ? "已展开" : "已收起")
                         }
-                        if canTakeOver {
+                        if showsTakeover {
                             Button("转交接管…") { takeover = target }
                                 .controlSize(.small)
                                 .disabled(target == nil || store.isPerformingAction)
@@ -165,7 +169,7 @@ struct SteeringTakeoverView: View {
                     }
                     if hasGuidance && expanded {
                         if canSteer { composer }
-                        if canSendPersistentGuidance {
+                        if canSendPersistentGuidance && (store.developerMode || !canSteer) {
                             if canSteer {
                                 DisclosureGroup("持续指导") { persistentComposer }.font(Typo.callout)
                             } else {
@@ -191,11 +195,17 @@ struct SteeringTakeoverView: View {
         .onChange(of: history.last?.id) { _, latest in
             if latest != nil { draft.guidanceExpanded = true }
         }
+        .onChange(of: store.developerMode) { _, enabled in
+            if !enabled {
+                takeover = nil
+                draft.invalidateInFlight = false
+            }
+        }
     }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: Space.s) {
-            TextField("给代理的指导", text: $draft.message, axis: .vertical)
+            TextField(store.developerMode ? "给代理的指导" : "还需要 AI 注意什么？", text: $draft.message, axis: .vertical)
                 .lineLimit(2...6).textFieldStyle(.roundedBorder)
                 .focused($editingGuidance)
                 .onChange(of: addressedFocus, initial: true) { _, focus in
@@ -206,11 +216,13 @@ struct SteeringTakeoverView: View {
                     editingGuidance = true
                     ui.steeringFocus = nil
                 }
-            SettingsSegmentedPill(options: [(.nextTurn, "下一轮"), (.currentTurn, "当前轮")], selection: $draft.mode)
-                .disabled(task.status == "claimed" && draft.invalidateInFlight)
-                .accessibilityLabel("指导生效时间")
+            if store.developerMode {
+                SettingsSegmentedPill(options: [(.nextTurn, "下一轮"), (.currentTurn, "当前轮")], selection: $draft.mode)
+                    .disabled(task.status == "claimed" && draft.invalidateInFlight)
+                    .accessibilityLabel("指导生效时间")
+            }
             HStack {
-                if task.status == "claimed" {
+                if store.developerMode && task.status == "claimed" {
                     Toggle("作废当前回合", isOn: $draft.invalidateInFlight)
                         .controlSize(.small)
                         .onChange(of: draft.invalidateInFlight) { _, enabled in
@@ -219,11 +231,11 @@ struct SteeringTakeoverView: View {
                         .help("旧尝试将无法交付。通过重试或接管继续。")
                 }
                 Spacer()
-                Button("发送指导", action: send)
+                Button(store.developerMode ? "发送指导" : "发送说明", action: send)
                     .buttonStyle(.borderedProminent).controlSize(.small)
                     .disabled(draft.message.optionalField == nil || target == nil || store.isPerformingAction)
             }
-            if task.status == "claimed" && draft.invalidateInFlight {
+            if store.developerMode && task.status == "claimed" && draft.invalidateInFlight {
                 Text("当前尝试将无法交付。重试或接管后会收到这条指导。")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -232,8 +244,8 @@ struct SteeringTakeoverView: View {
 
     private func send() {
         guard let target, let text = draft.message.optionalField else { return }
-        let selectedMode = draft.mode
-        let invalidate = task.status == "claimed" && draft.invalidateInFlight
+        let selectedMode = store.developerMode ? draft.mode : (task.status == "claimed" ? .currentTurn : .nextTurn)
+        let invalidate = store.developerMode && task.status == "claimed" && draft.invalidateInFlight
         Task {
             guard target.isCurrent(in: store), !store.isPerformingAction,
                   let receipt = await store.sendGuidance(taskID: target.taskID, expectedAttempt: target.attempt,
@@ -283,10 +295,10 @@ struct SteeringTakeoverView: View {
 
     private var persistentComposer: some View {
         VStack(alignment: .leading, spacing: Space.s) {
-            TextField("补充任务指导（可选）", text: $persistentGuidance, axis: .vertical)
+            TextField(store.developerMode ? "补充任务指导（可选）" : "还需要 AI 注意什么？", text: $persistentGuidance, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...5)
-            Button("发送持续指导") {
+            Button(store.developerMode ? "发送持续指导" : "发送说明") {
                 guard let runID = store.selectedRunID, let submitted = persistentGuidance.optionalField else { return }
                 Task {
                     guard store.selectedRunID == runID, store.selectedTaskID == task.id,
