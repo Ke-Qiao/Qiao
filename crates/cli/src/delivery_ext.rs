@@ -22,6 +22,8 @@ use std::{
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Checks {
+    #[serde(default)]
+    pub check_mode: crate::CheckMode,
     pub command: Vec<String>,
     pub steps: Vec<CheckStep>,
     pub setup: Option<config::WorktreeSetup>,
@@ -34,6 +36,7 @@ pub struct Checks {
 impl Checks {
     pub fn effective(argv: &[String], options: &git::IntegrateOptions<'_>) -> Self {
         Self {
+            check_mode: options.check_mode,
             command: argv.to_vec(),
             steps: options.steps.to_vec(),
             setup: options.setup.cloned(),
@@ -53,6 +56,7 @@ impl Checks {
         attempt: u32,
     ) -> git::IntegrateOptions<'a> {
         git::IntegrateOptions {
+            check_mode: self.check_mode,
             timeouts: ExecutionTimeouts {
                 idle: self.idle.map(Duration::from_secs),
                 wall: Duration::from_secs(self.wall),
@@ -188,9 +192,13 @@ impl Candidate {
         let (project, task, attempt, revision) =
             inbox.review_candidate_with_revision(target.task)?;
         ensure!(
-            project.root == git::project_root(&target.project)?,
+            git::matches_project(&project, &target.project)?,
             "run belongs to {}",
             project.root.display()
+        );
+        ensure!(
+            project.workspace_kind == qiao_core::pipeline::WorkspaceKind::Git,
+            "branch and pull request operations require a Git project; use approve with apply or export for this folder"
         );
         let revision = revision.context("select the active tested integration candidate")?;
         let change = backend::task_change(&task)?;
@@ -621,6 +629,7 @@ pub fn create(db: &Path, args: &Create) -> Result<Value> {
         mode: DeliveryMode::Branch,
         target_branch: Some(s.to_owned()),
         message: None,
+        target_dir: None,
     };
     let options = branch(head);
     git::validate_delivery_options(&c.project.root, &options)?;

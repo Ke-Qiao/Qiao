@@ -155,7 +155,7 @@ fn clean_one(db: &Path, opts: &Options, report: &mut Report) -> Result<()> {
         let pinned = inbox.project()?;
         if let Some(project) = &pinned {
             ensure!(
-                git::project_root(&project.root)? == project.root,
+                git::project_root(project.git_root()?)? == project.git_root()?,
                 "project checkout moved"
             );
         }
@@ -278,7 +278,7 @@ fn clean_git(
             git::remove_worktree(project, path)?;
             report.removed_worktrees.push(path.clone());
             report.reclaimed_bytes += bytes;
-            pruned.insert(&project.root);
+            pruned.insert(project.git_root()?);
         }
     }
     for root in pruned {

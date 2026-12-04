@@ -240,12 +240,14 @@ extension WorkbenchStore {
         }
     }
 
-    public func updateSelectedRunExecutionSettings(workDirPath: String, checkCommand: [String], previewOptions: PreviewGateOptions? = nil) {
+    public func updateSelectedRunExecutionSettings(workDirPath: String, checkCommand: [String], checkMode: CheckMode? = nil, previewOptions: PreviewGateOptions? = nil) {
+        let mode = checkMode ?? .legacy(check: checkCommand)
         let options = previewOptions ?? selectedRun?.previewOptions ?? .init()
         guard let idx = runs.firstIndex(where: { $0.id == selectedRunID }),
               runs[idx].workDirPath != workDirPath || runs[idx].checkCommand != checkCommand
-                || runs[idx].previewOptions != options else { return }
+                || runs[idx].previewOptions != options || runs[idx].checkMode != mode else { return }
         runs[idx].workDirPath = workDirPath
+        runs[idx].checkMode = mode
         runs[idx].checkCommand = checkCommand
         runs[idx].previewOptions = options
         savePersistedRuns()

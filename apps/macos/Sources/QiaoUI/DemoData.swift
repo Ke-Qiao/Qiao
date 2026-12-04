@@ -21,6 +21,7 @@ public enum DemoData {
 
     public static func makeStore(_ scenario: Scenario) -> WorkbenchStore {
         let store = WorkbenchStore(preview: true)
+        store.developerMode = true
         store.resolvedExecutableURL = URL(fileURLWithPath: "/usr/local/bin/qiao")
         let now = fixedNow
         let fypRoot = "/Users/ke-qiao/Developer/FYP"
@@ -97,8 +98,17 @@ public enum DemoData {
         return store
     }
 
+    /// Keep the original 34 visual references on their published copy and settings groups.
+    /// WorkbenchEditorTests exercise the current folder flow through the app's actual launch path.
     public static func composer(_ store: WorkbenchStore) -> some View {
-        ComposerSheet(store: store)
+        ComposerSheet(store: store, projectLabels: .init(section: "仓库", title: "选择一个 Git 仓库",
+                                                        hint: "拖入仓库文件夹以启用隔离工作树和集成测试"))
+    }
+
+    public static func generalSettingsBaseline(_ store: WorkbenchStore) -> some View {
+        var view = QiaoSettingsView(store: store, initialCategory: .general)
+        view.includesDeveloperMode = false
+        return view
     }
 
     /// Home store with the first discovered AGY session open in the detail column and one local draft.

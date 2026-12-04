@@ -6,6 +6,7 @@ struct HomeLaunchDraft {
     var request = ""
     private(set) var projectPath: String?
     private(set) var suggestion = RepositoryCheckSuggestion()
+    var checkMode: CheckMode = .auto
     var checkCommand = ""
     var dispatch = DispatchWire.autoDefaults
 
@@ -13,15 +14,16 @@ struct HomeLaunchDraft {
         projectPath = path
         suggestion = store.checkSuggestion(forProjectPath: path)
         checkCommand = suggestion.command
+        checkMode = .auto
     }
 
     fileprivate var project: String? { projectPath.flatMap { $0.isEmpty ? nil : $0 } }
-    private var arguments: [String] { project == nil ? [] : PipelinePresets.tokenizeCommand(checkCommand) }
+    private var arguments: [String] { project == nil ? [] : checkMode.arguments(checkCommand) }
     var launchIssue: String? {
         if request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "先描述你要完成的事情。" }
         if project != nil && dispatch.agents.isEmpty { return "请在派发设置中至少选择一个编码助手。" }
-        if project != nil && (arguments.first?.isEmpty ?? (suggestion.configurationFile == nil)) {
-            return "请填写集成检查命令，或在仓库中提供检查配置。"
+        if project != nil && checkMode.commandIsMissing(checkCommand) {
+            return "请填写自定义命令，或选择自动检查。"
         }
         return nil
     }
@@ -30,12 +32,12 @@ struct HomeLaunchDraft {
         if let launchIssue { throw QiaoAPIError(code: "incomplete_draft", message: launchIssue) }
         try await store.createAutoOrchestratedRun(title: "", request: request, projectPath: project,
                                                  dispatch: dispatch.overrideForAutoRun(hasProject: project != nil),
-                                                 checkCommand: arguments, autoStartDriver: true)
+                                                 checkCommand: arguments, checkMode: checkMode, autoStartDriver: true)
     }
 
     @MainActor func customize(in ui: UIState) {
         ui.openComposer(forProjectPath: project, initialRequest: request, initialMode: "custom",
-                        initialCheck: checkCommand == suggestion.command ? nil : arguments)
+                        initialCheck: checkMode == .custom ? arguments : nil, checkMode: checkMode)
     }
 }
 
@@ -49,6 +51,7 @@ struct HomeDashboardView: View {
     @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     @State private var draft = HomeLaunchDraft()
+    @State private var showsAdvancedVerification = false
     @State private var isLaunching = false
     @State private var launchError: String?
     @State private var agentFilter: String = "all"
@@ -328,19 +331,10 @@ struct HomeDashboardView: View {
             if draft.project != nil {
                 AutoDispatchSettings(dispatch: $draft.dispatch)
 
-                HStack(spacing: Space.s) {
-                    Label("集成检查", systemImage: "checkmark.shield")
-                        .labelStyle(CompactLabelStyle())
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    TextField(draft.suggestion.configurationFile.map { "使用 \($0) 的检查步骤" } ?? "输入集成检查命令，例如 cargo test",
-                              text: $draft.checkCommand)
-                        .textFieldStyle(.plain)
-                        .font(.callout.monospaced())
-                        .focused($focusedField, equals: .check)
-                        .padding(.horizontal, Space.s)
-                        .padding(.vertical, Space.xs)
-                        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                if store.developerMode {
+                    verificationOptions
+                } else {
+                    DisclosureGroup("高级验证选项", isExpanded: $showsAdvancedVerification) { verificationOptions }
                 }
             }
             if let launchError {
@@ -368,10 +362,19 @@ struct HomeDashboardView: View {
         .tileSurface(cornerRadius: Radius.panel)
     }
 
+    private var verificationOptions: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            VerificationModePicker(selection: $draft.checkMode)
+            if draft.checkMode == .custom {
+                CustomCheckField(command: $draft.checkCommand).focused($focusedField, equals: .check)
+            }
+        }
+    }
+
     private var projectControls: some View {
         HStack(spacing: Space.s) {
             Menu {
-                Button("不绑定 Git 仓库（独立运行）") { draft.selectProject("", in: store) }
+                Button("不选择项目文件夹（独立运行）") { draft.selectProject("", in: store) }
                 if !availableProjectPaths.isEmpty {
                     Divider()
                     ForEach(availableProjectPaths, id: \.self) { path in
@@ -381,14 +384,14 @@ struct HomeDashboardView: View {
                     }
                 }
                 Divider()
-                Button("选择其他仓库文件夹…") {
-                    if let url = Platform.chooseDirectory(title: "选择 Git 仓库") {
+                Button("选择项目文件夹…") {
+                    if let url = ProjectFolderPicker.choose() {
                         draft.selectProject(url.path(percentEncoded: false), in: store)
                     }
                 }
             } label: {
                 Label(
-                    draft.project.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "未选择仓库",
+                    draft.project.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ProjectFolderPicker.title,
                     systemImage: draft.project == nil ? "tray" : "folder"
                 )
                 .font(Typo.callout)
@@ -397,12 +400,12 @@ struct HomeDashboardView: View {
             }
             .frame(maxWidth: 220, alignment: .leading)
             .fixedSize(horizontal: true, vertical: false)
-            .help(draft.project?.abbreviatingHome ?? "选择 Git 仓库")
+            .help(draft.project?.abbreviatingHome ?? ProjectFolderPicker.message)
 
             if draft.project != nil, store.backendCapabilities.contains(.analytics) {
                 Button { showROI = true } label: { Image(systemName: "chart.bar.xaxis") }
                     .buttonStyle(.borderless)
-                    .help("查看此仓库的投入产出（ROI）")
+                    .help("查看此项目的投入产出（ROI）")
                     .accessibilityLabel("项目 ROI")
             }
         }
@@ -566,7 +569,7 @@ struct HomeDashboardView: View {
                 Text(project.projectName)
                     .font(.system(size: 14, weight: .semibold))
 
-                if let branch = project.latestBranch {
+                if store.developerMode, let branch = project.latestBranch {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 10))
@@ -607,8 +610,8 @@ struct HomeDashboardView: View {
                         Image(systemName: "tray.and.arrow.down")
                     }
                     .buttonStyle(.borderless)
-                    .help("导入此仓库里的 Qiao 运行库")
-                    .accessibilityLabel("导入仓库运行库")
+                    .help("导入此项目里的 Qiao 运行库")
+                    .accessibilityLabel("导入项目运行库")
                 }
 
                 Button {
@@ -617,8 +620,8 @@ struct HomeDashboardView: View {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.borderless)
-                .help("在此仓库新建运行")
-                .accessibilityLabel("在此仓库新建运行")
+                .help("在此项目新建运行")
+                .accessibilityLabel("在此项目新建运行")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)

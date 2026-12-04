@@ -102,7 +102,7 @@ fn submit_auto_uses_the_goal_with_or_without_a_project() -> Result<()> {
     let agy = root.path().join("agy");
     fs::write(
         &agy,
-        r#"#!/bin/sh
+        r###"#!/bin/sh
 set -eu
 if test "$1" = --version; then echo 1.5.21; exit; fi
 input=$(cat)
@@ -114,11 +114,11 @@ case "$input" in
         esac ;;
     *WRITE_SETTINGS*) test -f .git; echo checked > settings; result='Updated settings' ;;
     *"Explain the release"*) test ! -e .git; result='Release notes' ;;
-    *"Summarize the tested"*) test -d .git; result='Reported the tested commit' ;;
+    *"## 人话总结"*"## 专业技术报告"*) test -d .git; result='## 人话总结\n设置已经更新。\n\n## 专业技术报告\nsettings 已通过集成检查。' ;;
     *) exit 22 ;;
 esac
 printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","usage":{"output_tokens":3}}}\n' "$result"
-"#,
+"###,
     )?;
     fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
     let db = root.path().join("text.sqlite");
@@ -161,6 +161,11 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","usage":{
     assert_eq!(snapshot["project"]["root"], json!(repo.canonicalize()?));
     let tasks = snapshot["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 4);
+    let report = tasks.iter().find(|t| t["id"] == ids["report"]).unwrap();
+    assert_eq!(
+        report["result"],
+        "## 人话总结\n设置已经更新。\n\n## 专业技术报告\nsettings 已通过集成检查。"
+    );
     let plan = request(&db, json!({"op":"dispatch_plan","task":ids["plan"]}))?;
     let worker = &plan["tasks"][0];
     assert_eq!(worker["agent"], "agy-cli");

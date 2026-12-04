@@ -46,6 +46,7 @@ public struct QiaoRootView: View {
                 initialRequest: ui.prefilledRequest,
                 initialMode: ui.prefilledOrchestrationMode,
                 initialCheck: ui.prefilledCheck,
+                initialCheckMode: ui.prefilledCheckMode,
                 initialPreviewOptions: ui.prefilledPreviewOptions,
                 initialPipeline: ui.prefilledPipeline,
                 initialCapsule: ui.prefilledCapsule,

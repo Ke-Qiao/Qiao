@@ -91,8 +91,51 @@ struct Phase1DesktopWireTests {
         let squash = try payload(.init(mode: .squash, targetBranch: "   ", message: " Fix login\n"))
         #expect(squash["target_branch"] == nil && squash["message"] as? String == "Fix login")
         #expect(squash["mode"] as? String == "squash")
+        let export = try payload(.init(mode: .export, targetBranch: "unused", message: "unused", targetDir: "/folder with spaces"))
+        #expect(export["mode"] as? String == "export" && export["target_dir"] as? String == "/folder with spaces")
+        #expect(export["target_branch"] == nil && export["message"] == nil)
+        let apply = try payload(.init(mode: .apply, targetDir: "unused"))
+        #expect(apply["mode"] as? String == "apply" && apply["target_dir"] == nil)
+        let folder = try decode(ApprovalWire.self, #"{"task_id":3,"commit":"tested","mode":"apply","target_dir":"/folder","rollback_dir":"/backup"}"#)
+        #expect(folder.targetDir == "/folder" && folder.rollbackDir == "/backup")
         let receipt = try decode(ApprovalWire.self, #"{"task_id":3,"commit":"tested","mode":"squash","target_branch":"main","delivered_commit":"shipped"}"#)
         #expect(receipt.commit == "tested" && receipt.deliveredCommit == "shipped" && receipt.targetBranch == "main")
+    }
+
+    @Test func workspaceAndCheckModesRoundTripWithLegacyDefaults() throws {
+        let legacy = try decode(ProjectWire.self, #"{"root":"/repo","base":"a","branch":null}"#)
+        #expect(legacy.workspaceKind == .git)
+        let folder = try decode(ProjectWire.self, #"{"root":"/folder","base":"b","workspace_kind":"folder"}"#)
+        #expect(folder.workspaceKind == .folder)
+        #expect(try JSONDecoder().decode(ProjectWire.self, from: JSONEncoder().encode(folder)) == folder)
+        let prior = try decode(RunConfigWire.self, #"{"work_dir":"/work","check":["make","test"]}"#)
+        #expect(prior.effectiveCheckMode == .custom)
+        let config = try decode(RunConfigWire.self, #"{"work_dir":"/work","check_mode":"ai_review_only","check":[]}"#)
+        #expect(config.effectiveCheckMode == .aiReviewOnly)
+        let explicitAuto = RunRecord(title: "CLI Auto with override", databasePath: "/db", workDirPath: "/work",
+                                     projectPath: "/folder", checkCommand: ["make", "test"], checkMode: .auto)
+        #expect(explicitAuto.checkCommand == ["make", "test"])
+        #expect(explicitAuto.checkMode.editorSelection(check: explicitAuto.checkCommand) == .custom)
+        let run = RunRecord(title: "Deferred", databasePath: "/db", workDirPath: "/work",
+                            projectPath: "/folder", checkCommand: [], checkMode: .aiReviewOnly)
+        #expect(try JSONDecoder().decode(RunRecord.self, from: JSONEncoder().encode(run)) == run)
+    }
+
+    @Test @MainActor func developerPreferenceDefaultsToStandardAndPersists() throws {
+        let name = "qiao.dev-mode-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = WorkbenchStore(customStorageRoot: root, preferences: defaults)
+        #expect(store.developerMode == false)
+        store.developerMode = true
+        #expect(defaults.bool(forKey: "io.qiao.developerMode"))
+        #expect(WorkbenchStore(customStorageRoot: root, preferences: defaults).developerMode)
+        store.developerMode = false
+        #expect(!defaults.bool(forKey: "io.qiao.developerMode"))
     }
 
     @Test @MainActor func launchPreferenceRestoresLastViewedNonArchivedRun() {

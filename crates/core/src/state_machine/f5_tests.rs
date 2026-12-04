@@ -506,6 +506,8 @@ fn f5_native_and_builtin_never_bump_generation_to_rerun_phase_b() -> Result<()> 
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("run.db");
         let project = crate::pipeline::Project {
+            workspace_kind: Default::default(),
+            shadow_repo: None,
             root: dir.path().into(),
             base: "1".repeat(40),
             branch: Some("refs/heads/main".into()),

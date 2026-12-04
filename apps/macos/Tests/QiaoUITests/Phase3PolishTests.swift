@@ -101,10 +101,22 @@ final class Phase3LayoutTests: XCTestCase {
     }
 
     private func host(_ content: some View, width: CGFloat, height: CGFloat) -> NSView {
-        let view = NSHostingView(rootView: content.frame(width: width, height: height))
+        let view = NSHostingView(rootView: content.environment(\.accessibilityEnabled, true).frame(width: width, height: height))
         view.setFrameSize(CGSize(width: width, height: height))
         view.layoutSubtreeIfNeeded()
         return view
+    }
+
+    // SwiftUI draws these buttons itself, so inspect the enabled state exposed to VoiceOver.
+    private func buttonEnabled(_ title: String, in element: AnyObject) -> Bool? {
+        if element.accessibilityRole?() == .button,
+           element.accessibilityLabel?() == title || element.accessibilityTitle?() == title {
+            return element.isAccessibilityEnabled?()
+        }
+        for child in element.accessibilityChildren?() ?? [] {
+            if let enabled = buttonEnabled(title, in: child as AnyObject) { return enabled }
+        }
+        return nil
     }
 
     func testAllModelPreferencesFitTheDefaultSettingsWindow() throws {
@@ -118,6 +130,44 @@ final class Phase3LayoutTests: XCTestCase {
         XCTAssertEqual(frames.count, TaskWire.nativeAgents.count * 2)
         XCTAssertEqual(Set(frames.map(\.midY)).count, TaskWire.nativeAgents.count)
         XCTAssertTrue(frames.allSatisfy { !$0.isEmpty && viewport.contains($0) })
+    }
+
+    func testImmediateStartUsesAutoAndKeepsScriptFieldsCollapsed() throws {
+        let store = DemoData.makeStore(.running)
+        store.developerMode = false
+        // Use the product composer with its normal labels and no prior check or pipeline configuration.
+        let sheet = ComposerSheet(store: store, initialProjectPath: "/project", initialRequest: "Summarize changes.")
+        let view = host(sheet, width: 880, height: 760)
+        let choices = descendants(of: view, matching: NSPopUpButton.self)
+        let verification = try XCTUnwrap(choices.first { $0.title == CheckMode.auto.title })
+        XCTAssertTrue(verification.isEnabled)
+        XCTAssertEqual(Set(verification.itemTitles), Set(CheckMode.allCases.map(\.title)))
+        XCTAssertTrue(try XCTUnwrap(buttonEnabled("自主编排并运行", in: view)))
+        let blank = host(ComposerSheet(store: store, initialProjectPath: "/project", initialRequest: " "),
+                         width: 880, height: 760)
+        XCTAssertFalse(try XCTUnwrap(buttonEnabled("自主编排并运行", in: blank)))
+        let fields = descendants(of: view, matching: NSTextField.self)
+        XCTAssertFalse(fields.contains { ($0.placeholderString?.contains("自定义命令") == true) && !$0.isHiddenOrHasHiddenAncestor })
+    }
+
+    func testStartDriverEnablesAutoAndAIWithAnEmptyCheckOnAnIntegratorRun() throws {
+        let store = WorkbenchStore(preview: true)
+        store.snapshot = try JSONDecoder().decode(SnapshotWire.self, from: Data(#"""
+        {"cursor":1,"status":"pending","project":{"root":"/fixture/project","base":"baseline","workspace_kind":"folder"},
+         "edges":[],"tasks":[{"id":1,"agent":"integrator","status":"queued","instruction":"Verify"}]}
+        """#.utf8))
+        XCTAssertTrue(store.snapshot?.tasks.first?.isIntegrator == true)
+        XCTAssertTrue(store.checkSuggestion(forProjectPath: "/fixture/project").command.isEmpty)
+        for mode in [CheckMode.auto, .aiReviewOnly, .custom] {
+            let run = RunRecord(title: "Check files", databasePath: "/fixture/run.sqlite", workDirPath: "/fixture/work",
+                                projectPath: "/fixture/project", checkCommand: [], checkMode: mode)
+            store.runs = [run]
+            store.selectedRunID = run.id
+            let view = host(StartDriverSheet(store: store, run: run), width: 500, height: 550)
+            let picker = try XCTUnwrap(descendants(of: view, matching: NSPopUpButton.self).first { $0.title == mode.title })
+            XCTAssertTrue(picker.isEnabled)
+            XCTAssertEqual(try XCTUnwrap(buttonEnabled("启动", in: view)), mode != .custom, mode.title)
+        }
     }
 
     func testOptionalTitleIsShownWhenPrefilled() {

@@ -368,7 +368,7 @@ impl ContractGate {
             .project()?
             .context("contract gate needs a pinned project")?;
         ensure!(
-            frozen_git::ancestor(&project.root, base, commit)?,
+            frozen_git::ancestor(project.git_root()?, base, commit)?,
             "candidate does not descend from its starting commit"
         );
         self.verify_candidate(
@@ -391,7 +391,7 @@ impl ContractGate {
         commit: &str,
     ) -> Result<()> {
         ensure!(
-            frozen_git::ancestor(&project.root, &project.base, commit)?,
+            frozen_git::ancestor(project.git_root()?, &project.base, commit)?,
             "human candidate does not descend from the pinned project"
         );
         self.verify_candidate(
@@ -426,7 +426,7 @@ impl ContractGate {
         let original =
             crate::operator_steering::handoff_input(&inbox.conn, id, current_attempt()?)?;
         let comparison = original.as_deref().unwrap_or(base);
-        let changes = frozen_git::changed_tree_paths(&project.root, comparison, commit)?;
+        let changes = frozen_git::changed_tree_paths(project.git_root()?, comparison, commit)?;
         let violations = self
             .ancestors
             .iter()
@@ -440,7 +440,7 @@ impl ContractGate {
             .red
             .as_deref()
             .map(|argv| {
-                frozen_git::check_worktree(&project.root, commit, |tree| run_red(tree, argv))
+                frozen_git::check_worktree(project.git_root()?, commit, |tree| run_red(tree, argv))
             })
             .transpose()?;
         // A revision starts from the last completed contract. Its unchanged files
@@ -452,7 +452,7 @@ impl ContractGate {
                     FROM qiao_contract_locks WHERE contract_task_id=?1 AND published=1 ORDER BY attempt DESC LIMIT 1",
                     [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
                 if let Some((oid, paths)) = prior
-                    && frozen_git::ancestor(&project.root, &oid, base)?
+                    && frozen_git::ancestor(project.git_root()?, &oid, base)?
                 {
                     literals = serde_json::from_str(&paths)?;
                 }

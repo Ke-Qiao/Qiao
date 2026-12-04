@@ -243,6 +243,8 @@ fn changing_an_executor_alone_does_not_grant_a_managed_worktree() -> Result<()> 
     let temp = tempfile::tempdir()?;
     let mut db = Inbox::open(&temp.path().join("db"))?;
     let project = crate::pipeline::Project {
+        workspace_kind: Default::default(),
+        shadow_repo: None,
         root: temp.path().to_owned(),
         base: "0".repeat(40),
         branch: None,

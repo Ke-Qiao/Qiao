@@ -338,7 +338,7 @@ impl Capture {
             self.uuid, state.task_id, state.attempt
         );
         git::git(
-            &self.project.root,
+            self.project.git_root()?,
             &["update-ref", "--no-deref", &name, commit],
         )?;
         Ok(())

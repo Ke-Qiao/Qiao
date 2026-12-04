@@ -93,7 +93,7 @@ pub(super) fn export_blob(
     {
         return Ok(None);
     }
-    let bytes = frozen_git::blob(&project.root, e, policy.max_blob_bytes)?;
+    let bytes = frozen_git::blob(project.git_root()?, e, policy.max_blob_bytes)?;
     Ok(std::str::from_utf8(&bytes)
         .ok()
         .filter(|_| !bytes.contains(&0))
@@ -248,13 +248,13 @@ pub(crate) fn export_diff(
 ) -> Result<(String, bool, usize)> {
     let limit = preview_limit.unwrap_or(ARTIFACT_LIMIT).min(ARTIFACT_LIMIT);
     ensure!(
-        frozen_git::ancestor(&project.root, &project.base, oid)?,
+        frozen_git::ancestor(project.git_root()?, &project.base, oid)?,
         "candidate does not descend from pinned baseline"
     );
     let mut paths = BTreeMap::new();
     for (before, commit) in [(true, project.base.as_str()), (false, oid)] {
-        let tree = frozen_git::tree_of(&project.root, commit)?;
-        for e in frozen_git::entries(&project.root, &tree)? {
+        let tree = frozen_git::tree_of(project.git_root()?, commit)?;
+        for e in frozen_git::entries(project.git_root()?, &tree)? {
             let pair = paths.entry(e.path.clone()).or_insert((None, None));
             if before {
                 pair.0 = Some(e);

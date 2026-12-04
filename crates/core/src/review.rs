@@ -19,6 +19,8 @@ pub enum DeliveryMode {
     FfOnly,
     Branch,
     Squash,
+    Apply,
+    Export,
 }
 
 impl std::str::FromStr for DeliveryMode {
@@ -29,7 +31,9 @@ impl std::str::FromStr for DeliveryMode {
             "ff-only" => Ok(Self::FfOnly),
             "branch" => Ok(Self::Branch),
             "squash" => Ok(Self::Squash),
-            _ => Err("expected ff-only, branch or squash"),
+            "apply" => Ok(Self::Apply),
+            "export" => Ok(Self::Export),
+            _ => Err("expected ff-only, branch, squash, apply or export"),
         }
     }
 }
@@ -38,6 +42,8 @@ impl std::str::FromStr for DeliveryMode {
 pub struct DeliveryOptions {
     #[serde(default)]
     pub mode: DeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<std::path::PathBuf>,
     pub target_branch: Option<String>,
     pub message: Option<String>,
 }
@@ -45,7 +51,12 @@ pub struct DeliveryOptions {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DeliveryReceipt {
     pub mode: DeliveryMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target_branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_dir: Option<std::path::PathBuf>,
     pub delivered_commit: String,
 }
 
@@ -674,6 +685,8 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut db = Inbox::open(&tmp.path().join("db"))?;
         let p = Project {
+            workspace_kind: Default::default(),
+            shadow_repo: None,
             root: PathBuf::from("/test/repo"),
             base: "1".repeat(40),
             branch: Some("refs/heads/main".into()),

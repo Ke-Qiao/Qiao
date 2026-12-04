@@ -666,6 +666,7 @@ fn n3_squash_to_named_branch_recovers_its_exact_commit_and_message_once() -> Res
     let request = r.approve_request(json!({"mode":"squash","target_branch":target}))?;
     let options = DeliveryOptions {
         mode: DeliveryMode::Squash,
+        target_dir: None,
         target_branch: Some(target.into()),
         message: None,
     };

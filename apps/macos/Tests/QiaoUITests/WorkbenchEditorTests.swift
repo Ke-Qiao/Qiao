@@ -59,6 +59,7 @@ struct WorkbenchEditorTests {
         while !ui.isPresentingComposer && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
         #expect(ui.isPresentingComposer && ui.prefilledOrchestrationMode == "custom")
         #expect(ui.prefilledPipeline == expected.pipeline && ui.prefilledCheck == expected.checkCommand)
+        #expect(ui.prefilledCheckMode == expected.checkMode)
         #expect(ui.prefilledRequest == expected.request && ui.prefilledProjectPath == expected.projectPath)
         #expect(store.selectedRunID == run.id)
         ui.openComposer()
@@ -109,6 +110,7 @@ struct WorkbenchEditorTests {
         draft.selectProject(repo.path, in: store)
         #expect(draft.launchIssue != nil && draft.checkCommand == "swift test")
         draft.request = "Ship this\nwith checks."
+        draft.checkMode = .custom
         draft.checkCommand = "make 'two words'"
         #expect(draft.launchIssue == nil)
         draft.dispatch = DispatchWire(agents: [], maxTasks: 1)
@@ -130,7 +132,32 @@ struct WorkbenchEditorTests {
         #expect(trace[0]["request"] as? String == draft.request && trace[0]["project"] as? String == repo.path)
         let dispatch = try #require(trace[0]["dispatch"] as? [String: Any])
         #expect(dispatch["agents"] as? [String] == ["claude"] && dispatch["max_tasks"] as? Int == 1)
+        #expect(trace[1]["check_mode"] as? String == "custom")
         #expect(trace[1]["work_dir"] as? String == run.workDirPath && trace[1]["check"] as? [String] == run.checkCommand)
+        let folder = root.appendingPathComponent("plain project")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        draft.selectProject(folder.path, in: store)
+        #expect(draft.checkMode == .auto)
+        for mode in [CheckMode.auto, .aiReviewOnly] {
+            draft.checkMode = mode
+            draft.checkCommand = ""
+            #expect(draft.launchIssue == nil)
+            try await draft.launch(in: store)
+            let started = try #require(store.selectedRun)
+            let data = try String(contentsOfFile: started.databasePath + ".trace", encoding: .utf8)
+            let start = try #require(data.split(separator: "\n").last)
+            let options = try #require(JSONSerialization.jsonObject(with: Data(start.utf8)) as? [String: Any])
+            #expect(options["project"] as? String == folder.path && options["check_mode"] as? String == mode.rawValue)
+            #expect(options["check"] as? [String] == [] && started.checkMode == mode)
+            #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path))
+        }
+        draft.checkMode = .custom
+        #expect(draft.launchIssue != nil)
+        draft.checkCommand = "npm run lint && npm test"
+        #expect(draft.launchIssue == nil)
+        draft.customize(in: ui)
+        #expect(ui.prefilledCheck == ["/bin/sh", "-c", draft.checkCommand])
+        #expect(ui.prefilledCheckMode == .custom)
         draft.selectProject("", in: store)
         draft.dispatch.agents = []
         #expect(draft.checkCommand.isEmpty && draft.launchIssue == nil)

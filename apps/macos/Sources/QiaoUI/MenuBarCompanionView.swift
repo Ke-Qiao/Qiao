@@ -244,7 +244,7 @@ extension UIState {
     func openRecipe(_ recipe: RecipeWire, project: String?) {
         if !isPresentingComposer {
             openComposer(forProjectPath: project, initialMode: "custom",
-                         initialCheck: recipe.recommendedCheck, initialPipeline: recipe.pipeline)
+                         initialCheck: recipe.recommendedCheck, checkMode: .auto, initialPipeline: recipe.pipeline)
         }
         isComposerSuspended = false
         pendingComposerRecipe = recipe

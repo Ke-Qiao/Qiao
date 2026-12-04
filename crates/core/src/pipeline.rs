@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -140,21 +140,101 @@ pub enum CheckCommand {
 impl CheckCommand {
     pub fn argv(&self) -> Vec<String> {
         match self {
-            Self::Shell(script) => vec!["/bin/sh".into(), "-c".into(), script.clone()],
-            Self::Argv(args) => args.clone(),
+            Self::Shell(script) => explicit_shell(script)
+                .unwrap_or_else(|| vec!["/bin/sh".into(), "-c".into(), script.clone()]),
+            Self::Argv(args) => Self::normalize_argv(args),
         }
+    }
+
+    pub fn normalize_argv(args: &[String]) -> Vec<String> {
+        if let [script] = args {
+            if let Some(argv) = explicit_shell(script) {
+                return argv;
+            }
+            if shell_syntax(script) {
+                return vec!["/bin/sh".into(), "-c".into(), script.clone()];
+            }
+        }
+        args.to_vec()
     }
 
     pub fn validate(&self) -> Result<()> {
         let valid = match self {
             Self::Shell(s) => !s.trim().is_empty() && !s.contains('\0'),
             Self::Argv(a) => {
-                a.first().is_some_and(|s| !s.is_empty()) && a.iter().all(|s| !s.contains('\0'))
+                a.first().is_some_and(|s| !s.trim().is_empty())
+                    && a.iter().all(|s| !s.contains('\0'))
             }
         };
         ensure!(valid, "expected a nonempty command without NUL bytes");
         Ok(())
     }
+}
+
+/// Unwrap the common single-argument shell invocation. Leave compound outer
+/// expressions such as `sh -c 'first' && second` to the outer command shell.
+fn explicit_shell(script: &str) -> Option<Vec<String>> {
+    let (program, rest) = script.trim().split_once(char::is_whitespace)?;
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    if !matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh") {
+        return None;
+    }
+    let (flag, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+    if !matches!(flag, "-c" | "-lc") {
+        return None;
+    }
+    Some(match literal_shell_argument(rest.trim_start()) {
+        Some(body) => vec![program.into(), flag.into(), body],
+        None => vec!["/bin/sh".into(), "-c".into(), script.into()],
+    })
+}
+
+fn literal_shell_argument(argument: &str) -> Option<String> {
+    if let Some(text) = argument.strip_prefix('\'') {
+        let text = text.strip_suffix('\'')?;
+        if text.contains('\'') {
+            return None;
+        }
+        Some(text.to_owned())
+    } else if let Some(text) = argument.strip_prefix('"') {
+        let mut chars = text.chars().peekable();
+        let mut body = String::new();
+        loop {
+            match chars.next()? {
+                '"' if chars.peek().is_none() => break,
+                '"' | '$' | '`' => return None,
+                '\\' if chars.peek() == Some(&'\n') => return None,
+                '\\' if chars
+                    .peek()
+                    .is_some_and(|c| matches!(c, '"' | '\\' | '$' | '`')) =>
+                {
+                    body.push(chars.next()?);
+                }
+                c => body.push(c),
+            }
+        }
+        Some(body)
+    } else if argument
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_-./".contains(c))
+    {
+        Some(argument.to_owned())
+    } else {
+        None
+    }
+}
+
+fn shell_syntax(script: &str) -> bool {
+    let assignment = script.trim_start().split_once('=').is_some_and(|(key, _)| {
+        let mut name = key.bytes();
+        name.next()
+            .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+            && name.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+    });
+    assignment
+        || script.contains("&&")
+        || script.contains("$(")
+        || script.contains(['|', ';', '`', '>', '<'])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -282,11 +362,77 @@ pub(crate) fn validate_worker_choices(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    #[default]
+    Git,
+    Folder,
+}
+
+impl WorkspaceKind {
+    fn is_git(&self) -> bool {
+        *self == Self::Git
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "WorkspaceKind::is_git")]
+    pub workspace_kind: WorkspaceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_repo: Option<PathBuf>,
     pub root: PathBuf,
     pub base: String,
     pub branch: Option<String>,
+}
+
+impl Project {
+    pub fn git_root(&self) -> Result<&Path> {
+        match (self.workspace_kind, self.shadow_repo.as_deref()) {
+            (WorkspaceKind::Git, None) => Ok(&self.root),
+            (WorkspaceKind::Folder, Some(shadow))
+                if shadow.is_absolute()
+                    && self.root.is_absolute()
+                    && !shadow.starts_with(&self.root)
+                    && !self.root.starts_with(shadow)
+                    && self.branch.is_none() =>
+            {
+                Ok(shadow)
+            }
+            _ => anyhow::bail!("invalid managed workspace metadata"),
+        }
+    }
+
+    pub(crate) fn read(db: &rusqlite::Connection) -> Result<Option<Self>> {
+        if !crate::inbox::has_table(db, "qiao_project")? {
+            return Ok(None);
+        }
+        let Some(mut project) = db
+            .query_row("SELECT root,base,branch FROM qiao_project", [], |r| {
+                Ok(Self {
+                    root: PathBuf::from(r.get::<_, String>(0)?),
+                    base: r.get(1)?,
+                    branch: r.get(2)?,
+                    workspace_kind: WorkspaceKind::Git,
+                    shadow_repo: None,
+                })
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if crate::inbox::has_table(db, "qiao_folder_workspace")? {
+            let path: String =
+                db.query_row("SELECT shadow_repo FROM qiao_folder_workspace", [], |r| {
+                    r.get(0)
+                })?;
+            project.workspace_kind = WorkspaceKind::Folder;
+            project.shadow_repo = Some(path.into());
+            project.git_root()?;
+        }
+        Ok(Some(project))
+    }
 }
 
 #[derive(Debug)]
@@ -710,6 +856,14 @@ impl Inbox {
             flow.store_submission_context(&tx, request, project.is_some())?;
         let origin_base = if let Some(project) = project {
             let root = project.root.to_str().context("non-UTF8 project path")?;
+            let git_root = project.git_root()?;
+            if project.workspace_kind == WorkspaceKind::Folder {
+                tx.execute_batch("CREATE TABLE qiao_folder_workspace(shadow_repo TEXT NOT NULL)")?;
+                tx.execute(
+                    "INSERT INTO qiao_folder_workspace VALUES (?1)",
+                    [git_root.to_str().context("non-UTF8 shadow path")?],
+                )?;
+            }
             if let Some(path) = tx.path().filter(|p| !p.is_empty()) {
                 let file = std::fs::metadata(path)?;
                 tx.execute_batch("CREATE TABLE qiao_artifact_owner(identity TEXT NOT NULL)")?;
@@ -899,19 +1053,7 @@ impl Inbox {
     }
 
     pub fn project(&self) -> Result<Option<Project>> {
-        if !self.has_pipeline()? {
-            return Ok(None);
-        }
-        Ok(self
-            .conn
-            .query_row("SELECT root,base,branch FROM qiao_project", [], |r| {
-                Ok(Project {
-                    root: PathBuf::from(r.get::<_, String>(0)?),
-                    base: r.get(1)?,
-                    branch: r.get(2)?,
-                })
-            })
-            .optional()?)
+        Project::read(&self.conn)
     }
 
     pub fn parents(&self, id: i64) -> Result<Vec<Task>> {

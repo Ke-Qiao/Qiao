@@ -646,7 +646,7 @@ impl Inbox {
         let task = CodingAttemptStatus::from_row(task, &coding, cancelled)?;
         if let Some(commit) = &task.commit {
             ensure!(
-                crate::frozen_git::ancestor(&coding.root, &coding.base, commit)?,
+                crate::frozen_git::ancestor(coding.git_root()?, &coding.base, commit)?,
                 "coding candidate does not descend from the pinned baseline"
             );
         }
@@ -673,7 +673,7 @@ impl Inbox {
                     // A graph dependency alone does not prove this exact revision was tested.
                     let included = match &task.commit {
                         Some(code) => crate::frozen_git::ancestor(
-                            &project.root,
+                            project.git_root()?,
                             code,
                             &self.inclusion_commit(check.id, commit)?,
                         )?,

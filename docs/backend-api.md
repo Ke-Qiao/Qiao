@@ -16,7 +16,7 @@
 
 ## 操作
 
-下表列的是 `request` 对象中除 `op` 以外的字段。文件路径使用绝对路径。每次新管线选择一个新的数据库。JSON 模板示例见[默认管线](../examples/team.json)。
+下表列的是 `request` 对象中除 `op` 以外的字段。文件路径使用绝对路径。每次新管线选择一个新的数据库。JSON 模板示例见[默认动态管线](../examples/dispatch.json)。
 
 | op | 字段 | 成功结果 |
 | --- | --- | --- |
@@ -36,11 +36,11 @@
 | `select_model` | `task`、`expected_attempt`，以及 `model` / `default_model:true` 和/或 `reasoning_effort` / `default_effort:true`（至少指定一项，同一维度二选一） | 为尚未被领取的原生任务指定模型和/或推理深度（`none`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max`，AGY 支持的档位见下文），或显式恢复原生默认值，成功返回该任务 |
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
-| `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填）、可选 `context_capsule` 和 `disable_playbook` | 保存模板和 Git 基线，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
-| `submit_auto` | `request`（需求文字）、可选 `project`、`dispatch`、`context_capsule` 和 `disable_playbook` | 返回与 `submit` 相同的编号映射。有仓库时使用[动态派工模板](../examples/dispatch.json)。可用 `"dispatch":{"agents":["claude"],"max_tasks":1}` 限制规划节点能派给哪些助手、最多创建几项子任务。省略时沿用模板默认值。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。没有仓库时创建一个原生文本节点，启动后在临时空目录中运行，此时传入派工限制会报错。 |
+| `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填）、可选 `context_capsule` 和 `disable_playbook` | 保存模板和项目起点，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
+| `submit_auto` | `request`（需求文字）、可选 `project`、`dispatch`、`context_capsule` 和 `disable_playbook` | 返回与 `submit` 相同的编号映射。有项目文件夹时使用[动态派工模板](../examples/dispatch.json)。可用 `"dispatch":{"agents":["claude"],"max_tasks":1}` 限制规划节点能派给哪些助手、最多创建几项子任务。省略时沿用模板默认值。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。未选择项目文件夹时创建一个原生文本节点，启动后在临时空目录中运行，此时传入派工限制会报错。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
-| `start` | 可选 `project`、`work_dir`、正整数 `concurrency`、`check` 或 `checks`、`worktree_setup`、`check_idle_timeout_secs`、`check_wall_timeout_secs`、`snapshot_command`、`snapshot_dir`、`preview_command` | 启动后台驱动并返回取得锁的进程状态。可省略已绑定的项目。集成任务需要一条命令或一组检查。单条命令保持 argv 边界，例如 `["cargo","test","--offline"]`。多步格式见下方项目配置。 |
-| `run_config` | 无 | 已保存的启动参数，含绝对路径 `project`、`work_dir` 和原样的 `check`，以及生效的可选并发、超时、`checks`、`worktree_setup` 和视觉预览设置。未启动过返回 `null`。 |
+| `start` | 可选 `project`、`work_dir`、正整数 `concurrency`、`check_mode`、`check` 或 `checks`、`worktree_setup`、`check_idle_timeout_secs`、`check_wall_timeout_secs`、`snapshot_command`、`snapshot_dir`、`preview_command` | 启动后台驱动并返回取得锁的进程状态。可省略已绑定的项目。默认自动识别项目检查。单条命令保持 argv 边界，例如 `["cargo","test","--offline"]`。多步格式见下方项目配置。 |
+| `run_config` | 无 | 已保存的启动参数，含绝对路径 `project`、`work_dir`、可选 `check_mode` 和 `check`，以及生效的可选并发、超时、`checks`、`worktree_setup` 和视觉预览设置。未启动过返回 `null`。 |
 | `resume` | 无 | 用原运行的配置继续调度。尚在执行的本地任务沿用原尝试，已经交付的任务保留结果。已有后台执行器在运行时返回该进程 |
 | `driver` | 无 | 运行方式、执行器状态、PID、开始和结束时间、错误及本地日志路径 |
 | `status` | 可选 `task` | 指定编号返回单个任务，省略时返回任务数组。合并失败的任务附带 `conflict`。 |
@@ -75,7 +75,7 @@
 | `rebase_verify` | `project`、`task`、`expect`、`review_revision`，可选 `onto` | 在独立工作树重放受测差异并复跑检查。成功后返回 `{task_id,attempt,base,commit,review_revision}`。 |
 | `pr_draft` | `project`、`task`，可选 `title` | 只读。返回 Markdown `body`、`title`、`task_id`、`commit`、`review_revision` 和 `check_log_sha256`。 |
 | `create_pr`（别名 `deliver_pr`） | `project`、`task`、`expect`、`review_revision`、`target_branch`，可选 `base_branch`、`push`、`dry_run` | 默认返回 PR 草稿、参数数组 `commands` 和本地分支交付目标。显式推送成功后返回 `url`。 |
-| `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`，可选 `mode`、`target_branch`、`message`、布尔值 `cleanup` | `expect` 与版本取自同一份 `review`。默认返回 `{"approved":"<受测提交号>","review_revision":N}`。分支和压缩交付另含 `mode`、`target_branch` 和 `delivered_commit`。启用清理时，另含 `cleanup` 报告 |
+| `approve` | `project`、集成任务的 `task`、`expect`、正整数 `review_revision`，可选 `mode`、`target_dir`、`target_branch`、`message`、布尔值 `cleanup` | `expect` 与版本取自同一份 `review`。默认返回 `{"approved":"<受测提交号>","review_revision":N}`。分支和压缩交付另含 `mode`、`target_branch` 和 `delivered_commit`。启用清理时，另含 `cleanup` 报告 |
 | `export_patch` | 集成任务的 `task` | 返回当前受测候选的 `task_id`、`base`、`commit`、`review_revision` 及完整补丁。可在批准前使用 |
 | `templates` | 无 | 模板列表，每项含 `name`、`source`（`builtin` 或 `user`）及 `path`。内置模板的路径为 null。 |
 | `review_verdicts` | 无 | 各审查任务历次尝试的结构化判定、摘要和全部发现。 |
@@ -93,6 +93,42 @@
 
 快照读取的 `auth` 可以是观察服务的 `{"service_token":"…"}`，或任务租约的 `{"service_token":"…","task_id":1,"claim_seq":2,"claim_token":"…"}`。服务授权和任务可见范围仍适用。CLI 用连字符拼写这八个操作，例如 `qiao --db "$DB" snapshot-read-file 3 src/lib.rs --start-line 1 --end-line 20 < auth.json`。快照命令从标准输入读取整个 `auth` 对象，服务事件命令读取带 `service_token` 的对象。`post-follow-up` 从标准输入读取凭据及卡片字段。`follow-ups` 使用操作者连接。轮询成功后可将处理完的 `next_seq` 交给 `ack_service_events`。
 
+## 普通文件夹与自动检查
+
+`submit_auto` 与 `submit` 接受普通目录、尚无提交的 Git 项目和已有提交的 Git 仓库。前两种项目在 `snapshot.project` 中标记为 `"workspace_kind":"folder"`。`root` 指向选定文件夹，`base` 指向初始快照，`branch` 为 null，`shadow_repo` 指向运行数据库旁 Qiao 私有的隔离仓库。已有提交的仓库和旧版 v5 运行按 `git` 解释，响应可以省略 `workspace_kind` 和 `shadow_repo`。运行数据库、隔离副本和工作目录均应放在所选普通文件夹之外。初始快照复制常规文件，跳过符号链接和各层的 `.git`。上限为 20,000 个条目、单文件 64 MiB、文件总计 512 MiB。
+
+```json
+{"op":"submit_auto","project":"/Users/me/Desktop/site","request":"让首页在手机上更好读"}
+{"op":"start","check_mode":"auto"}
+```
+
+`check_mode` 的缺省值为 `auto`。显式配置的命令或检查步骤优先。没有配置时，集成器在合并后的文件中依次查找以下入口。
+
+| 项目文件 | 自动运行 |
+| --- | --- |
+| `Cargo.toml` | `cargo test --offline` |
+| `Package.swift` | `swift test` |
+| `package.json` 含有效的 `scripts.test` | `npm test` |
+| `pyproject.toml` 或 `pytest.ini` | `pytest` |
+| `go.mod` | `go test ./...` |
+
+没有识别到测试套件时，集成器验证隔离合并和文件完整性，并在检查日志中记录实际完成的验证。检测到的脚本一旦失败，集成仍会失败。`ai_review_only` 跳过脚本测试，完成合并与完整性检查。`custom` 要求提供命令或检查步骤。单元素表达式（如 `["cargo test && echo ok"]`）自动交由 `/bin/sh -c` 执行。多参数数组保留参数边界。检查和准备命令使用继承的 PATH，并补入已安装的 Cargo、Homebrew 和用户工具目录。
+
+默认动态模板由原生 AGY 规划，在允许的执行器中优先选用适合实现任务的 Codex。集成器检查后，AGY 按 `## 人话总结`、`## 专业技术报告` 输出中文报告。macOS 的「复制给 Gemini 解读」会把提问和技术正文写入剪贴板。用户仍需批准后才会更新原项目。
+
+### 交付普通文件夹
+
+从同一次 `review` 取出 `commit` 和 `review_revision`，再选一种交付方式。
+
+```json
+{"op":"approve","project":"/Users/me/Desktop/site","task":2,"expect":"<commit>","review_revision":1,"mode":"apply"}
+{"op":"approve","project":"/Users/me/Desktop/site","task":2,"expect":"<commit>","review_revision":1,"mode":"export","target_dir":"/Users/me/Desktop/site-reviewed"}
+```
+
+普通文件夹省略 `mode` 时使用 `apply`。Qiao 比对初始快照和原文件夹，只回写候选涉及的文件。若这些文件已被手动修改，交付会停止。可使用 `export` 把完整候选写到原文件夹以外的绝对路径，再自行比较。导出目录必须尚不存在或为空。应用到原文件夹需要在同一卷上暂存文件，并使用硬链接安全替换。如果磁盘不支持，Qiao 会在批准前提示改用导出。两种交付都排除 `.git`。CLI 对应参数是 `approve --mode apply` 与 `approve --mode export --target-dir <绝对路径>`。
+
+文件夹交付回执包含 `mode`、`delivered_commit` 和 `target_dir`。应用到原文件夹时还包含 `rollback_dir`，位于 `<数据库文件名>.rollback/`。恢复时先对照 `manifest.json` 检查交付后是否还有新的手动编辑，再从 `originals/` 按相对路径复制所需原件。清单中的 `added` 列出本次新增文件，`original_modes` 记录备份原件的权限。Git 仓库沿用 `ff-only`（默认）、`branch` 和 `squash` 的交付规则。
+
 ## 新建运行、查看进度与恢复
 
 ```sh
@@ -102,9 +138,9 @@ qiao run --project "$REPO" --auto "规划并实现请求"
 qiao run --project "$REPO" --template ./my-pipeline.json "复查接口"
 ```
 
-每次 `run` 创建独立的 `<UTC时间>-<需求短名>-<随机后缀>/run.sqlite`，目录权限为 `0700`。普通输出返回 `database`、`run`、`tasks`、`work_dir`、`template`、检查设置和 `driver`。内置名称是 `team`、`dispatch`、`agy-code` 和只读代码审查 `review`，默认使用 `team`。用户模板放在 `~/.config/qiao/templates/<名称>.json`，同名用户模板优先。其后查找内置模板，再查找项目的 `examples/<名称>.json`，也可直接传 JSON 路径。`--auto` 使用内置自动派工。`--model`、`--effort`、`--concurrency` 可为本次运行指定默认值。集成节点未指定任何检查时，快捷命令 `run` 以 `git diff --check <基线> HEAD --` 检查改动的空白问题。项目测试应写入配置或通过 `--check` 传入。
+每次 `run` 创建独立的 `<UTC时间>-<需求短名>-<随机后缀>/run.sqlite`，目录权限为 `0700`。普通输出返回 `database`、`run`、`tasks`、`work_dir`、`template`、检查设置和 `driver`。内置名称是 `team`、`dispatch`、`agy-code` 和只读代码审查 `review`，默认使用 `dispatch`。用户模板放在 `~/.config/qiao/templates/<名称>.json`，同名用户模板优先。其后查找内置模板，再查找项目的 `examples/<名称>.json`，也可直接传 JSON 路径。`--auto` 使用内置自动派工。`--model`、`--effort`、`--concurrency` 可为本次运行指定默认值。`run`、`start` 和 `drive` 支持 `--check-mode auto|ai-review-only|custom`。
 
-已有数据库可以用 `qiao --db "$DB" submit-auto [--project <仓库>] "<需求>"` 提交自动模板，用 `qiao validate --file <模板.json>` 校验模板，用 `qiao --db "$DB" pipeline-template` 取回保存的模板。这三个入口与 `submit_auto`、`validate`、`pipeline_template` 共用处理函数。对绑定单库的 API 客户端，新建运行的顺序是选择新数据库、`submit` 或 `submit_auto`、`start`。
+已有数据库可以用 `qiao --db "$DB" submit-auto [--project <项目文件夹>] "<需求>"` 提交自动模板，用 `qiao validate --file <模板.json>` 校验模板，用 `qiao --db "$DB" pipeline-template` 取回保存的模板。这三个入口与 `submit_auto`、`validate`、`pipeline_template` 共用处理函数。对绑定单库的 API 客户端，新建运行的顺序是选择新数据库、`submit` 或 `submit_auto`、`start`。
 
 | CLI | 输出与结束条件 |
 | --- | --- |
@@ -638,7 +674,7 @@ qiao --db /abs/path/to/run.sqlite select-model 5 --expected-attempt 1 --model gp
 {"summary":"沿用现有就绪接口，现有测试必须通过","tasks":[{"agent":"codex","instruction":"修复后端的就绪状态返回值"}]}
 ```
 
-每次运行最多一个派单节点，至少有一个直接后继。任务数从 1 到模板的 `max_tasks`，固定节点与预留名额合计最多 64 个。直接连接集成节点时，每个允许的服务都须具备编码能力。发布计划时，每项任务的角色都须能交付 Git 候选。提交时绑定 Git 仓库后，外部 MCP 编码可使用 `{"agent":"agy","role":"code","instruction":"实现功能"}`。测试命令由启动者指定。生成的工作节点收到原始需求、共享摘要和分给自己的指令。规划结果与整批任务同时保存；工具拒绝格式或角色时，原凭据仍可用于修正提交。断线后用相同凭据重发完全相同的结果，只会生成一批任务。
+每次运行最多一个派单节点，至少有一个直接后继。任务数从 1 到模板的 `max_tasks`，固定节点与预留名额合计最多 64 个。直接连接集成节点时，每个允许的服务都须具备编码能力。发布计划时，每项任务的角色都须能交付 Git 候选。提交时绑定 Git 仓库后，外部 MCP 编码可使用 `{"agent":"agy","role":"code","instruction":"实现功能"}`。可自动检测测试，也可由启动者指定命令。生成的工作节点收到原始需求、共享摘要和分给自己的指令。规划结果与整批任务同时保存；工具拒绝格式或角色时，原凭据仍可用于修正提交。断线后用相同凭据重发完全相同的结果，只会生成一批任务。
 
 前端收到新的 `task_created` 事件后重新读取 `snapshot`，用其中的 `edges` 更新画布。原来的后继现在同时等待规划节点和所有新任务。批准集成提交、退回单个编码节点和恢复连接沿用现有操作。
 

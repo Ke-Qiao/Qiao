@@ -104,6 +104,8 @@ impl Run {
         )?;
         git(&root, &["commit", "-m", "snapshot baseline"])?;
         let project = Project {
+            workspace_kind: Default::default(),
+            shadow_repo: None,
             base: git(&root, &["rev-parse", "HEAD"])?,
             branch: Some("refs/heads/main".into()),
             root,

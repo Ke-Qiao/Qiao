@@ -117,6 +117,7 @@ private struct StartOpPayload: Encodable, Sendable {
     let project: String?
     let workDir: String
     let check: [String]
+    let checkMode: CheckMode
     let snapshotCommand: [String]?
     let snapshotDir: String?
     let previewCommand: [String]?
@@ -126,6 +127,7 @@ private struct StartOpPayload: Encodable, Sendable {
         case project
         case workDir = "work_dir"
         case check
+        case checkMode = "check_mode"
         case snapshotCommand = "snapshot_command", snapshotDir = "snapshot_dir", previewCommand = "preview_command"
     }
 }
@@ -209,21 +211,23 @@ private struct ReviseOpPayload: Encodable, Sendable {
 
 public enum DeliveryMode: String, CaseIterable, Encodable, Sendable {
     case ffOnly = "ff-only"
-    case branch, squash
+    case branch, squash, apply, export
 }
 
 public struct ApprovalDelivery: Equatable, Sendable {
     public let mode: DeliveryMode
     public let targetBranch: String?
+    public let targetDir: String?
     public let message: String?
 
-    public init(mode: DeliveryMode = .ffOnly, targetBranch: String? = nil, message: String? = nil) {
+    public init(mode: DeliveryMode = .ffOnly, targetBranch: String? = nil, message: String? = nil, targetDir: String? = nil) {
         func nonempty(_ value: String?) -> String? {
             guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
             return trimmed
         }
         self.mode = mode
-        self.targetBranch = mode == .ffOnly ? nil : nonempty(targetBranch)
+        self.targetBranch = mode == .branch || mode == .squash ? nonempty(targetBranch) : nil
+        self.targetDir = mode == .export ? targetDir : nil
         self.message = mode == .squash ? nonempty(message) : nil
     }
 }
@@ -235,6 +239,7 @@ struct ApproveOpPayload: Encodable, Sendable {
     let expect: String
     let reviewRevision: Int64
     let mode: DeliveryMode?
+    let targetDir: String?
     let targetBranch: String?
     let message: String?
 
@@ -245,6 +250,7 @@ struct ApproveOpPayload: Encodable, Sendable {
         self.reviewRevision = reviewRevision
         // The default request is also accepted by helpers predating delivery modes.
         self.mode = delivery.mode == .ffOnly ? nil : delivery.mode
+        self.targetDir = delivery.targetDir
         self.targetBranch = delivery.targetBranch
         self.message = delivery.message
     }
@@ -252,6 +258,7 @@ struct ApproveOpPayload: Encodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case op, project, task, expect, mode, message
         case reviewRevision = "review_revision"
+        case targetDir = "target_dir"
         case targetBranch = "target_branch"
     }
 }
@@ -540,9 +547,10 @@ public actor QiaoIPCClient {
         try await call(SimpleOpPayload(op: "driver"))
     }
 
-    public func start(projectPath: String?, workDirPath: String, check: [String],
+    public func start(projectPath: String?, workDirPath: String, check: [String], checkMode: CheckMode? = nil,
                       previewOptions: PreviewGateOptions = .init()) async throws -> DriverStatusWire {
-        try await call(StartOpPayload(project: projectPath, workDir: workDirPath, check: check,
+        let mode = checkMode ?? .legacy(check: check)
+        return try await call(StartOpPayload(project: projectPath, workDir: workDirPath, check: mode == .aiReviewOnly ? [] : check, checkMode: mode,
                                       snapshotCommand: previewOptions.snapshotCommand, snapshotDir: previewOptions.snapshotDir,
                                       previewCommand: previewOptions.previewCommand))
     }

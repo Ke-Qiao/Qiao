@@ -250,7 +250,7 @@ extension WorkbenchStore {
             if config != savedRunConfig {
                 savedRunConfig = config
                 if let config {
-                    updateSelectedRunExecutionSettings(workDirPath: config.workDir, checkCommand: config.check,
+                    updateSelectedRunExecutionSettings(workDirPath: config.workDir, checkCommand: config.check, checkMode: config.effectiveCheckMode,
                                                        previewOptions: config.previewOptions)
                 }
             }

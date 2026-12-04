@@ -128,7 +128,7 @@ pub struct Document {
 }
 
 pub fn show(project: &Path) -> Result<Document> {
-    let root = git::project_root(project)?;
+    let root = git::workspace_root(project)?;
     Ok(Document {
         path: root.join(".qiao").join(NAME),
         markdown: read_at_root(&root)?,
@@ -303,7 +303,7 @@ fn replace(dir: &File, text: &str) -> Result<()> {
 }
 
 pub fn distill(project: &Path, library: &Path, write: bool) -> Result<Proposal> {
-    let project = git::project(project)?.root;
+    let project = git::workspace_root(project)?;
     let scan = project_runs::scan(Some(&project), library, |_, db, _| {
         db.consistent_read(|| candidates(db))
     })?;

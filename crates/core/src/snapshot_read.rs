@@ -221,7 +221,7 @@ impl Inbox {
 
     pub fn snapshot_tree(&self, auth: &SnapshotReadAuth, snapshot_id: i64) -> Result<SnapshotTree> {
         self.with_export(auth, snapshot_id, None, |v| {
-            let entries = frozen_git::entries(&v.project.root, &v.tree)?
+            let entries = frozen_git::entries(v.project.git_root()?, &v.tree)?
                 .into_iter()
                 .map(|e| {
                     let readable = v.readable(&e);
@@ -264,7 +264,7 @@ impl Inbox {
                 !v.policy.denied(&path),
                 "file is not exportable in this snapshot"
             );
-            let entry = frozen_git::entries(&v.project.root, &v.tree)?
+            let entry = frozen_git::entries(v.project.git_root()?, &v.tree)?
                 .into_iter()
                 .find(|e| e.path == path)
                 .context("file is not exportable in this snapshot")?;
@@ -323,7 +323,7 @@ impl Inbox {
                 truncated: false,
             };
             let mut bytes = 0;
-            for e in frozen_git::entries(&v.project.root, &v.tree)? {
+            for e in frozen_git::entries(v.project.git_root()?, &v.tree)? {
                 if !v.readable(&e)
                     || prefix.as_ref().is_some_and(|p| {
                         e.path != *p

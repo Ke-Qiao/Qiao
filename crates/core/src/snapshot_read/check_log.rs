@@ -14,7 +14,7 @@ use std::{
 
 pub(super) fn log_directory<'a>(project: &Project, log: &'a Path) -> Result<&'a Path> {
     let dir = log.parent().context("missing check log directory")?;
-    let worktrees = frozen_git::common_dir(&project.root)?.join("worktrees");
+    let worktrees = frozen_git::common_dir(project.git_root()?)?.join("worktrees");
     ensure!(
         dir.parent() == Some(worktrees.as_path()) && log == dir.join("qiao-check.log"),
         "check log is outside the project's Git worktree administration directory"

@@ -6,7 +6,7 @@ pub mod crypto;
 mod dispatch;
 pub mod events;
 pub mod export;
-pub(crate) mod frozen_git;
+pub mod frozen_git;
 pub mod hub_store;
 pub mod inbox;
 pub mod merge_conflict;

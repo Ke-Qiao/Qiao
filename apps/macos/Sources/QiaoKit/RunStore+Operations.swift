@@ -3,6 +3,7 @@ import Foundation
 public struct RerunDraft: Equatable, Sendable {
     public let projectPath: String?
     public let checkCommand: [String]
+    public let checkMode: CheckMode
     public var previewOptions = PreviewGateOptions()
     public let pipeline: PipelineWire
     public let request: String
@@ -259,8 +260,11 @@ extension WorkbenchStore {
         let instructions = snap.tasks.sorted { $0.id < $1.id }.map { ParsedTaskInstruction.parse($0.instruction) }
         let request = run.originalRequest ?? instructions.lazy.compactMap(\.userRequest).first
             ?? instructions.first?.coreInstruction ?? ""
+        let check = config?.check ?? run.checkCommand
+        let mode = config?.effectiveCheckMode ?? run.checkMode
         return RerunDraft(projectPath: snap.project?.root ?? config?.project ?? run.projectPath,
-                          checkCommand: config?.check ?? run.checkCommand, previewOptions: config?.previewOptions ?? run.previewOptions,
+                          checkCommand: check, checkMode: mode.editorSelection(check: check),
+                          previewOptions: config?.previewOptions ?? run.previewOptions,
                           pipeline: pipeline, request: request)
     }
 
@@ -285,6 +289,8 @@ extension WorkbenchStore {
         request: String,
         projectPath: String?,
         checkCommand: [String],
+        checkMode: CheckMode? = nil,
+        workDirOverride: String? = nil,
         previewOptions: PreviewGateOptions = .init(),
         requireModelChoice: Bool = false,
         contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false,
@@ -294,7 +300,8 @@ extension WorkbenchStore {
         actionsInFlight += 1
         defer { finishAction() }
 
-        let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "run")
+        let (dbPath, managedWorkDir) = try allocateManagedRunPaths(slug: "run")
+        let workDirPath = workDirOverride ?? managedWorkDir
         let canonicalDB = ProjectRunsScanner.canonicalPath(dbPath)
         creatingDatabasePaths.insert(canonicalDB)
         defer { creatingDatabasePaths.remove(canonicalDB) }
@@ -303,17 +310,18 @@ extension WorkbenchStore {
         let submitted = requireModelChoice ? pipeline : pipelineWithModelPreferences(pipeline)
         _ = try await client.submit(pipeline: submitted, request: request, projectPath: projectPath,
                                     contextCapsule: contextCapsule, disablePlaybook: disablePlaybook)
-        if pipeline.hasIntegrator { rememberCheck(checkCommand, forProjectPath: projectPath) }
         let record = RunRecord(
             title: runTitle(title, request: request),
             databasePath: dbPath,
             workDirPath: workDirPath,
             projectPath: projectPath,
             checkCommand: checkCommand,
+            checkMode: checkMode,
             previewOptions: previewOptions,
             originalRequest: request,
             lastKnownStatus: "pending"
         )
+        if pipeline.hasIntegrator { rememberCheck(record.checkCommand, forProjectPath: projectPath) }
         runs.insert(record, at: 0)
         selectedRunID = record.id
         savePersistedRuns()
@@ -326,7 +334,7 @@ extension WorkbenchStore {
                 _ = try await client.setModelPolicy(requireChoice: true)
             }
             if autoStartDriver && pipeline.needsDriver {
-                _ = try await client.start(projectPath: projectPath, workDirPath: workDirPath, check: checkCommand,
+                _ = try await client.start(projectPath: projectPath, workDirPath: workDirPath, check: record.checkCommand, checkMode: record.checkMode,
                                            previewOptions: previewOptions)
             }
         } catch {
@@ -343,6 +351,8 @@ extension WorkbenchStore {
         projectPath: String?,
         dispatch: DispatchWire? = nil,
         checkCommand: [String],
+        checkMode: CheckMode? = nil,
+        workDirOverride: String? = nil,
         previewOptions: PreviewGateOptions = .init(),
         requireModelChoice: Bool = false,
         contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false,
@@ -356,7 +366,8 @@ extension WorkbenchStore {
             ? projectPath?.trimmingCharacters(in: .whitespacesAndNewlines)
             : nil
 
-        let (dbPath, workDirPath) = try allocateManagedRunPaths(slug: "run")
+        let (dbPath, managedWorkDir) = try allocateManagedRunPaths(slug: "run")
+        let workDirPath = workDirOverride ?? managedWorkDir
         let canonicalDB = ProjectRunsScanner.canonicalPath(dbPath)
         creatingDatabasePaths.insert(canonicalDB)
         defer { creatingDatabasePaths.remove(canonicalDB) }
@@ -382,11 +393,12 @@ extension WorkbenchStore {
             workDirPath: workDirPath,
             projectPath: normalizedProject,
             checkCommand: checkCommand,
+            checkMode: checkMode,
             previewOptions: previewOptions,
             originalRequest: request,
             lastKnownStatus: "pending"
         )
-        rememberCheck(checkCommand, forProjectPath: normalizedProject)
+        rememberCheck(record.checkCommand, forProjectPath: normalizedProject)
         runs.insert(record, at: 0)
         selectedRunID = record.id
         savePersistedRuns()
@@ -405,7 +417,7 @@ extension WorkbenchStore {
                     try await client.snapshot().tasks.contains(where: \.isNative)
                 } else { true }
                 if needsDriver {
-                    _ = try await client.start(projectPath: normalizedProject, workDirPath: workDirPath, check: checkCommand,
+                    _ = try await client.start(projectPath: normalizedProject, workDirPath: workDirPath, check: record.checkCommand, checkMode: record.checkMode,
                                                previewOptions: previewOptions)
                 }
             }
@@ -515,16 +527,13 @@ extension WorkbenchStore {
         let defaultWorkDir = existingConfig?.workDir ?? url.deletingLastPathComponent()
             .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent)-worktrees")
             .path(percentEncoded: false)
-        let suggestedCheck = existingConfig?.check ?? snap.project.map {
-            PipelinePresets.tokenizeCommand(checkSuggestion(forProjectPath: $0.root).command)
-        } ?? []
-
         let record = RunRecord(
             title: inferredTitle,
             databasePath: url.path(percentEncoded: false),
             workDirPath: defaultWorkDir,
             projectPath: existingConfig?.project ?? snap.project?.root,
-            checkCommand: suggestedCheck,
+            checkCommand: existingConfig?.check ?? [],
+            checkMode: existingConfig?.effectiveCheckMode,
             lastKnownStatus: snap.status,
             isApproved: snap.approval != nil,
             isImported: true
@@ -552,12 +561,13 @@ extension WorkbenchStore {
     // MARK: - Run & Task Operations
 
     public func startDriver(overrideWorkDir: String? = nil, overrideCheck: [String]? = nil,
-                            overridePreviewOptions: PreviewGateOptions? = nil) async {
+                            checkMode: CheckMode? = nil, overridePreviewOptions: PreviewGateOptions? = nil) async {
         guard let activeClient, let run = selectedRun else { return }
         let projectPath = snapshot?.project?.root ?? run.projectPath
 
         let workDir = overrideWorkDir ?? run.workDirPath
-        let check = overrideCheck ?? run.checkCommand
+        let mode = checkMode ?? overrideCheck.map { .legacy(check: $0) } ?? savedRunConfig?.effectiveCheckMode ?? run.checkMode
+        let check = mode == .aiReviewOnly ? [] : (overrideCheck ?? savedRunConfig?.check ?? run.checkCommand)
         let previewOptions = overridePreviewOptions ?? savedRunConfig?.previewOptions ?? run.previewOptions
 
         actionsInFlight += 1
@@ -568,7 +578,7 @@ extension WorkbenchStore {
             _ = try await activeClient.start(
                 projectPath: projectPath,
                 workDirPath: workDir,
-                check: check, previewOptions: previewOptions
+                check: check, checkMode: mode, previewOptions: previewOptions
             )
             rememberCheck(check, forProjectPath: projectPath)
             await refreshRun(using: activeClient, full: true)
@@ -816,7 +826,7 @@ extension WorkbenchStore {
                                             delivery: ApprovalDelivery = .init()) async throws {
         guard let activeClient,
                let projectPath = snapshot?.project?.root ?? selectedRun?.projectPath else {
-            throw QiaoAPIError(code: "missing_project", message: "当前运行未绑定 Git 仓库路径")
+            throw QiaoAPIError(code: "missing_project", message: "当前运行未选择项目文件夹")
         }
         actionsInFlight += 1
         defer { finishAction() }

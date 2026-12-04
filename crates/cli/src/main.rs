@@ -4,6 +4,7 @@ mod api;
 mod backend;
 mod background;
 mod check_log;
+mod checks;
 mod coding_host;
 mod collisions;
 mod config;
@@ -25,6 +26,7 @@ mod templates;
 mod visual_gate;
 
 use anyhow::{Context, Result, ensure};
+use checks::CheckMode;
 use clap::{Parser, Subcommand};
 use qiao_core::Inbox;
 use qiao_core::pipeline::{Pipeline, Project};
@@ -374,6 +376,8 @@ enum Action {
         /// Wall-time timeout cap in seconds for integration checks (1..=86400).
         #[arg(long)]
         check_wall_timeout_secs: Option<u64>,
+        #[arg(long, value_enum)]
+        check_mode: Option<CheckMode>,
         /// Operator-selected test command for integrator nodes.
         #[arg(last = true, num_args = 1..)]
         check: Vec<String>,
@@ -504,9 +508,12 @@ enum Action {
         /// Candidate revision from the same review response as --expect.
         #[arg(long)]
         review_revision: i64,
-        /// Delivery mode: ff-only, branch or squash.
-        #[arg(long, default_value = "ff-only")]
-        mode: DeliveryMode,
+        /// Defaults to apply for ordinary folders and ff-only for Git.
+        #[arg(long)]
+        mode: Option<DeliveryMode>,
+        /// Absolute destination for folder export.
+        #[arg(long)]
+        target_dir: Option<PathBuf>,
         /// Local branch name for branch or squash delivery.
         #[arg(long)]
         target_branch: Option<String>,
@@ -553,8 +560,12 @@ struct RunOptions {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check_wall_timeout_secs: Option<u64>,
+    /// Select automatic detection, AI review only, or a custom integration check.
+    #[arg(long, value_enum)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_mode: Option<CheckMode>,
     #[arg(last=true, num_args=1..)]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "checks::deserialize_command")]
     check: Vec<String>,
 }
 
@@ -568,6 +579,7 @@ impl RunOptions {
         }
         self.visual.fill(cfg.visual);
         self.concurrency = self.concurrency.or(cfg.concurrency);
+        self.check_mode = self.check_mode.or(cfg.check_mode);
         if self.checks.is_none() && self.check.is_empty() {
             self.checks = cfg.checks;
         }
@@ -592,6 +604,9 @@ impl RunOptions {
             self.checks.is_none() || self.check.is_empty(),
             "choose check or checks"
         );
+        if !self.check.is_empty() {
+            qiao_core::pipeline::CheckCommand::Argv(self.check.clone()).validate()?;
+        }
         if let Some(steps) = &self.checks {
             qiao_core::pipeline::validate_checks(steps)?;
         }
@@ -618,7 +633,7 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 fn project_for(inbox: &Inbox, path: &Path) -> Result<Project> {
     if let Some(pinned) = inbox.project()? {
         ensure!(
-            pinned.root == git::project_root(path)?,
+            git::matches_project(&pinned, path)?,
             "run belongs to {}",
             pinned.root.display()
         );
@@ -652,7 +667,7 @@ fn project_library(project: Option<&Path>, library: Option<PathBuf>) -> Result<P
     match library {
         Some(lib) => Ok(lib),
         None => {
-            let root = project.map(git::project_root).transpose()?;
+            let root = project.map(git::workspace_root).transpose()?;
             let cfg = config::Config::load(root.as_deref())?;
             library_or_default(cfg.library.or(cfg.default_work_dir))
         }
@@ -1052,6 +1067,7 @@ fn main() -> Result<ExitCode> {
             project,
             work_dir,
             concurrency,
+            check_mode,
             wait,
             check_idle_timeout_secs,
             check_wall_timeout_secs,
@@ -1064,6 +1080,7 @@ fn main() -> Result<ExitCode> {
                 project: project.as_ref().map(|p| p.root.clone()),
                 work_dir,
                 check,
+                check_mode,
                 checks: None,
                 worktree_setup: None,
                 concurrency,
@@ -1180,6 +1197,7 @@ fn main() -> Result<ExitCode> {
             expect,
             review_revision,
             mode,
+            target_dir,
             target_branch,
             message,
             cleanup,
@@ -1190,7 +1208,8 @@ fn main() -> Result<ExitCode> {
             &expect,
             review_revision,
             DeliveryOptions {
-                mode,
+                mode: backend::approval_mode(&db, mode)?,
+                target_dir,
                 target_branch,
                 message,
             },

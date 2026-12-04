@@ -4,7 +4,7 @@ use super::{TreeEntry, entries, run, synthesis, tree_of, valid_oid, visit_blobs}
 use crate::{
     contracts::{AdapterBinding, TaskContract, TaskRole, TransportKind},
     export::{ExportPolicy, normalize_path},
-    pipeline::{InputTooLarge, Project},
+    pipeline::{InputTooLarge, Project, WorkspaceKind},
     state_machine::{
         active_guidance_for_attempt, collect_upstream_summary_json, load_task_contract,
     },
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,22 +107,7 @@ impl Basis {
             [executor],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let project = if conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='qiao_project' AND type='table')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            conn.query_row("SELECT root, base, branch FROM qiao_project", [], |r| {
-                Ok(Project {
-                    root: PathBuf::from(r.get::<_, String>(0)?),
-                    base: r.get(1)?,
-                    branch: r.get(2)?,
-                })
-            })
-            .optional()?
-        } else {
-            None
-        };
+        let project = Project::read(conn)?;
         let mut sources = Vec::new();
         let mut first_source_is_handoff = false;
         let review_inputs = (contract.required_role == TaskRole::Review)
@@ -211,7 +196,7 @@ impl Basis {
         let placeholder = p.base.len() == 40
             && (p.base.bytes().all(|b| b == b'0')
                 || (cfg!(test) && p.base.bytes().all(|b| b == b'1')));
-        if placeholder && !p.root.join(".git").exists() {
+        if placeholder && p.workspace_kind == WorkspaceKind::Git && !p.root.join(".git").exists() {
             None
         } else {
             Some(p)
@@ -436,20 +421,20 @@ impl Prepared {
                 .first()
                 .filter(|_| b.first_source_is_handoff)
                 .map(String::as_str);
-            let (commit, tree_id) = match synthesis(&p.root, &p.base, &inputs) {
+            let (commit, tree_id) = match synthesis(p.git_root()?, &p.base, &inputs) {
                 Ok(pair) => pair,
                 Err(e) if e.is::<super::SnapshotMergeConflict>() && b.review_inputs.is_some() => {
                     // A review before integration can inspect each branch without resolving the merge.
                     for oid in &inputs {
                         ensure!(
-                            super::ancestor(&p.root, &p.base, oid)?,
+                            super::ancestor(p.git_root()?, &p.base, oid)?,
                             "candidate is outside the pinned baseline"
                         );
                         if !separate_diffs.contains(oid) {
                             separate_diffs.push(oid.clone());
                         }
                     }
-                    (p.base.clone(), tree_of(&p.root, &p.base)?)
+                    (p.base.clone(), tree_of(p.git_root()?, &p.base)?)
                 }
                 Err(e)
                     if e.is::<super::SnapshotMergeConflict>()
@@ -481,13 +466,13 @@ impl Prepared {
                 && b.review_inputs.is_none()
                 && handoff != Some(commit.as_str())
             {
-                super::commit(&p.root, &tree_id, &[&commit])?
+                super::commit(p.git_root()?, &tree_id, &[&commit])?
             } else {
                 commit
             };
-            let manifest = manifest(conn, &p.root, &tree_id, &b.policy_digest, policy)?;
+            let manifest = manifest(conn, p.git_root()?, &tree_id, &b.policy_digest, policy)?;
             if !inputs.is_empty() && b.review_inputs.is_none() {
-                let origin = entries(&p.root, &tree_of(&p.root, &p.base)?)?;
+                let origin = entries(p.git_root()?, &tree_of(p.git_root()?, &p.base)?)?;
                 let mut old: BTreeMap<_, _> = origin
                     .into_iter()
                     .filter(|e| !policy.denied(&e.path))
@@ -589,7 +574,7 @@ impl Prepared {
         );
         let pinned = bound.as_ref().unwrap_or(oid);
         ensure!(valid_oid(pinned), "invalid bound snapshot commit");
-        run(&p.root, &["update-ref", "--no-deref", &key, pinned], &[], 0)?;
+        run(p.git_root()?, &["update-ref", "--no-deref", &key, pinned], &[], 0)?;
         Ok(Some(lock))
     }
     pub(crate) fn insert(&self, tx: &Transaction<'_>, b: &Basis) -> Result<i64> {

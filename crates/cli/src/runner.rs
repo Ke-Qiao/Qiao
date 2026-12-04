@@ -1,5 +1,5 @@
 use crate::delivery_ext::{AttemptResult, Checks};
-use crate::{background, git, process_tree};
+use crate::{CheckMode, background, git, process_tree};
 use anyhow::{Context, Result, bail, ensure};
 use qiao_agents::{ExecutionOptions, ExecutionTimeouts};
 use qiao_core::contracts::{
@@ -522,7 +522,7 @@ fn native_output(
     if output != RequiredOutput::GitCandidate {
         let empty;
         let cwd = match project {
-            Some(project) => &project.root,
+            Some(project) => project.git_root()?,
             None => {
                 empty = tempfile::tempdir()?;
                 empty.path()
@@ -615,7 +615,7 @@ fn native_output(
         inbox.project()?.is_none(),
         "provide --worktree for a coding task or run drive"
     );
-    run_native(&project.root, false, None, &[])
+    run_native(project.git_root()?, false, None, &[])
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -649,7 +649,10 @@ pub(super) fn integrate_with_timeouts(
     let config = crate::config::Config::load(Some(&project.root))?;
     visual.fill(config.visual);
     visual.validate()?;
-    if let Some((id, attempt)) = inbox.ready_direct_attempt("integrator")? {
+    let mode = config.check_mode.unwrap_or_default();
+    if mode == CheckMode::Custom
+        && let Some((id, attempt)) = inbox.ready_direct_attempt("integrator")?
+    {
         ensure!(
             !check.is_empty()
                 || config.checks.is_some()
@@ -670,6 +673,7 @@ pub(super) fn integrate_with_timeouts(
             env_timeouts,
             cli_check_timeouts,
             None,
+            mode,
             config.checks.as_deref(),
             config.worktree_setup.as_ref(),
             &visual,
@@ -716,6 +720,7 @@ fn integration_output(
     env_check_timeouts: TimeoutOverrides,
     cli_check_timeouts: TimeoutOverrides,
     build_cache_dir: Option<&Path>,
+    check_mode: CheckMode,
     defaults: Option<&[qiao_core::pipeline::CheckStep]>,
     setup: Option<&crate::config::WorktreeSetup>,
     visual: &crate::visual_gate::Options,
@@ -769,6 +774,7 @@ fn integration_output(
         &changes,
         check,
         git::IntegrateOptions {
+            check_mode,
             timeouts,
             visual: Some(crate::visual_gate::Gate {
                 db: inbox.database_path()?,
@@ -792,6 +798,7 @@ fn integration_output(
         if e.is::<qiao_core::retry::MergeConflict>() {
             e.context(conflict::ConflictChecks {
                 checks: Checks {
+                    check_mode,
                     command: check.to_owned(),
                     visual: visual.clone(),
                     steps,
@@ -812,7 +819,11 @@ fn integration_output(
 pub(super) fn work_directory(dir: &Path, project: Option<&Project>) -> Result<PathBuf> {
     let dir = git::destination(dir)?;
     ensure!(
-        project.is_none_or(|project| !dir.starts_with(&project.root)),
+        match project {
+            Some(p) =>
+                !git::folder::within(&dir, &p.root)? && !git::folder::within(&dir, p.git_root()?)?,
+            None => true,
+        },
         "work directory must be outside the source checkout"
     );
     use std::os::unix::fs::DirBuilderExt;
@@ -830,6 +841,7 @@ pub(super) fn prepare(
     dir: &Path,
     check: &[String],
     checks: Option<&[qiao_core::pipeline::CheckStep]>,
+    check_mode: CheckMode,
 ) -> Result<PathBuf> {
     let tasks = reader.list()?;
     ensure!(!tasks.is_empty(), "submit a pipeline or task first");
@@ -842,10 +854,9 @@ pub(super) fn prepare(
             );
         }
     }
-    for t in tasks
-        .iter()
-        .filter(|t| t.agent == "integrator" && t.status == "queued")
-    {
+    for t in tasks.iter().filter(|t| {
+        check_mode == CheckMode::Custom && t.agent == "integrator" && t.status == "queued"
+    }) {
         ensure!(
             check.first().is_some_and(|cmd| !cmd.is_empty())
                 || checks.is_some()
@@ -865,6 +876,8 @@ struct WorkerSettings {
     project: Option<Project>,
     work_dir: PathBuf,
     check: Vec<String>,
+    #[serde(default)]
+    check_mode: CheckMode,
     #[serde(default)]
     checks: Option<Vec<qiao_core::pipeline::CheckStep>>,
     #[serde(default)]
@@ -940,12 +953,16 @@ fn execute_attempt(
         integration_output(
             &inbox,
             &task,
-            options.project.as_ref().context("integration requires a Git project")?,
+            options
+                .project
+                .as_ref()
+                .context("integration requires a Git project")?,
             |id, n| dir.join(format!("{id}-integration-{n}")),
             &options.check,
             effective_check_timeouts,
             TimeoutOverrides::default(),
             options.build_cache_dir.as_deref(),
+            options.check_mode,
             options.checks.as_deref(),
             options.setup.as_ref(),
             &options.visual,
@@ -1069,15 +1086,18 @@ pub(super) fn drive(
         opts.work_dir()?,
         check,
         opts.checks.as_deref(),
+        opts.check_mode.unwrap_or_default(),
     )?;
     let build_cache_dir = project
         .map(|p| git::resolve_project_cache_dir(p, &work_dir))
-        .transpose()?.flatten();
+        .transpose()?
+        .flatten();
     let settings = WorkerSettings {
         database,
         project: project.cloned(),
         work_dir,
         check: check.to_owned(),
+        check_mode: opts.check_mode.unwrap_or_default(),
         checks: opts.checks.clone(),
         setup: opts.worktree_setup.clone(),
         visual: opts.visual.clone(),
@@ -1361,6 +1381,8 @@ mod tests {
         let settings = WorkerSettings {
             database: database_identity(&db)?,
             project: Some(Project {
+                workspace_kind: Default::default(),
+                shadow_repo: None,
                 root: tmp.path().into(),
                 base: "0".repeat(40),
                 branch: None,
@@ -1368,6 +1390,7 @@ mod tests {
             work_dir: tmp.path().join("trees"),
             check: vec!["false".into()],
             checks: None,
+            check_mode: CheckMode::Auto,
             setup: None,
             visual: Default::default(),
             reasoning_effort: None,

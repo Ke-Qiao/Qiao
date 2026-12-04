@@ -207,7 +207,7 @@ fn resolve_working_area(dir: &Path, project: &Path) -> Result<PathBuf> {
             )
     };
     ensure!(
-        !dir.starts_with(project),
+        !git::folder::within(&dir, project)?,
         "worktrees must be outside the source checkout"
     );
     match fs::symlink_metadata(&dir) {
@@ -285,6 +285,10 @@ impl LocalCodingHost for Host {
             .context("coding requires a pinned project for this run")?;
         let key = inbox.task_contract(id)?.node_slug;
         let work_dir = resolve_working_area(&work_dir, &project.root)?;
+        ensure!(
+            !git::folder::within(&work_dir, project.git_root()?)?,
+            "worktrees must be outside the managed Git repository"
+        );
         let Some(_guard) = background::try_task_guard(&db, id)? else {
             return Ok(json!({"task":null}));
         };

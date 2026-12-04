@@ -214,7 +214,7 @@ fn analyze(
     path: String,
     workers: &[Worker],
 ) -> Result<FileDiff> {
-    let root = &project.root;
+    let root = project.git_root()?;
     let changes = edits(root, &project.base, commit, &path, true)?;
     let merged = blame(root, commit, &path)?;
     let base_moves = if coding.base != project.base {
@@ -334,7 +334,7 @@ pub fn read(db: &Path, id: i64) -> Result<Attribution> {
         }
         let mut args = vec!["rev-list", source.commit.as_str()];
         args.extend(excluded.iter().map(String::as_str));
-        let own_commits = git::git(&project.root, &args)?
+        let own_commits = git::git(project.git_root()?, &args)?
             .lines()
             .map(str::to_owned)
             .collect();
@@ -349,13 +349,13 @@ pub fn read(db: &Path, id: i64) -> Result<Attribution> {
         };
         workers.push(Worker {
             owner,
-            paths: paths(&project.root, &coding.base, &source.commit)?,
+            paths: paths(project.git_root()?, &coding.base, &source.commit)?,
             commit: source.commit,
             own_commits,
             ancestors,
         });
     }
-    let files = paths(&project.root, &project.base, &commit)?
+    let files = paths(project.git_root()?, &project.base, &commit)?
         .into_iter()
         .map(|path| analyze(&project, &coding, &commit, path, &workers))
         .collect::<Result<_>>()?;

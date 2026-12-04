@@ -181,7 +181,7 @@ pub fn scan<T>(
 }
 
 pub fn list(project: Option<&Path>, library: &Path) -> Result<Listing> {
-    let project = project.map(git::project).transpose()?.map(|p| p.root);
+    let project = project.map(git::workspace_root).transpose()?;
     let mut overview = scan(project.as_deref(), library, |path, db, pinned| {
         let (status, task_counts) = db.task_counts()?;
         let (project, base, branch) = match pinned {

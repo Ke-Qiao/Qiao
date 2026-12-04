@@ -301,10 +301,49 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
 
 // MARK: - Core Snapshot & Domain Wire Models
 
+public enum WorkspaceKind: String, Codable, Sendable {
+    case git, folder
+}
+
+public enum CheckMode: String, Codable, Sendable, CaseIterable {
+    case auto
+    case aiReviewOnly = "ai_review_only"
+    case custom
+
+    public static func legacy(check: [String]) -> Self { check.isEmpty ? .auto : .custom }
+
+    /// CLI Auto can carry an explicit command. Present it as editable when reopening the form.
+    public func editorSelection(check: [String]) -> Self {
+        self == .auto && !check.isEmpty ? .custom : self
+    }
+}
+
 public struct ProjectWire: Codable, Sendable, Equatable, Hashable {
     public let root: String
     public let base: String
     public let branch: String?
+
+    public let workspaceKind: WorkspaceKind
+
+    enum CodingKeys: String, CodingKey {
+        case root, base, branch
+        case workspaceKind = "workspace_kind"
+    }
+
+    public init(root: String, base: String, branch: String?, workspaceKind: WorkspaceKind = .git) {
+        self.root = root
+        self.base = base
+        self.branch = branch
+        self.workspaceKind = workspaceKind
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        root = try values.decode(String.self, forKey: .root)
+        base = try values.decode(String.self, forKey: .base)
+        branch = try values.decodeIfPresent(String.self, forKey: .branch)
+        workspaceKind = try values.decodeIfPresent(WorkspaceKind.self, forKey: .workspaceKind) ?? .git
+    }
 
     public var shortBase: String {
         String(base.prefix(7))
@@ -428,6 +467,8 @@ public struct ApprovalWire: Codable, Sendable, Equatable, Hashable {
     public var reviewRevision: Int64? = nil
     public var mode: String?
     public var targetBranch: String?
+    public var targetDir: String?
+    public var rollbackDir: String?
     public var deliveredCommit: String?
 
     enum CodingKeys: String, CodingKey {
@@ -436,6 +477,7 @@ public struct ApprovalWire: Codable, Sendable, Equatable, Hashable {
         case reviewRevision = "review_revision"
         case mode
         case targetBranch = "target_branch"
+        case targetDir = "target_dir", rollbackDir = "rollback_dir"
         case deliveredCommit = "delivered_commit"
     }
 
@@ -691,6 +733,8 @@ public struct RunConfigWire: Codable, Sendable, Equatable {
     public let project: String?
     public let workDir: String
     public let check: [String]
+    public var checkMode: CheckMode?
+    public var effectiveCheckMode: CheckMode { checkMode ?? .legacy(check: check) }
     public var snapshotCommand: [String]? = nil
     public var snapshotDir: String? = nil
     public var previewCommand: [String]? = nil
@@ -704,6 +748,7 @@ public struct RunConfigWire: Codable, Sendable, Equatable {
         case project
         case workDir = "work_dir"
         case check, concurrency
+        case checkMode = "check_mode"
         case snapshotCommand = "snapshot_command", snapshotDir = "snapshot_dir", previewCommand = "preview_command"
     }
 }

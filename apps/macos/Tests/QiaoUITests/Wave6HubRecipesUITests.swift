@@ -48,6 +48,7 @@ struct Wave6HubRecipesUITests {
         ui.openRecipe(recipe, project: "/repository")
         #expect(ui.isPresentingComposer && ui.prefilledOrchestrationMode == "custom" && ui.prefilledProjectPath == "/repository")
         #expect(ui.prefilledRequest.isEmpty && ui.prefilledCheck == ["make", "all checks"])
+        #expect(ui.prefilledCheckMode == .auto)
         var editor = PipelineEditorModel(pipeline: try #require(ui.prefilledPipeline))
         #expect(editor.toPipelineWire() == recipe.pipeline)
         let columns = PipelineDraftAnalyzer.previewLayout(for: recipe.pipeline).columns.map { $0.compactMap(\.taskID) }

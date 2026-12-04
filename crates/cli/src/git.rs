@@ -6,7 +6,7 @@ use nix::{
 use qiao_core::{
     contracts::{DEFAULT_INTEGRATOR_IDLE_TIMEOUT_SECS, DEFAULT_INTEGRATOR_WALL_TIMEOUT_SECS},
     crypto::sha256_hex,
-    pipeline::{CheckStep, Project},
+    pipeline::{CheckCommand, CheckStep, Project},
     retry::CheckLogIdentity,
     review::{DeliveryMode, DeliveryOptions, DeliveryReceipt},
 };
@@ -28,6 +28,8 @@ use std::{
 };
 
 mod conflict;
+pub(crate) mod folder;
+pub(crate) use folder::{matches_project, project_for_run, workspace_root};
 mod contract;
 pub(crate) use conflict::{
     agent_merge, resolution_diff, resolution_in, resolution_paths, resolved_commit,
@@ -41,6 +43,7 @@ pub const DEFAULT_CHECK_TIMEOUTS: ExecutionTimeouts = ExecutionTimeouts {
 
 #[derive(Clone, Debug)]
 pub struct IntegrateOptions<'a> {
+    pub check_mode: crate::CheckMode,
     pub timeouts: ExecutionTimeouts,
     pub visual: Option<crate::visual_gate::Gate<'a>>,
     pub steps: &'a [CheckStep],
@@ -53,6 +56,7 @@ pub struct IntegrateOptions<'a> {
 impl Default for IntegrateOptions<'_> {
     fn default() -> Self {
         Self {
+            check_mode: crate::CheckMode::Auto,
             timeouts: DEFAULT_CHECK_TIMEOUTS,
             visual: None,
             steps: &[],
@@ -187,9 +191,18 @@ fn path_arg(path: &Path) -> Result<&str> {
 }
 
 pub fn default_database() -> PathBuf {
-    git(Path::new("."), &["rev-parse", "--absolute-git-dir"])
-        .map(|dir| PathBuf::from(dir).join("qiao/run.sqlite"))
-        .unwrap_or_else(|_| PathBuf::from(".qiao/run.sqlite"))
+    let cwd = Path::new(".");
+    if project(cwd).is_ok()
+        && let Ok(dir) = git(cwd, &["rev-parse", "--absolute-git-dir"])
+    {
+        return PathBuf::from(dir).join("qiao/run.sqlite");
+    }
+    let root = std::env::current_dir().unwrap_or_default();
+    let id = sha256_hex(root.as_os_str().as_bytes());
+    crate::setup::default_library()
+        .unwrap_or_else(|_| std::env::temp_dir().join("Qiao/Runs"))
+        .join(format!("folder-{}", &id[..24]))
+        .join("run.sqlite")
 }
 
 pub fn project_root(path: &Path) -> Result<PathBuf> {
@@ -201,6 +214,8 @@ pub fn project(path: &Path) -> Result<Project> {
     let base = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     oid(&base)?;
     Ok(Project {
+        workspace_kind: Default::default(),
+        shadow_repo: None,
         branch: branch(&root)?,
         root,
         base,
@@ -255,9 +270,9 @@ fn validate_stored_commit(source: &Project, change: &Change) -> Result<()> {
 }
 
 pub fn validate_commit(source: &Project, commit: &str) -> Result<()> {
-    check_ancestor(&source.root, &source.base, commit)?;
+    check_ancestor(source.git_root()?, &source.base, commit)?;
     ensure!(
-        git(&source.root, &["cat-file", "-t", commit])? == "commit",
+        git(source.git_root()?, &["cat-file", "-t", commit])? == "commit",
         "stored object must be a commit"
     );
     Ok(())
@@ -268,7 +283,7 @@ pub fn ensure_included(source: &Project, candidate: &str, workers: &[Change]) ->
     for worker in workers {
         validate_stored_commit(source, worker)?;
         ensure!(
-            is_ancestor(&source.root, &worker.commit, candidate)?,
+            is_ancestor(source.git_root()?, &worker.commit, candidate)?,
             "tested candidate {candidate} omits upstream worker commit {}",
             worker.commit
         );
@@ -351,7 +366,7 @@ pub(crate) fn worktree_at(source: &Project, path: &Path, commit: &str) -> Result
     let dest = parent.join(name);
     let root = source.root.canonicalize()?;
     ensure!(
-        !dest.starts_with(&root),
+        !folder::within(&dest, &root)? && !folder::within(&dest, source.git_root()?)?,
         "place worktrees outside the source project"
     );
     match dest.symlink_metadata() {
@@ -361,7 +376,7 @@ pub(crate) fn worktree_at(source: &Project, path: &Path, commit: &str) -> Result
     }
     oid(commit)?;
     git(
-        &root,
+        source.git_root()?,
         &[
             "worktree",
             "add",
@@ -390,7 +405,7 @@ fn scratch(source: &Project, path: &Path) -> Result<PathBuf> {
         "expected an independent, detached Git worktree"
     );
     ensure!(
-        common_dir(&path)? == common_dir(&source.root)?,
+        common_dir(&path)? == common_dir(source.git_root()?)?,
         "worktree belongs to another repository"
     );
     let origin: Project = serde_json::from_reader(
@@ -449,7 +464,7 @@ pub(crate) fn remove_untouched_worktree(
         return Ok(false);
     }
     git(
-        &project.root,
+        project.git_root()?,
         &["worktree", "remove", "--", path_arg(path)?],
     )?;
     Ok(true)
@@ -592,7 +607,7 @@ pub(crate) fn cleanup_tree(
             && !project.root.starts_with(path),
         "unexpected cleanup path for the run database or source project"
     );
-    let registry = common_dir(&project.root)?.join("worktrees");
+    let registry = common_dir(project.git_root()?)?.join("worktrees");
     let (dir, identity) = match fs::symlink_metadata(path) {
         Ok(_) => {
             ensure!(path.canonicalize()? == path, "worktree path was replaced");
@@ -681,7 +696,7 @@ fn verify_backlink(dir: &Path, tree: &Path) -> Result<()> {
 
 pub(crate) fn remove_worktree(project: &Project, path: &Path) -> Result<()> {
     git(
-        &project.root,
+        project.git_root()?,
         &["worktree", "remove", "--force", "--", path_arg(path)?],
     )?;
     Ok(())
@@ -708,7 +723,7 @@ pub(crate) fn run_refs(project: &Project, uuid: &str) -> Result<Vec<(String, Str
     );
     let prefix = format!("refs/qiao/runs/{uuid}/");
     git(
-        &project.root,
+        project.git_root()?,
         &["for-each-ref", "--format=%(objectname) %(refname)", &prefix],
     )?
     .lines()
@@ -723,7 +738,7 @@ pub(crate) fn run_refs(project: &Project, uuid: &str) -> Result<Vec<(String, Str
 
 pub(crate) fn remove_run_ref(project: &Project, name: &str, tip: &str) -> Result<()> {
     git(
-        &project.root,
+        project.git_root()?,
         &["update-ref", "--no-deref", "-d", name, tip],
     )?;
     Ok(())
@@ -1354,6 +1369,13 @@ exec "$@" </dev/null
         cmd
     };
     command
+        .env(
+            "PATH",
+            crate::checks::executable_path(
+                std::env::var_os("PATH").as_deref(),
+                std::env::var_os("HOME").as_deref().map(Path::new),
+            )?,
+        )
         .current_dir(path)
         .stdout(file.try_clone()?)
         .stderr(file.try_clone()?);
@@ -1556,7 +1578,9 @@ pub(crate) fn integrate_with_worktree(
     check_cancel(cancel)?;
     ensure!(!changes.is_empty(), "no worker candidates to integrate");
     ensure!(
-        !options.steps.is_empty() || check.first().is_some_and(|c| !c.is_empty()),
+        options.check_mode != crate::CheckMode::Custom
+            || !options.steps.is_empty()
+            || check.first().is_some_and(|c| !c.is_empty()),
         "provide a test command and its arguments"
     );
     for candidate in changes {
@@ -1581,28 +1605,66 @@ pub(crate) fn verify_worktree(
     path: PathBuf,
     expected: &str,
     check: &[String],
-    options: IntegrateOptions<'_>,
+    mut options: IntegrateOptions<'_>,
     cancel: &dyn Fn() -> Result<bool>,
     record: &RecordCheck<'_>,
 ) -> Result<Change> {
-    ensure!(
-        !options.steps.is_empty() || check.first().is_some_and(|s| !s.is_empty()),
-        "missing integration check"
-    );
+    let ai_only = options.check_mode == crate::CheckMode::AiReviewOnly;
+    if ai_only {
+        // Store the effective recipe for delivery and replay, including only steps that ran.
+        options.steps = &[];
+        options.setup = None;
+        options.visual = None;
+    }
+    let steps = options.steps;
+    let command = if ai_only {
+        Vec::new()
+    } else if !check.is_empty() {
+        CheckCommand::normalize_argv(check)
+    } else if steps.is_empty() {
+        ensure!(
+            options.check_mode != crate::CheckMode::Custom,
+            "missing custom integration check"
+        );
+        crate::checks::detect(&path)?.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let integrity_only = command.is_empty() && steps.is_empty();
+    let summary = if ai_only {
+        crate::checks::AI_ONLY.to_owned()
+    } else if integrity_only {
+        crate::checks::NO_TESTS.to_owned()
+    } else if !command.is_empty() {
+        format!(
+            "集成检查通过：{}",
+            qiao_protocol::redaction::scrub_diagnostic(&serde_json::to_string(&command)?)
+        )
+    } else {
+        format!(
+            "集成检查通过：{}",
+            steps
+                .iter()
+                .map(|step| step.name.as_str())
+                .collect::<Vec<_>>()
+                .join("、")
+        )
+    };
     let git_dir = admin(&path)?;
     let log = git_dir.join("qiao-check.log");
-    let mut candidate = change(
-        source,
-        path.clone(),
-        "Combined worker changes passed the operator check",
-        Some(log.clone()),
-    )?;
+    let mut candidate = change(source, path.clone(), &summary, Some(log.clone()))?;
 
     ensure!(
         candidate.commit == expected,
         "integration HEAD changed before checking"
     );
-    check_candidate(source, &candidate, true)?;
+    check_candidate(source, &candidate, !integrity_only)?;
+    if integrity_only {
+        // Traverse the immutable tree and verify that its file objects are available.
+        let root = source.git_root()?;
+        let tree = qiao_core::frozen_git::tree_of(root, expected)?;
+        qiao_core::frozen_git::entries(root, &tree).context("cannot read the merged Git tree")?;
+    }
     let mut output = StepLog::create(&log)?;
     let setup = options.setup.cloned().unwrap_or_default();
     let mapped = configured_cache_env(&setup, source, &path, options.build_cache_dir)?;
@@ -1648,8 +1710,8 @@ pub(crate) fn verify_worktree(
             None,
         )?;
     }
-    if check.is_empty() {
-        for step in options.steps {
+    if command.is_empty() {
+        for step in steps {
             let timeouts = ExecutionTimeouts {
                 idle: step
                     .idle_timeout_secs
@@ -1670,7 +1732,7 @@ pub(crate) fn verify_worktree(
             )?;
         }
     } else {
-        execute(&path, "check", true, check, options.timeouts, None)?;
+        execute(&path, "check", true, &command, options.timeouts, None)?;
     }
     let captures = if let Some(gate) = options.visual {
         crate::visual_gate::capture(
@@ -1687,7 +1749,10 @@ pub(crate) fn verify_worktree(
     // Reject checks that change HEAD, modify tracked files, or alter the index.
     // Untracked temporary test artifacts are never included in the pinned candidate
     // commit and are noted at the end of qiao-check.log.
-    let (_, untracked) = check_candidate(source, &candidate, true)?;
+    let (_, untracked) = check_candidate(source, &candidate, !integrity_only)?;
+    if integrity_only {
+        writeln!(output.file, "{summary}")?;
+    }
     if !untracked.is_empty() {
         let mut file = OpenOptions::new().append(true).open(&log)?;
         const MAX_LISTED: usize = 20;
@@ -1723,7 +1788,7 @@ pub(crate) fn verify_worktree(
     serde_json::to_writer(&mut evidence, &candidate)?;
     evidence.sync_all()?;
     candidate.verification = Some(qiao_core::review_evidence::Verification {
-        recipe: serde_json::to_string(&crate::delivery_ext::Checks::effective(check, &options))?,
+        recipe: serde_json::to_string(&crate::delivery_ext::Checks::effective(&command, &options))?,
         sha256: crate::delivery_ext::log_hash(qiao_core::snapshot_read::open_bound_check_log(
             source,
             &output.identity,
@@ -1840,7 +1905,7 @@ pub(crate) fn tested_candidate(source: &Project, candidate: &Change, expect: &st
 pub fn export_patch(source: &Project, candidate: &Change, writer: &mut impl Write) -> Result<()> {
     tested_candidate(source, candidate, &candidate.commit)?;
     let mut child = git_command(
-        &source.root,
+        source.git_root()?,
         &[
             "diff",
             "--binary",
@@ -1872,6 +1937,11 @@ pub fn export_patch(source: &Project, candidate: &Change, writer: &mut impl Writ
 }
 
 pub fn validate_delivery_options(root: &Path, options: &DeliveryOptions) -> Result<()> {
+    ensure!(
+        !matches!(options.mode, DeliveryMode::Apply | DeliveryMode::Export)
+            && options.target_dir.is_none(),
+        "folder delivery requires an ordinary folder project"
+    );
     if let Some(name) = &options.target_branch {
         ensure!(
             options.mode != DeliveryMode::FfOnly,
@@ -1938,6 +2008,8 @@ pub fn prepare_delivery(
     };
     let receipt = DeliveryReceipt {
         mode: options.mode,
+        target_dir: None,
+        rollback_dir: None,
         target_branch,
         delivered_commit,
     };
@@ -2214,6 +2286,166 @@ mod tests {
         git(&root, &["add", "base"])?;
         git(&root, &["commit", "-m", "Baseline"])?;
         Ok((temp, project(&root)?))
+    }
+
+    #[test]
+    fn gui_path_reaches_setup_and_integration_check_processes() -> Result<()> {
+        // Launch this fixture with an isolated environment, independent of other test threads.
+        if std::env::var_os("QIAO_TEST_GUI_CHECK_CHILD").is_none() {
+            let home = tempfile::tempdir()?;
+            for (bin, tool) in [
+                (".cargo/bin", "qiao-test-check"),
+                (".local/bin", "qiao-test-setup"),
+            ] {
+                let dir = home.path().join(bin);
+                fs::create_dir_all(&dir)?;
+                let file = dir.join(tool);
+                fs::write(&file, format!("#!/bin/sh\necho launched-{tool}\n"))?;
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+            }
+            let out = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "git::tests::gui_path_reaches_setup_and_integration_check_processes",
+                ])
+                .env("QIAO_TEST_GUI_CHECK_CHILD", "1")
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()?;
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Ok(());
+        }
+        let (tmp, source) = fixture()?;
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        let setup = crate::config::WorktreeSetup {
+            command: Some(CheckCommand::Argv(vec!["qiao-test-setup".into()])),
+            ..Default::default()
+        };
+        setup_worktree(&setup, &source, &worker, None, &[], &|| Ok(false))?;
+        let log = fs::read_to_string(admin(&worker)?.join("qiao-setup.log"))?;
+        assert!(log.lines().any(|l| l == "launched-qiao-test-setup"));
+        let change = capture(&source, &worker, "ready")?;
+        let merged = integrate(
+            &source,
+            &tmp.path().join("merged"),
+            &[change],
+            &["qiao-test-check".into()],
+        )?;
+        let log = review_artifacts(&source, &merged)?.check_log.unwrap();
+        assert!(log.lines().any(|l| l == "launched-qiao-test-check"));
+        Ok(())
+    }
+
+    #[test]
+    fn integration_modes_use_the_merged_tree_and_identify_the_check_in_evidence() -> Result<()> {
+        use crate::CheckMode;
+        let (tmp, source) = fixture()?;
+        let worker = worktree(&source, &tmp.path().join("worker"))?;
+        let plain = capture(&source, &worker, "plain project")?;
+        let run = |name: &str, candidate: &Change, mode, check: &[String]| {
+            integrate_cancellable_with_options(
+                &source,
+                &tmp.path().join(name),
+                std::slice::from_ref(candidate),
+                check,
+                IntegrateOptions {
+                    check_mode: mode,
+                    ..Default::default()
+                },
+                &|_| Ok(()),
+                &|| Ok(false),
+                &|_, _, _| Ok(()),
+            )
+        };
+        let fallback = run("fallback", &plain, CheckMode::Auto, &[])?;
+        assert_eq!(fallback.summary, crate::checks::NO_TESTS);
+        assert!(
+            review_artifacts(&source, &fallback)?
+                .check_log
+                .unwrap()
+                .lines()
+                .any(|l| l == fallback.summary)
+        );
+        assert!(run("custom-empty", &plain, CheckMode::Custom, &[]).is_err());
+
+        // Only the merged candidate contains this manifest. Its test must really fail.
+        fs::write(
+            worker.join("Cargo.toml"),
+            "[workspace]\n[package]\nname='probe'\nversion='0.1.0'\n",
+        )?;
+        fs::create_dir(worker.join("src"))?;
+        fs::write(
+            worker.join("src/lib.rs"),
+            "#[test] fn regression() { assert!(false); }\n",
+        )?;
+        let broken = capture(&source, &worker, "failing suite")?;
+        let error = run("autodetect", &broken, CheckMode::Auto, &[]).unwrap_err();
+        assert!(error.is::<crate::adversarial_review::FailedCheck>());
+        let failure_log =
+            fs::read_to_string(admin(&tmp.path().join("autodetect"))?.join("qiao-check.log"))?;
+        assert!(
+            failure_log.contains(r#"Command ["cargo","test","--offline"]"#),
+            "{failure_log}"
+        );
+        assert!(
+            failure_log.contains("regression ... FAILED"),
+            "{failure_log}"
+        );
+
+        let ai = integrate_cancellable_with_options(
+            &source,
+            &tmp.path().join("ai"),
+            std::slice::from_ref(&broken),
+            &["false".into()],
+            IntegrateOptions {
+                check_mode: CheckMode::AiReviewOnly,
+                steps: &[serde_json::from_value(
+                    serde_json::json!({"name":"suite","command":"false"}),
+                )?],
+                setup: Some(&crate::config::WorktreeSetup {
+                    command: Some(CheckCommand::Shell("false".into())),
+                    ..Default::default()
+                }),
+                visual: Some(crate::visual_gate::Gate {
+                    db: tmp.path(),
+                    task: 1,
+                    attempt: 1,
+                    settings: &crate::visual_gate::Options {
+                        preview_command: Some(vec!["false".into()]),
+                        ..Default::default()
+                    },
+                }),
+                ..Default::default()
+            },
+            &|_| Ok(()),
+            &|| Ok(false),
+            &|_, _, _| bail!("AI-only launched a script"),
+        )?;
+        let log = review_artifacts(&source, &ai)?.check_log.unwrap();
+        assert_eq!(ai.summary, crate::checks::AI_ONLY);
+        assert!(log.lines().any(|l| l == ai.summary));
+        assert!(!log.contains("Command "));
+        let recipe: crate::delivery_ext::Checks =
+            serde_json::from_str(&ai.verification.unwrap().recipe)?;
+        assert_eq!(recipe.check_mode, CheckMode::AiReviewOnly);
+        assert!(recipe.command.is_empty() && recipe.steps.is_empty() && recipe.setup.is_none());
+        assert_eq!(recipe.visual, Default::default());
+
+        let script = "cd src && test -f lib.rs && echo explicit-ok";
+        for (name, mode) in [("explicit", CheckMode::Auto), ("custom", CheckMode::Custom)] {
+            let checked = run(name, &broken, mode, &[script.into()])?;
+            let log = review_artifacts(&source, &checked)?.check_log.unwrap();
+            assert!(log.lines().any(|l| l == "explicit-ok"));
+            assert!(checked.summary.contains("explicit-ok"));
+            assert!(!log.contains("cargo"));
+        }
+        assert!(!source.root.join("Cargo.toml").exists());
+        Ok(())
     }
 
     #[test]

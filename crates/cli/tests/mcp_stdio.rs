@@ -1082,6 +1082,86 @@ fn coding_worktree_and_timestamps_follow_the_attempt_across_host_restarts() -> R
 }
 
 #[test]
+fn auto_and_ai_only_finish_external_changes_with_bound_check_logs() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let repo = project(fixture.path())?;
+    for mode in ["auto", "ai_review_only"] {
+        let db = fixture.path().join(format!("{mode}.sqlite"));
+        let ids = request(
+            &db,
+            json!({"op":"submit","project":repo,"request":"update report",
+            "pipeline":{"nodes":[
+                {"id":"edit","agent":"agy","role":"code","instruction":"update report"},
+                {"id":"test","agent":"integrator","needs":["edit"],"instruction":"verify"}]}}),
+        )?;
+        let mut host = Host::spawn(
+            Command::new(env!("CARGO_BIN_EXE_qiao"))
+                .arg("--db")
+                .arg(&db)
+                .args(["mcp", "--agent", "agy", "--coding-work-dir"])
+                .arg(db.with_extension("trees")),
+        );
+        host.initialize("check-mode-fixture");
+        let claimed = host.call("claim_code", json!({"id":ids["edit"],"attempt":1}))?;
+        let tree = Path::new(claimed["worktree"].as_str().context("missing worktree")?);
+        fs::write(tree.join("report.txt"), "ready")?;
+        if mode == "ai_review_only" {
+            fs::write(tree.join("Cargo.toml"), "invalid manifest")?;
+        }
+        host.call("finish_code", json!({"id":ids["edit"],"attempt":1,"token":claimed["task"]["token"],"summary":"ready"}))?;
+        host.close();
+
+        let cli = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_qiao"));
+            cmd.arg("--db").arg(&db);
+            cmd
+        };
+        let custom = cli().args(["drive", "--check-mode", "custom"]).output()?;
+        assert!(!custom.status.success());
+        assert!(String::from_utf8_lossy(&custom.stderr).contains("configured checks"));
+        if mode == "auto" {
+            assert!(
+                cli()
+                    .arg("start")
+                    .status()?
+                    .success()
+            );
+        } else {
+            request(
+                &db,
+                json!({"op":"start","check_mode":mode,"check":"exit 19"}),
+            )?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let driver = request(&db, json!({"op":"driver"}))?;
+            if driver["state"] == "completed" {
+                break;
+            }
+            ensure!(
+                driver["state"] != "failed" && Instant::now() < deadline,
+                "{driver}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            request(&db, json!({"op":"run_config"}))?["check_mode"],
+            mode
+        );
+        let review = request(&db, json!({"op":"review","task":ids["test"]}))?;
+        let expected = if mode == "auto" {
+            "未检测到自动化测试配置"
+        } else {
+            "已选择仅 AI 审查模式"
+        };
+        let log = review["check_log"].as_str().context("missing evidence")?;
+        assert!(log.contains(expected) && !log.contains("Command "), "{log}");
+        assert!(!repo.join("report.txt").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn coding_status_keeps_failed_verification_separate_and_omits_unrelated_nodes() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let repo = project(fixture.path())?;

@@ -128,7 +128,7 @@ fn clean_value(policy: &ExportPolicy, value: &mut Value, depth: usize) -> Result
         }
         Value::Object(object) => {
             for (key, mut item) in std::mem::take(object) {
-                if ExportPolicy::credential_field(&key) {
+                if ExportPolicy::credential_field(&key) || matches!(key.as_str(), "shadow_repo" | "rollback_dir") {
                     continue;
                 }
                 clean_value(policy, &mut item, depth + 1)?;

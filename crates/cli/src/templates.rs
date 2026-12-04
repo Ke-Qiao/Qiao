@@ -1,6 +1,6 @@
 use crate::{RunOptions, backend, config, git, setup};
 use anyhow::{Context, Result, ensure};
-use qiao_core::pipeline::{CheckCommand, CheckStep, Pipeline};
+use qiao_core::pipeline::{CheckCommand, Pipeline};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -112,6 +112,8 @@ pub struct Run {
     library: Option<PathBuf>,
     #[arg(long)]
     check: Option<String>,
+    #[arg(long, value_enum)]
+    check_mode: Option<crate::CheckMode>,
     /// Default model for native nodes that do not specify one.
     #[arg(long)]
     model: Option<String>,
@@ -126,16 +128,16 @@ pub struct Run {
 
 impl Run {
     pub fn start(self) -> Result<(PathBuf, Value)> {
-        let project = git::project(&self.project)?;
-        let cfg = config::Config::load(Some(&project.root))?;
+        let root = git::workspace_root(&self.project)?;
+        let cfg = config::Config::load(Some(&root))?;
         let template = self
             .template
             .or(cfg.default_template.clone())
-            .unwrap_or_else(|| "team".into());
+            .unwrap_or_else(|| "dispatch".into());
         let mut flow = if self.auto {
             auto(true)?
         } else {
-            named(&template, &project.root)?
+            named(&template, &root)?
         };
         if self.model.is_some() {
             flow.default_model = self.model;
@@ -158,7 +160,7 @@ impl Run {
             .map_or_else(setup::default_library, Ok)?;
         let library = git::destination(&library)?;
         ensure!(
-            !library.starts_with(&project.root),
+            !git::folder::within(&library, &root)?,
             "run library must be outside the source project"
         );
         let work_root = cfg
@@ -167,9 +169,10 @@ impl Run {
             .map(git::destination)
             .transpose()?;
         ensure!(
-            work_root
-                .as_ref()
-                .is_none_or(|r| !r.starts_with(&project.root)),
+            match &work_root {
+                Some(r) => !git::folder::within(r, &root)?,
+                None => true,
+            },
             "work directory must be outside the source checkout"
         );
         fs::DirBuilder::new()
@@ -197,28 +200,8 @@ impl Run {
         let dir = library.join(&name);
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let db = dir.join("run.sqlite");
-        let mut checks = cfg.checks.clone();
-        if check.is_none()
-            && checks.is_none()
-            && flow
-                .nodes
-                .iter()
-                .any(|n| n.agent == "integrator" && n.checks.is_none())
-        {
-            checks = Some(vec![CheckStep {
-                name: "Git whitespace check".into(),
-                command: CheckCommand::Argv(vec![
-                    "git".into(),
-                    "diff".into(),
-                    "--check".into(),
-                    project.base.clone(),
-                    "HEAD".into(),
-                    "--".into(),
-                ]),
-                idle_timeout_secs: None,
-                wall_timeout_secs: None,
-            }]);
-        }
+        let pending = git::project_for_run(&self.project, &db)?;
+        let project = &pending.project;
         let work = if let Some(root) = work_root {
             let parent = root.join(&name);
             fs::DirBuilder::new()
@@ -234,7 +217,8 @@ impl Run {
             project: Some(project.root.clone()),
             work_dir: Some(work),
             check: check.map(|c| c.argv()).unwrap_or_default(),
-            checks,
+            checks: cfg.checks,
+            check_mode: self.check_mode.or(cfg.check_mode),
             worktree_setup: cfg.worktree_setup,
             concurrency: self.concurrency.or(cfg.concurrency),
             check_idle_timeout_secs: None,
@@ -243,10 +227,11 @@ impl Run {
         if !opts.check.is_empty() {
             opts.checks = None;
         }
-        let tasks = crate::playbook::submit(&db, flow, &self.request, Some(&project))?;
+        let tasks = crate::playbook::submit(&db, flow, &self.request, Some(project))?;
+        pending.persist();
         let driver = backend::launch(&db, &opts, false)
             .with_context(|| format!("start run at {}", db.display()))?;
-        let started = json!({"run":name,"database":db,"work_dir":opts.work_dir,"tasks":tasks,"driver":driver,"check":opts.check,"checks":opts.checks,
+        let started = json!({"run":name,"database":db,"work_dir":opts.work_dir,"tasks":tasks,"driver":driver,"check":opts.check,"checks":opts.checks,"check_mode":opts.check_mode.unwrap_or_default(),
             "template":if self.auto {"auto"} else {&template}});
         Ok((db, started))
     }

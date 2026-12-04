@@ -215,7 +215,7 @@ pub(super) fn resume(
                 git::resolution_in(&retained, commit)?
             }
         };
-        inbox.guard_resolution(task.id, token, &project.root, &commit, || {
+        inbox.guard_resolution(task.id, token, project.git_root()?, &commit, || {
             git::resolution_paths(&retained, &commit)
         })?;
         automatic = false;

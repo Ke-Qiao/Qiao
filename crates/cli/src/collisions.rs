@@ -53,7 +53,7 @@ fn working_paths(project: &Project, tree: &Path) -> Result<Paths> {
     let mut paths = Paths::new();
     ensure!(
         tree.canonicalize()? == git::project_root(tree)?
-            && git::common_dir(tree)? == git::common_dir(&project.root)?,
+            && git::common_dir(tree)? == git::common_dir(project.git_root()?)?,
         "unexpected worktree"
     );
     let dirty = git::git_bytes(
@@ -99,7 +99,7 @@ fn observe(project: &Project, task: &RadarTask) -> (Paths, bool) {
     let pinned = task.commit.as_ref().filter(|_| task.status == "completed");
     if let Some(commit) = pinned {
         match git::validate_commit(project, commit)
-            .and_then(|()| diff_names(&project.root, &[&project.base, commit]))
+            .and_then(|()| diff_names(project.git_root()?, &[&project.base, commit]))
         {
             Ok(names) => {
                 for name in names {

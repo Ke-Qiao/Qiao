@@ -641,6 +641,7 @@ mod tests {
             project: Some(db.with_file_name("source project")),
             work_dir: Some(db.with_file_name("worker trees")),
             checks: None,
+            check_mode: None,
             worktree_setup: None,
             check_idle_timeout_secs: None,
             check_wall_timeout_secs: None,

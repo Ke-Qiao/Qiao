@@ -19,7 +19,7 @@ pub(crate) use contract::{changed_paths, changed_tree_paths, check_worktree};
 mod tests;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TreeEntry {
+pub struct TreeEntry {
     pub path: String,
     pub mode: String,
     pub oid: String,
@@ -112,7 +112,7 @@ pub(crate) fn common_dir(root: &Path) -> Result<PathBuf> {
     Ok(Path::new(path).canonicalize()?)
 }
 
-pub(crate) fn tree_of(root: &Path, commit: &str) -> Result<String> {
+pub fn tree_of(root: &Path, commit: &str) -> Result<String> {
     ensure!(valid_oid(commit), "invalid snapshot commit id");
     ensure!(
         run(root, &["cat-file", "-t", commit], &[], 16)? == b"commit\n",
@@ -125,7 +125,7 @@ pub(crate) fn tree_of(root: &Path, commit: &str) -> Result<String> {
     )
 }
 
-pub(crate) fn entries(root: &Path, tree: &str) -> Result<Vec<TreeEntry>> {
+pub fn entries(root: &Path, tree: &str) -> Result<Vec<TreeEntry>> {
     ensure!(valid_oid(tree), "invalid snapshot tree id");
     ensure!(
         run(root, &["cat-file", "-t", tree], &[], 16)? == b"tree\n",
@@ -215,7 +215,7 @@ pub(crate) fn entries(root: &Path, tree: &str) -> Result<Vec<TreeEntry>> {
     Ok(entries)
 }
 
-pub(crate) fn blob(root: &Path, entry: &TreeEntry, max_bytes: usize) -> Result<Vec<u8>> {
+pub fn blob(root: &Path, entry: &TreeEntry, max_bytes: usize) -> Result<Vec<u8>> {
     ensure!(
         matches!(entry.mode.as_str(), "100644" | "100755") && valid_oid(&entry.oid),
         "not a regular Git blob"

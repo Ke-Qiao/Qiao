@@ -80,7 +80,18 @@ struct RunHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            breadcrumb
+            HStack {
+                breadcrumb
+                if !store.developerMode, let report = snapshot.tasks.last(where: {
+                    $0.status == "completed" && ($0.role == "report" || $0.nodeKey == "report") && $0.result?.isEmpty == false
+                }) {
+                    Spacer()
+                    Button("查看交付报告") {
+                        ui.selectAgent(report.id, in: store)
+                        ui.inspectorTab = .overview
+                    }
+                }
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(headlineText)
@@ -160,11 +171,26 @@ struct RunHeader: View {
         HStack(spacing: 6) {
             if let project = snapshot.project {
                 Label(project.repoName, systemImage: "folder")
-                Text("/").foregroundStyle(.quaternary)
-                Label(project.displayBranch, systemImage: "arrow.triangle.branch")
-                Text(project.shortBase)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                if project.workspaceKind == .folder {
+                    Text("普通文件夹")
+                        .font(.caption)
+                        .padding(.horizontal, 6)
+                        .background(Palette.well, in: Capsule())
+                } else if store.developerMode {
+                    Text("/").foregroundStyle(.quaternary)
+                    Label(project.displayBranch, systemImage: "arrow.triangle.branch")
+                    Text(project.shortBase)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+                if project.workspaceKind == .folder, let receipt = snapshot.approval {
+                    if let path = receipt.targetDir {
+                        Button("查看交付文件夹") { Platform.reveal(path) }.buttonStyle(.link)
+                    }
+                    if let backup = receipt.rollbackDir {
+                        Button("查看原文件备份") { Platform.reveal(backup) }.buttonStyle(.link)
+                    }
+                }
             } else {
                 Label("独立收件箱", systemImage: "tray")
             }

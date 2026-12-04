@@ -256,9 +256,16 @@ pub fn submit(
         project.is_some() || !flow.requires_project(),
         "provide a project to pin a Git baseline for coding and integration tasks"
     );
-    let pinned = project.map(git::project).transpose()?;
-    crate::config::Config::load(pinned.as_ref().map(|p| p.root.as_path()))?.apply_to(&mut flow);
-    crate::playbook::submit(db, flow, request, pinned.as_ref())
+    let pinned = project
+        .map(|path| git::project_for_run(path, db))
+        .transpose()?;
+    let binding = pinned.as_ref().map(|p| &p.project);
+    crate::config::Config::load(binding.map(|p| p.root.as_path()))?.apply_to(&mut flow);
+    let tasks = crate::playbook::submit(db, flow, request, binding)?;
+    if let Some(p) = pinned {
+        p.persist();
+    }
+    Ok(tasks)
 }
 
 pub fn start(db: &Path, options: &RunOptions) -> Result<background::DriverStatus> {
@@ -290,6 +297,9 @@ pub(super) fn launch(
     let inbox = existing(db)?;
     let project = driver_project(&inbox, options.project.as_deref())?;
     let mut opts = options.clone();
+    if !resuming {
+        opts.check_mode.get_or_insert_default();
+    }
     opts.project = project.as_ref().map(|p| p.root.clone());
     opts.validate()?;
     let snapshot = inbox.snapshot()?;
@@ -320,6 +330,7 @@ pub(super) fn launch(
         opts.work_dir()?,
         &opts.check,
         opts.checks.as_deref(),
+        opts.check_mode.unwrap_or_default(),
     )?);
     background::start(db, &opts, resuming)
 }
@@ -436,7 +447,7 @@ pub fn revise(
     let effort = effort_choice(effort, default_effort)?;
     inbox.revise_git_candidate(id, attempt, feedback, choice, effort, |pinned, commit| {
         ensure!(
-            git::project_root(&pinned.root)? == pinned.root,
+            git::matches_project(pinned, &pinned.root)?,
             "project checkout moved"
         );
         git::validate_commit(pinned, commit)
@@ -453,6 +464,20 @@ pub struct Approved<'a> {
     pub cleanup: Option<crate::gc::Report>,
 }
 
+pub fn approval_mode(db: &Path, supplied: Option<DeliveryMode>) -> Result<DeliveryMode> {
+    if let Some(mode) = supplied {
+        return Ok(mode);
+    }
+    let folder = Inbox::open_read_only(db)?
+        .project()?
+        .is_some_and(|p| p.workspace_kind == qiao_core::pipeline::WorkspaceKind::Folder);
+    Ok(if folder {
+        DeliveryMode::Apply
+    } else {
+        DeliveryMode::FfOnly
+    })
+}
+
 pub fn approve_and_cleanup<'a>(
     db: &Path,
     path: &Path,
@@ -464,7 +489,7 @@ pub fn approve_and_cleanup<'a>(
 ) -> Result<Approved<'a>> {
     let cleanup = match cleanup {
         Some(flag) => flag,
-        None => crate::config::Config::load(Some(&git::project_root(path)?))?
+        None => crate::config::Config::load(Some(&git::workspace_root(path)?))?
             .cleanup_on_approve
             .unwrap_or(false),
     };
@@ -488,15 +513,38 @@ pub fn approve<'a>(
     if options.mode == DeliveryMode::Branch && options.target_branch.is_none() {
         options.target_branch = Some(inbox.default_delivery_branch()?);
     }
-    git::validate_delivery_options(&project.root, &options)?;
+    let folder = project.workspace_kind == qiao_core::pipeline::WorkspaceKind::Folder;
+    if folder {
+        git::folder::validate_options(&options)?;
+    } else {
+        git::validate_delivery_options(&project.root, &options)?;
+    }
     let delivery = inbox.approve_with_delivery(
         id,
         expect,
         review_revision,
         &options,
-        |record| git::prepare_delivery(&project, &task_change(record)?, expect, &options),
+        |record| {
+            let change = task_change(record)?;
+            if folder {
+                git::tested_candidate(&project, &change, expect)?;
+                git::folder::prepare(&project, db, expect, &options).map(Some)
+            } else {
+                git::prepare_delivery(&project, &change, expect, &options)
+            }
+        },
         |record, receipt, recovering| {
             verify_included(&Inbox::open_read_only(db)?, &project, id, expect)?;
+            if folder {
+                git::tested_candidate(&project, &task_change(record)?, expect)?;
+                return git::folder::deliver(
+                    &project,
+                    db,
+                    expect,
+                    receipt.context("missing folder receipt")?,
+                    recovering,
+                );
+            }
             git::deliver(
                 &project,
                 &task_change(record)?,

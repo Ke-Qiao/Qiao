@@ -51,6 +51,8 @@ impl Fixture {
             temp,
             db,
             project: Project {
+                workspace_kind: Default::default(),
+                shadow_repo: None,
                 root,
                 base,
                 branch: Some("refs/heads/main".into()),

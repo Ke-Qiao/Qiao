@@ -256,11 +256,11 @@ struct FlowView: View {
         let waiting = snapshot.tasksWaitingOnDependencies
         return Grid(alignment: .center, horizontalSpacing: metrics.columnGap, verticalSpacing: Space.s) {
             GridRow(alignment: .firstTextBaseline) {
-                if snapshot.project != nil { Text("基线") }
+                if let project = snapshot.project { Text(project.workspaceKind == .folder ? "原文件夹" : "基线") }
                 ForEach(Array(layout.columns.enumerated()), id: \.offset) { index, nodes in
                     Text(columnLabel(nodes, index: index, total: layout.columns.count))
                 }
-                if snapshot.project != nil { Text("合入") }
+                if let project = snapshot.project { Text(project.workspaceKind == .folder ? "交付" : "合入") }
             }
             .font(Typo.sectionHeader)
             .foregroundStyle(.secondary)
@@ -279,7 +279,8 @@ struct FlowView: View {
                     }
                 }
                 if let project = snapshot.project {
-                    GateCard(project: project, phase: gatePhase, width: metrics.gateWidth)
+                    GateCard(project: project, phase: gatePhase, width: metrics.gateWidth,
+                             checkMode: store.savedRunConfig?.effectiveCheckMode ?? store.selectedRun?.checkMode ?? .auto)
                         .anchorPreference(key: NodeAnchorKey.self, value: .bounds) { ["gate": $0] }
                 }
             }
@@ -790,21 +791,27 @@ private struct PierCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            HStack(spacing: Space.xs) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(Typo.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Text(project.displayBranch)
+            if project.workspaceKind == .folder {
+                Label(project.repoName, systemImage: "folder")
                     .font(Typo.callout.weight(.semibold))
+                Text("隔离副本").font(Typo.caption).foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: Space.xs) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(Typo.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(project.displayBranch)
+                        .font(Typo.callout.weight(.semibold))
+                        .lineLimit(1)
+                        .help(project.displayBranch)
+                }
+                Text(project.shortBase)
+                    .font(Typo.mono)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .help(project.displayBranch)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help(project.base)
             }
-            Text(project.shortBase)
-                .font(Typo.mono)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .help(project.base)
         }
         .padding(.horizontal, Space.s)
         .padding(.vertical, Space.s)
@@ -829,6 +836,7 @@ private struct GateCard: View {
     let project: ProjectWire
     let phase: Phase
     let width: CGFloat
+    let checkMode: CheckMode
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
@@ -880,6 +888,9 @@ private struct GateCard: View {
     }
 
     private var title: String {
+        if project.workspaceKind == .folder {
+            return phase == .ready ? "等待交付" : project.repoName
+        }
         switch phase {
         case .merged(let receipt): return "已交付 \(receipt.targetBranch ?? project.displayBranch)"
         case .ready: return "待合入 \(project.displayBranch)"
@@ -888,9 +899,15 @@ private struct GateCard: View {
     }
 
     private var subtitle: String {
+        if project.workspaceKind == .folder {
+            if case .merged(let receipt) = phase {
+                return receipt.mode == "export" ? "已另存为新文件夹" : "已应用到原文件夹"
+            }
+            if phase == .ready { return "检查已完成" }
+        }
         switch phase {
         case .merged(let receipt): return String((receipt.deliveredCommit ?? receipt.commit).prefix(7))
-        case .ready: return "测试已通过"
+        case .ready: return checkMode == .custom ? "测试已通过" : "检查已完成"
         case .awaitingReview: return "等待审查通过"
         case .waiting: return "等待集成校验"
         case .unconfigured: return "此流程未配置集成测试"

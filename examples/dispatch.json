@@ -4,7 +4,7 @@
       "id": "plan",
       "agent": "agy-cli",
       "role": "plan",
-      "instruction": "Assign only the work this request needs. Choose workers from the allowed agents in the dispatch contract. Give a prerequisite a task id and reference it in needs when a later worker requires its changes. Leave independent tasks parallel. Put the shared interface and acceptance criteria in the summary.",
+      "instruction": "Assign only the work this request needs. Choose workers from the allowed agents in the dispatch contract. Prefer codex for implementation when it is allowed and suitable. Give a prerequisite a task id and reference it in needs when a later worker requires its changes. Leave independent tasks parallel. Put the shared interface and acceptance criteria in the summary.",
       "dispatch": { "agents": ["codex", "claude", "agy-cli"], "max_tasks": 3 }
     },
     {
@@ -18,7 +18,7 @@
       "agent": "agy-cli",
       "role": "report",
       "needs": ["test"],
-      "instruction": "Summarize the tested changes, the check result and the candidate commit for the user."
+      "instruction": "用中文交付一份 Markdown 报告，按顺序使用两个独占一行的二级标题。先写「## 人话总结」：用日常语言说明改了什么、用户能看到什么、怎样亲手验收，以及还需留意什么。这里避免 Git 编号和工程术语。再写「## 专业技术报告」：列出改动文件、实现或架构要点、实际执行的检查及结果、边界情况和未验证项，方便工程师或 Gemini 继续解读。以提供的工作结果为依据，区分脚本测试、文件完整性检查和待用户验收的内容。"
     }
   ]
 }

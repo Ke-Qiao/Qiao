@@ -83,12 +83,13 @@ public enum QiaoSettingsCategory: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum SettingsSearchTopic: CaseIterable {
-    case workers, menuBar, workerProxy
+    case workers, menuBar, workerProxy, developerMode
     case appearance, launch, motion, backend, adapters, mcp, models, discovery, notifications, storage, templates, about
 
     private var keywords: String {
         switch self {
         case .workers: "算力节点 配对 工作机 平台 槽位 标签 worker hub pairing QR"
+        case .developerMode: "常规 开发者模式 工程控制 Git 脚本 developer mode"
         case .menuBar: "常规 菜单栏 常驻 微控 menu bar companion"
         case .appearance: "常规 外观 浅色 深色 跟随系统 appearance theme light dark"
         case .launch: "常规 启动时打开 默认页 主页 上次运行 launch destination last run home"
@@ -114,6 +115,7 @@ enum SettingsSearchTopic: CaseIterable {
 public struct QiaoSettingsView: View {
     @Bindable var store: WorkbenchStore
     private let ui: UIState?
+    var includesDeveloperMode = true
     @State private var selectedCategory: QiaoSettingsCategory
     @State private var searchQuery = ""
     @State private var copiedTag: String?
@@ -383,6 +385,15 @@ public struct QiaoSettingsView: View {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if includesDeveloperMode && matches(.developerMode) {
+            SettingsSectionGroup(title: nil) {
+                SettingsRow(title: "开发者模式", subtitle: "关闭时默认使用简洁人话模式，隐藏 Git 基线、脚本命令和底层运维选项；开启后展示完整工程控制。") {
+                    SettingsBooleanPill(isOn: $store.developerMode)
+                        .accessibilityLabel("开发者模式")
                 }
             }
         }

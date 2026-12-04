@@ -95,9 +95,11 @@ struct RunInspector: View {
 
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 9) {
                     if let project = store.snapshot?.project {
-                        row("仓库", project.repoName, help: project.root)
-                        row("分支", project.displayBranch)
-                        row("基线", project.shortBase, mono: true, help: project.base)
+                        row(project.workspaceKind == .folder ? "普通文件夹" : "仓库", project.repoName, help: project.root)
+                        if project.workspaceKind == .git && store.developerMode {
+                            row("分支", project.displayBranch)
+                            row("基线", project.shortBase, mono: true, help: project.base)
+                        }
                     }
                     if let snapshot = store.snapshot {
                         row("状态", store.isDriverHalted ? "已中断（执行器停止）" : RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label)
@@ -105,16 +107,22 @@ struct RunInspector: View {
                     if let driver = store.driverStatus {
                         row("执行器", driverLabel(driver))
                     }
-                    if !run.checkCommand.isEmpty {
-                        row("测试命令", PipelinePresets.displayCommand(run.checkCommand), mono: true)
+                    if store.developerMode {
+                        if !run.checkCommand.isEmpty {
+                            row("测试命令", PipelinePresets.displayCommand(run.checkCommand), mono: true)
+                        }
+                        row("工作目录", run.workDirPath.abbreviatingHome, mono: true, help: run.workDirPath)
                     }
-                    row("工作目录", run.workDirPath.abbreviatingHome, mono: true, help: run.workDirPath)
                 }
                 .font(.callout)
 
                 HStack(spacing: 8) {
-                    Button("显示数据库") { Platform.reveal(run.databasePath) }
-                    Button("显示工作目录") { Platform.reveal(run.workDirPath) }
+                    if store.developerMode {
+                        Button("显示数据库") { Platform.reveal(run.databasePath) }
+                        Button("显示工作目录") { Platform.reveal(run.workDirPath) }
+                    } else if let path = run.projectPath {
+                        Button("查看项目文件夹") { Platform.reveal(path) }
+                    }
                     if let url = run.pullRequestURL { Link("查看草稿 PR", destination: url) }
                     if let candidate = ReviewCandidate(approvedBranchIn: store), store.backendCapabilities.contains(.prDraft) {
                         Button("证据链 PR 预览…") { evidence = candidate }

@@ -37,11 +37,13 @@ enum ComposerOrchestrationMode: String, CaseIterable, Identifiable {
 
 struct ComposerSheet: View {
     @Bindable var store: WorkbenchStore
+    var projectLabels = ProjectFolderPicker.Labels.current
     var initialProjectPath: String? = nil
     var initialRequest: String = ""
     var initialTitle: String = ""
     var initialMode: String? = nil
     var initialCheck: [String]? = nil
+    var initialCheckMode: CheckMode? = nil
     var initialPreviewOptions: PreviewGateOptions? = nil
     var initialPipeline: PipelineWire? = nil
     var initialCapsule: ContextCapsuleWire? = nil
@@ -74,6 +76,9 @@ struct ComposerSheet: View {
     @State private var presetDraftSummary = ""
     @State private var presetSaveNotice: String?
 
+    @State private var checkMode: CheckMode = .auto
+    @State private var showsAdvancedVerification = false
+    @State private var workDirOverride: String?
     @State private var checkOverride: String?
     @State private var previewCommands = PreviewCommandDraft()
     @State private var checkSuggestion = RepositoryCheckSuggestion()
@@ -114,7 +119,7 @@ struct ComposerSheet: View {
 
                     if appendingTo == nil {
                         if showsProjectField {
-                            field(mode == .autoDesign ? "仓库（可选）" : "仓库") {
+                            field(mode == .autoDesign ? projectLabels.section + "（可选）" : projectLabels.section) {
                                 projectPicker
                                 if !projectPath.isEmpty {
                                     ProjectPlaybookControls(store: store, project: projectPath, enabled: $usePlaybook)
@@ -127,9 +132,17 @@ struct ComposerSheet: View {
                             orchestrationSection
                         }
 
-                        if showsCheckField {
-                            field("集成测试") {
-                                checkField
+                        if showsCheckField || (mode == .customPipeline && currentCustomPipeline.needsDriver) {
+                            field("验证方式") {
+                                if showsCheckField { VerificationModePicker(selection: $checkMode) }
+                                if store.developerMode {
+                                    advancedVerification
+                                } else {
+                                    DisclosureGroup("高级验证选项", isExpanded: $showsAdvancedVerification) { advancedVerification }
+                                        .onChange(of: checkMode, initial: true) { _, mode in
+                                            if mode == .custom { showsAdvancedVerification = true }
+                                        }
+                                }
                             }
                         }
 
@@ -186,7 +199,8 @@ struct ComposerSheet: View {
             if let initialPipeline {
                 loadPipeline(initialPipeline)
             }
-            if let initialCheck { checkOverride = PipelinePresets.displayCommand(initialCheck) }
+            if let initialCheck, !initialCheck.isEmpty { checkOverride = PipelinePresets.displayCommand(initialCheck) }
+            checkMode = initialCheckMode ?? .legacy(check: initialCheck ?? [])
             if let initialPreviewOptions { previewCommands = PreviewCommandDraft(initialPreviewOptions) }
             requestFocused = request.isEmpty
         }
@@ -283,7 +297,6 @@ struct ComposerSheet: View {
 
     private var projectPicker: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-        let hasAGYCoding = mode == .customPipeline && currentCustomPipeline.nodes.contains { $0.agent == "agy" && $0.role == "code" }
         return HStack(spacing: Space.m) {
             Image(systemName: projectPath.isEmpty ? "folder.badge.plus" : "folder.fill")
                 .font(.system(size: Typo.Size.title))
@@ -292,19 +305,15 @@ struct ComposerSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(
                     projectPath.isEmpty
-                        ? "选择一个 Git 仓库"
+                        ? projectLabels.title
                         : URL(fileURLWithPath: projectPath).lastPathComponent
                 )
                 .font(Typo.bodyEmphasis)
                 Group {
                     if !projectPath.isEmpty {
                         Text(projectPath.abbreviatingHome)
-                    } else if hasAGYCoding {
-                        Text("AGY 编码需要绑定 Git 仓库，才能创建隔离工作树")
-                    } else if mode == .autoDesign {
-                        Text("拖入仓库文件夹以启用隔离工作树和集成测试")
                     } else {
-                        Text("拖入仓库文件夹，或从本机项目中选择")
+                        Text(projectLabels.hint)
                     }
                 }
                 .font(Typo.caption)
@@ -342,7 +351,7 @@ struct ComposerSheet: View {
             }
 
             Button(projectPath.isEmpty ? "选择…" : "更改…") {
-                if let url = Platform.chooseDirectory(title: "选择 Git 仓库", message: "仓库需要至少有一次提交") {
+                if let url = ProjectFolderPicker.choose() {
                     setProject(url)
                 }
             }
@@ -359,7 +368,7 @@ struct ComposerSheet: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first else { return false }
+            guard let url = urls.first, (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
             setProject(url)
             return true
         } isTargeted: { isDropTargeted = $0 }
@@ -524,8 +533,8 @@ struct ComposerSheet: View {
         ] : [
             ("wand.and.stars", "拆分任务", "AGY CLI 安排分工和先后顺序"),
             ("arrow.triangle.branch", "执行子任务", "助手分别完成代码改动"),
-            ("checkmark.seal", "集成检查", "合并改动并运行测试"),
-            ("text.document", "汇报结果", "AGY CLI 总结改动与测试结果")
+            ("checkmark.seal", "验证结果", "按所选方式检查改动"),
+            ("text.document", "汇报结果", "总结改动和检查结果")
         ]
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -627,26 +636,20 @@ struct ComposerSheet: View {
         }
     }
 
-    private var checkField: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                TextField(configuredCheckLabel ?? "输入集成检查命令", text: Binding(get: { checkCommand }, set: { checkOverride = $0 }))
-                    .font(.system(size: 13, design: .monospaced))
-                    .textFieldStyle(.roundedBorder)
-                Menu {
-                    ForEach(["cargo test --offline", "swift test", "npm test", "pytest", "go test ./..."], id: \.self) { preset in
-                        Button(preset) { checkOverride = preset }
-                    }
-                } label: {
-                    Label("常用命令", systemImage: "list.bullet")
+    @ViewBuilder
+    private var advancedVerification: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            WorkDirectoryPicker(path: $workDirOverride, defaultLabel: "由 Qiao 创建", allowsReset: true)
+            if showsCheckField {
+                if checkMode == .custom {
+                    CustomCheckField(command: Binding(get: { checkCommand }, set: { checkOverride = $0 }))
+                } else if store.developerMode, let configuredCheckLabel, checkMode == .auto {
+                    Text(configuredCheckLabel).font(.caption).foregroundStyle(.secondary)
                 }
-                .controlSize(.small)
-                .fixedSize()
+                if store.backendCapabilities.contains(.previewArtifacts) {
+                    PreviewCommandFields(draft: $previewCommands)
+                }
             }
-            Text(configuredCheckLabel.map { "留空时\($0)。填写命令可覆盖本次检查。" }
-                 ?? (startImmediately ? "在合并后的工作树中执行，退出码为 0 视为通过。" : "可以在稍后启动后台执行器时填写。"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -659,9 +662,6 @@ struct ComposerSheet: View {
                         .accessibilityLabel("运行标题")
                 }
                 if mode != .singleTask {
-                    if showsCheckField, store.backendCapabilities.contains(.previewArtifacts) {
-                        PreviewCommandFields(draft: $previewCommands)
-                    }
                     Toggle("提交后立即启动后台执行器", isOn: $startImmediately)
                         .disabled(mode == .customPipeline && !currentCustomPipeline.needsDriver)
                     Toggle("执行前由我确认各代理所用模型", isOn: $requireModelChoice)
@@ -786,7 +786,6 @@ struct ComposerSheet: View {
 
     private var checkCommand: String {
         if let checkOverride { return checkOverride }
-        if configuredCheckLabel != nil { return "" }
         if mode == .customPipeline, let recommended = activeRecipe?.recommendedCheck {
             return PipelinePresets.displayCommand(recommended)
         }
@@ -834,10 +833,10 @@ struct ComposerSheet: View {
             case .invalid(let reason): return reason
             case .valid: break
             }
-            if currentCustomPipeline.requiresProject && projectPath.isEmpty { return "请为这条管线选择 Git 仓库。" }
+            if currentCustomPipeline.requiresProject && projectPath.isEmpty { return "请为这条管线选择项目文件夹。" }
         }
-        if showsCheckField && startImmediately && configuredCheckLabel == nil && (PipelinePresets.tokenizeCommand(checkCommand).first ?? "").isEmpty {
-            return "请填写集成测试命令，或关闭立即启动。"
+        if showsCheckField && startImmediately && checkMode.commandIsMissing(checkCommand) {
+            return "请填写自定义命令，或选择自动检查。"
         }
         return nil
     }
@@ -910,8 +909,9 @@ struct ComposerSheet: View {
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
                         dispatch: autoDispatch.overrideForAutoRun(hasProject: !projectPath.isEmpty),
-                        checkCommand: projectPath.isEmpty ? [] : PipelinePresets.tokenizeCommand(checkCommand),
-                        previewOptions: previewOptions,
+                        checkCommand: projectPath.isEmpty ? [] : checkMode.arguments(checkCommand),
+                        checkMode: projectPath.isEmpty ? .auto : checkMode,
+                        workDirOverride: workDirOverride, previewOptions: previewOptions,
                         requireModelChoice: requireModelChoice,
                         contextCapsule: capsule, disablePlaybook: !usePlaybook,
                         autoStartDriver: startImmediately
@@ -928,8 +928,9 @@ struct ComposerSheet: View {
                         pipeline: pipe,
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
-                        checkCommand: showsCheckField ? PipelinePresets.tokenizeCommand(checkCommand) : [],
-                        previewOptions: previewOptions,
+                        checkCommand: showsCheckField ? checkMode.arguments(checkCommand) : [],
+                        checkMode: showsCheckField ? checkMode : .auto,
+                        workDirOverride: workDirOverride, previewOptions: previewOptions,
                         requireModelChoice: requireModelChoice,
                         contextCapsule: capsule, disablePlaybook: !usePlaybook,
                         autoStartDriver: startImmediately
@@ -1196,6 +1197,96 @@ private struct SavedTemplateChip: View {
     }
 }
 
+enum ProjectFolderPicker {
+    struct Labels {
+        let section: String
+        let title: String
+        let hint: String
+        static let current = Self(section: "项目文件夹", title: ProjectFolderPicker.title, hint: ProjectFolderPicker.message)
+    }
+    static let title = "选择项目文件夹"
+    static let message = "支持普通文件夹（隔离副本 + 自动备份，不生成 .git）或 Git 仓库"
+
+    @MainActor static func choose() -> URL? {
+        Platform.chooseDirectory(title: title, message: message)
+    }
+}
+
+extension CheckMode {
+    var title: String {
+        switch self {
+        case .auto: "自动检查（推荐）"
+        case .aiReviewOnly: "仅 AI 审查（免测试命令）"
+        case .custom: "自定义命令"
+        }
+    }
+
+    func arguments(_ command: String) -> [String] {
+        guard self == .custom, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        return PipelinePresets.tokenizeCommand(command, preservingShellSyntax: true)
+    }
+
+    func commandIsMissing(_ command: String) -> Bool {
+        self == .custom && arguments(command).first?.isEmpty != false
+    }
+}
+
+struct VerificationModePicker: View {
+    @Binding var selection: CheckMode
+
+    var body: some View {
+        Picker("验证方式", selection: $selection) {
+            ForEach(CheckMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+        }
+        .labelsHidden()
+        .fixedSize()
+    }
+}
+
+struct CustomCheckField: View {
+    @Binding var command: String
+
+    var body: some View {
+        HStack {
+            TextField("输入自定义命令，例如 npm run lint && npm test", text: $command)
+                .textFieldStyle(.roundedBorder)
+                .font(.callout.monospaced())
+                .accessibilityLabel("自定义检查命令")
+            Menu("常用命令") {
+                ForEach(["cargo test --offline", "swift test", "npm test", "pytest", "go test ./..."], id: \.self) { preset in
+                    Button(preset) { command = preset }
+                }
+            }
+            .fixedSize()
+        }
+    }
+}
+
+private struct WorkDirectoryPicker: View {
+    @Binding var path: String?
+    let defaultLabel: String
+    let allowsReset: Bool
+
+    var body: some View {
+        HStack(spacing: Space.s) {
+            Text("工作副本位置").font(.callout)
+            Text(path?.abbreviatingHome ?? defaultLabel)
+                .font(.caption.monospaced())
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if allowsReset, path != nil {
+                Button("恢复默认") { path = nil }
+            }
+            Button("更改…") {
+                if let url = Platform.chooseDirectory(title: "选择工作副本存放位置", message: "请选择项目文件夹以外的位置") {
+                    path = url.path(percentEncoded: false)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Start Driver
 
 struct StartDriverSheet: View {
@@ -1204,97 +1295,80 @@ struct StartDriverSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var workDir = ""
+    @State private var checkMode: CheckMode = .auto
     @State private var checkCommand = ""
     @State private var previewCommands = PreviewCommandDraft()
-    @State private var configuredCheckLabel: String?
+    @State private var showsAdvanced = false
+
+    private var hasIntegrator: Bool {
+        store.snapshot?.tasks.contains(where: \.isIntegrator) == true
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("启动后台执行器")
-                    .font(.title3.weight(.semibold))
-                Text("后台执行器会启动本机代理。包含集成节点时，它会在合并后的工作树中测试。关闭 Qiao 后它仍会继续工作。")
+                Text("启动后台执行器").font(.title3.weight(.semibold))
+                Text("Qiao 会在独立的工作空间里处理任务。关闭 Qiao 后，任务仍会继续。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if hasIntegrator {
+                SectionLabel("验证方式")
+                VerificationModePicker(selection: $checkMode)
+            }
 
-            VStack(alignment: .leading, spacing: 8) {
-                SectionLabel("工作树位置")
-                HStack {
-                    Text(workDir.isEmpty ? "未选择" : workDir.abbreviatingHome)
-                        .font(.system(size: 12, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("更改…") {
-                        if let url = Platform.chooseDirectory(title: "选择工作树存放位置", message: "必须位于目标仓库之外") {
-                            workDir = url.path(percentEncoded: false)
-                        }
+            if store.developerMode {
+                advancedVerification
+            } else {
+                DisclosureGroup("高级验证选项", isExpanded: $showsAdvanced) { advancedVerification }
+                    .onChange(of: checkMode, initial: true) { _, mode in
+                        if mode == .custom { showsAdvanced = true }
                     }
-                }
-                .padding(10)
-                .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             }
-
-            if store.backendCapabilities.contains(.previewArtifacts), store.snapshot?.tasks.contains(where: \.isIntegrator) == true {
-                PreviewCommandFields(draft: $previewCommands)
-            }
-
-            if requiresCheck || !checkCommand.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    SectionLabel("集成测试命令")
-                    TextField(configuredCheckLabel ?? "输入集成检查命令", text: $checkCommand)
-                        .font(.system(size: 13, design: .monospaced))
-                        .textFieldStyle(.roundedBorder)
-                    if requiresCheck && configuredCheckLabel == nil && PipelinePresets.tokenizeCommand(checkCommand).isEmpty {
-                        Text("这次运行包含集成节点，需要一条测试命令。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-            }
-
             HStack {
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("启动") {
-                    let args = PipelinePresets.tokenizeCommand(checkCommand)
+                    let mode: CheckMode = hasIntegrator ? checkMode : .auto
                     Task {
                         guard store.selectedRunID == run.id else { dismiss(); return }
-                        await store.startDriver(overrideWorkDir: workDir, overrideCheck: args,
-                                                overridePreviewOptions: store.backendCapabilities.contains(.previewArtifacts)
+                        await store.startDriver(overrideWorkDir: workDir, overrideCheck: mode.arguments(checkCommand),
+                                                checkMode: mode, overridePreviewOptions: store.backendCapabilities.contains(.previewArtifacts)
                                                     ? previewCommands.options : .init())
                         dismiss()
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(store.selectedRunID != run.id || store.isPerformingAction
-                    || workDir.isEmpty || (requiresCheck && configuredCheckLabel == nil && PipelinePresets.tokenizeCommand(checkCommand).isEmpty))
+                .disabled(store.selectedRunID != run.id || store.isPerformingAction || workDir.isEmpty
+                    || (hasIntegrator && checkMode.commandIsMissing(checkCommand)))
             }
         }
         .padding(24)
         .frame(width: 500)
         .onAppear {
-            if store.selectedRunID == run.id {
-                workDir = store.savedRunConfig?.workDir ?? run.workDirPath
-                checkCommand = PipelinePresets.displayCommand(store.savedRunConfig?.check ?? run.checkCommand)
-                previewCommands = PreviewCommandDraft(store.savedRunConfig?.previewOptions ?? run.previewOptions)
-                if let path = store.snapshot?.project?.root ?? run.projectPath {
-                    configuredCheckLabel = store.checkSuggestion(forProjectPath: path).configurationFile.map { "使用 \($0) 的检查步骤" }
-                }
-            }
-        }
-        .task(id: run.id) {
-            if requiresCheck, configuredCheckLabel == nil, (try? await store.extractPipelineDraft(for: run))?.integratorsHaveChecks == true {
-                configuredCheckLabel = "使用管线节点的检查步骤"
-            }
+            guard store.selectedRunID == run.id else { return }
+            let config = store.savedRunConfig
+            workDir = config?.workDir ?? run.workDirPath
+            let saved = config?.check ?? run.checkCommand
+            checkMode = (config?.effectiveCheckMode ?? run.checkMode).editorSelection(check: saved)
+            let project = store.snapshot?.project?.root ?? run.projectPath
+            checkCommand = saved.isEmpty ? (project.map { store.checkSuggestion(forProjectPath: $0).command } ?? "")
+                : PipelinePresets.displayCommand(saved)
+            previewCommands = PreviewCommandDraft(config?.previewOptions ?? run.previewOptions)
         }
     }
 
-    private var requiresCheck: Bool {
-        store.snapshot?.tasks.contains { $0.isIntegrator && $0.status == "queued" } ?? false
+    private var advancedVerification: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            WorkDirectoryPicker(path: Binding(get: { workDir }, set: { workDir = $0 ?? run.workDirPath }),
+                                defaultLabel: run.workDirPath, allowsReset: false)
+            if hasIntegrator {
+                if checkMode == .custom { CustomCheckField(command: $checkCommand) }
+                if store.backendCapabilities.contains(.previewArtifacts) { PreviewCommandFields(draft: $previewCommands) }
+            }
+        }
     }
 }

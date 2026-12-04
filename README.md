@@ -1,6 +1,6 @@
 # Qiao 本地多 Agent 工作台
 
-Qiao 用 Rust 把一个本地 Git 项目交给多个 Agent 协作。默认管线由 Antigravity CLI（AGY）规划和汇报，Claude Code 和 Codex 并行改代码，Qiao 组合提交并独立运行测试。三个 CLI 共用同一执行器，都可以规划、派工、编码、审查或汇报。编译、派单和测试都可在没有 hcom 和 Magpie 服务的环境中进行。
+Qiao 可以在普通文件夹或 Git 仓库上工作。默认由 Antigravity CLI（AGY）规划，按任务选择 Codex 或其他获准的 Agent 实现。Qiao 在隔离副本中合并并检查改动，AGY 给出人话总结和专业技术报告。三个 CLI 共用同一执行器，都可以规划、派工、编码、审查或汇报。编译、派单和测试都可在没有 hcom 和 Magpie 服务的环境中进行。
 
 ## 构建
 
@@ -31,7 +31,7 @@ RUN_DIR="$(mktemp -d)"
 
 ## 运行一个协作项目
 
-下面的 `PROJECT` 是已有首个提交的目标仓库。运行数据库和各个临时工作目录放在目标仓库之外。每次新管线使用一个新数据库。示例里的测试命令适用于 Rust 项目，请换成目标项目自己的集成测试。
+把 `PROJECT` 换成项目文件夹的绝对路径。普通文件夹也可以直接选用。每次运行使用新的数据库，数据库和工作副本放在项目之外。
 
 ```sh
 QIAO="$PWD/target/debug/qiao"
@@ -39,11 +39,11 @@ PROJECT=/absolute/path/to/project
 RUN_DIR="$(mktemp -d)"
 DB="$RUN_DIR/run.sqlite"
 
-"$QIAO" --db "$DB" pipeline --file examples/team.json --project "$PROJECT" "实现服务状态页"
-"$QIAO" --db "$DB" start --project "$PROJECT" --work-dir "$RUN_DIR/work" -- cargo test --offline
+"$QIAO" --db "$DB" submit-auto --project "$PROJECT" "实现服务状态页"
+"$QIAO" --db "$DB" start
 ```
 
-启动后，后台会自动执行规划和汇报。两个编码节点从同一个 Git 提交开始，集成节点在第三个工作目录运行指定测试。关闭发起命令的终端后仍会运行。`driver` 查询后台状态。
+启动后，后台自动派工并识别项目测试。没有测试配置时，集成器检查合并和文件完整性，并把结果交给 AGY 汇报。关闭终端后仍会继续运行。普通文件夹在批准交付时才会更新，也可将结果导出到新文件夹。[检查方式、交付与备份](docs/backend-api.md#普通文件夹与自动检查)
 
 ```sh
 "$QIAO" --db "$DB" snapshot
@@ -66,7 +66,7 @@ DB="$RUN_DIR/run.sqlite"
 "$QIAO" project-runs --project "$PROJECT" --library "$RUNS_DIR"
 ```
 
-未指定数据库路径时，Qiao 在当前仓库的 Git 管理目录中使用 `qiao/run.sqlite`，在仓库外使用当前目录的 `.qiao/run.sqlite`。跨进程和桌面插件推荐传入同一个绝对路径。
+未指定数据库路径时，Qiao 在当前仓库的 Git 管理目录中使用 `qiao/run.sqlite`，普通文件夹则使用 Qiao 私有的运行库。跨进程和桌面插件推荐传入同一个绝对路径。
 
 默认模板提交时会返回节点名称与编号的对应表。整次运行完成后，用 `review <集成节点编号>` 查看补丁和测试日志。下面的 `--expect` 和 `--review-revision` 必须分别取自**同一份审查回复**的 `commit` 和 `review_revision`；若版本为 `null`，该结果还不能批准。
 
@@ -97,6 +97,6 @@ DB="$RUN_DIR/run.sqlite"
 
 **运行时选模型。** 如果想逐个选择原生任务使用的模型，提交管线后先运行 `qiao --db "$DB" model-policy manual`，再启动后台。用 `model-policy` 查看待选任务，然后执行 `select-model <任务编号> --expected-attempt <尝试编号> --model "$CHOSEN_MODEL"`。为 Codex 或 Claude 使用 Magpie 模型组时，可将控制客户端和执行器的 `QIAO_MAGPIE_BIN` 指向已有 Magpie CLI。每个 Agent 获取各自的可见选项。[接口与目录来源](docs/backend-api.md) · [真实单边重试验收](docs/failed-branch-retry.md)
 
-希望由 AGY 根据需求决定派给谁时，将提交命令的模板换成 `examples/dispatch.json`。例如，纯后端修复可以只生成一个 Codex 任务。用 `snapshot` 查看新节点和依赖，用 `inventory` 查看当前运行的任务、已连接的 MCP 宿主和本机工具。[动态派单示例](examples/dispatch.json)
+`submit-auto` 使用 `examples/dispatch.json`。例如，纯后端修复可以只生成一个 Codex 任务。用 `snapshot` 查看新节点和依赖，用 `inventory` 查看当前运行的任务、已连接的 MCP 宿主和本机工具。[动态派单示例](examples/dispatch.json)
 
 [真实运行验收记录](docs/acceptance.md) · [施工方案](docs/implementation-plan.md) · [示例管线](examples/team.json) · [源码复用与许可](docs/upstream.md)

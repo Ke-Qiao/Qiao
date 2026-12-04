@@ -402,7 +402,7 @@ pub struct Analytics {
 }
 
 pub fn project(project: &Path, library: &Path) -> Result<Analytics> {
-    let project = crate::git::project(project)?.root;
+    let project = crate::git::workspace_root(project)?;
     let scan = project_runs::scan(Some(&project), library, |_, db, _| {
         db.consistent_read(|| {
             let history = History::read(db)?;

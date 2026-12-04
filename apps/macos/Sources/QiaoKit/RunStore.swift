@@ -31,6 +31,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var workDirPath: String
     public var projectPath: String?
     public var checkCommand: [String]
+    public var checkMode: CheckMode
     public var previewOptions: PreviewGateOptions
     public var pullRequestURL: URL?
     public var originalRequest: String?
@@ -51,6 +52,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         workDirPath: String,
         projectPath: String?,
         checkCommand: [String],
+        checkMode: CheckMode? = nil,
         previewOptions: PreviewGateOptions = .init(),
         originalRequest: String? = nil,
         createdAt: Date = Date(),
@@ -66,7 +68,8 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.databasePath = databasePath
         self.workDirPath = workDirPath
         self.projectPath = projectPath
-        self.checkCommand = checkCommand
+        self.checkMode = checkMode ?? .legacy(check: checkCommand)
+        self.checkCommand = self.checkMode == .aiReviewOnly ? [] : checkCommand
         self.previewOptions = previewOptions
         self.originalRequest = originalRequest
         self.createdAt = createdAt
@@ -81,7 +84,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, title, databasePath, workDirPath, projectPath, checkCommand, originalRequest, createdAt
         case lastKnownStatus, isApproved, isPinned, isUnread, isArchived, isImported
-        case sidebarStatus, lastViewedAt, previewOptions, pullRequestURL
+        case sidebarStatus, lastViewedAt, previewOptions, pullRequestURL, checkMode
     }
 
     public init(from decoder: any Decoder) throws {
@@ -92,6 +95,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         workDirPath = try c.decode(String.self, forKey: .workDirPath)
         projectPath = try c.decodeIfPresent(String.self, forKey: .projectPath)
         checkCommand = try c.decodeIfPresent([String].self, forKey: .checkCommand) ?? []
+        checkMode = try c.decodeIfPresent(CheckMode.self, forKey: .checkMode) ?? .legacy(check: checkCommand)
         previewOptions = try c.decodeIfPresent(PreviewGateOptions.self, forKey: .previewOptions) ?? .init()
         pullRequestURL = try c.decodeIfPresent(URL.self, forKey: .pullRequestURL)
         originalRequest = try c.decodeIfPresent(String.self, forKey: .originalRequest)
@@ -340,7 +344,7 @@ public enum PipelinePresets {
         return ""
     }
 
-    public static func tokenizeCommand(_ raw: String) -> [String] {
+    public static func tokenizeCommand(_ raw: String, preservingShellSyntax: Bool = false) -> [String] {
         var tokens: [String] = []
         var current = ""
         var hasToken = false
@@ -368,6 +372,11 @@ public enum PipelinePresets {
                 hasToken = true
                 inDoubleQuote.toggle()
                 continue
+            }
+            // A shell expression must keep its original quoting and operator boundaries.
+            if preservingShellSyntax && !inSingleQuote
+                && ((!inDoubleQuote && ("&|;<>*?()~".contains(ch) || ch.isNewline)) || "$`".contains(ch)) {
+                return ["/bin/sh", "-c", raw]
             }
             if ch.isWhitespace && !inSingleQuote && !inDoubleQuote {
                 if hasToken {
@@ -399,6 +408,21 @@ public enum PipelinePresets {
     }
 }
 
+/// Live windows share this preference. Preview stores keep an in-memory copy.
+@MainActor @Observable
+private final class DeveloperModePreference {
+    static let standard = DeveloperModePreference(defaults: .standard)
+    let defaults: UserDefaults?
+    var enabled: Bool {
+        didSet { defaults?.set(enabled, forKey: WorkbenchStore.developerModeKey) }
+    }
+
+    init(defaults: UserDefaults?) {
+        self.defaults = defaults
+        self.enabled = defaults?.bool(forKey: WorkbenchStore.developerModeKey) ?? false
+    }
+}
+
 // MARK: - Observable MainActor Workbench Coordinator
 
 @Observable
@@ -406,6 +430,12 @@ public enum PipelinePresets {
 public final class WorkbenchStore {
     public static let runsIndexChangedNotification = Notification.Name("io.qiao.runsIndexChanged")
     public static let externalDiscoveryEnabledKey = "io.qiao.externalDiscoveryEnabled"
+    public static let developerModeKey = "io.qiao.developerMode"
+    private let developerPreference: DeveloperModePreference
+    public var developerMode: Bool {
+        get { developerPreference.enabled }
+        set { developerPreference.enabled = newValue }
+    }
     public static let launchDestinationKey = "io.qiao.launchDestination"
     public static let lastRunDestination = "lastRun"
 
@@ -542,6 +572,13 @@ public final class WorkbenchStore {
         }
         self.storageRootURL = baseDir
         self.preferences = preferences
+        if preview {
+            self.developerPreference = DeveloperModePreference(defaults: nil)
+        } else if preferences === UserDefaults.standard {
+            self.developerPreference = .standard
+        } else {
+            self.developerPreference = DeveloperModePreference(defaults: preferences)
+        }
         self.indexFileURL = baseDir.appendingPathComponent("runs-index.json")
         self.ignoredDatabasesURL = baseDir.appendingPathComponent("ignored-databases.json")
         self.isPreview = preview

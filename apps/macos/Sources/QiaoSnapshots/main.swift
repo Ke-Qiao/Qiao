@@ -338,7 +338,7 @@ MainActor.assumeIsolated {
         do {
             let store = DemoData.makeStore(.review)
             render("15-settings-\(suffix)", size: CGSize(width: 820, height: 600), dark: dark, window: false) {
-                QiaoSettingsView(store: store, initialCategory: .general)
+                DemoData.generalSettingsBaseline(store)
             }
         }
         // 16. Magpie-style Settings window (Models + Agents/MCP capsules)

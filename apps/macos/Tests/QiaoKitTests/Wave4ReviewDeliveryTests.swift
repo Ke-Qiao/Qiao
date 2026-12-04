@@ -101,9 +101,13 @@ struct Wave4ReviewDeliveryTests {
         _ = try await client.createPR(project: "/repo", task: 9, expect: "abc", reviewRevision: 5, targetBranch: "topic")
         _ = try await client.createPR(project: "/repo", task: 9, expect: "abc", reviewRevision: 5, targetBranch: "topic",
                                       baseBranch: "release", push: true, dryRun: false)
+        _ = try await client.start(projectPath: "/folder", workDirPath: "/work", check: ["make", "lint"], checkMode: .auto)
+        _ = try await client.start(projectPath: "/folder", workDirPath: "/work", check: ["make", "lint"], checkMode: .aiReviewOnly)
         let calls = try String(contentsOf: root.appendingPathComponent("db.calls"), encoding: .utf8)
             .split(separator: "\n").map { try #require(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
-        try #require(calls.count == 4)
+        try #require(calls.count == 6)
+        #expect(calls[4]["check_mode"] as? String == "auto" && calls[4]["check"] as? [String] == ["make", "lint"])
+        #expect(calls[5]["check_mode"] as? String == "ai_review_only" && calls[5]["check"] as? [String] == [])
         #expect(calls[0]["snapshot_command"] == nil && calls[0]["preview_command"] == nil)
         #expect(calls[1]["snapshot_command"] as? [String] == ["./capture screens", "{out_dir}"])
         #expect(calls[1]["preview_command"] as? [String] == ["./smoke", "two words"])
@@ -186,15 +190,17 @@ struct Wave4ReviewDeliveryTests {
         store.resolvedExecutableURL = try compiledHelper()
         let gates = PreviewGateOptions(snapshotCommand: ["./capture", "{out_dir}"], snapshotDir: "{out_dir}/ui",
                                        previewCommand: ["./probe", "two words"])
+        let chosenWorkDir = root.appendingPathComponent("chosen work").path
         for automatic in [false, true] {
             if automatic {
                 try await store.createAutoOrchestratedRun(title: "Auto", request: "Check preview", projectPath: repo.path,
-                    checkCommand: ["make", "test"], previewOptions: gates, autoStartDriver: false)
+                    checkCommand: ["make", "test"], workDirOverride: chosenWorkDir, previewOptions: gates, autoStartDriver: false)
             } else {
                 try await store.createPipelineRun(title: "Custom", pipeline: PipelinePresets.teamPipeline, request: "Check preview",
-                    projectPath: repo.path, checkCommand: ["make", "test"], previewOptions: gates, autoStartDriver: false)
+                    projectPath: repo.path, checkCommand: ["make", "test"], workDirOverride: chosenWorkDir, previewOptions: gates, autoStartDriver: false)
             }
             let record = try #require(store.selectedRun)
+            #expect(record.workDirPath == chosenWorkDir)
             let encoded = try JSONEncoder().encode(record)
             #expect(try JSONDecoder().decode(RunRecord.self, from: encoded).previewOptions == gates)
             var old = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])

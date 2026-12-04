@@ -347,6 +347,8 @@ impl Inbox {
         ensure!(
             self.project()?.as_ref() == Some(before)
                 && before.root == after.root
+                && before.workspace_kind == after.workspace_kind
+                && before.git_root()? == after.git_root()?
                 && before.branch == after.branch,
             "project changed during verification"
         );

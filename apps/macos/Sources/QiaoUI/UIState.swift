@@ -151,6 +151,7 @@ public final class SplitPane: Identifiable {
 
         if let sourceStore, sourceStore.isPreview {
             let previewStore = WorkbenchStore(preview: true, persistsIndex: false)
+            previewStore.developerMode = sourceStore.developerMode
             previewStore.resolvedExecutableURL = sourceStore.resolvedExecutableURL
             previewStore.runs = [run]
             previewStore.selectedRunID = run.id
@@ -200,6 +201,7 @@ public final class UIState {
     public var prefilledProjectPath: String?
     public var prefilledRequest: String = ""
     public var prefilledOrchestrationMode: String?
+    var prefilledCheckMode: CheckMode?
     var prefilledCheck: [String]?
     var prefilledPreviewOptions: PreviewGateOptions?
     var prefilledPipeline: PipelineWire?
@@ -374,6 +376,7 @@ public final class UIState {
         initialRequest: String = "",
         initialMode: String? = nil,
         initialCheck: [String]? = nil,
+        checkMode: CheckMode? = nil,
         previewOptions: PreviewGateOptions? = nil,
         initialPipeline: PipelineWire? = nil,
         contextCapsule: ContextCapsuleWire? = nil
@@ -389,6 +392,7 @@ public final class UIState {
         prefilledRequest = initialRequest
         prefilledOrchestrationMode = initialMode
         prefilledCheck = initialCheck
+        prefilledCheckMode = checkMode
         prefilledPreviewOptions = previewOptions
         prefilledPipeline = initialPipeline
         prefilledCapsule = contextCapsule
@@ -414,7 +418,7 @@ public final class UIState {
                 let draft = try await store.draftForRerun(run)
                 guard requestID == composerRequestID else { return }
                 openComposer(forProjectPath: draft.projectPath, initialRequest: draft.request, initialMode: "custom",
-                             initialCheck: draft.checkCommand, previewOptions: draft.previewOptions, initialPipeline: draft.pipeline)
+                             initialCheck: draft.checkCommand, checkMode: draft.checkMode, previewOptions: draft.previewOptions, initialPipeline: draft.pipeline)
             } catch {
                 if requestID == composerRequestID { store.bannerErrorMessage = error.localizedDescription }
             }

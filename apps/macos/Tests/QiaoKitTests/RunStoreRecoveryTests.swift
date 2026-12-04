@@ -13,7 +13,7 @@ struct RunStoreRecoveryTests {
         let store = WorkbenchStore(customStorageRoot: root.appendingPathComponent("Qiao"))
         try await store.createPipelineRun(
             title: "Retained project", pipeline: PipelinePresets.dynamicDispatchPipeline(),
-            request: "test", projectPath: project.path, checkCommand: [], autoStartDriver: true
+            request: "test", projectPath: project.path, checkCommand: [], checkMode: .custom, autoStartDriver: true
         )
         let record = try #require(store.selectedRun)
         #expect(store.runs.count == 1)

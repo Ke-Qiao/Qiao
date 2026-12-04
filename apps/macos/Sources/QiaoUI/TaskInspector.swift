@@ -647,6 +647,9 @@ struct TaskInspector: View {
                 .padding(.horizontal, Space.m)
                 .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
+        case .text(let text) where task.role == "report" || task.nodeKey == "report":
+            ReportCard(report: ReportPresentation(markdown: text), ui: ui)
+                .id(task.id)
         case .text(let text):
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel("完成的工作内容")

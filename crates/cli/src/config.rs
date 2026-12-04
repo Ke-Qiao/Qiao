@@ -50,6 +50,7 @@ pub struct Config {
     pub concurrency: Option<u32>,
     pub retry_policy: Option<RetryPolicy>,
     pub checks: Option<Vec<CheckStep>>,
+    pub check_mode: Option<crate::CheckMode>,
     pub worktree_setup: Option<WorktreeSetup>,
     pub worker_proxy: Option<String>,
     pub worker_no_proxy: Option<String>,

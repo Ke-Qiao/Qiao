@@ -174,6 +174,8 @@ mod tests {
         let db = temp.path().join("first.sqlite");
         let other = temp.path().join("other.sqlite");
         let project = Project {
+            workspace_kind: Default::default(),
+            shadow_repo: None,
             root: temp.path().to_owned(),
             base: "0".repeat(40),
             branch: Some("main".into()),
