@@ -5,6 +5,7 @@ import Observation
 @MainActor
 public final class ProjectCoordinationStore {
     public var statusByProject: [String: CoordStatusResponseWire] = [:]
+    public var briefByProject: [String: CoordBriefResponseWire] = [:]
     public var collisionsByProject: [String: CoordCollisionsResponseWire] = [:]
     public var queueByProject: [String: CoordQueueResponseWire] = [:]
     public var ticketsByProject: [String: [CoordTicketRecordWire]] = [:]
@@ -19,6 +20,10 @@ public final class ProjectCoordinationStore {
 
     public func status(for projectPath: String) -> CoordStatusResponseWire? {
         statusByProject[Self.projectKey(for: projectPath)]
+    }
+
+    public func brief(for projectPath: String) -> CoordBriefResponseWire? {
+        briefByProject[Self.projectKey(for: projectPath)]
     }
 
     public func collisionsReport(for projectPath: String) -> CoordCollisionsResponseWire? {
@@ -77,6 +82,7 @@ public final class ProjectCoordinationStore {
 
     public func reset() {
         statusByProject = [:]
+        briefByProject = [:]
         collisionsByProject = [:]
         queueByProject = [:]
         ticketsByProject = [:]
@@ -116,16 +122,18 @@ extension WorkbenchStore {
         defer { coordination.isLoadingByProject[key] = false }
 
         async let st = backendCapabilities.contains(.coordStatus) ? (try? client.coordStatus(project: projectPath)) : nil
+        async let br = backendCapabilities.contains(.coordBrief) ? (try? client.coordBrief(project: projectPath)) : nil
         async let cols = backendCapabilities.contains(.coordCollisions) ? (try? client.coordCollisions(project: projectPath)) : nil
         async let queue = backendCapabilities.contains(.coordQueue) ? (try? client.coordQueue(project: projectPath, includeTerminal: true)) : nil
         async let tks = backendCapabilities.contains(.coordTickets) ? (try? client.ticketList(project: projectPath, includeTerminal: false)) : nil
 
-        let (statusResult, collisionsResult, queueResult, ticketsResult) = await (st, cols, queue, tks)
+        let (statusResult, briefResult, collisionsResult, queueResult, ticketsResult) = await (st, br, cols, queue, tks)
         let unsupported = await client.unsupportedCapabilities
         guard activeClient === client else { return }
         if !unsupported.isEmpty { backendCapabilities.subtract(unsupported) }
 
         if let statusResult { coordination.statusByProject[key] = statusResult }
+        if let briefResult { coordination.briefByProject[key] = briefResult }
         if let collisionsResult { coordination.collisionsByProject[key] = collisionsResult }
         if let queueResult { coordination.queueByProject[key] = queueResult }
         if let ticketsResult { coordination.ticketsByProject[key] = ticketsResult }
@@ -258,5 +266,126 @@ extension WorkbenchStore {
         await refreshProjectCoordination(for: projectPath, using: client)
         await refreshRun(using: client, full: true)
         return res?.progressed ?? false
+    }
+
+    @discardableResult
+    public func resolveDeliveryConflictWithAgent(
+        projectPath: String,
+        entry: Int64,
+        agent: String,
+        model: String? = nil,
+        reasoningEffort: String? = nil
+    ) async throws -> CoordDeliveryEntryWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.coordResolve(
+            project: projectPath,
+            entry: entry,
+            agent: agent,
+            model: model,
+            reasoningEffort: reasoningEffort
+        )
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return updated
+    }
+
+    @discardableResult
+    public func reorderDeliveryQueue(
+        projectPath: String,
+        targetRef: String,
+        order: [Int64]
+    ) async throws -> CoordQueueResponseWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.coordReorder(project: projectPath, targetRef: targetRef, order: order)
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return updated
+    }
+
+    @discardableResult
+    public func expandTaskScope(
+        projectPath: String,
+        taskID: Int64,
+        paths: [String] = [],
+        allowAll: Bool = true
+    ) async throws -> CoordExpandScopeResponseWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.coordExpandScope(task: taskID, paths: paths, allowAll: allowAll)
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        await refreshRun(using: client, full: true)
+        return updated
+    }
+
+    @discardableResult
+    public func submitProjectTicket(
+        projectPath: String,
+        title: String? = nil,
+        request: String,
+        expectedPaths: [String] = [],
+        priority: TicketPriorityWire = .normal,
+        triageMode: TriageModeWire = .auto,
+        dryRun: Bool = false
+    ) async throws -> TicketSubmitResponseWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let response = try await client.ticketSubmit(
+            project: projectPath,
+            title: title,
+            request: request,
+            expectedPaths: expectedPaths,
+            priority: priority,
+            triageMode: triageMode,
+            dryRun: dryRun
+        )
+        guard activeClient === client else { return response }
+        if !dryRun {
+            await refreshProjectCoordination(for: projectPath, using: client)
+        }
+        return response
+    }
+
+    @discardableResult
+    public func resolveProjectTicket(
+        projectPath: String,
+        ticketID: Int64,
+        action: TicketResolveActionWire,
+        after: String? = nil,
+        into: Int64? = nil
+    ) async throws -> CoordTicketRecordWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.ticketResolve(
+            project: projectPath,
+            ticketID: ticketID,
+            action: action,
+            after: after,
+            into: into
+        )
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return updated
+    }
+
+    @discardableResult
+    public func cancelProjectTicket(
+        projectPath: String,
+        ticketID: Int64
+    ) async throws -> CoordTicketRecordWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.ticketCancel(project: projectPath, ticketID: ticketID)
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return updated
     }
 }

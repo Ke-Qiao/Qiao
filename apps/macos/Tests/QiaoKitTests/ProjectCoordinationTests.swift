@@ -252,4 +252,76 @@ struct ProjectCoordinationTests {
             #expect(!coordStore.hasVisibleBadge(for: "/tmp/other"))
         }
     }
+
+    @Test func decodesPhase2BriefTicketSubmitAndExpandScopeWireJSON() throws {
+        let briefJSON = #"""
+        {
+          "project_id": "abcd1234",
+          "common_dir": "/tmp/demo/.git",
+          "head_oid": "1234567890abcdef",
+          "head_branch": "refs/heads/main",
+          "active_runs": [
+            {
+              "run_uuid": "run-1",
+              "request_summary": "Add auth middleware",
+              "run_status": "running",
+              "relation_mode": "alternative",
+              "target_ref": "refs/heads/main",
+              "expected_paths": ["src/auth.rs"],
+              "observed_paths": ["src/auth.rs"],
+              "locked_contracts": ["tests/contract/auth.rs"]
+            }
+          ],
+          "unlanded_runs": [],
+          "pending_tickets": [
+            {
+              "ticket_id": 9,
+              "title": "Follow-up logging",
+              "state": "needs_triage",
+              "priority": "urgent",
+              "expected_paths": ["src/auth.rs"],
+              "waiting_on": []
+            }
+          ],
+          "landed_contracts": [],
+          "open_collisions": 1,
+          "markdown": "# Project Board",
+          "truncated": false
+        }
+        """#
+        let brief = try JSONDecoder().decode(CoordBriefResponseWire.self, from: Data(briefJSON.utf8))
+        #expect(brief.activeRuns.count == 1)
+        #expect(brief.activeRuns[0].relationMode == .alternative)
+        #expect(brief.pendingTickets[0].state == .needsTriage)
+
+        let submitJSON = #"""
+        {
+          "dry_run": true,
+          "decision": "hold_for_triage",
+          "triage_tier": "ai",
+          "evidence": {"ai_rationale": "overlap"},
+          "ticket": null,
+          "dispatched_run_uuid": null,
+          "dispatched_db_path": null
+        }
+        """#
+        let sub = try JSONDecoder().decode(TicketSubmitResponseWire.self, from: Data(submitJSON.utf8))
+        #expect(sub.dryRun)
+        #expect(sub.decision == .holdForTriage)
+        #expect(sub.triageTier == .ai)
+
+        let expandJSON = #"""
+        {
+          "task_id": 2,
+          "allowed_paths": ["src/allowed.txt"],
+          "expanded_paths": ["src/extra.txt"],
+          "commit": "abcdef123456",
+          "status": "completed"
+        }
+        """#
+        let expanded = try JSONDecoder().decode(CoordExpandScopeResponseWire.self, from: Data(expandJSON.utf8))
+        #expect(expanded.taskID == 2)
+        #expect(expanded.expandedPaths == ["src/extra.txt"])
+        #expect(expanded.status == "completed")
+    }
 }

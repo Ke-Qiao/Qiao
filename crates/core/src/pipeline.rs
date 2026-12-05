@@ -33,6 +33,9 @@ pub struct Pipeline {
     /// Bounded project file supplied by the local submitter, never accepted from JSON.
     #[serde(skip)]
     pub project_playbook: Option<String>,
+    /// Bounded project coordination summary supplied by the local submitter, never accepted from JSON.
+    #[serde(skip)]
+    pub coordination_context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_pool: Option<WorkerPoolPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +100,10 @@ pub struct Node {
     pub on_conflict: Option<ConflictResolver>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contract_lock_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_write_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_created_paths: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -651,6 +658,11 @@ impl Pipeline {
             let svc = load_effective(&node.agent)?;
             let (role, output) = infer_role_and_output(&svc, node.role, node.dispatch.is_some())?;
             crate::contract_gate::validate_node(node, role)?;
+            crate::write_scope::validate_node_scopes(
+                &node.expected_write_paths,
+                &node.allowed_write_paths,
+                role,
+            )?;
             let entry = resolved_services
                 .entry(node.agent.clone())
                 .or_insert_with(|| {
@@ -946,6 +958,12 @@ impl Inbox {
             if let Some(dispatch) = &node.dispatch {
                 dispatch.store(&tx, id, &worker_request)?;
             }
+            crate::write_scope::store_in_tx(
+                &tx,
+                id,
+                &node.expected_write_paths,
+                &node.allowed_write_paths,
+            )?;
             ids.insert(node.id.clone(), id);
         }
         for node in &flow.nodes {

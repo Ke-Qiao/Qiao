@@ -1,5 +1,8 @@
 //! Ticket intake, management, and wake-up re-grounding dispatch (RFC Decision 3 & 4.6).
-use super::{brief, daemon, open_store, open_store_read_only, project_identity, register_run_from_db, triage};
+use super::{
+    brief, daemon, open_store, open_store_read_only, project_identity, register_run_from_db,
+    triage, triage_ai,
+};
 use crate::{RunOptions, backend, config, git, templates};
 use anyhow::{Context, Result, ensure};
 use qiao_core::{
@@ -102,22 +105,21 @@ pub fn submit(req: SubmitTicketRequest) -> Result<TicketSubmitResponse> {
     let wake_stage = req.wake_on.unwrap_or(meta.default_ticket_wake_stage);
     let triage_mode = req.triage_mode.unwrap_or(meta.default_triage_mode);
 
-    let outcome = triage::evaluate_tier1(
-        &store,
-        &triage::TriageInput {
-            title: &title,
-            request: &req.request,
-            explicit_expected_paths: &req.expected_paths,
-            allowed_paths: &req.allowed_paths,
-            exclusive_resources: &req.exclusive_resources,
-            capsule_files: &capsule_files,
-            explicit_depends_on: &explicit_deps,
-            explicit_dep_reason: req.dep_reason,
-            wake_stage,
-            priority: req.priority,
-            triage_mode,
-        },
-    )?;
+    let triage_input = triage::TriageInput {
+        title: &title,
+        request: &req.request,
+        explicit_expected_paths: &req.expected_paths,
+        allowed_paths: &req.allowed_paths,
+        exclusive_resources: &req.exclusive_resources,
+        capsule_files: &capsule_files,
+        explicit_depends_on: &explicit_deps,
+        explicit_dep_reason: req.dep_reason,
+        wake_stage,
+        priority: req.priority,
+        triage_mode,
+    };
+    let tier1 = triage::evaluate_tier1(&store, &triage_input)?;
+    let outcome = triage_ai::refine_with_tier2(&project.root, &store, &triage_input, tier1)?;
 
     if req.dry_run {
         return Ok(TicketSubmitResponse {
@@ -335,20 +337,14 @@ fn materialise_claimed_ticket(
         })
         .map(|d| d.depends_on_id.clone())
         .collect();
-    let grounded_request = match brief::planner_coordination_context(
-        project_root,
-        None,
-        &predecessor_runs,
-    )? {
-        Some(ctx) => format!("{}\n\n{ctx}", ticket.request),
-        None => ticket.request.clone(),
-    };
+    pipeline.coordination_context =
+        brief::planner_coordination_context(project_root, None, &predecessor_runs)?;
 
     // Submit pipeline (pinned to latest project HEAD!) without setting `qiao_coord_opt_out`;
     // we register explicitly below with `source_ticket_id` and ticket scopes.
     let pinned_now = git::project(project_root)?;
     config::Config::load(Some(&pinned_now.root))?.apply_to(&mut pipeline);
-    let _ids = crate::playbook::submit(&db_path, pipeline, &grounded_request, Some(&pinned_now))?;
+    let _ids = crate::playbook::submit(&db_path, pipeline, &ticket.request, Some(&pinned_now))?;
 
     let inbox = Inbox::open_read_only(&db_path)?;
     let run_uuid = inbox

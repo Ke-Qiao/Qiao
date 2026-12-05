@@ -155,6 +155,22 @@ impl crate::pipeline::Pipeline {
                 request.push_str(clean.trim());
             }
         }
+        if project_bound
+            && let Some(coord_ctx) = &self.coordination_context
+        {
+            const MAX_COORD_CTX_BYTES: usize = 16 * 1024;
+            let clean = policy.scrub(coord_ctx).sanitized_text;
+            let trimmed = clean.trim();
+            if !trimmed.is_empty() {
+                let mut bounded = trimmed.to_owned();
+                if bounded.len() > MAX_COORD_CTX_BYTES {
+                    let cut = bounded.floor_char_boundary(MAX_COORD_CTX_BYTES);
+                    bounded.truncate(cut);
+                }
+                handoff.push_str("\n\nProject Coordination Context\n");
+                handoff.push_str(&bounded);
+            }
+        }
         Ok((request, handoff))
     }
 

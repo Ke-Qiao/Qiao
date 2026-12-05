@@ -333,6 +333,93 @@ private struct CoordEntryOpPayload: Encodable, Sendable {
     let entry: Int64
 }
 
+private struct CoordResolveOpPayload: Encodable, Sendable {
+    let op = "coord_resolve"
+    let project: String
+    let entry: Int64
+    let agent: String?
+    let model: String?
+    let reasoningEffort: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, entry, agent, model
+        case reasoningEffort = "reasoning_effort"
+    }
+}
+
+private struct CoordReorderOpPayload: Encodable, Sendable {
+    let op = "coord_reorder"
+    let project: String
+    let targetRef: String
+    let order: [Int64]
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, order
+        case targetRef = "target_ref"
+    }
+}
+
+private struct CoordExpandScopeOpPayload: Encodable, Sendable {
+    let op = "coord_expand_scope"
+    let task: Int64
+    let paths: [String]
+    let allowAll: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, task, paths
+        case allowAll = "allow_all"
+    }
+}
+
+private struct TicketSubmitOpPayload: Encodable, Sendable {
+    let op = "ticket_submit"
+    let project: String
+    let title: String?
+    let request: String
+    let expectedPaths: [String]
+    let allowedPaths: [String]
+    let priority: TicketPriorityWire
+    let triageMode: TriageModeWire?
+    let dryRun: Bool
+    let noStart: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, title, request, priority
+        case expectedPaths = "expected_paths"
+        case allowedPaths = "allowed_paths"
+        case triageMode = "triage_mode"
+        case dryRun = "dry_run"
+        case noStart = "no_start"
+    }
+}
+
+private struct TicketResolveOpPayload: Encodable, Sendable {
+    let op = "ticket_resolve"
+    let project: String
+    let ticketID: Int64
+    let action: TicketResolveActionWire
+    let after: String?
+    let into: Int64?
+    let noStart: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, action, after, into
+        case ticketID = "ticket_id"
+        case noStart = "no_start"
+    }
+}
+
+private struct TicketCancelOpPayload: Encodable, Sendable {
+    let op = "ticket_cancel"
+    let project: String
+    let ticketID: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case op, project
+        case ticketID = "ticket_id"
+    }
+}
+
 private struct CoordPauseOpPayload: Encodable, Sendable {
     let op = "coord_pause"
     let project: String
@@ -849,6 +936,10 @@ public actor QiaoIPCClient {
 
     // MARK: - Project Coordination (RFC v1.2)
 
+    public func coordBrief(project: String) async throws -> CoordBriefResponseWire? {
+        try await supportedCall(.coordBrief, CoordProjectOpPayload(op: "coord_brief", project: project))
+    }
+
     public func coordStatus(project: String) async throws -> CoordStatusResponseWire? {
         try await supportedCall(.coordStatus, CoordProjectOpPayload(op: "coord_status", project: project))
     }
@@ -905,8 +996,45 @@ public actor QiaoIPCClient {
         )
     }
 
-    public func coordResolve(project: String, entry: Int64) async throws -> CoordDeliveryEntryWire? {
-        try await supportedCall(.coordQueue, CoordEntryOpPayload(op: "coord_resolve", project: project, entry: entry))
+    public func coordResolve(
+        project: String,
+        entry: Int64,
+        agent: String? = nil,
+        model: String? = nil,
+        reasoningEffort: String? = nil
+    ) async throws -> CoordDeliveryEntryWire? {
+        try await supportedCall(
+            .coordQueue,
+            CoordResolveOpPayload(
+                project: project,
+                entry: entry,
+                agent: agent,
+                model: model,
+                reasoningEffort: reasoningEffort
+            )
+        )
+    }
+
+    public func coordReorder(
+        project: String,
+        targetRef: String,
+        order: [Int64]
+    ) async throws -> CoordQueueResponseWire? {
+        try await supportedCall(
+            .coordQueue,
+            CoordReorderOpPayload(project: project, targetRef: targetRef, order: order)
+        )
+    }
+
+    public func coordExpandScope(
+        task: Int64,
+        paths: [String] = [],
+        allowAll: Bool = false
+    ) async throws -> CoordExpandScopeResponseWire? {
+        try await supportedCall(
+            .coordScope,
+            CoordExpandScopeOpPayload(task: task, paths: paths, allowAll: allowAll)
+        )
     }
 
     public func coordPause(project: String, entry: Int64, paused: Bool) async throws -> CoordDeliveryEntryWire? {
@@ -934,6 +1062,61 @@ public actor QiaoIPCClient {
             TicketListOpPayload(project: project, includeTerminal: includeTerminal)
         )
         return result?.tickets
+    }
+
+    public func ticketSubmit(
+        project: String,
+        title: String? = nil,
+        request: String,
+        expectedPaths: [String] = [],
+        allowedPaths: [String] = [],
+        priority: TicketPriorityWire = .normal,
+        triageMode: TriageModeWire? = nil,
+        dryRun: Bool = false,
+        noStart: Bool = false
+    ) async throws -> TicketSubmitResponseWire? {
+        try await supportedCall(
+            .coordTickets,
+            TicketSubmitOpPayload(
+                project: project,
+                title: title,
+                request: request,
+                expectedPaths: expectedPaths,
+                allowedPaths: allowedPaths,
+                priority: priority,
+                triageMode: triageMode,
+                dryRun: dryRun,
+                noStart: noStart
+            )
+        )
+    }
+
+    public func ticketResolve(
+        project: String,
+        ticketID: Int64,
+        action: TicketResolveActionWire,
+        after: String? = nil,
+        into: Int64? = nil,
+        noStart: Bool = false
+    ) async throws -> CoordTicketRecordWire? {
+        try await supportedCall(
+            .coordTickets,
+            TicketResolveOpPayload(
+                project: project,
+                ticketID: ticketID,
+                action: action,
+                after: after,
+                into: into,
+                noStart: noStart
+            )
+        )
+    }
+
+    public func ticketCancel(project: String, ticketID: Int64) async throws -> CoordTicketRecordWire? {
+        try await supportedCall(
+            .coordTickets,
+            TicketCancelOpPayload(project: project, ticketID: ticketID)
+        )
     }
 
     public func activity(

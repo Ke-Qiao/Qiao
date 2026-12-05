@@ -25,6 +25,7 @@ pub mod review_loop;
 pub mod snapshot_read;
 pub mod state_machine;
 pub mod view;
+pub mod write_scope;
 
 pub use events::RunEvent;
 pub use inbox::{Inbox, Task};

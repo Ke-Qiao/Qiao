@@ -668,18 +668,46 @@ impl CoordStore {
         expected_paths: &[String],
         allowed_paths: &[String],
     ) -> Result<()> {
+        self.upsert_scope_full(
+            run_uuid,
+            task_id,
+            attempt,
+            agent,
+            expected_paths,
+            allowed_paths,
+            &[],
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_scope_full(
+        &mut self,
+        run_uuid: &str,
+        task_id: i64,
+        attempt: u32,
+        agent: &str,
+        expected_paths: &[String],
+        allowed_paths: &[String],
+        expanded_paths: &[String],
+        violation_paths: Option<&[String]>,
+    ) -> Result<()> {
         let now = now_epoch_ms();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let violation_json = violation_paths.map(serde_json::to_string).transpose()?;
         tx.execute(
             "INSERT INTO qiao_coord_scopes(
-                run_uuid, task_id, attempt, agent, expected_paths_json, allowed_paths_json, updated_at_ms
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                run_uuid, task_id, attempt, agent, expected_paths_json, allowed_paths_json,
+                expanded_paths_json, violation_paths_json, updated_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(run_uuid, task_id, attempt) DO UPDATE SET
                 agent=excluded.agent,
                 expected_paths_json=excluded.expected_paths_json,
                 allowed_paths_json=excluded.allowed_paths_json,
+                expanded_paths_json=excluded.expanded_paths_json,
+                violation_paths_json=excluded.violation_paths_json,
                 updated_at_ms=excluded.updated_at_ms",
             params![
                 run_uuid,
@@ -688,6 +716,8 @@ impl CoordStore {
                 agent,
                 serde_json::to_string(expected_paths)?,
                 serde_json::to_string(allowed_paths)?,
+                serde_json::to_string(expanded_paths)?,
+                violation_json,
                 now
             ],
         )?;
@@ -2682,6 +2712,61 @@ impl Inbox {
             [],
             |r| r.get(0),
         )?)
+    }
+
+    /// Persist run-level coordination relation (`independent` / `dependent` / `alternative`)
+    /// lazily inside `run.sqlite` without altering v5 schema on legacy runs.
+    pub fn set_coord_relation(
+        &self,
+        relation_mode: RunRelationMode,
+        alternative_group: Option<&str>,
+    ) -> Result<()> {
+        if relation_mode == RunRelationMode::Alternative {
+            ensure!(
+                alternative_group.is_some_and(|g| !g.trim().is_empty()),
+                "alternative relation requires a non-empty alternative_group"
+            );
+        }
+        let clean_group = alternative_group
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned);
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS qiao_coord_run_meta(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                relation_mode TEXT NOT NULL DEFAULT 'independent',
+                alternative_group TEXT
+            ) WITHOUT ROWID;",
+        )?;
+        tx.execute(
+            "INSERT INTO qiao_coord_run_meta(singleton, relation_mode, alternative_group)
+             VALUES(1, ?1, ?2)
+             ON CONFLICT(singleton) DO UPDATE SET
+                relation_mode=excluded.relation_mode,
+                alternative_group=excluded.alternative_group",
+            params![relation_mode.as_str(), clean_group],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn coord_relation(&self) -> Result<(RunRelationMode, Option<String>)> {
+        if !has_table(&self.conn, "qiao_coord_run_meta")? {
+            return Ok((RunRelationMode::Independent, None));
+        }
+        let row: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT relation_mode, alternative_group FROM qiao_coord_run_meta WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((mode, group)) => Ok((RunRelationMode::parse(&mode)?, group)),
+            None => Ok((RunRelationMode::Independent, None)),
+        }
     }
 }
 

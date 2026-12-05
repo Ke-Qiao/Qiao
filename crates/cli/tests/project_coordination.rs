@@ -1,4 +1,4 @@
-//! Phase 1 Project Coordination acceptance tests (C1–C10, C14, C15–C19, C21).
+//! Project Coordination acceptance tests (Phase 1 & Phase 2: C1–C21).
 //! Exercises real Git repositories, real `qiao` CLI/IPC processes, isolated `QIAO_COORD_STATE_DIR`,
 //! and deterministic local fake worker scripts.
 use anyhow::{Context, Result, ensure};
@@ -78,6 +78,22 @@ if test "${1:-}" = mcp; then echo '[]'; exit 0; fi
 if test "${1:-}" = --version; then echo 1.5.18; exit 0; fi
 prompt=$(cat)
 case "$prompt" in
+  *"Project Admission Triage classifier"*)
+    if test "${QIAO_TEST_TRIAGE_FAIL:-0}" = "1"; then
+      echo "simulated triage failure" >&2
+      exit 1
+    fi
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"predicted_paths\":[\"api.rs\"],\"decision\":\"hold_for_triage\",\"duplicate_of\":\"run-api\",\"rationale\":\"Vague login request touches api.rs\"}"}}'
+    echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}'
+    exit 0 ;;
+  *"cross-run Git delivery replay conflict"*)
+    printf 'fn a() {\n    let x = 1099;\n}\n\n\n\n\n\n\nfn b() {\n    let y = 2;\n}\n' > lib.rs
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"resolved"}}'
+    echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}'
+    exit 0 ;;
+esac
+task_line=$(printf '%s\n' "$prompt" | sed -n '2p')
+case "$task_line" in
   *"MAKE_FILE_A"*)
     echo "from-run-a" > a.txt ;;
   *"MAKE_FILE_B"*)
@@ -99,6 +115,11 @@ case "$prompt" in
     echo 'pub const AUTH_V: u32 = 3;' > tests/contract/auth.rs ;;
   *"TOUCH_API_RS"*)
     echo 'pub fn api() {}' > api.rs ;;
+  *"SCOPE_VIOLATION_EDIT"*)
+    if test -n "${QIAO_TEST_CALL_LOG:-}"; then echo call >> "$QIAO_TEST_CALL_LOG"; fi
+    mkdir -p src
+    echo "ok" > src/allowed.txt
+    echo "out-of-scope" > src/extra.txt ;;
   *)
     echo "default-change" > misc.txt ;;
 esac
@@ -1065,5 +1086,401 @@ fn c21_auto_registration_and_no_coord_opt_out() -> Result<()> {
     // Also test IPC `coord_status` & `coord_brief`.
     let ipc_brief = env.api(&db_default, json!({"op": "coord_brief", "project": env.repo}))?;
     assert_eq!(ipc_brief["active_runs"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+/// C11 + Planner Context Injection:
+/// Cross-run AI conflict mediation (`qiao coord resolve --agent codex`) resolves a real conflict,
+/// verifies checks, attaches `remerge-diff`, and ALWAYS stops at `needs_reapproval` even when
+/// `approval_policy = auto_on_clean_replay`. Also verifies Planner auto-receives concurrent context.
+#[test]
+fn c11_ai_conflict_mediation_forces_reapproval_and_planner_context_injected() -> Result<()> {
+    let env = Env::new()?;
+    let (db_a, _run_a, task_a, sha_a, rev_a) =
+        env.create_verified_run("run-a", &env.repo, "EDIT_FN_A", None)?;
+    let (db_b, _run_b, task_b, sha_b, rev_b) =
+        env.create_verified_run("run-b", &env.repo, "CONFLICT_FN_A", None)?;
+
+    // Verify Run B's root task automatically received Project Coordination Context mentioning Run A!
+    let snap_b = env.api(&db_b, json!({"op": "snapshot"}))?;
+    let instr_b = snap_b["tasks"][0]["instruction"].as_str().unwrap_or("");
+    assert!(
+        instr_b.contains("Project Coordination Context")
+            && instr_b.contains("Current concurrent work"),
+        "expected Run B to auto-receive Project Coordination Context: {instr_b}"
+    );
+
+    // Enqueue A and B under default `auto_on_clean_replay`.
+    env.cli(
+        Some(&db_a),
+        &[
+            "coord", "enqueue", "--task", &task_a.to_string(), "--expect", &sha_a,
+            "--review-revision", &rev_a.to_string(), "--no-daemon",
+        ],
+    )?;
+    let enq_b = env.cli(
+        Some(&db_b),
+        &[
+            "coord", "enqueue", "--task", &task_b.to_string(), "--expect", &sha_b,
+            "--review-revision", &rev_b.to_string(), "--no-daemon",
+        ],
+    )?;
+    assert_eq!(enq_b["approval_policy"], "auto_on_clean_replay");
+    let entry_b = enq_b["entry_id"].as_i64().unwrap();
+
+    // Tick 1 & 2: land A; Tick 3: B replays and hits real conflict -> `conflicted`.
+    for _ in 0..3 {
+        env.cli(None, &["coord", "tick", "--project", env.repo.to_str().unwrap(), "--no-start"])?;
+    }
+    let q = env.cli(None, &["coord", "queue", "--project", env.repo.to_str().unwrap(), "--all"])?;
+    let eb = q["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry_id"] == entry_b)
+        .unwrap();
+    assert_eq!(eb["state"], "conflicted", "{eb}");
+
+    let tip_after_a = git(&env.repo, &["rev-parse", "main"])?;
+
+    // Invoke AI conflict mediation via `qiao coord resolve --agent codex`.
+    let mediated = env.cli(
+        None,
+        &[
+            "coord", "resolve", "--project", env.repo.to_str().unwrap(),
+            "--entry", &entry_b.to_string(), "--agent", "codex",
+        ],
+    )?;
+    assert_eq!(mediated["state"], "needs_reapproval", "{mediated}");
+    let attempt = mediated["attempts"].as_array().unwrap().last().unwrap();
+    assert_eq!(attempt["replay_kind"], "ai_mediated", "{attempt}");
+    assert_eq!(attempt["resolver_agent"], "codex", "{attempt}");
+    assert_eq!(attempt["check_status"], "passed", "{attempt}");
+    assert!(
+        attempt["remerge_diff_excerpt"]
+            .as_str()
+            .is_some_and(|d| d.contains("let x = 1099;")),
+        "expected remerge-diff excerpt with mediated line: {attempt}"
+    );
+
+    // Tick MUST NOT auto-land an AI-mediated entry before human re-approval!
+    env.cli(None, &["coord", "tick", "--project", env.repo.to_str().unwrap(), "--no-start"])?;
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "main"])?,
+        tip_after_a,
+        "AI-mediated entry must never auto-land without re-approval"
+    );
+
+    // Human re-approves -> next tick atomically lands B!
+    let att_num = attempt["attempt"].as_u64().unwrap();
+    let cand_oid = attempt["candidate_oid"].as_str().unwrap();
+    env.cli(
+        None,
+        &[
+            "coord", "reapprove", "--project", env.repo.to_str().unwrap(),
+            "--entry", &entry_b.to_string(), "--attempt", &att_num.to_string(),
+            "--expect", cand_oid, "--no-daemon",
+        ],
+    )?;
+    env.cli(None, &["coord", "tick", "--project", env.repo.to_str().unwrap(), "--no-start"])?;
+
+    assert!(
+        fs::read_to_string(env.repo.join("lib.rs"))?.contains("let x = 1099;"),
+        "main should contain AI-mediated resolution after human reapproval"
+    );
+    Ok(())
+}
+
+/// C12: Modifying outside `allowed_write_paths` retains worktree & captured commit and blocks integration;
+/// `qiao coord expand-scope` promotes the task directly to `completed` and integration finishes WITHOUT re-running coding.
+#[test]
+fn c12_allowed_write_paths_violation_and_expand_scope_without_rerun() -> Result<()> {
+    let env = Env::new()?;
+    let call_log = env.root.join("codex-calls.log");
+    let pfile = env.root.join("scoped.json");
+    fs::write(
+        &pfile,
+        serde_json::to_vec(&json!({
+            "nodes": [
+                {
+                    "id": "edit",
+                    "agent": "codex",
+                    "role": "code",
+                    "instruction": "SCOPE_VIOLATION_EDIT",
+                    "expected_write_paths": ["src/allowed.txt"],
+                    "allowed_write_paths": ["src/allowed.txt"]
+                },
+                {
+                    "id": "integrate",
+                    "agent": "integrator",
+                    "instruction": "verify",
+                    "needs": ["edit"]
+                }
+            ]
+        }))?,
+    )?;
+
+    let db = env.root.join("scoped.sqlite");
+    let work = env.root.join("scoped-work");
+    let ids = env.cli(
+        Some(&db),
+        &[
+            "pipeline", "--file", pfile.to_str().unwrap(),
+            "--project", env.repo.to_str().unwrap(),
+            "Scoped edit",
+        ],
+    )?;
+    let edit_id = ids["edit"].as_i64().unwrap();
+    let int_id = ids["integrate"].as_i64().unwrap();
+
+    // First drive fails on `write_scope_violation` and blocks integrator.
+    let first_drive = env
+        .cmd(Some(&db))
+        .env("QIAO_TEST_CALL_LOG", &call_log)
+        .args([
+            "drive", "--project", env.repo.to_str().unwrap(),
+            "--work-dir", work.to_str().unwrap(),
+            "--", "true",
+        ])
+        .output()?;
+    assert!(
+        !first_drive.status.success(),
+        "drive must fail when coding modifies out-of-scope file"
+    );
+    let snap1 = env.api(&db, json!({"op": "snapshot"}))?;
+    let edit_task = snap1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == edit_id).unwrap();
+    let int_task = snap1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == int_id).unwrap();
+    assert_eq!(edit_task["status"], "failed", "{edit_task}");
+    assert!(
+        edit_task["result"]
+            .as_str()
+            .is_some_and(|r| r.contains("write_scope_violation") && r.contains("src/extra.txt")),
+        "expected write_scope_violation naming src/extra.txt: {edit_task}"
+    );
+    assert_eq!(int_task["status"], "blocked", "integrator must stay blocked: {int_task}");
+    assert_eq!(
+        fs::read_to_string(&call_log)?.lines().count(),
+        1,
+        "codex should have run once"
+    );
+
+    // Operator approves expanding scope to include `src/extra.txt` -> coding completes immediately!
+    let expanded = env.cli(
+        Some(&db),
+        &[
+            "coord", "expand-scope", "--task", &edit_id.to_string(),
+            "--path", "src/extra.txt",
+        ],
+    )?;
+    assert_eq!(expanded["status"], "completed", "{expanded}");
+    assert!(
+        expanded["expanded_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "src/extra.txt")
+    );
+
+    // Second drive integrates directly WITHOUT re-invoking codex!
+    stdout(
+        env.cmd(Some(&db))
+            .env("QIAO_TEST_CALL_LOG", &call_log)
+            .args([
+                "drive", "--project", env.repo.to_str().unwrap(),
+                "--work-dir", work.to_str().unwrap(),
+                "--", "true",
+            ])
+            .output()?,
+    )?;
+    let snap2 = env.api(&db, json!({"op": "snapshot"}))?;
+    assert_eq!(snap2["status"], "completed", "{snap2}");
+    assert_eq!(
+        fs::read_to_string(&call_log)?.lines().count(),
+        1,
+        "expand-scope must NOT re-run the coding agent"
+    );
+    Ok(())
+}
+
+/// C13: Two runs in the same `alternative` group suppress radar alerts (`intentional` / `info`),
+/// cannot both be enqueued/landed in the delivery queue, and landing one supersedes its peer.
+#[test]
+fn c13_alternative_group_suppresses_radar_and_blocks_dual_delivery() -> Result<()> {
+    let env = Env::new()?;
+    let make_alt_run = |name: &str, marker: &str| -> Result<(PathBuf, String, i64, String, i64)> {
+        let db = env.root.join(format!("{name}.sqlite"));
+        let work = env.root.join(format!("{name}-work"));
+        let pfile = env.root.join(format!("{name}.json"));
+        fs::write(
+            &pfile,
+            serde_json::to_vec(&json!({
+                "nodes": [
+                    {"id": "code", "agent": "codex", "role": "code", "instruction": marker},
+                    {"id": "integrate", "agent": "integrator", "instruction": "verify", "needs": ["code"]}
+                ]
+            }))?,
+        )?;
+        let ids = env.cli(
+            Some(&db),
+            &[
+                "pipeline",
+                "--relation", "alternative",
+                "--alternative-group", "auth-rewrite",
+                "--file", pfile.to_str().unwrap(),
+                "--project", env.repo.to_str().unwrap(),
+                name,
+            ],
+        )?;
+        stdout(
+            env.cmd(Some(&db))
+                .args([
+                    "drive", "--project", env.repo.to_str().unwrap(),
+                    "--work-dir", work.to_str().unwrap(),
+                    "--", "true",
+                ])
+                .output()?,
+        )?;
+        let int_id = ids["integrate"].as_i64().unwrap();
+        let rev = env.cli(Some(&db), &["review", &int_id.to_string()])?;
+        let run_uuid = qiao_core::Inbox::open_read_only(&db)?
+            .run_uuid()?
+            .context("missing run_uuid")?;
+        Ok((
+            db,
+            run_uuid,
+            int_id,
+            rev["commit"].as_str().unwrap().to_owned(),
+            rev["review_revision"].as_i64().unwrap(),
+        ))
+    };
+
+    let (db_a, _run_a, task_a, sha_a, rev_a) = make_alt_run("alt-a", "EDIT_FN_A")?;
+    let (db_b, run_b, task_b, sha_b, rev_b) = make_alt_run("alt-b", "CONFLICT_FN_A")?;
+
+    // Radar must classify same-group alternative overlap as intentional/info (zero open alerts!).
+    let radar = env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+    let cols = radar["collisions"].as_array().unwrap();
+    assert!(!cols.is_empty(), "expected lib.rs overlap record: {radar}");
+    assert_eq!(cols[0]["state"], "intentional", "{radar}");
+    assert_eq!(cols[0]["severity"], "info", "{radar}");
+
+    let status_before = env.cli(None, &["coord", "status", "--project", env.repo.to_str().unwrap()])?;
+    assert_eq!(status_before["open_collisions"], 0, "{status_before}");
+    assert_eq!(status_before["high_collisions"], 0, "{status_before}");
+
+    // Enqueue A succeeds; enqueuing B in the same alternative_group MUST be rejected!
+    env.cli(
+        Some(&db_a),
+        &[
+            "coord", "enqueue", "--task", &task_a.to_string(), "--expect", &sha_a,
+            "--review-revision", &rev_a.to_string(), "--no-daemon",
+        ],
+    )?;
+    let enq_b = env
+        .cmd(Some(&db_b))
+        .args([
+            "coord", "enqueue", "--task", &task_b.to_string(), "--expect", &sha_b,
+            "--review-revision", &rev_b.to_string(), "--no-daemon",
+        ])
+        .output()?;
+    assert!(
+        !enq_b.status.success(),
+        "second alternative run in same group must be rejected from delivery queue"
+    );
+    assert!(
+        String::from_utf8_lossy(&enq_b.stderr).contains("alternative"),
+        "expected alternative group error: {}",
+        String::from_utf8_lossy(&enq_b.stderr)
+    );
+
+    // Deliver A -> B is automatically marked `superseded` (and leaves the active run list).
+    env.cli(None, &["coord", "tick", "--project", env.repo.to_str().unwrap(), "--no-start"])?;
+    env.cli(None, &["coord", "tick", "--project", env.repo.to_str().unwrap(), "--no-start"])?;
+    let status_after = env.cli(None, &["coord", "status", "--project", env.repo.to_str().unwrap()])?;
+    assert_eq!(status_after["runs"].as_array().unwrap().len(), 0, "{status_after}");
+    let store = CoordStore::open_existing(&env.coord_dir()?)?.unwrap();
+    let peer = store.get_run(&run_b)?.context("missing alternative peer run")?;
+    assert_eq!(peer.run_status, "superseded");
+    Ok(())
+}
+
+/// C20: Tier 2 AI triage intercepts a vague natural-language ticket (no `--expected-path`)
+/// and safely falls back to deterministic Tier 1 rules when offline or when the AI agent fails.
+#[test]
+fn c20_tier2_ai_triage_and_safe_offline_fallback() -> Result<()> {
+    let env = Env::new()?;
+    // Create an active/unlanded Run A modifying `api.rs`.
+    let (_db_a, _run_a, _, _, _) =
+        env.create_verified_run("run-api", &env.repo, "TOUCH_API_RS", None)?;
+    env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+
+    // Part A: Tier 2 AI triage active on a vague ticket with NO file paths!
+    let ai_out = stdout(
+        env.cmd(None)
+            .env("QIAO_COORD_TRIAGE_AGENT", "codex")
+            .args([
+                "ticket", "submit", "--project", env.repo.to_str().unwrap(),
+                "--title", "Improve login session expiry",
+                "--triage", "auto",
+                "--no-start",
+                "Tighten user session timeout behavior across login endpoints",
+            ])
+            .output()?,
+    )?;
+    let ai_resp: Value = serde_json::from_str(&ai_out)?;
+    assert_eq!(ai_resp["triage_tier"], "ai", "{ai_resp}");
+    assert_eq!(ai_resp["decision"], "hold_for_triage", "{ai_resp}");
+    assert_eq!(ai_resp["ticket"]["state"], "needs_triage", "{ai_resp}");
+    assert!(
+        ai_resp["ticket"]["predicted_expected_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "api.rs"),
+        "expected Tier 2 AI predicted path api.rs: {ai_resp}"
+    );
+
+    // Part B1: Offline mode safely degrades to Tier 1 rules without failing ticket submission.
+    let offline_out = stdout(
+        env.cmd(None)
+            .env("QIAO_COORD_TRIAGE_OFFLINE", "1")
+            .args([
+                "ticket", "submit", "--project", env.repo.to_str().unwrap(),
+                "--title", "Offline vague ticket",
+                "--triage", "auto",
+                "--dry-run",
+                "Adjust background retry jitter",
+            ])
+            .output()?,
+    )?;
+    let offline_resp: Value = serde_json::from_str(&offline_out)?;
+    assert_eq!(offline_resp["triage_tier"], "rules", "{offline_resp}");
+    assert_eq!(
+        offline_resp["evidence"]["ai_fallback_reason"], "offline_mode",
+        "{offline_resp}"
+    );
+
+    // Part B2: Failing AI agent also safely degrades to Tier 1 rules without blocking intake.
+    let fail_out = stdout(
+        env.cmd(None)
+            .env("QIAO_COORD_TRIAGE_AGENT", "codex")
+            .env("QIAO_TEST_TRIAGE_FAIL", "1")
+            .args([
+                "ticket", "submit", "--project", env.repo.to_str().unwrap(),
+                "--title", "Failing AI fallback ticket",
+                "--triage", "auto",
+                "--dry-run",
+                "Refine telemetry headers",
+            ])
+            .output()?,
+    )?;
+    let fail_resp: Value = serde_json::from_str(&fail_out)?;
+    assert_eq!(fail_resp["triage_tier"], "rules", "{fail_resp}");
+    assert!(
+        fail_resp["evidence"]["ai_fallback_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected ai_fallback_reason on agent error: {fail_resp}"
+    );
     Ok(())
 }

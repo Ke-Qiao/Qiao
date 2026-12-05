@@ -557,6 +557,7 @@ fn native_output(
                 git::bind_owner(inbox, task.id, p)?;
                 inbox.record_local_worktree(task.id, token, p)
             })?;
+        let scope_base = git::git(&dir, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         let (contract, initial_head) = git::contract_input(inbox, task.id, &dir)?;
         let owned_cache_dir =
             if build_cache_dir.is_none() && (codex_share_build_cache || setup.is_some()) {
@@ -609,7 +610,22 @@ fn native_output(
         if let Some(gate) = contract {
             git::verify_contract_capture(gate, inbox, task.id, token, &initial_head, &change)?;
         }
-        return Ok(serde_json::to_string(&change)?);
+        let change_json = serde_json::to_string(&change)?;
+        if let Err(err) = inbox.verify_write_scope(
+            task.id,
+            token,
+            project,
+            &scope_base,
+            &change.commit,
+            &change.worktree,
+            &change_json,
+        ) {
+            if let Ok(db_path) = inbox.database_path() {
+                let _ = crate::coord::register_run_from_db(&db_path, false);
+            }
+            return Err(err);
+        }
+        return Ok(change_json);
     }
     ensure!(
         inbox.project()?.is_none(),

@@ -246,13 +246,26 @@ fn has_claimed_worker(db: &Path, inbox: &Inbox, tasks: &[Task]) -> Result<bool> 
     Ok(false)
 }
 
-pub fn submit_with_coord(
+#[derive(Clone, Debug, Default)]
+pub struct SubmitCoordOptions<'a> {
+    pub disable_coord: bool,
+    pub relation_mode: qiao_protocol::coordination::RunRelationMode,
+    pub alternative_group: Option<&'a str>,
+}
+
+pub fn submit_with_coord_opts(
     db: &Path,
     mut flow: Pipeline,
     request: &str,
     project: Option<&Path>,
-    disable_coord: bool,
+    opts: SubmitCoordOptions<'_>,
 ) -> Result<BTreeMap<String, i64>> {
+    if opts.relation_mode == qiao_protocol::coordination::RunRelationMode::Alternative {
+        ensure!(
+            opts.alternative_group.is_some_and(|g| !g.trim().is_empty()),
+            "alternative relation requires --alternative-group"
+        );
+    }
     ensure!(
         project.is_some() || !flow.requires_project(),
         "provide a project to pin a Git baseline for coding and integration tasks"
@@ -262,13 +275,26 @@ pub fn submit_with_coord(
         .transpose()?;
     let binding = pinned.as_ref().map(|p| &p.project);
     crate::config::Config::load(binding.map(|p| p.root.as_path()))?.apply_to(&mut flow);
+    if !opts.disable_coord
+        && flow.coordination_context.is_none()
+        && let Some(project) = binding
+        && let Ok(Some(ctx)) =
+            crate::coord::brief::planner_coordination_context(&project.root, None, &[])
+    {
+        flow.coordination_context = Some(ctx);
+    }
     let tasks = crate::playbook::submit(db, flow, request, binding)?;
     if let Some(p) = pinned {
         p.persist();
     }
-    if disable_coord {
+    if opts.disable_coord {
         Inbox::open(db)?.set_coord_opt_out()?;
     } else if binding.is_some() {
+        if opts.relation_mode != qiao_protocol::coordination::RunRelationMode::Independent
+            || opts.alternative_group.is_some()
+        {
+            Inbox::open(db)?.set_coord_relation(opts.relation_mode, opts.alternative_group)?;
+        }
         let _ = crate::coord::register_run_from_db(db, false);
     }
     Ok(tasks)

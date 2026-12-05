@@ -105,7 +105,7 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     false
 }
 
-fn find_overlapping_paths(lhs: &[String], rhs: &[String]) -> Vec<String> {
+pub(super) fn find_overlapping_paths(lhs: &[String], rhs: &[String]) -> Vec<String> {
     let mut hits = BTreeSet::new();
     for a in lhs {
         for b in rhs {

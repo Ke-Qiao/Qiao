@@ -106,6 +106,10 @@ pub(super) enum Operation {
         disable_playbook: bool,
         #[serde(default)]
         disable_coordination: bool,
+        #[serde(default)]
+        relation_mode: qiao_protocol::coordination::RunRelationMode,
+        #[serde(default)]
+        alternative_group: Option<String>,
     },
     SubmitAuto {
         request: String,
@@ -116,6 +120,10 @@ pub(super) enum Operation {
         disable_playbook: bool,
         #[serde(default)]
         disable_coordination: bool,
+        #[serde(default)]
+        relation_mode: qiao_protocol::coordination::RunRelationMode,
+        #[serde(default)]
+        alternative_group: Option<String>,
     },
     Enqueue {
         agent: String,
@@ -320,6 +328,12 @@ pub(super) enum Operation {
     CoordResolve {
         project: PathBuf,
         entry: i64,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default, alias = "effort")]
+        reasoning_effort: Option<String>,
     },
     CoordPause {
         project: PathBuf,
@@ -335,6 +349,13 @@ pub(super) enum Operation {
         collision: String,
         #[serde(default = "default_true")]
         intentional: bool,
+    },
+    CoordExpandScope {
+        task: i64,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        allow_all: bool,
     },
     CoordEvents {
         project: PathBuf,
@@ -465,14 +486,20 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             context_capsule,
             disable_playbook,
             disable_coordination,
+            relation_mode,
+            alternative_group,
         } => {
             pipeline.set_handoff(context_capsule, disable_playbook)?;
-            to_value(backend::submit_with_coord(
+            to_value(backend::submit_with_coord_opts(
                 db,
                 pipeline,
                 &request,
                 project.as_deref(),
-                disable_coordination,
+                backend::SubmitCoordOptions {
+                    disable_coord: disable_coordination,
+                    relation_mode,
+                    alternative_group: alternative_group.as_deref(),
+                },
             )?)?
         }
         Operation::SubmitAuto {
@@ -482,6 +509,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             context_capsule,
             disable_playbook,
             disable_coordination,
+            relation_mode,
+            alternative_group,
         } => {
             let mut pipeline = crate::templates::auto(project.is_some())?;
             if let Some(dispatch) = dispatch {
@@ -493,12 +522,16 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
                 *limits = dispatch;
             }
             pipeline.set_handoff(context_capsule, disable_playbook)?;
-            to_value(backend::submit_with_coord(
+            to_value(backend::submit_with_coord_opts(
                 db,
                 pipeline,
                 &request,
                 project.as_deref(),
-                disable_coordination,
+                backend::SubmitCoordOptions {
+                    disable_coord: disable_coordination,
+                    relation_mode,
+                    alternative_group: alternative_group.as_deref(),
+                },
             )?)?
         }
         Operation::Enqueue { agent, instruction } => {
@@ -755,8 +788,28 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         } => to_value(crate::coord::queue::reapprove(
             &project, entry, attempt, &expect, no_daemon,
         )?)?,
-        Operation::CoordResolve { project, entry } => {
-            to_value(crate::coord::queue::continue_manual_resolution(&project, entry)?)?
+        Operation::CoordResolve {
+            project,
+            entry,
+            agent,
+            model,
+            reasoning_effort,
+        } => {
+            if let Some(agent) = agent {
+                let resolver = qiao_core::pipeline::ConflictResolver {
+                    agent,
+                    max_attempts: Some(1),
+                    model,
+                    reasoning_effort,
+                };
+                to_value(crate::coord::queue::resolve_with_agent(
+                    &project, entry, resolver,
+                )?)?
+            } else {
+                to_value(crate::coord::queue::continue_manual_resolution(
+                    &project, entry,
+                )?)?
+            }
         }
         Operation::CoordPause {
             project,
@@ -771,6 +824,11 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             collision,
             intentional,
         } => to_value(crate::coord::mark_overlap(&project, &collision, intentional)?)?,
+        Operation::CoordExpandScope {
+            task,
+            paths,
+            allow_all,
+        } => to_value(crate::coord::expand_scope(db, task, &paths, allow_all)?)?,
         Operation::CoordEvents {
             project,
             after,

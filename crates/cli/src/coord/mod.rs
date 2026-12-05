@@ -2,11 +2,13 @@
 //! brief, ticket intake/triage, delivery queue, and on-demand background coordinator.
 pub mod brief;
 pub mod daemon;
+pub mod mediation;
 pub mod merge_tree;
 pub mod queue;
 pub mod radar;
 pub mod tickets;
 pub mod triage;
+pub mod triage_ai;
 
 use crate::{backend, git};
 use anyhow::{Context, Result, ensure};
@@ -111,9 +113,12 @@ pub fn sync_run_record_if_present(store: &mut CoordStore, db: &Path) -> Result<(
     let previous_status = store.get_run(&run_uuid)?.map(|r| r.run_status);
     let effective_status = if approval.is_some() {
         "delivered".to_owned()
+    } else if previous_status.as_deref() == Some("superseded") {
+        "superseded".to_owned()
     } else {
         raw_status.to_owned()
     };
+    let (relation_mode, alternative_group) = inbox.coord_relation()?;
 
     store.upsert_run(&RegisterRunInput {
         run_uuid: run_uuid.clone(),
@@ -125,13 +130,34 @@ pub fn sync_run_record_if_present(store: &mut CoordStore, db: &Path) -> Result<(
         request_summary: meta
             .request_summary
             .unwrap_or_else(|| "(untitled run)".into()),
-        relation_mode: RunRelationMode::Independent,
-        alternative_group: None,
+        relation_mode,
+        alternative_group,
         run_status: effective_status.clone(),
         candidate_task_id,
         candidate_oid: candidate_oid.clone(),
         candidate_revision,
     })?;
+
+    if let Ok(scopes) = inbox.all_write_scopes() {
+        for scope in scopes {
+            let agent = inbox
+                .get(scope.task_id)
+                .map(|t| t.agent)
+                .unwrap_or_else(|_| "worker".into());
+            let attempt = inbox.attempt_number(scope.task_id).unwrap_or(1);
+            let violations = (!scope.violation_paths.is_empty()).then_some(scope.violation_paths.as_slice());
+            let _ = store.upsert_scope_full(
+                &run_uuid,
+                scope.task_id,
+                attempt,
+                &agent,
+                &scope.expected_paths,
+                &scope.allowed_paths,
+                &scope.expanded_paths,
+                violations,
+            );
+        }
+    }
 
     if let Some(oid) = &candidate_oid {
         let _ = store.on_run_candidate_ready(&run_uuid, oid);
@@ -173,6 +199,27 @@ pub fn sync_run_record_if_present(store: &mut CoordStore, db: &Path) -> Result<(
     }
 
     Ok(())
+}
+
+pub fn expand_scope(
+    db: &Path,
+    task_id: i64,
+    paths: &[String],
+    allow_all: bool,
+) -> Result<CoordExpandScopeResponse> {
+    let inbox = backend::existing(db)?;
+    let (updated, commit) = inbox.approve_expanded_scope(task_id, paths, allow_all)?;
+    let _ = register_run_from_db(db, false);
+    if let Ok(Some(project)) = inbox.project() {
+        let _ = radar::scan(&project.root, None);
+    }
+    Ok(CoordExpandScopeResponse {
+        task_id,
+        allowed_paths: updated.allowed_paths,
+        expanded_paths: updated.expanded_paths,
+        commit,
+        status: "completed".into(),
+    })
 }
 
 /// Query GC protection for a Git project (RFC 4.5 & C10).
@@ -420,12 +467,19 @@ pub enum CoordCommand {
         #[arg(long)]
         no_daemon: bool,
     },
-    /// Continue verification after manually resolving a retained delivery queue conflict.
+    /// Resolve a retained delivery queue conflict (manually, or via `--agent` AI mediation).
     Resolve {
         #[arg(long)]
         project: PathBuf,
         #[arg(long)]
         entry: i64,
+        /// Optional native coding agent (e.g. codex, claude) for AI conflict mediation (C11).
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
     },
     /// Pause or resume a delivery queue entry.
     Pause {
@@ -451,6 +505,15 @@ pub enum CoordCommand {
         collision: String,
         #[arg(long)]
         clear: bool,
+    },
+    /// Approve expanding `allowed_write_paths` for a task blocked by write scope violation (C12).
+    ExpandScope {
+        #[arg(long)]
+        task: i64,
+        #[arg(long = "path")]
+        paths: Vec<String>,
+        #[arg(long)]
+        allow_all: bool,
     },
     /// Read incremental project coordination events.
     Events {
@@ -655,8 +718,28 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
         } => Ok(Some(to_value(queue::reapprove(
             &project, entry, attempt, &expect, no_daemon,
         )?)?)),
-        CoordCommand::Resolve { project, entry } => {
-            Ok(Some(to_value(queue::continue_manual_resolution(&project, entry)?)?))
+        CoordCommand::Resolve {
+            project,
+            entry,
+            agent,
+            model,
+            effort,
+        } => {
+            if let Some(agent) = agent {
+                let resolver = qiao_core::pipeline::ConflictResolver {
+                    agent,
+                    max_attempts: Some(1),
+                    model,
+                    reasoning_effort: effort,
+                };
+                Ok(Some(to_value(queue::resolve_with_agent(
+                    &project, entry, resolver,
+                )?)?))
+            } else {
+                Ok(Some(to_value(queue::continue_manual_resolution(
+                    &project, entry,
+                )?)?))
+            }
         }
         CoordCommand::Pause {
             project,
@@ -671,6 +754,11 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
             collision,
             clear,
         } => Ok(Some(to_value(mark_overlap(&project, &collision, !clear)?)?)),
+        CoordCommand::ExpandScope {
+            task,
+            paths,
+            allow_all,
+        } => Ok(Some(to_value(expand_scope(db, task, &paths, allow_all)?)?)),
         CoordCommand::Events {
             project,
             after,

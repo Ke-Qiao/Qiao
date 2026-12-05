@@ -18,6 +18,56 @@ public enum RunRelationModeWire: String, Codable, Sendable, Equatable, Hashable 
     case independent
     case dependent
     case alternative
+
+    public var label: String {
+        switch self {
+        case .independent: "独立并行"
+        case .dependent: "串行依赖"
+        case .alternative: "备选方案"
+        }
+    }
+}
+
+public enum TriageTierWire: String, Codable, Sendable, Equatable, Hashable {
+    case rules
+    case ai
+    case manual
+
+    public var label: String {
+        switch self {
+        case .rules: "规则"
+        case .ai: "AI 研判"
+        case .manual: "人工裁决"
+        }
+    }
+}
+
+public enum TriageDecisionWire: String, Codable, Sendable, Equatable, Hashable {
+    case parallelNow = "parallel_now"
+    case deferAfter = "defer_after"
+    case stackOnCandidate = "stack_on_candidate"
+    case amendOrMerge = "amend_or_merge"
+    case holdForTriage = "hold_for_triage"
+
+    public var label: String {
+        switch self {
+        case .parallelNow: "立即并行"
+        case .deferAfter: "等待前置交付"
+        case .stackOnCandidate: "候选堆叠"
+        case .amendOrMerge: "建议合并/修订"
+        case .holdForTriage: "待人工裁决"
+        }
+    }
+}
+
+public enum TicketResolveActionWire: String, Codable, Sendable, Equatable, Hashable {
+    case parallel
+    case wait
+    case stack
+    case merge
+    case alternative
+    case split
+    case cancel
 }
 
 public enum TicketWakeStageWire: String, Codable, Sendable, Equatable, Hashable {
@@ -408,6 +458,8 @@ public struct CoordTicketRecordWire: Codable, Equatable, Identifiable, Sendable 
     public let explicitExpectedPaths: [String]
     public let predictedExpectedPaths: [String]
     public let priority: TicketPriorityWire
+    public let triageTier: TriageTierWire?
+    public let triageDecision: TriageDecisionWire?
     public let state: TicketStateWire
     public let boundRunUUID: String?
     public let deps: [CoordTicketDepWire]
@@ -420,7 +472,10 @@ public struct CoordTicketRecordWire: Codable, Equatable, Identifiable, Sendable 
         case targetRef = "target_ref"
         case explicitExpectedPaths = "explicit_expected_paths"
         case predictedExpectedPaths = "predicted_expected_paths"
-        case priority, state
+        case priority
+        case triageTier = "triage_tier"
+        case triageDecision = "triage_decision"
+        case state
         case boundRunUUID = "bound_run_uuid"
         case deps
         case createdAtMs = "created_at_ms"
@@ -485,4 +540,102 @@ public struct CoordTickResponseWire: Codable, Equatable, Sendable {
 
 public struct TicketListResponseWire: Codable, Equatable, Sendable {
     public let tickets: [CoordTicketRecordWire]
+}
+
+public struct BriefRunItemWire: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { runUUID }
+    public let runUUID: String
+    public let requestSummary: String
+    public let runStatus: String
+    public let relationMode: RunRelationModeWire
+    public let targetRef: String?
+    public let expectedPaths: [String]
+    public let observedPaths: [String]
+    public let lockedContracts: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case runUUID = "run_uuid"
+        case requestSummary = "request_summary"
+        case runStatus = "run_status"
+        case relationMode = "relation_mode"
+        case targetRef = "target_ref"
+        case expectedPaths = "expected_paths"
+        case observedPaths = "observed_paths"
+        case lockedContracts = "locked_contracts"
+    }
+}
+
+public struct BriefTicketItemWire: Codable, Equatable, Identifiable, Sendable {
+    public var id: Int64 { ticketID }
+    public let ticketID: Int64
+    public let title: String
+    public let state: TicketStateWire
+    public let priority: TicketPriorityWire
+    public let expectedPaths: [String]
+    public let waitingOn: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case ticketID = "ticket_id"
+        case title, state, priority
+        case expectedPaths = "expected_paths"
+        case waitingOn = "waiting_on"
+    }
+}
+
+public struct CoordBriefResponseWire: Codable, Equatable, Sendable {
+    public let projectID: String
+    public let commonDir: String
+    public let headOID: String
+    public let headBranch: String?
+    public let activeRuns: [BriefRunItemWire]
+    public let unlandedRuns: [BriefRunItemWire]
+    public let pendingTickets: [BriefTicketItemWire]
+    public let openCollisions: Int
+    public let markdown: String
+    public let truncated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case projectID = "project_id"
+        case commonDir = "common_dir"
+        case headOID = "head_oid"
+        case headBranch = "head_branch"
+        case activeRuns = "active_runs"
+        case unlandedRuns = "unlanded_runs"
+        case pendingTickets = "pending_tickets"
+        case openCollisions = "open_collisions"
+        case markdown, truncated
+    }
+}
+
+public struct TicketSubmitResponseWire: Codable, Equatable, Sendable {
+    public let dryRun: Bool
+    public let decision: TriageDecisionWire
+    public let triageTier: TriageTierWire
+    public let ticket: CoordTicketRecordWire?
+    public let dispatchedRunUUID: String?
+    public let dispatchedDBPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case dryRun = "dry_run"
+        case decision
+        case triageTier = "triage_tier"
+        case ticket
+        case dispatchedRunUUID = "dispatched_run_uuid"
+        case dispatchedDBPath = "dispatched_db_path"
+    }
+}
+
+public struct CoordExpandScopeResponseWire: Codable, Equatable, Sendable {
+    public let taskID: Int64
+    public let allowedPaths: [String]
+    public let expandedPaths: [String]
+    public let commit: String
+    public let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case taskID = "task_id"
+        case allowedPaths = "allowed_paths"
+        case expandedPaths = "expanded_paths"
+        case commit, status
+    }
 }

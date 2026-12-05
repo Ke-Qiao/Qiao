@@ -1,18 +1,21 @@
 //! Per-target-ref Delivery Queue: serial replay, retained conflict worktrees,
 //! re-verification, crash recovery (C8), and atomic CAS landing (C1-C5, C14).
-use super::{daemon, open_store, open_store_read_only, project_identity, register_run_from_db};
+use super::{
+    daemon, mediation, open_store, open_store_read_only, project_identity, register_run_from_db,
+};
 use crate::{backend, background, delivery_ext, git};
 use anyhow::{Context, Result, bail, ensure};
 use qiao_core::{
     Inbox,
     coord_store::{CoordStore, EnqueueDeliveryInput},
     export::Glob,
-    pipeline::Project,
+    pipeline::{ConflictResolver, Project},
     review::{DeliveryMode, DeliveryOptions},
     review_evidence::ReviewPin,
     state_machine::now_epoch_ms,
 };
 use qiao_protocol::coordination::*;
+use serde_json::json;
 use std::{
     collections::BTreeSet,
     fs,
@@ -389,6 +392,270 @@ pub fn continue_manual_resolution(
         .context("delivery entry missing")
 }
 
+/// Resolve a conflicted delivery queue entry using an AI conflict resolver agent (RFC 4.4 & C11).
+/// Enforces zero leftover markers, same-batch landed contract protection, full re-verification,
+/// and ALWAYS stops at `needs_reapproval` with `remerge-diff` regardless of project approval policy.
+pub fn resolve_with_agent(
+    project_root: &Path,
+    entry_id: i64,
+    resolver: ConflictResolver,
+) -> Result<CoordDeliveryEntry> {
+    let root = git::project_root(project_root)?;
+    let (project_id, mut store) = open_store(&root)?;
+    mediate_conflicted_entry(&mut store, &root, &project_id, entry_id, &resolver)
+}
+
+fn mediate_conflicted_entry(
+    store: &mut CoordStore,
+    root: &Path,
+    project_id: &str,
+    entry_id: i64,
+    resolver: &ConflictResolver,
+) -> Result<CoordDeliveryEntry> {
+    resolver.validate()?;
+    let entry = store
+        .get_delivery_entry(entry_id)?
+        .with_context(|| format!("delivery entry #{entry_id} not found"))?;
+    ensure!(
+        entry.state == DeliveryQueueState::Conflicted,
+        "delivery entry #{entry_id} is not conflicted (state={})",
+        entry.state.as_str()
+    );
+    let last_attempt = entry
+        .attempts
+        .last()
+        .context("conflicted entry missing attempt record")?
+        .clone();
+    let wt = last_attempt
+        .worktree_path
+        .as_ref()
+        .context("conflicted attempt has no retained worktree")?;
+    ensure!(wt.is_dir(), "retained conflict worktree no longer exists");
+
+    let tip = resolve_target_tip(root, &entry.target_ref)?;
+    ensure!(
+        tip == last_attempt.expected_target_oid,
+        "target branch {} moved while preparing AI mediation; tick to rebase",
+        entry.target_ref
+    );
+
+    let run = store
+        .get_run(&entry.run_uuid)?
+        .context("delivery entry references unknown run")?;
+    let protected_contracts =
+        active_protected_contract_paths(store, root, &entry.target_ref, &run.base_oid)?;
+    let target_log = git::git(
+        root,
+        &[
+            "log",
+            "--oneline",
+            "-n",
+            "10",
+            &format!("{}..{}", run.base_oid, last_attempt.expected_target_oid),
+        ],
+    )
+    .unwrap_or_default();
+    let incoming_stat = git::git(
+        root,
+        &[
+            "diff",
+            "--stat",
+            &run.base_oid,
+            &entry.source_commit_oid,
+            "--",
+        ],
+    )
+    .unwrap_or_default();
+    let ours_context = json!({
+        "target_ref": entry.target_ref,
+        "target_tip_oid": last_attempt.expected_target_oid,
+        "recent_commits_since_base": target_log.lines().collect::<Vec<_>>(),
+    });
+    let theirs_context = json!({
+        "run_uuid": run.run_uuid,
+        "request_summary": run.request_summary,
+        "source_commit_oid": entry.source_commit_oid,
+        "diffstat": incoming_stat,
+    });
+
+    store.update_delivery_attempt(
+        entry.entry_id,
+        last_attempt.attempt,
+        None,
+        None,
+        Some(ReplayKind::AiMediated),
+        None,
+        Some(&resolver.agent),
+        None,
+        None,
+        Some(CheckStatus::Pending),
+        None,
+        false,
+    )?;
+    store.set_delivery_state(entry.entry_id, DeliveryQueueState::Mediating, None)?;
+
+    let mediated = match mediation::mediate_delivery_conflict(&mediation::MediationRequest {
+        project_root: root,
+        worktree: wt,
+        base_oid: &run.base_oid,
+        expected_target_oid: &last_attempt.expected_target_oid,
+        source_commit_oid: &entry.source_commit_oid,
+        conflicted_paths: &last_attempt.conflicted_paths,
+        ours_context,
+        theirs_context,
+        protected_contracts: &protected_contracts,
+        resolver,
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let msg = format!("AI mediation failed (worktree retained at {}): {err:#}", wt.display());
+            store.set_delivery_state(entry.entry_id, DeliveryQueueState::Conflicted, Some(&msg))?;
+            return Err(err);
+        }
+    };
+
+    // Same-batch landed contract protection (RFC Decision 8.3 & C14).
+    if let Err(err) = check_landed_contracts_for_run(
+        store,
+        root,
+        &entry.target_ref,
+        &run.base_oid,
+        &last_attempt.expected_target_oid,
+        &mediated.commit_oid,
+    ) {
+        let msg = format!("{err:#}");
+        store.update_delivery_attempt(
+            entry.entry_id,
+            last_attempt.attempt,
+            None,
+            None,
+            Some(ReplayKind::AiMediated),
+            Some(&mediated.commit_oid),
+            Some(&mediated.resolver_agent),
+            None,
+            Some((&mediated.remerge_diff_excerpt, mediated.remerge_diff_truncated)),
+            Some(CheckStatus::Failed),
+            None,
+            true,
+        )?;
+        store.set_delivery_state(entry.entry_id, DeliveryQueueState::Failed, Some(&msg))?;
+        return Err(err);
+    }
+
+    let mut inbox = backend::existing(&run.db_path)?;
+    let target = delivery_ext::Target {
+        project: root.to_owned(),
+        task: entry.source_task_id,
+    };
+    let cand = delivery_ext::Candidate::read(&inbox, &target)?;
+    let (checks, _) = cand.checks(&inbox, entry.source_task_id)?;
+
+    let rebased_project = Project {
+        base: last_attempt.expected_target_oid.clone(),
+        ..cand.project.clone()
+    };
+    let pinned_ref = format!(
+        "refs/qiao/coord/{project_id}/queue/{}/{}",
+        entry.entry_id, last_attempt.attempt
+    );
+    git::git(
+        root,
+        &["update-ref", "--no-deref", &pinned_ref, &mediated.commit_oid],
+    )?;
+
+    store.update_delivery_attempt(
+        entry.entry_id,
+        last_attempt.attempt,
+        None,
+        Some(&pinned_ref),
+        Some(ReplayKind::AiMediated),
+        Some(&mediated.commit_oid),
+        Some(&mediated.resolver_agent),
+        None,
+        Some((&mediated.remerge_diff_excerpt, mediated.remerge_diff_truncated)),
+        Some(CheckStatus::Running),
+        None,
+        false,
+    )?;
+    store.set_delivery_state(entry.entry_id, DeliveryQueueState::Verifying, None)?;
+
+    let started = now_epoch_ms();
+    let tested = match git::verify_worktree(
+        &rebased_project,
+        wt.clone(),
+        &mediated.commit_oid,
+        &checks.command,
+        checks.options(&run.db_path, entry.source_task_id, cand.attempt + 1),
+        &|| Ok(false),
+        &|_, _, _| Ok(()),
+    ) {
+        Ok(tested) => tested,
+        Err(err) => {
+            let msg = format!("AI-mediated verification failed: {err:#}");
+            store.update_delivery_attempt(
+                entry.entry_id,
+                last_attempt.attempt,
+                None,
+                Some(&pinned_ref),
+                Some(ReplayKind::AiMediated),
+                Some(&mediated.commit_oid),
+                Some(&mediated.resolver_agent),
+                None,
+                Some((&mediated.remerge_diff_excerpt, mediated.remerge_diff_truncated)),
+                Some(CheckStatus::Failed),
+                None,
+                true,
+            )?;
+            store.set_delivery_state(entry.entry_id, DeliveryQueueState::Failed, Some(&msg))?;
+            return Err(err);
+        }
+    };
+
+    let pin = ReviewPin {
+        task: entry.source_task_id,
+        commit: &cand.change.commit,
+        revision: cand.revision,
+    };
+    let verification = tested
+        .verification
+        .as_ref()
+        .context("missing verification evidence")?;
+    let (_, new_rev) = inbox.publish_rebase(
+        &pin,
+        &cand.project,
+        &rebased_project,
+        &serde_json::to_string(&tested)?,
+        wt,
+        started,
+        verification,
+    )?;
+    if let Some(dir) = tested.artifacts {
+        let _ = dir.keep();
+    }
+
+    store.update_delivery_attempt(
+        entry.entry_id,
+        last_attempt.attempt,
+        None,
+        Some(&pinned_ref),
+        Some(ReplayKind::AiMediated),
+        Some(&tested.commit),
+        Some(&mediated.resolver_agent),
+        None,
+        Some((&mediated.remerge_diff_excerpt, mediated.remerge_diff_truncated)),
+        Some(CheckStatus::Passed),
+        tested.check_log.as_deref(),
+        true,
+    )?;
+    // C11 / RFC Invariant 2: AI mediation ALWAYS requires human re-approval even under `auto_on_clean_replay`!
+    store.set_delivery_state(entry.entry_id, DeliveryQueueState::NeedsReapproval, None)?;
+    let _ = update_run_candidate_pointer(store, &run.run_uuid, &tested.commit, new_rev);
+
+    store
+        .get_delivery_entry(entry.entry_id)?
+        .context("delivery entry missing")
+}
+
 /// Recover interrupted queue entries after a crash (RFC 4.3 & C8).
 pub fn recover_queue(project_root: &Path) -> Result<()> {
     let root = git::project_root(project_root)?;
@@ -424,11 +691,13 @@ pub fn recover_queue(project_root: &Path) -> Result<()> {
                     )?;
                 }
             }
-            DeliveryQueueState::Rebasing | DeliveryQueueState::Verifying => {
+            DeliveryQueueState::Rebasing
+            | DeliveryQueueState::Mediating
+            | DeliveryQueueState::Verifying => {
                 store.set_delivery_state(
                     entry.entry_id,
                     DeliveryQueueState::Queued,
-                    Some("recovered interrupted replay/verification; requeued"),
+                    Some("recovered interrupted replay/mediation/verification; requeued"),
                 )?;
             }
             _ => {}
@@ -625,6 +894,13 @@ fn process_queued_head(
             false,
         )?;
         store.set_delivery_state(entry.entry_id, DeliveryQueueState::Conflicted, Some(&msg))?;
+        // If the source pipeline configured `on_conflict`, automatically run AI conflict mediation (C11).
+        // Failures keep the entry in `Conflicted` with the worktree intact; successes stop at `NeedsReapproval`.
+        if let Ok(Some(resolver)) = inbox.task_conflict_resolver(entry.source_task_id) {
+            drop(_task_guard);
+            drop(inbox);
+            let _ = mediate_conflicted_entry(store, root, project_id, entry.entry_id, &resolver);
+        }
         return Ok(());
     }
 
@@ -947,6 +1223,24 @@ fn finalize_delivered(
     )?;
     retire_expired_landed_contracts(store, root, &entry.target_ref)?;
     Ok(())
+}
+
+fn active_protected_contract_paths(
+    store: &CoordStore,
+    root: &Path,
+    target_ref: &str,
+    run_base_oid: &str,
+) -> Result<Vec<String>> {
+    let contracts = store.active_landed_contracts(Some(target_ref))?;
+    let mut paths = BTreeSet::new();
+    for c in &contracts {
+        if git::is_ancestor(root, &c.delivered_commit_oid, run_base_oid).unwrap_or(false) {
+            continue;
+        }
+        paths.extend(c.patterns.iter().cloned());
+        paths.extend(c.literal_paths.iter().cloned());
+    }
+    Ok(paths.into_iter().collect())
 }
 
 /// RFC Decision 8.3 & C14: enforce landed batch contracts ONLY for older parallel runs

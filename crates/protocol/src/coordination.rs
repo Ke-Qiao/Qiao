@@ -933,3 +933,12 @@ pub struct TicketSubmitResponse {
     pub dispatched_run_uuid: Option<String>,
     pub dispatched_db_path: Option<PathBuf>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoordExpandScopeResponse {
+    pub task_id: i64,
+    pub allowed_paths: Vec<String>,
+    pub expanded_paths: Vec<String>,
+    pub commit: String,
+    pub status: String,
+}

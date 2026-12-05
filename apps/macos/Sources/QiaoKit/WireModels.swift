@@ -937,6 +937,8 @@ public enum BackendCapability: String, CaseIterable, Sendable, Hashable {
     case coordCollisions = "coord_collisions"
     case coordQueue = "coord_queue"
     case coordTickets = "ticket_list"
+    case coordPreview = "coord_preview"
+    case coordScope = "coord_expand_scope"
 }
 
 public struct TokenUsageWire: Codable, Sendable, Equatable, Hashable {

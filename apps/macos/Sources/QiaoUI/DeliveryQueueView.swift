@@ -47,10 +47,19 @@ struct ProjectCoordinationCapsule: View {
 }
 
 struct DeliveryQueueSheet: View {
+    enum Tab: String, CaseIterable, Identifiable {
+        case queue = "交付队列"
+        case conflicts = "冲突中心"
+        case activity = "项目态势与工单"
+        var id: String { rawValue }
+    }
+
     @Bindable var store: WorkbenchStore
     let projectPath: String
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedTab: Tab = .queue
     @State private var actionError: String?
+    @State private var reorderNotice: String?
     @State private var busy = false
 
     private var projectName: String {
@@ -65,32 +74,70 @@ struct DeliveryQueueSheet: View {
         store.coordination.queueEntries(for: projectPath)
     }
 
-    private var collisions: [CoordCollisionRecordWire] {
-        store.coordination.collisions(for: projectPath)
+    private var openCollisionCount: Int {
+        store.coordination.openCollisions(for: projectPath).count
     }
 
-    private var tickets: [CoordTicketRecordWire] {
-        store.coordination.tickets(for: projectPath)
+    private var pendingTicketCount: Int {
+        store.coordination.tickets(for: projectPath).count
+    }
+
+    private var availableNativeMediators: [String] {
+        let local = store.discoveredTools
+            .filter { $0.executable != nil && ["codex", "claude", "agy-cli"].contains($0.id) }
+            .map(\.id)
+        return local.isEmpty ? ["codex", "claude"] : local
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
+
+            Picker("视图", selection: $selectedTab) {
+                Text("交付队列 (\(store.coordination.activeQueueEntries(for: projectPath).count))").tag(Tab.queue)
+                Text("冲突中心 (\(openCollisionCount))").tag(Tab.conflicts)
+                Text("态势与工单 (\(pendingTicketCount))").tag(Tab.activity)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
             if let actionError {
                 Text(actionError)
                     .font(.callout)
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
             }
+            if let reorderNotice {
+                Text(reorderNotice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    queueSection
-                    collisionsSection
-                    ticketsSection
+                Group {
+                    switch selectedTab {
+                    case .queue:
+                        queueSection
+                    case .conflicts:
+                        ConflictCenterView(
+                            store: store,
+                            projectPath: projectPath,
+                            actionError: $actionError,
+                            busy: $busy
+                        )
+                    case .activity:
+                        ProjectActivityView(
+                            store: store,
+                            projectPath: projectPath,
+                            actionError: $actionError,
+                            busy: $busy
+                        )
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 2)
             }
+
             Divider()
             HStack {
                 if let status {
@@ -105,7 +152,7 @@ struct DeliveryQueueSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 660, height: 540)
+        .frame(width: 720, height: 580)
         .task(id: projectPath) {
             await store.refreshProjectCoordination(for: projectPath)
         }
@@ -114,7 +161,7 @@ struct DeliveryQueueSheet: View {
     private var header: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("项目协调与交付队列 · \(projectName)")
+                Text("项目协调工作台 · \(projectName)")
                     .font(.headline)
                 if let daemon = status?.daemon ?? store.coordination.queueResponse(for: projectPath)?.daemon {
                     HStack(spacing: 6) {
@@ -147,9 +194,14 @@ struct DeliveryQueueSheet: View {
     }
 
     private var queueSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let activeByRef = Dictionary(
+            grouping: entries.filter { $0.state != .delivered && $0.state != .cancelled },
+            by: \.targetRef
+        ).mapValues { $0.sorted { ($0.position, $0.entryID) < ($1.position, $1.entryID) } }
+
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                SectionLabel("交付队列")
+                SectionLabel("按目标分支串行交付队列")
                 Spacer()
                 Text("\(entries.count) 项")
                     .font(.caption)
@@ -157,16 +209,27 @@ struct DeliveryQueueSheet: View {
                     .monospacedDigit()
             }
             if entries.isEmpty {
-                emptyCard("当前没有排队或历史交付项。在集成审阅通过后，可通过「加入交付队列」安全串行合入目标分支。")
+                Text("当前没有排队或历史交付项。在集成审阅通过后，可通过「加入交付队列」安全串行合入目标分支。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row))
             } else {
                 ForEach(entries) { entry in
-                    deliveryEntryCard(entry)
+                    let siblings = activeByRef[entry.targetRef] ?? []
+                    let siblingIndex = siblings.firstIndex(where: { $0.entryID == entry.entryID })
+                    deliveryEntryCard(entry, siblings: siblings, siblingIndex: siblingIndex)
                 }
             }
         }
     }
 
-    private func deliveryEntryCard(_ entry: CoordDeliveryEntryWire) -> some View {
+    private func deliveryEntryCard(
+        _ entry: CoordDeliveryEntryWire,
+        siblings: [CoordDeliveryEntryWire],
+        siblingIndex: Int?
+    ) -> some View {
         let latestAttempt = entry.attempts.last
         let isTerminal = entry.state == .delivered || entry.state == .cancelled
         return VStack(alignment: .leading, spacing: 8) {
@@ -179,6 +242,9 @@ struct DeliveryQueueSheet: View {
                     .padding(.vertical, 2)
                     .background(Palette.well, in: Capsule())
                 stateBadge(entry.state.label, tint: stateTint(entry.state))
+                if let latestAttempt, latestAttempt.replayKind == .aiMediated {
+                    stateBadge("AI 调解\(latestAttempt.resolverAgent.map { " · \($0)" } ?? "")", tint: .purple)
+                }
                 if entry.paused {
                     stateBadge("已暂停", tint: .orange)
                 }
@@ -246,11 +312,29 @@ struct DeliveryQueueSheet: View {
                         .disabled(busy || store.isPerformingAction)
                     }
 
-                    if entry.state == .conflicted, let wt = latestAttempt?.worktreePath {
-                        Button("在访达中打开冲突工作树") {
-                            Platform.reveal(wt)
+                    if entry.state == .conflicted {
+                        Menu("派 AI 调解") {
+                            ForEach(availableNativeMediators, id: \.self) { agent in
+                                Button("使用 \(RoleStyle.name(agent)) 调解并复测") {
+                                    runAction {
+                                        _ = try await store.resolveDeliveryConflictWithAgent(
+                                            projectPath: projectPath,
+                                            entry: entry.entryID,
+                                            agent: agent
+                                        )
+                                    }
+                                }
+                            }
                         }
                         .controlSize(.small)
+                        .disabled(busy || store.isPerformingAction)
+
+                        if let wt = latestAttempt?.worktreePath {
+                            Button("打开冲突工作树") {
+                                Platform.reveal(wt)
+                            }
+                            .controlSize(.small)
+                        }
 
                         Button("已手动解冲突，继续验证") {
                             runAction {
@@ -266,6 +350,26 @@ struct DeliveryQueueSheet: View {
                     }
 
                     Spacer()
+
+                    if let idx = siblingIndex, siblings.count > 1, entry.state == .queued {
+                        Button {
+                            moveEntry(siblings: siblings, from: idx, to: idx - 1, targetRef: entry.targetRef)
+                        } label: {
+                            Image(systemName: "arrow.up")
+                        }
+                        .controlSize(.small)
+                        .disabled(idx == 0 || busy || store.isPerformingAction)
+                        .help("在队列中上移（将重算后续项验证）")
+
+                        Button {
+                            moveEntry(siblings: siblings, from: idx, to: idx + 1, targetRef: entry.targetRef)
+                        } label: {
+                            Image(systemName: "arrow.down")
+                        }
+                        .controlSize(.small)
+                        .disabled(idx + 1 >= siblings.count || busy || store.isPerformingAction)
+                        .help("在队列中下移（将重算后续项验证）")
+                    }
 
                     Button(entry.paused ? "恢复" : "暂停") {
                         runAction {
@@ -296,134 +400,24 @@ struct DeliveryQueueSheet: View {
         .tileSurface()
     }
 
-    private var collisionsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                SectionLabel("项目级冲突雷达（L1 / L2 / L4 预合并）")
-                Spacer()
-                Text("\(store.coordination.openCollisions(for: projectPath).count) 处待关注")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-            if collisions.isEmpty {
-                emptyCard("未检测到单 Run 或跨 Run 的文件/代码重叠。")
-            } else {
-                ForEach(collisions) { col in
-                    collisionCard(col)
-                }
-            }
+    private func moveEntry(
+        siblings: [CoordDeliveryEntryWire],
+        from: Int,
+        to: Int,
+        targetRef: String
+    ) {
+        guard siblings.indices.contains(from), siblings.indices.contains(to) else { return }
+        var ids = siblings.map(\.entryID)
+        let moved = ids.remove(at: from)
+        ids.insert(moved, at: to)
+        reorderNotice = "已调整队列顺序，受影响的下游候选将在下一轮重新验证。"
+        runAction {
+            _ = try await store.reorderDeliveryQueue(
+                projectPath: projectPath,
+                targetRef: targetRef,
+                order: ids
+            )
         }
-    }
-
-    private func collisionCard(_ col: CoordCollisionRecordWire) -> some View {
-        let isIntentional = col.state == .intentional
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(verbatim: col.path)
-                    .font(.caption.monospaced().weight(.medium))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                stateBadge(col.detectionLevel.shortLabel, tint: .secondary)
-                stateBadge(
-                    isIntentional ? "有意重叠" : col.severity.label,
-                    tint: isIntentional ? .secondary : severityTint(col.severity)
-                )
-            }
-            ForEach(col.participants) { p in
-                HStack(spacing: 6) {
-                    Text("Run \(p.runUUID.prefix(8)) · #\(p.taskID) \(RoleStyle.name(p.agent))")
-                        .font(.caption)
-                    Text(p.touch.label)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if !p.baseHunks.isEmpty {
-                        Text(p.baseHunks.prefix(3).map { "L\($0.start)+\($0.len)" }.joined(separator: ", "))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                    }
-                    Spacer()
-                }
-            }
-            HStack {
-                Text(col.scope == .crossRun ? "跨 Run 重叠" : "单 Run 并行重叠")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                if col.mergeTreeConflict {
-                    Text("· merge-tree 实测冲突")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.red)
-                }
-                Spacer()
-                Button(isIntentional ? "恢复告警" : "标记为有意重叠") {
-                    runAction {
-                        _ = try await store.markCollisionIntentional(
-                            projectPath: projectPath,
-                            collisionID: col.collisionID,
-                            intentional: !isIntentional
-                        )
-                    }
-                }
-                .buttonStyle(.link)
-                .font(.caption)
-                .disabled(busy || store.isPerformingAction)
-            }
-        }
-        .padding(10)
-        .tileSurface()
-        .opacity(isIntentional ? 0.65 : 1)
-    }
-
-    private var ticketsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                SectionLabel("待命工单（Ticket Pool）")
-                Spacer()
-                Text("\(tickets.count) 项")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-            if tickets.isEmpty {
-                emptyCard("暂无排队待命的工单。可通过 CLI `qiao ticket submit` 托管批量需求并按依赖自动唤醒。")
-            } else {
-                ForEach(tickets) { ticket in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text("#\(ticket.ticketID) \(ticket.title)")
-                                .font(.callout.weight(.medium))
-                            Spacer()
-                            stateBadge(ticket.state.label, tint: ticketTint(ticket.state))
-                        }
-                        let paths = !ticket.explicitExpectedPaths.isEmpty
-                            ? ticket.explicitExpectedPaths
-                            : ticket.predictedExpectedPaths
-                        if !paths.isEmpty {
-                            Text("预计范围：\(paths.joined(separator: "、"))")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        if !ticket.deps.isEmpty {
-                            Text("前置依赖：\(ticket.deps.map { "\($0.dependsOnKind):\($0.dependsOnID.prefix(8)) (\($0.state))" }.joined(separator: "、"))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(10)
-                    .tileSurface()
-                }
-            }
-        }
-    }
-
-    private func emptyCard(_ text: String) -> some View {
-        Text(text)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row))
     }
 
     private func stateBadge(_ text: String, tint: Color) -> some View {
@@ -442,23 +436,6 @@ struct DeliveryQueueSheet: View {
         case .needsReapproval: .orange
         case .rebasing, .mediating, .verifying, .readyToLand, .applying: .accentColor
         case .queued, .cancelled: .secondary
-        }
-    }
-
-    private func severityTint(_ severity: CoordSeverityWire) -> Color {
-        switch severity {
-        case .critical, .high: .red
-        case .medium: .orange
-        case .low, .info: .secondary
-        }
-    }
-
-    private func ticketTint(_ state: TicketStateWire) -> Color {
-        switch state {
-        case .blockedDepFailed: .red
-        case .needsTriage: .orange
-        case .dispatched, .dispatching: .green
-        default: .secondary
         }
     }
 

@@ -269,6 +269,7 @@ pub fn scan(
             added_run_candidate = true;
         }
 
+        let units_before = units.len();
         if !added_run_candidate && let Ok(inputs) = inbox.radar_inputs() {
             intra_deps.insert(run.run_uuid.clone(), inputs.dependencies);
             for task in inputs.tasks {
@@ -316,7 +317,8 @@ pub fn scan(
                     expected_paths: expected_paths.clone(),
                 });
             }
-        } else if !added_run_candidate && !expected_paths.is_empty() {
+        }
+        if !added_run_candidate && units.len() == units_before && !expected_paths.is_empty() {
             // Run has declared expected paths before any coding task started.
             units.push(UnitSnapshot {
                 run_uuid: run.run_uuid.clone(),

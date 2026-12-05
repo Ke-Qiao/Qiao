@@ -139,6 +139,10 @@ enum Action {
         #[arg(long)]
         no_coord: bool,
         #[arg(long)]
+        relation: Option<String>,
+        #[arg(long)]
+        alternative_group: Option<String>,
+        #[arg(long)]
         project: Option<PathBuf>,
         request: String,
     },
@@ -202,6 +206,10 @@ enum Action {
         disable_playbook: bool,
         #[arg(long)]
         no_coord: bool,
+        #[arg(long)]
+        relation: Option<String>,
+        #[arg(long)]
+        alternative_group: Option<String>,
         #[arg(long)]
         file: PathBuf,
         /// Read the export policy once at submission; cannot also set pipeline.export_policy_toml.
@@ -790,17 +798,28 @@ fn main() -> Result<ExitCode> {
             capsule,
             disable_playbook,
             no_coord,
-        } => print_json(&api::dispatch(
-            &db,
-            api::Operation::SubmitAuto {
-                project,
-                request,
-                dispatch: None,
-                context_capsule: capsule.as_deref().map(playbook::capsule_file).transpose()?,
-                disable_playbook,
-                disable_coordination: no_coord,
-            },
-        )?),
+            relation,
+            alternative_group,
+        } => {
+            let relation_mode = relation
+                .as_deref()
+                .map(qiao_protocol::coordination::RunRelationMode::parse)
+                .transpose()?
+                .unwrap_or_default();
+            print_json(&api::dispatch(
+                &db,
+                api::Operation::SubmitAuto {
+                    project,
+                    request,
+                    dispatch: None,
+                    context_capsule: capsule.as_deref().map(playbook::capsule_file).transpose()?,
+                    disable_playbook,
+                    disable_coordination: no_coord,
+                    relation_mode,
+                    alternative_group,
+                },
+            )?)
+        }
         Action::Validate { path, file } => {
             let path = file.or(path).context("provide a pipeline JSON file")?;
             print_json(&api::dispatch(
@@ -892,10 +911,17 @@ fn main() -> Result<ExitCode> {
             capsule,
             disable_playbook,
             no_coord,
+            relation,
+            alternative_group,
             export_policy,
             project,
             request,
         } => {
+            let relation_mode = relation
+                .as_deref()
+                .map(qiao_protocol::coordination::RunRelationMode::parse)
+                .transpose()?
+                .unwrap_or_default();
             let mut bytes = Vec::new();
             fs::File::open(&file)
                 .with_context(|| format!("open {}", file.display()))?
@@ -923,12 +949,16 @@ fn main() -> Result<ExitCode> {
                 ensure!(body.len() <= 256 * 1024, "export policy exceeds 256 KiB");
                 flow.export_policy_toml = Some(body);
             }
-            print_json(&backend::submit_with_coord(
+            print_json(&backend::submit_with_coord_opts(
                 &db,
                 flow,
                 &request,
                 project.as_deref(),
-                no_coord,
+                backend::SubmitCoordOptions {
+                    disable_coord: no_coord,
+                    relation_mode,
+                    alternative_group: alternative_group.as_deref(),
+                },
             )?)
         }
         Action::Status { id, format } => {

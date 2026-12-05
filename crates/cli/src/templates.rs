@@ -109,6 +109,10 @@ pub struct Run {
     #[arg(long)]
     no_coord: bool,
     #[arg(long)]
+    relation: Option<String>,
+    #[arg(long)]
+    alternative_group: Option<String>,
+    #[arg(long)]
     auto: bool,
     #[arg(long)]
     library: Option<PathBuf>,
@@ -230,11 +234,38 @@ impl Run {
         if !opts.check.is_empty() {
             opts.checks = None;
         }
+        let relation_mode = self
+            .relation
+            .as_deref()
+            .map(qiao_protocol::coordination::RunRelationMode::parse)
+            .transpose()?
+            .unwrap_or_default();
+        if relation_mode == qiao_protocol::coordination::RunRelationMode::Alternative {
+            ensure!(
+                self.alternative_group
+                    .as_deref()
+                    .is_some_and(|g| !g.trim().is_empty()),
+                "alternative relation requires --alternative-group"
+            );
+        }
+        if !self.no_coord
+            && flow.coordination_context.is_none()
+            && let Ok(Some(ctx)) =
+                crate::coord::brief::planner_coordination_context(&project.root, None, &[])
+        {
+            flow.coordination_context = Some(ctx);
+        }
         let tasks = crate::playbook::submit(&db, flow, &self.request, Some(project))?;
         pending.persist();
         if self.no_coord {
             qiao_core::Inbox::open(&db)?.set_coord_opt_out()?;
         } else {
+            if relation_mode != qiao_protocol::coordination::RunRelationMode::Independent
+                || self.alternative_group.is_some()
+            {
+                qiao_core::Inbox::open(&db)?
+                    .set_coord_relation(relation_mode, self.alternative_group.as_deref())?;
+            }
             let _ = crate::coord::register_run_from_db(&db, false);
         }
         let driver = backend::launch(&db, &opts, false)

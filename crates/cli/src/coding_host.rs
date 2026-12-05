@@ -415,7 +415,21 @@ impl LocalCodingHost for Host {
                 inbox.fail(args.id, &args.token, &format!("{error:#}"))?;
                 return Err(error);
             }
-            serde_json::to_string(&change)?
+            let change_json = serde_json::to_string(&change)?;
+            if let Err(error) = inbox.verify_write_scope(
+                args.id,
+                &args.token,
+                &project,
+                &base,
+                &change.commit,
+                &change.worktree,
+                &change_json,
+            ) {
+                let _ = crate::coord::register_run_from_db(&db, false);
+                inbox.fail(args.id, &args.token, &format!("{error:#}"))?;
+                return Err(error);
+            }
+            change_json
         };
         let task = inbox.finish_external_code(args.id, args.attempt, &args.token, &result)?;
         let change = serde_json::from_str::<Value>(&result)?;
