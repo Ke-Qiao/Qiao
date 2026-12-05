@@ -75,6 +75,7 @@ struct ProjectActivityView: View {
                         Text("Run \(run.runUUID.prefix(8)) · 基线 \(run.baseOID.prefix(7))")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
+                        runDependencyList(for: run.runUUID)
                     }
                     .padding(10)
                     .tileSurface()
@@ -113,9 +114,44 @@ struct ProjectActivityView: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.orange)
             }
+            runDependencyList(for: run.runUUID)
         }
         .padding(10)
         .tileSurface()
+    }
+
+    @ViewBuilder
+    private func runDependencyList(for childRunUUID: String) -> some View {
+        let deps = store.coordination.runDeps(for: projectPath, childRunUUID: childRunUUID)
+        if !deps.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(deps) { dep in
+                    HStack(spacing: 6) {
+                        Image(systemName: dep.stale ? "exclamationmark.triangle.fill" : "arrow.triangle.branch")
+                            .foregroundStyle(dep.stale ? .red : .secondary)
+                        Text("堆叠依赖 Run \(dep.parentRunUUID.prefix(8)) (\(dep.depMode)\(dep.pinnedParentOID.map { " @ \($0.prefix(7))" } ?? ""))")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(dep.stale ? .red : .secondary)
+                        if dep.stale {
+                            coordBadge("上游候选已变更 (Stale)", tint: .red)
+                            Button("刷新锚点") {
+                                perform {
+                                    _ = try await store.refreshRunDependency(
+                                        projectPath: projectPath,
+                                        childRunUUID: dep.childRunUUID,
+                                        parentRunUUID: dep.parentRunUUID
+                                    )
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                            .disabled(busy || store.isPerformingAction)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
     }
 
     private var ticketsSection: some View {

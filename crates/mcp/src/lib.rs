@@ -2,7 +2,8 @@ mod coding;
 pub mod library;
 pub mod sessions;
 pub use coding::{
-    ClaimCode, CodeStatus, FinishCode, LocalCodingHost, PreviewCodeDiff, serve_coding,
+    ClaimCode, CodeStatus, CoordinationRespondArgs, FinishCode, LocalCodingHost, PreviewCodeDiff,
+    ProjectBoardArgs, SubmitTicketArgs, serve_coding,
 };
 use sessions::{Registration, SessionRegistry};
 use std::{path::Path, sync::Mutex};

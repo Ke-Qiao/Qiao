@@ -69,6 +69,8 @@ pub struct CodingStatus {
     pub integrations: Vec<CodingAttemptStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_guidance: Vec<crate::state_machine::InFlightGuidanceItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_coordination_requests: Vec<serde_json::Value>,
 }
 
 impl CodingStatus {
@@ -691,6 +693,7 @@ impl Inbox {
             task,
             integrations,
             pending_guidance,
+            pending_coordination_requests: Vec::new(),
         })
     }
 }

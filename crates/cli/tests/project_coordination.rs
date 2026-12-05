@@ -1,6 +1,10 @@
-//! Project Coordination acceptance tests (Phase 1 & Phase 2: C1–C21).
+//! Project Coordination acceptance tests (Phase 1–3: C1–C21 + L4-B, Stacking, Negotiator, MCP).
 //! Exercises real Git repositories, real `qiao` CLI/IPC processes, isolated `QIAO_COORD_STATE_DIR`,
 //! and deterministic local fake worker scripts.
+#[allow(dead_code)]
+#[path = "support/mcp.rs"]
+mod mcp;
+
 use anyhow::{Context, Result, ensure};
 use qiao_core::coord_store::CoordStore;
 use qiao_protocol::coordination::DeliveryQueueState;
@@ -95,9 +99,27 @@ esac
 task_line=$(printf '%s\n' "$prompt" | sed -n '2p')
 case "$task_line" in
   *"MAKE_FILE_A"*)
-    echo "from-run-a" > a.txt ;;
+    case "$prompt" in
+      *"REVISE_FILE_A_V2"*) echo "from-run-a-v2" > a.txt ;;
+      *) echo "from-run-a" > a.txt ;;
+    esac ;;
   *"MAKE_FILE_B"*)
     echo "from-run-b" > b.txt ;;
+  *"L4B_TIMEOUT_MS"*)
+    echo "30000_ms" > timeout.txt ;;
+  *"L4B_CALLER_SECS"*)
+    case "$prompt" in
+      *"FIX_TO_MS"*) echo "expects_ms" > caller.txt ;;
+      *) echo "expects_secs" > caller.txt ;;
+    esac ;;
+  *"HOLD_LIB_EDIT"*)
+    printf 'fn a() {\n    let x = 100;\n}\n\n\n\n\n\n\nfn b() {\n    let y = 2;\n}\n' > lib.rs
+    if test -n "${QIAO_TEST_READY_FILE:-}"; then touch "$QIAO_TEST_READY_FILE"; fi
+    i=0
+    while test -n "${QIAO_TEST_RELEASE_FILE:-}" && test ! -f "$QIAO_TEST_RELEASE_FILE" && test "$i" -lt 150; do
+      sleep 0.1
+      i=$((i + 1))
+    done ;;
   *"EDIT_FN_A"*)
     printf 'fn a() {\n    let x = 100;\n}\n\n\n\n\n\n\nfn b() {\n    let y = 2;\n}\n' > lib.rs ;;
   *"EDIT_FN_B"*)
@@ -1482,5 +1504,656 @@ fn c20_tier2_ai_triage_and_safe_offline_fallback() -> Result<()> {
             .is_some_and(|s| !s.is_empty()),
         "expected ai_fallback_reason on agent error: {fail_resp}"
     );
+    Ok(())
+}
+
+/// Phase 3 (L4-B): Combined pre-merge verification catches an interface/semantic mismatch
+/// across disjoint files where L4-A `git merge-tree` is completely clean, persists logs outside
+/// the repo, raises a `l4_verify` / `critical` / `blocked` collision, caches results by key,
+/// and automatically resolves the collision once the mismatch is fixed.
+#[test]
+fn p3_l4b_verified_premerge_catches_interface_conflict_and_caches_result() -> Result<()> {
+    let env = Env::new()?;
+    let (_db_a, run_a, _, _, _) =
+        env.create_verified_run("l4b-a", &env.repo, "L4B_TIMEOUT_MS", None)?;
+    let (db_b, run_b, verify_b, _, _) =
+        env.create_verified_run("l4b-b", &env.repo, "L4B_CALLER_SECS", None)?;
+
+    let count_file = env.root.join("l4b-check-count.log");
+    // Disjoint unit/interface contract check: passes individually, fails when combined with ms vs secs!
+    let check_script = format!(
+        "echo run >> '{}' && (test ! -f timeout.txt || test ! -f caller.txt || (grep -q ms timeout.txt && grep -q expects_ms caller.txt))",
+        count_file.display()
+    );
+
+    // 1. First L4-B preview: merge-tree is CLEAN, yet combined verification FAILS!
+    let preview1 = env.cli(
+        None,
+        &[
+            "coord", "preview",
+            "--project", env.repo.to_str().unwrap(),
+            "--run", &run_a,
+            "--run", &run_b,
+            "--verify",
+            "--check", &check_script,
+        ],
+    )?;
+    assert_eq!(preview1["merge_status"], "clean", "{preview1}");
+    assert_eq!(preview1["verify_status"], "failed", "{preview1}");
+    assert!(
+        preview1["verify_error"].as_str().is_some_and(|s| !s.is_empty()),
+        "expected verify_error: {preview1}"
+    );
+    let log_path = PathBuf::from(
+        preview1["verify_log_path"]
+            .as_str()
+            .context("missing verify_log_path")?,
+    );
+    assert!(log_path.is_file(), "persisted verify log must exist at {}", log_path.display());
+    assert!(
+        !log_path.starts_with(&env.repo),
+        "verify log must live outside target repo"
+    );
+    assert_eq!(fs::read_to_string(&count_file)?.lines().count(), 1);
+
+    // 2. Radar/collisions must surface the `l4_verify` / `critical` / `blocked` collision
+    //    (and preserve it even across a fresh L1/L2/L4-A radar scan!).
+    let cols = env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+    let l4_col = cols["collisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["detection_level"] == "l4_verify")
+        .context("expected l4_verify collision in radar")?;
+    assert_eq!(l4_col["severity"], "critical", "{l4_col}");
+    assert_eq!(l4_col["state"], "blocked", "{l4_col}");
+    assert_eq!(l4_col["merge_tree_conflict"], false, "{l4_col}");
+
+    // 3. Repeat identical preview -> cache hit (check script does NOT re-execute!).
+    let preview2 = env.cli(
+        None,
+        &[
+            "coord", "preview",
+            "--project", env.repo.to_str().unwrap(),
+            "--run", &run_a,
+            "--run", &run_b,
+            "--verify",
+            "--check", &check_script,
+        ],
+    )?;
+    assert_eq!(preview2["verify_status"], "failed", "{preview2}");
+    assert_eq!(
+        fs::read_to_string(&count_file)?.lines().count(),
+        1,
+        "cached L4-B preview must not re-run checks"
+    );
+
+    // 4. Fix Run B via `revise` + `drive` so caller expects ms -> L4-B passes & resolves collision!
+    let snap_b = env.api(&db_b, json!({"op": "snapshot"}))?;
+    let code_b = snap_b["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["agent"] == "codex")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let _ = env.cli(
+        Some(&db_b),
+        &[
+            "revise",
+            &code_b.to_string(),
+            "--expected-attempt", "1",
+            "FIX_TO_MS",
+        ],
+    )?;
+    let _ = env.cli(
+        Some(&db_b),
+        &[
+            "drive",
+            "--project", env.repo.to_str().unwrap(),
+            "--work-dir", env.root.join("l4b-b-work").to_str().unwrap(),
+            "--", "/bin/sh", "-c", "true",
+        ],
+    )?;
+    let _ = env.cli(Some(&db_b), &["review", &verify_b.to_string()])?;
+
+    let preview3 = env.cli(
+        None,
+        &[
+            "coord", "preview",
+            "--project", env.repo.to_str().unwrap(),
+            "--run", &run_a,
+            "--run", &run_b,
+            "--verify",
+            "--check", &check_script,
+        ],
+    )?;
+    assert_eq!(preview3["merge_status"], "clean", "{preview3}");
+    assert_eq!(preview3["verify_status"], "passed", "{preview3}");
+    assert_eq!(fs::read_to_string(&count_file)?.lines().count(), 2);
+
+    let cols_after = env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+    assert!(
+        cols_after["collisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["detection_level"] != "l4_verify"),
+        "l4_verify collision should be resolved after passing preview: {cols_after}"
+    );
+    Ok(())
+}
+
+/// Phase 3 (Stacking): Ticket woken via `--wake-on candidate` stacks on an unlanded parent
+/// candidate commit (`relation_mode = dependent`, `dep_mode = candidate_sha`), automatically
+/// flips `stale = true` + emits `run_dep_stale` when the parent revises its candidate, blocks
+/// stale delivery queue admission, and clears once `refresh-dep` is executed.
+#[test]
+fn p3_dependent_candidate_stacking_and_stale_invalidation() -> Result<()> {
+    let env = Env::new()?;
+    let (db_a, run_a, _verify_a, sha_a1, _rev_a1) =
+        env.create_verified_run("stack-parent", &env.repo, "MAKE_FILE_A", None)?;
+
+    // Submit Ticket B with `--depends-on <run_a> --wake-on candidate` -> immediately wakes & stacks on sha_a1!
+    let child_pipeline = env.root.join("child-pipeline.json");
+    fs::write(
+        &child_pipeline,
+        serde_json::to_vec(&json!({
+            "nodes": [
+                {"id": "code", "agent": "codex", "role": "code", "instruction": "Execute MAKE_FILE_B"},
+                {"id": "verify", "agent": "integrator", "needs": ["code"], "instruction": "Verify stacked child"}
+            ]
+        }))?,
+    )?;
+    let ticket_resp = env.cli(
+        None,
+        &[
+            "ticket", "submit",
+            "--project", env.repo.to_str().unwrap(),
+            "--title", "Stacked child feature",
+            "--depends-on", &run_a,
+            "--wake-on", "candidate",
+            "--expected-path", "b.txt",
+            "--pipeline-file", child_pipeline.to_str().unwrap(),
+            "--no-start",
+            "Build b.txt on top of parent candidate",
+        ],
+    )?;
+    let run_b = ticket_resp["dispatched_run_uuid"]
+        .as_str()
+        .context("ticket should wake immediately on parent candidate_oid")?
+        .to_owned();
+    let db_b = PathBuf::from(
+        ticket_resp["dispatched_db_path"]
+            .as_str()
+            .context("missing dispatched_db_path")?,
+    );
+
+    // Verify child run is dependent, pinned directly to sha_a1, and recorded in `run_deps` with stale=false.
+    let status1 = env.cli(None, &["coord", "status", "--project", env.repo.to_str().unwrap()])?;
+    let child_run = status1["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_uuid"] == run_b)
+        .context("child run missing from coord status")?;
+    assert_eq!(child_run["relation_mode"], "dependent", "{child_run}");
+    assert_eq!(child_run["base_oid"], sha_a1, "child must stack directly on parent candidate_oid");
+    let dep1 = status1["run_deps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["child_run_uuid"] == run_b && d["parent_run_uuid"] == run_a)
+        .context("missing run_deps entry")?;
+    assert_eq!(dep1["dep_mode"], "candidate_sha", "{dep1}");
+    assert_eq!(dep1["pinned_parent_oid"], sha_a1, "{dep1}");
+    assert_eq!(dep1["stale"], false, "{dep1}");
+
+    // Drive stacked child Run B to verified candidate (it inherits `a.txt` from its stacked base!).
+    let _ = env.cli(
+        Some(&db_b),
+        &[
+            "drive",
+            "--project", env.repo.to_str().unwrap(),
+            "--work-dir", env.root.join("child-work").to_str().unwrap(),
+            "--", "/bin/sh", "-c", "test -f a.txt && test -f b.txt",
+        ],
+    )?;
+    let snap_b = env.api(&db_b, json!({"op": "snapshot"}))?;
+    let verify_b = snap_b["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["agent"] == "integrator")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let rev_b = env.cli(Some(&db_b), &["review", &verify_b.to_string()])?;
+    let sha_b = rev_b["commit"].as_str().unwrap().to_owned();
+    let rev_num_b = rev_b["review_revision"].as_i64().unwrap();
+
+    // Parent Run A now revises and produces a NEW candidate SHA -> child dependency becomes STALE!
+    let snap_a = env.api(&db_a, json!({"op": "snapshot"}))?;
+    let code_a = snap_a["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["agent"] == "codex")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let _ = env.cli(
+        Some(&db_a),
+        &[
+            "revise",
+            &code_a.to_string(),
+            "--expected-attempt", "1",
+            "REVISE_FILE_A_V2",
+        ],
+    )?;
+    let _ = env.cli(
+        Some(&db_a),
+        &[
+            "drive",
+            "--project", env.repo.to_str().unwrap(),
+            "--work-dir", env.root.join("stack-parent-work").to_str().unwrap(),
+            "--", "/bin/sh", "-c", "true",
+        ],
+    )?;
+
+    // Syncing status must flip child's run_dep to `stale = true` and emit `run_dep_stale`!
+    let status2 = env.cli(None, &["coord", "status", "--project", env.repo.to_str().unwrap()])?;
+    let parent_after = status2["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_uuid"] == run_a)
+        .unwrap();
+    let sha_a2 = parent_after["candidate_oid"].as_str().unwrap().to_owned();
+    assert_ne!(sha_a2, sha_a1, "parent revision must produce a new candidate_oid");
+    let dep2 = status2["run_deps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["child_run_uuid"] == run_b && d["parent_run_uuid"] == run_a)
+        .unwrap();
+    assert_eq!(dep2["stale"], true, "stacked child dep must flip stale=true: {dep2}");
+
+    let events = env.cli(None, &["coord", "events", "--project", env.repo.to_str().unwrap()])?;
+    assert!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "run_dep_stale" && e["run_uuid"] == run_b),
+        "expected run_dep_stale event: {events}"
+    );
+
+    // Enqueuing the stale stacked child MUST be rejected with `run_dep_stale`!
+    let enq_stale = env
+        .cmd(Some(&db_b))
+        .args([
+            "coord", "enqueue",
+            "--task", &verify_b.to_string(),
+            "--expect", &sha_b,
+            "--review-revision", &rev_num_b.to_string(),
+            "--no-daemon",
+        ])
+        .output()?;
+    assert!(!enq_stale.status.success(), "stale child must be rejected from queue");
+    assert!(
+        String::from_utf8_lossy(&enq_stale.stderr).contains("run_dep_stale"),
+        "expected run_dep_stale error: {}",
+        String::from_utf8_lossy(&enq_stale.stderr)
+    );
+
+    // Running `coord refresh-dep` updates the pin to sha_a2 and clears stale!
+    let refreshed = env.cli(
+        None,
+        &[
+            "coord", "refresh-dep",
+            "--project", env.repo.to_str().unwrap(),
+            "--child", &run_b,
+            "--parent", &run_a,
+        ],
+    )?;
+    assert_eq!(refreshed["stale"], false, "{refreshed}");
+    assert_eq!(refreshed["pinned_parent_oid"], sha_a2, "{refreshed}");
+    Ok(())
+}
+
+/// Phase 3 (Layered Auto-Coordination): Native CLI coder (`codex`) receives non-blocking
+/// sidecar guidance (`sidecar_advisory` -> `operator_guidance` + `qiao-guidance.md`), while
+/// MCP coder (`cursor`) receives a structured request (`mcp_structured` / `pending`), both
+/// deduplicated across repeated negotiation passes, and resolvable via `qiao coord respond`.
+#[test]
+fn p3_layered_auto_coordination_native_sidecar_and_mcp_structured() -> Result<()> {
+    let env = Env::new()?;
+    let lib = env.root.join("mcp-lib");
+    fs::create_dir_all(&lib)?;
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o700))?;
+
+    // Run A: Native CLI coder (`codex`) that holds its claim while modifying `lib.rs`.
+    let db_native = env.root.join("native-live.sqlite");
+    let p_native = env.root.join("native-live.json");
+    fs::write(
+        &p_native,
+        serde_json::to_vec(&json!({
+            "nodes": [
+                {"id": "code", "agent": "codex", "role": "code", "instruction": "Execute HOLD_LIB_EDIT"}
+            ]
+        }))?,
+    )?;
+    let ids_a = env.cli(
+        Some(&db_native),
+        &[
+            "pipeline", "--file", p_native.to_str().unwrap(),
+            "--project", env.repo.to_str().unwrap(),
+            "Live native codex run",
+        ],
+    )?;
+    let native_task_id = ids_a["code"].as_i64().unwrap();
+    let run_native = qiao_core::Inbox::open_read_only(&db_native)?
+        .run_uuid()?
+        .unwrap();
+
+    // Run B: MCP coder (`cursor`) inside unified library claiming a task and editing `lib.rs`.
+    let run_mcp_dir = lib.join("mcp-run");
+    fs::create_dir_all(&run_mcp_dir)?;
+    fs::set_permissions(&run_mcp_dir, fs::Permissions::from_mode(0o700))?;
+    let db_mcp = run_mcp_dir.join("run.sqlite");
+    let p_mcp = env.root.join("mcp-live.json");
+    fs::write(
+        &p_mcp,
+        serde_json::to_vec(&json!({
+            "nodes": [
+                {"id": "edit", "agent": "cursor", "role": "code", "instruction": "Edit lib.rs over MCP"}
+            ]
+        }))?,
+    )?;
+    let ids_b = env.cli(
+        Some(&db_mcp),
+        &[
+            "pipeline", "--file", p_mcp.to_str().unwrap(),
+            "--project", env.repo.to_str().unwrap(),
+            "Live MCP cursor run",
+        ],
+    )?;
+    let mcp_task_id = ids_b["edit"].as_i64().unwrap();
+    let run_mcp = qiao_core::Inbox::open_read_only(&db_mcp)?
+        .run_uuid()?
+        .unwrap();
+
+    // Claim Run B over real MCP stdio host and edit `lib.rs` line 2 (overlapping with Run A!).
+    let mut mcp_cmd = Command::new(env!("CARGO_BIN_EXE_qiao"));
+    mcp_cmd
+        .env("QIAO_COORD_STATE_DIR", &env.coord_state)
+        .env("XDG_CONFIG_HOME", env.root.join("config"))
+        .args(["mcp", "--agent", "cursor", "--library"])
+        .arg(&lib);
+    let mut host = mcp::Host::spawn(&mut mcp_cmd);
+    host.initialize("cursor");
+    let claimed = host.call(
+        "claim_code",
+        json!({"run": "mcp-run", "id": mcp_task_id, "attempt": 1}),
+    )?;
+    let mcp_token = claimed["task"]["token"].as_str().unwrap().to_owned();
+    let mcp_wt = PathBuf::from(claimed["worktree"].as_str().unwrap());
+    fs::write(
+        mcp_wt.join("lib.rs"),
+        "fn a() {\n    let x = 777;\n}\n\n\n\n\n\n\nfn b() {\n    let y = 2;\n}\n",
+    )?;
+
+    // Spawn Run A (`codex`) in background holding its claim until we release it.
+    let ready_file = env.root.join("native.ready");
+    let release_file = env.root.join("native.release");
+    let mut native_child = env
+        .cmd(Some(&db_native))
+        .env("QIAO_TEST_READY_FILE", &ready_file)
+        .env("QIAO_TEST_RELEASE_FILE", &release_file)
+        .args([
+            "drive",
+            "--project", env.repo.to_str().unwrap(),
+            "--work-dir", env.root.join("native-work").to_str().unwrap(),
+            "--", "true",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready_file.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    ensure!(ready_file.exists(), "fake codex did not signal ready in time");
+
+    // Run radar + layered negotiation!
+    let cols = env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+    assert!(
+        cols["collisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["scope"] == "cross_run" && c["path"] == "lib.rs"),
+        "expected cross-run collision on lib.rs: {cols}"
+    );
+
+    let negotiated = env.cli(None, &["coord", "negotiate", "--project", env.repo.to_str().unwrap()])?;
+    let reqs = negotiated.as_array().unwrap();
+    let native_req = reqs
+        .iter()
+        .find(|r| r["target_run_uuid"] == run_native)
+        .context("expected sidecar_advisory request for native codex")?;
+    assert_eq!(native_req["delivery_mode"], "sidecar_advisory", "{native_req}");
+    assert_eq!(native_req["status"], "delivered", "{native_req}");
+
+    let mcp_req = reqs
+        .iter()
+        .find(|r| r["target_run_uuid"] == run_mcp)
+        .context("expected mcp_structured request for cursor")?;
+    assert_eq!(mcp_req["delivery_mode"], "mcp_structured", "{mcp_req}");
+    assert_eq!(mcp_req["status"], "pending", "{mcp_req}");
+    let mcp_req_id = mcp_req["request_id"].as_str().unwrap().to_owned();
+
+    // Verify native task received operator guidance in its inbox!
+    let guidance = env.api(&db_native, json!({"op": "guidance", "task": native_task_id}))?;
+    assert!(
+        guidance
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Qiao Project Coordination Advisory") && c.contains("lib.rs"))),
+        "expected coordination advisory in native task guidance: {guidance}"
+    );
+
+    // Repeat negotiate -> deduplicated (no duplicate requests emitted!).
+    let second = env.cli(None, &["coord", "negotiate", "--project", env.repo.to_str().unwrap()])?;
+    assert_eq!(second.as_array().unwrap().len(), 0, "negotiate must deduplicate: {second}");
+
+    // Verify MCP `code_status` surfaces `pending_coordination_requests`!
+    let status_mcp = host.call(
+        "code_status",
+        json!({
+            "run": "mcp-run",
+            "id": mcp_task_id,
+            "attempt": 1,
+            "token": mcp_token
+        }),
+    )?;
+    let pending_reqs = status_mcp["pending_coordination_requests"]
+        .as_array()
+        .context("expected pending_coordination_requests in code_status")?;
+    assert!(
+        pending_reqs.iter().any(|r| r["request_id"] == mcp_req_id),
+        "expected mcp_req_id in code_status: {status_mcp}"
+    );
+
+    // Respond via CLI `coord respond` (and confirm status updates to `accepted`).
+    let responded = env.cli(
+        None,
+        &[
+            "coord", "respond",
+            "--project", env.repo.to_str().unwrap(),
+            "--request-id", &mcp_req_id,
+            "--decision", "accepted",
+            "--revised-path", "src/isolated.rs",
+            "--reason", "Moving changes to isolated helper",
+        ],
+    )?;
+    assert_eq!(responded["status"], "accepted", "{responded}");
+
+    // Release native worker cleanly and wait for exit.
+    fs::write(&release_file, "go")?;
+    let status = native_child.wait()?;
+    assert!(status.success(), "native drive should finish cleanly after release");
+    Ok(())
+}
+
+/// Phase 3 (MCP Tools): Unified `qiao mcp --library` exposes `get_project_board`,
+/// `submit_ticket` (dry-run + real), and `coordination_respond`, enabling external IDE
+/// agents to read the Active Project Board, triage/submit tickets, and respond to collisions.
+#[test]
+fn p3_mcp_unified_host_board_ticket_and_coordination_respond() -> Result<()> {
+    let env = Env::new()?;
+    let lib = env.root.join("unified-lib");
+    fs::create_dir_all(&lib)?;
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o700))?;
+
+    // Seed an active Run A in the library touching `lib.rs`.
+    let run_a_dir = lib.join("run-alpha");
+    fs::create_dir_all(&run_a_dir)?;
+    fs::set_permissions(&run_a_dir, fs::Permissions::from_mode(0o700))?;
+    let db_a = run_a_dir.join("run.sqlite");
+    let p_a = env.root.join("alpha.json");
+    fs::write(
+        &p_a,
+        serde_json::to_vec(&json!({
+            "nodes": [
+                {
+                    "id": "edit",
+                    "agent": "cursor",
+                    "role": "code",
+                    "instruction": "Update lib.rs",
+                    "expected_write_paths": ["lib.rs"]
+                }
+            ]
+        }))?,
+    )?;
+    let ids_a = env.cli(
+        Some(&db_a),
+        &[
+            "pipeline", "--file", p_a.to_str().unwrap(),
+            "--project", env.repo.to_str().unwrap(),
+            "Alpha feature on lib.rs",
+        ],
+    )?;
+    let task_a = ids_a["edit"].as_i64().unwrap();
+    let run_a_uuid = qiao_core::Inbox::open_read_only(&db_a)?.run_uuid()?.unwrap();
+
+    // Seed a second Run B so we can create a real coordination request for `coordination_respond`.
+    let run_b_dir = lib.join("run-beta");
+    fs::create_dir_all(&run_b_dir)?;
+    fs::set_permissions(&run_b_dir, fs::Permissions::from_mode(0o700))?;
+    let db_b = run_b_dir.join("run.sqlite");
+    let ids_b = env.cli(
+        Some(&db_b),
+        &[
+            "pipeline", "--file", p_a.to_str().unwrap(),
+            "--project", env.repo.to_str().unwrap(),
+            "Beta feature on lib.rs",
+        ],
+    )?;
+    let task_b = ids_b["edit"].as_i64().unwrap();
+
+    let mut mcp_cmd = Command::new(env!("CARGO_BIN_EXE_qiao"));
+    mcp_cmd
+        .env("QIAO_COORD_STATE_DIR", &env.coord_state)
+        .env("XDG_CONFIG_HOME", env.root.join("config"))
+        .args(["mcp", "--agent", "cursor", "--library"])
+        .arg(&lib);
+    let mut host = mcp::Host::spawn(&mut mcp_cmd);
+    host.initialize("cursor");
+
+    // Claim both runs via MCP and edit the same lines in `lib.rs` to trigger a collision.
+    let c_a = host.call("claim_code", json!({"run": "run-alpha", "id": task_a, "attempt": 1}))?;
+    let c_b = host.call("claim_code", json!({"run": "run-beta", "id": task_b, "attempt": 1}))?;
+    fs::write(
+        PathBuf::from(c_a["worktree"].as_str().unwrap()).join("lib.rs"),
+        "fn a() {\n    let x = 11;\n}\n\n\n\n\n\n\nfn b() {\n    let y = 2;\n}\n",
+    )?;
+    fs::write(
+        PathBuf::from(c_b["worktree"].as_str().unwrap()).join("lib.rs"),
+        "fn a() {\n    let x = 22;\n}\n\n\n\n\n\n\nfn b() {\n    let y = 2;\n}\n",
+    )?;
+    env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+
+    // 1. Call `get_project_board` over MCP (inferring project from the single-project library!).
+    let board = host.call("get_project_board", json!({}))?;
+    assert!(
+        board["active_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["run_uuid"] == run_a_uuid),
+        "expected run-alpha on Active Project Board: {board}"
+    );
+    assert!(board["open_collisions"].as_u64().unwrap() >= 1, "{board}");
+
+    // 2. Call `submit_ticket` with `dry_run: true` overlapping `lib.rs` -> `defer_after`!
+    let dry = host.call(
+        "submit_ticket",
+        json!({
+            "run": "run-alpha",
+            "title": "Follow-up lib.rs refactor",
+            "request": "Refactor lib.rs cleanly",
+            "expected_paths": ["lib.rs"],
+            "triage_mode": "rules",
+            "dry_run": true
+        }),
+    )?;
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    assert_eq!(dry["decision"], "defer_after", "{dry}");
+
+    // 3. Call `submit_ticket` for real -> creates ticket waiting in pool with source_agent="cursor"!
+    let submitted = host.call(
+        "submit_ticket",
+        json!({
+            "run": "run-alpha",
+            "title": "Follow-up lib.rs refactor",
+            "request": "Refactor lib.rs cleanly",
+            "expected_paths": ["lib.rs"],
+            "triage_mode": "rules",
+            "dry_run": false,
+            "no_start": true
+        }),
+    )?;
+    assert_eq!(submitted["dry_run"], false, "{submitted}");
+    assert_eq!(submitted["ticket"]["source_agent"], "cursor", "{submitted}");
+    assert_eq!(submitted["ticket"]["state"], "queued_waiting", "{submitted}");
+
+    // 4. Negotiate collision -> call `coordination_respond` directly over MCP!
+    let negotiated = env.cli(None, &["coord", "negotiate", "--project", env.repo.to_str().unwrap()])?;
+    let req_id = negotiated
+        .as_array()
+        .unwrap()
+        .first()
+        .context("expected at least one mcp_structured request")?["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mcp_reply = host.call(
+        "coordination_respond",
+        json!({
+            "run": "run-alpha",
+            "request_id": req_id,
+            "decision": "cannot_avoid",
+            "reason": "Both features modify core parser entry point"
+        }),
+    )?;
+    assert_eq!(mcp_reply["status"], "cannot_avoid", "{mcp_reply}");
     Ok(())
 }

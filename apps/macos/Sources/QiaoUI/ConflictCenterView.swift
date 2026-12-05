@@ -26,6 +26,14 @@ struct ConflictCenterView: View {
         }
     }
 
+    private var requests: [CoordRequestRecordWire] {
+        store.coordination.requests(for: projectPath)
+    }
+
+    private var previewResult: CoordPreviewResponseWire? {
+        store.coordination.preview(for: projectPath)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -33,6 +41,7 @@ struct ConflictCenterView: View {
                 Spacer()
                 Picker("检测级别", selection: $levelFilter) {
                     Text("全部级别").tag(Optional<DetectionLevelWire>.none)
+                    Text("L4 验证").tag(Optional<DetectionLevelWire>.some(.l4Verify))
                     Text("L4 预合并").tag(Optional<DetectionLevelWire>.some(.l4MergeTree))
                     Text("L2 区间").tag(Optional<DetectionLevelWire>.some(.l2Hunk))
                     Text("L1 路径").tag(Optional<DetectionLevelWire>.some(.l1Path))
@@ -43,6 +52,34 @@ struct ConflictCenterView: View {
                 Toggle("仅看未处理", isOn: $onlyOpen)
                     .toggleStyle(.checkbox)
                     .font(.caption)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    perform {
+                        _ = try await store.runCombinedPreview(projectPath: projectPath, verify: true)
+                    }
+                } label: {
+                    Label("L4-B 联合验证预合并", systemImage: "checkmark.shield")
+                }
+                .controlSize(.small)
+                .disabled(busy || store.isPerformingAction)
+
+                Button {
+                    perform {
+                        _ = try await store.triggerAutoCoordination(projectPath: projectPath)
+                    }
+                } label: {
+                    Label("发送避让协调", systemImage: "paperplane")
+                }
+                .controlSize(.small)
+                .disabled(busy || store.isPerformingAction)
+
+                Spacer()
+            }
+
+            if let preview = previewResult {
+                previewBanner(preview)
             }
 
             if let report = store.coordination.collisionsReport(for: projectPath), !report.unreadableRuns.isEmpty {
@@ -65,8 +102,76 @@ struct ConflictCenterView: View {
                     collisionCard(col)
                 }
             }
+
+            if !requests.isEmpty {
+                Divider()
+                    .padding(.vertical, 4)
+                SectionLabel("分层自动协调记录（侧车建议 & MCP 请求）")
+                ForEach(requests.prefix(8)) { req in
+                    coordRequestRow(req)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func previewBanner(_ preview: CoordPreviewResponseWire) -> some View {
+        let passed = preview.mergeStatus == "clean" && preview.verifyStatus == "passed"
+        let failed = preview.mergeStatus != "clean" || preview.verifyStatus == "failed"
+        let tint: Color = passed ? .green : (failed ? .red : .orange)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Image(systemName: passed ? "checkmark.circle.fill" : (failed ? "xmark.octagon.fill" : "info.circle.fill"))
+                    .foregroundStyle(tint)
+                Text("联合预合并结果：merge=\(preview.mergeStatus)\(preview.verifyStatus.map { " · verify=\($0)" } ?? "")（\(preview.inputs.count) 个 Run）")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+            }
+            if !preview.conflictedPaths.isEmpty {
+                Text("文本冲突文件：\(preview.conflictedPaths.joined(separator: "、"))")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.red)
+            }
+            if let err = preview.verifyError, !err.isEmpty {
+                Text(err)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.row))
+    }
+
+    private func coordRequestRow(_ req: CoordRequestRecordWire) -> some View {
+        HStack(spacing: 8) {
+            Text("Run \(req.targetRunUUID.prefix(8)) · #\(req.targetTaskID)")
+                .font(.caption.monospaced().weight(.medium))
+            badge(req.deliveryMode.label, tint: .secondary)
+            badge(req.status.label, tint: req.status == .accepted ? .green : (req.status == .cannotAvoid || req.status == .timedOut ? .orange : .accentColor))
+            Spacer()
+            Text(req.requestID)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .tileSurface()
+    }
+
+    private func perform(_ work: @escaping () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        actionError = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await work()
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
     }
 
     private func collisionCard(_ col: CoordCollisionRecordWire) -> some View {

@@ -1,6 +1,6 @@
 //! On-demand single-instance background Project Coordinator daemon (RFC Decision 2 & C7/C8/C19).
 //! Mirrors `crates/cli/src/background.rs` using `flock` + `setsid` + idle auto-exit.
-use super::{open_store, project_identity, queue, radar, sync_run_record_if_present, tickets};
+use super::{negotiator, open_store, project_identity, queue, radar, sync_run_record_if_present, tickets};
 use crate::git;
 use anyhow::{Context, Result, bail, ensure};
 use nix::{libc, unistd::setsid};
@@ -248,6 +248,11 @@ pub fn tick_once(project_root: &Path, no_start_tickets: bool) -> Result<bool> {
     drop(store);
     if live_count > 0 {
         let _ = radar::scan(&root, None);
+        if let Ok(reqs) = negotiator::coordinate_open_collisions(&root)
+            && !reqs.is_empty()
+        {
+            progressed = true;
+        }
     }
 
     Ok(progressed)
@@ -356,6 +361,7 @@ pub fn serve(project_root: &Path) -> Result<()> {
             {
                 drop(store);
                 let _ = radar::scan(&root, None);
+                let _ = negotiator::coordinate_open_collisions(&root);
                 last_radar = Instant::now();
             }
         }

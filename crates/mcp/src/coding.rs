@@ -55,6 +55,51 @@ pub struct PreviewCodeDiff {
     pub token: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectBoardArgs {
+    /// Optional run name in this library used to resolve the target Git project.
+    pub run: Option<String>,
+    /// Optional absolute path to a Git repository when `run` is omitted.
+    pub project: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitTicketArgs {
+    pub run: Option<String>,
+    pub project: Option<String>,
+    pub title: Option<String>,
+    pub request: String,
+    #[serde(default)]
+    pub expected_paths: Vec<String>,
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    #[serde(default)]
+    pub exclusive_resources: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub priority: Option<String>,
+    pub triage_mode: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub no_start: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinationRespondArgs {
+    pub run: Option<String>,
+    pub project: Option<String>,
+    pub request_id: String,
+    /// Decision: "accepted", "cannot_avoid", or "deferred".
+    pub decision: String,
+    #[serde(default)]
+    pub revised_write_paths: Vec<String>,
+    pub reason: Option<String>,
+}
+
 /// The CLI host owns run resolution and Git. Tool arguments never supply a filesystem path.
 pub trait LocalCodingHost: Send + Sync + 'static {
     fn databases(&self, run: Option<&str>) -> Result<Vec<(String, PathBuf)>>;
@@ -62,6 +107,15 @@ pub trait LocalCodingHost: Send + Sync + 'static {
     fn claim(&self, agent: &str, args: ClaimCode) -> Result<Value>;
     fn finish(&self, agent: &str, args: FinishCode) -> Result<Value>;
     fn status(&self, agent: &str, args: &CodeStatus) -> Result<CodingStatus>;
+    fn project_board(&self, _agent: &str, _args: ProjectBoardArgs) -> Result<Value> {
+        anyhow::bail!("project coordination board is unavailable on this host")
+    }
+    fn submit_ticket(&self, _agent: &str, _args: SubmitTicketArgs) -> Result<Value> {
+        anyhow::bail!("project coordination ticket submission is unavailable on this host")
+    }
+    fn respond_coordination(&self, _agent: &str, _args: CoordinationRespondArgs) -> Result<Value> {
+        anyhow::bail!("project coordination response is unavailable on this host")
+    }
 }
 
 #[tool_router(router = coding_tools)]
@@ -154,6 +208,43 @@ impl Worker {
     }
 }
 
+#[tool_router(router = coord_tools)]
+impl Worker {
+    #[tool(
+        description = "Read the project's Active Project Board (active runs, unlanded runs, pending tickets, landed contracts, and open collisions) before drafting a ticket or editing shared files.",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    fn get_project_board(&self, Parameters(args): Parameters<ProjectBoardArgs>) -> CallToolResult {
+        result(
+            self.managed()
+                .and_then(|h| h.project_board(&self.agent, args)),
+        )
+    }
+
+    #[tool(
+        description = "Submit a coordinated task ticket to Qiao's admission triage and scheduling pool. Supports dry_run=true to preview the triage decision without creating a ticket."
+    )]
+    fn submit_ticket(&self, Parameters(args): Parameters<SubmitTicketArgs>) -> CallToolResult {
+        result(
+            self.managed()
+                .and_then(|h| h.submit_ticket(&self.agent, args)),
+        )
+    }
+
+    #[tool(
+        description = "Respond to a structured coordination request surfaced in code_status (pending_coordination_requests) with decision accepted, cannot_avoid, or deferred and optional revised_write_paths."
+    )]
+    fn coordination_respond(
+        &self,
+        Parameters(args): Parameters<CoordinationRespondArgs>,
+    ) -> CallToolResult {
+        result(
+            self.managed()
+                .and_then(|h| h.respond_coordination(&self.agent, args)),
+        )
+    }
+}
+
 pub fn serve_coding(
     agent: &str,
     host: impl LocalCodingHost,
@@ -163,7 +254,7 @@ pub fn serve_coding(
     validate_agent(agent)?;
     let mut tool_router = Worker::coding_tools();
     if unified {
-        tool_router += Worker::inbox_tools() + Worker::discovery_tools();
+        tool_router += Worker::inbox_tools() + Worker::discovery_tools() + Worker::coord_tools();
     }
     serve_worker(
         Worker {

@@ -7,6 +7,8 @@ public final class ProjectCoordinationStore {
     public var statusByProject: [String: CoordStatusResponseWire] = [:]
     public var briefByProject: [String: CoordBriefResponseWire] = [:]
     public var collisionsByProject: [String: CoordCollisionsResponseWire] = [:]
+    public var previewByProject: [String: CoordPreviewResponseWire] = [:]
+    public var requestsByProject: [String: [CoordRequestRecordWire]] = [:]
     public var queueByProject: [String: CoordQueueResponseWire] = [:]
     public var ticketsByProject: [String: [CoordTicketRecordWire]] = [:]
     public var isLoadingByProject: [String: Bool] = [:]
@@ -63,6 +65,22 @@ public final class ProjectCoordinationStore {
         ticketsByProject[Self.projectKey(for: projectPath)] ?? []
     }
 
+    public func preview(for projectPath: String) -> CoordPreviewResponseWire? {
+        previewByProject[Self.projectKey(for: projectPath)]
+    }
+
+    public func requests(for projectPath: String) -> [CoordRequestRecordWire] {
+        requestsByProject[Self.projectKey(for: projectPath)] ?? []
+    }
+
+    public func runDeps(for projectPath: String) -> [CoordRunDepWire] {
+        statusByProject[Self.projectKey(for: projectPath)]?.runDeps ?? []
+    }
+
+    public func runDeps(for projectPath: String, childRunUUID: String) -> [CoordRunDepWire] {
+        runDeps(for: projectPath).filter { $0.childRunUUID == childRunUUID }
+    }
+
     public func isLoading(for projectPath: String) -> Bool {
         isLoadingByProject[Self.projectKey(for: projectPath)] ?? false
     }
@@ -84,6 +102,8 @@ public final class ProjectCoordinationStore {
         statusByProject = [:]
         briefByProject = [:]
         collisionsByProject = [:]
+        previewByProject = [:]
+        requestsByProject = [:]
         queueByProject = [:]
         ticketsByProject = [:]
         isLoadingByProject = [:]
@@ -124,10 +144,11 @@ extension WorkbenchStore {
         async let st = backendCapabilities.contains(.coordStatus) ? (try? client.coordStatus(project: projectPath)) : nil
         async let br = backendCapabilities.contains(.coordBrief) ? (try? client.coordBrief(project: projectPath)) : nil
         async let cols = backendCapabilities.contains(.coordCollisions) ? (try? client.coordCollisions(project: projectPath)) : nil
+        async let reqs = backendCapabilities.contains(.coordCollisions) ? (try? client.coordRequests(project: projectPath)) : nil
         async let queue = backendCapabilities.contains(.coordQueue) ? (try? client.coordQueue(project: projectPath, includeTerminal: true)) : nil
         async let tks = backendCapabilities.contains(.coordTickets) ? (try? client.ticketList(project: projectPath, includeTerminal: false)) : nil
 
-        let (statusResult, briefResult, collisionsResult, queueResult, ticketsResult) = await (st, br, cols, queue, tks)
+        let (statusResult, briefResult, collisionsResult, requestsResult, queueResult, ticketsResult) = await (st, br, cols, reqs, queue, tks)
         let unsupported = await client.unsupportedCapabilities
         guard activeClient === client else { return }
         if !unsupported.isEmpty { backendCapabilities.subtract(unsupported) }
@@ -135,6 +156,7 @@ extension WorkbenchStore {
         if let statusResult { coordination.statusByProject[key] = statusResult }
         if let briefResult { coordination.briefByProject[key] = briefResult }
         if let collisionsResult { coordination.collisionsByProject[key] = collisionsResult }
+        if let requestsResult { coordination.requestsByProject[key] = requestsResult }
         if let queueResult { coordination.queueByProject[key] = queueResult }
         if let ticketsResult { coordination.ticketsByProject[key] = ticketsResult }
         coordination.errorByProject.removeValue(forKey: key)
@@ -387,5 +409,53 @@ extension WorkbenchStore {
         guard activeClient === client else { return updated }
         await refreshProjectCoordination(for: projectPath, using: client)
         return updated
+    }
+
+    @discardableResult
+    public func runCombinedPreview(
+        projectPath: String,
+        verify: Bool = true,
+        force: Bool = false
+    ) async throws -> CoordPreviewResponseWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let result = try await client.coordPreview(project: projectPath, verify: verify, force: force)
+        guard activeClient === client else { return result }
+        if let result {
+            coordination.previewByProject[ProjectCoordinationStore.projectKey(for: projectPath)] = result
+        }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return result
+    }
+
+    @discardableResult
+    public func triggerAutoCoordination(projectPath: String) async throws -> [CoordRequestRecordWire]? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let created = try await client.coordNegotiate(project: projectPath)
+        guard activeClient === client else { return created }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return created
+    }
+
+    @discardableResult
+    public func refreshRunDependency(
+        projectPath: String,
+        childRunUUID: String,
+        parentRunUUID: String
+    ) async throws -> CoordRunDepWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let dep = try await client.coordRefreshDep(
+            project: projectPath,
+            childRunUUID: childRunUUID,
+            parentRunUUID: parentRunUUID
+        )
+        guard activeClient === client else { return dep }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return dep
     }
 }

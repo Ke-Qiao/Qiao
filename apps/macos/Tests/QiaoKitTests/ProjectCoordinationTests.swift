@@ -324,4 +324,66 @@ struct ProjectCoordinationTests {
         #expect(expanded.expandedPaths == ["src/extra.txt"])
         #expect(expanded.status == "completed")
     }
+
+    @Test func decodesPhase3PreviewVerifyRunDepsAndCoordRequestsWireJSON() throws {
+        let previewJSON = #"""
+        {
+          "project_id": "abcd1234",
+          "target_ref": "refs/heads/main",
+          "target_tip_oid": "1111111111111111",
+          "merge_status": "clean",
+          "merged_tree_oid": "2222222222222222",
+          "conflicted_paths": [],
+          "inputs": [
+            {"run_uuid": "run-a", "tree_oid": "aaaa", "is_final": true},
+            {"run_uuid": "run-b", "tree_oid": "bbbb", "is_final": true}
+          ],
+          "verify_status": "failed",
+          "verify_log_path": "/tmp/coord/preview/verify-1234.log",
+          "verify_error": "check failed (exit status: 1)"
+        }
+        """#
+        let preview = try JSONDecoder().decode(CoordPreviewResponseWire.self, from: Data(previewJSON.utf8))
+        #expect(preview.mergeStatus == "clean")
+        #expect(preview.verifyStatus == "failed")
+        #expect(preview.verifyLogPath == "/tmp/coord/preview/verify-1234.log")
+        #expect(preview.inputs.count == 2)
+
+        let depJSON = #"""
+        {
+          "child_run_uuid": "run-child",
+          "parent_run_uuid": "run-parent",
+          "dep_mode": "candidate_sha",
+          "pinned_parent_oid": "aaaa1111",
+          "stale": true,
+          "created_at_ms": 1733400001000
+        }
+        """#
+        let dep = try JSONDecoder().decode(CoordRunDepWire.self, from: Data(depJSON.utf8))
+        #expect(dep.stale)
+        #expect(dep.depMode == "candidate_sha")
+        #expect(dep.pinnedParentOID == "aaaa1111")
+
+        let reqJSON = #"""
+        {
+          "request_id": "req-1234567890ab",
+          "collision_id": "col-high",
+          "target_run_uuid": "run-mcp",
+          "target_task_id": 5,
+          "target_attempt": 1,
+          "delivery_mode": "mcp_structured",
+          "request_kind": "avoid_path",
+          "payload": {"path": "src/lib.rs"},
+          "status": "pending",
+          "response": null,
+          "created_at_ms": 1733400002000,
+          "expires_at_ms": 1733400062000,
+          "updated_at_ms": 1733400002000
+        }
+        """#
+        let req = try JSONDecoder().decode(CoordRequestRecordWire.self, from: Data(reqJSON.utf8))
+        #expect(req.deliveryMode == .mcpStructured)
+        #expect(req.status == .pending)
+        #expect(req.targetTaskID == 5)
+    }
 }

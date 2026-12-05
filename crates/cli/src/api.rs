@@ -110,6 +110,10 @@ pub(super) enum Operation {
         relation_mode: qiao_protocol::coordination::RunRelationMode,
         #[serde(default)]
         alternative_group: Option<String>,
+        #[serde(default)]
+        depends_on_run: Option<String>,
+        #[serde(default)]
+        dep_mode: Option<String>,
     },
     SubmitAuto {
         request: String,
@@ -124,6 +128,10 @@ pub(super) enum Operation {
         relation_mode: qiao_protocol::coordination::RunRelationMode,
         #[serde(default)]
         alternative_group: Option<String>,
+        #[serde(default)]
+        depends_on_run: Option<String>,
+        #[serde(default)]
+        dep_mode: Option<String>,
     },
     Enqueue {
         agent: String,
@@ -287,6 +295,12 @@ pub(super) enum Operation {
         runs: Option<Vec<String>>,
         #[serde(default)]
         target_ref: Option<String>,
+        #[serde(default)]
+        verify: bool,
+        #[serde(default)]
+        check: Vec<String>,
+        #[serde(default)]
+        force: bool,
     },
     CoordQueue {
         project: PathBuf,
@@ -356,6 +370,32 @@ pub(super) enum Operation {
         paths: Vec<String>,
         #[serde(default)]
         allow_all: bool,
+    },
+    CoordRefreshDep {
+        project: PathBuf,
+        child_run_uuid: String,
+        parent_run_uuid: String,
+        #[serde(default)]
+        oid: Option<String>,
+    },
+    CoordNegotiate {
+        project: PathBuf,
+    },
+    CoordRequests {
+        project: PathBuf,
+        #[serde(default)]
+        run_uuid: Option<String>,
+        #[serde(default)]
+        active_only: bool,
+    },
+    CoordRespond {
+        project: PathBuf,
+        request_id: String,
+        decision: String,
+        #[serde(default)]
+        revised_write_paths: Vec<String>,
+        #[serde(default)]
+        reason: Option<String>,
     },
     CoordEvents {
         project: PathBuf,
@@ -488,6 +528,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             disable_coordination,
             relation_mode,
             alternative_group,
+            depends_on_run,
+            dep_mode,
         } => {
             pipeline.set_handoff(context_capsule, disable_playbook)?;
             to_value(backend::submit_with_coord_opts(
@@ -499,6 +541,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
                     disable_coord: disable_coordination,
                     relation_mode,
                     alternative_group: alternative_group.as_deref(),
+                    depends_on_run: depends_on_run.as_deref(),
+                    dep_mode: dep_mode.as_deref(),
                 },
             )?)?
         }
@@ -511,6 +555,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             disable_coordination,
             relation_mode,
             alternative_group,
+            depends_on_run,
+            dep_mode,
         } => {
             let mut pipeline = crate::templates::auto(project.is_some())?;
             if let Some(dispatch) = dispatch {
@@ -531,6 +577,8 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
                     disable_coord: disable_coordination,
                     relation_mode,
                     alternative_group: alternative_group.as_deref(),
+                    depends_on_run: depends_on_run.as_deref(),
+                    dep_mode: dep_mode.as_deref(),
                 },
             )?)?
         }
@@ -736,10 +784,16 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             project,
             runs,
             target_ref,
+            verify,
+            check,
+            force,
         } => to_value(crate::coord::preview(
             &project,
             runs.as_deref(),
             target_ref.as_deref(),
+            verify,
+            &check,
+            force,
         )?)?,
         Operation::CoordQueue {
             project,
@@ -829,6 +883,42 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             paths,
             allow_all,
         } => to_value(crate::coord::expand_scope(db, task, &paths, allow_all)?)?,
+        Operation::CoordRefreshDep {
+            project,
+            child_run_uuid,
+            parent_run_uuid,
+            oid,
+        } => to_value(crate::coord::refresh_dep(
+            &project,
+            &child_run_uuid,
+            &parent_run_uuid,
+            oid.as_deref(),
+        )?)?,
+        Operation::CoordNegotiate { project } => {
+            to_value(crate::coord::negotiator::coordinate_open_collisions(&project)?)?
+        }
+        Operation::CoordRequests {
+            project,
+            run_uuid,
+            active_only,
+        } => to_value(crate::coord::negotiator::list_requests(
+            &project,
+            run_uuid.as_deref(),
+            active_only,
+        )?)?,
+        Operation::CoordRespond {
+            project,
+            request_id,
+            decision,
+            revised_write_paths,
+            reason,
+        } => to_value(crate::coord::negotiator::respond(
+            &project,
+            &request_id,
+            &decision,
+            &revised_write_paths,
+            reason.as_deref(),
+        )?)?,
         Operation::CoordEvents {
             project,
             after,

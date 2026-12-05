@@ -254,6 +254,9 @@ pub fn preview_sequence(
         merged_tree_oid: (status == PreviewMergeStatus::Clean).then_some(current),
         conflicted_paths: all_conflicts.into_iter().collect(),
         inputs,
+        verify_status: None,
+        verify_log_path: None,
+        verify_error: None,
     })
 }
 

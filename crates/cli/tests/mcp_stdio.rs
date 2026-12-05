@@ -94,14 +94,22 @@ fn unified_library_discovers_claims_previews_and_delivers_for_custom_roles() -> 
             "claim_task",
             "code_status",
             "complete_task",
+            "coordination_respond",
             "finish_code",
+            "get_project_board",
             "list_ready_tasks",
             "list_runs",
             "preview_code_diff",
-            "preview_plan"
+            "preview_plan",
+            "submit_ticket"
         ]
     );
-    for name in ["list_ready_tasks", "list_runs", "preview_code_diff"] {
+    for name in [
+        "get_project_board",
+        "list_ready_tasks",
+        "list_runs",
+        "preview_code_diff",
+    ] {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }

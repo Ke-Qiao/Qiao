@@ -4,6 +4,8 @@ pub mod brief;
 pub mod daemon;
 pub mod mediation;
 pub mod merge_tree;
+pub mod negotiator;
+pub mod preview;
 pub mod queue;
 pub mod radar;
 pub mod tickets;
@@ -138,6 +140,14 @@ pub fn sync_run_record_if_present(store: &mut CoordStore, db: &Path) -> Result<(
         candidate_revision,
     })?;
 
+    // Register cross-run parent dependency once (never overwriting `stale=1` on subsequent syncs).
+    if let Ok(Some((parent_uuid, dep_mode, pinned_oid))) = inbox.coord_parent_dep() {
+        let existing = store.list_run_deps(Some(&run_uuid)).unwrap_or_default();
+        if !existing.iter().any(|d| d.parent_run_uuid == parent_uuid) {
+            let _ = store.add_run_dep(&run_uuid, &parent_uuid, &dep_mode, pinned_oid.as_deref());
+        }
+    }
+
     if let Ok(scopes) = inbox.all_write_scopes() {
         for scope in scopes {
             let agent = inbox
@@ -257,6 +267,7 @@ pub fn status(project_root: &Path) -> Result<CoordStatusResponse> {
         })
         .count();
     let queue_depth = store.list_delivery_queue(None, false)?.len();
+    let run_deps = store.list_run_deps(None)?;
     let daemon_status = daemon::status(&root)?;
     Ok(CoordStatusResponse {
         meta,
@@ -268,6 +279,7 @@ pub fn status(project_root: &Path) -> Result<CoordStatusResponse> {
         high_collisions,
         queue_depth,
         runs,
+        run_deps,
     })
 }
 
@@ -275,86 +287,18 @@ pub fn preview(
     project_root: &Path,
     run_uuids: Option<&[String]>,
     target_ref: Option<&str>,
+    verify: bool,
+    check: &[String],
+    force: bool,
 ) -> Result<CoordPreviewResponse> {
-    let project = git::project(project_root)?;
-    let (project_id, mut store) = open_store(&project.root)?;
-    let resolved_ref = target_ref
-        .map(str::to_owned)
-        .or_else(|| project.branch.clone());
-    let tip = match &resolved_ref {
-        Some(r) => git::git(&project.root, &["rev-parse", "--verify", &format!("{r}^{{commit}}")])?,
-        None => project.base.clone(),
-    };
-
-    let selected_runs: Vec<CoordRunRecord> = if let Some(uuids) = run_uuids {
-        let mut out = Vec::new();
-        for u in uuids {
-            out.push(
-                store
-                    .get_run(u)?
-                    .with_context(|| format!("unknown run_uuid {u}"))?,
-            );
-        }
-        out
-    } else {
-        // Default to active delivery queue order, or all unlanded runs.
-        let q = store.list_delivery_queue(resolved_ref.as_deref(), false)?;
-        if !q.is_empty() {
-            let mut out = Vec::new();
-            for entry in q {
-                if let Some(r) = store.get_run(&entry.run_uuid)? {
-                    out.push(r);
-                }
-            }
-            out
-        } else {
-            store.list_runs(false)?
-        }
-    };
-
-    let mut items = Vec::new();
-    for run in selected_runs {
-        if let Some(cand) = run.candidate_oid {
-            items.push((run.run_uuid, run.base_oid, cand, true));
-        } else if let Ok(inbox) = Inbox::open_read_only(&run.db_path)
-            && let Ok(Some(proj)) = inbox.project()
-            && let Ok(inputs) = inbox.radar_inputs()
-            && let Some(task) = inputs.tasks.first()
-        {
-            if let Some(commit) = task.commit.as_deref().filter(|_| task.status == "completed") {
-                items.push((run.run_uuid, proj.base, commit.to_owned(), true));
-            } else if let Some(tree) = task.native_cwd.as_deref().or(task.worktree.as_deref())
-                && let Ok(snap) = merge_tree::capture_ephemeral_commit(&proj, tree)
-            {
-                items.push((run.run_uuid, proj.base, snap, false));
-            }
-        }
-    }
-
-    let response = merge_tree::preview_sequence(
-        &project.root,
-        &project_id,
-        resolved_ref.as_deref(),
-        &tip,
-        &items,
-    )?;
-    let kind = if items.len() == 2 {
-        PreviewKind::Pairwise
-    } else {
-        PreviewKind::QueuePrefix
-    };
-    let key = merge_tree::preview_cache_key(kind, &tip, &response.inputs);
-    store.save_preview(
-        &key,
-        kind,
-        resolved_ref.as_deref(),
-        &tip,
-        &response.inputs,
-        response.merge_status,
-        response.merged_tree_oid.as_deref(),
-        &response.conflicted_paths,
-    )?;
-    Ok(response)
+    preview::run_preview(preview::PreviewRequest {
+        project_root,
+        run_uuids,
+        target_ref,
+        verify,
+        check,
+        force,
+    })
 }
 
 pub fn events(project_root: &Path, after: i64, limit: usize) -> Result<CoordEventsResponse> {
@@ -383,6 +327,42 @@ pub fn mark_overlap(
     store.mark_collision_intentional(collision_id, intentional)
 }
 
+pub fn refresh_dep(
+    project_root: &Path,
+    child_run_uuid: &str,
+    parent_run_uuid: &str,
+    oid: Option<&str>,
+) -> Result<CoordRunDep> {
+    let root = git::project_root(project_root)?;
+    let (_, mut store) = open_store(&root)?;
+    if let Some(parent) = store.get_run(parent_run_uuid)? {
+        let _ = sync_run_record_if_present(&mut store, &parent.db_path);
+    }
+    let resolved_oid = match oid {
+        Some(explicit) if !explicit.trim().is_empty() => explicit.trim().to_owned(),
+        _ => {
+            let parent = store
+                .get_run(parent_run_uuid)?
+                .with_context(|| format!("unknown parent run {parent_run_uuid}"))?;
+            parent
+                .candidate_oid
+                .or_else(|| {
+                    parent
+                        .target_ref
+                        .as_deref()
+                        .and_then(|r| git::git(&root, &["rev-parse", "--verify", &format!("{r}^{{commit}}")]).ok())
+                })
+                .context("parent run has no candidate commit to refresh onto")?
+        }
+    };
+    store.refresh_run_dep_pin(child_run_uuid, parent_run_uuid, &resolved_oid)?;
+    store
+        .list_run_deps(Some(child_run_uuid))?
+        .into_iter()
+        .find(|d| d.parent_run_uuid == parent_run_uuid)
+        .context("refreshed run dependency missing")
+}
+
 // ==================== CLI Subcommands ====================
 
 #[derive(Subcommand)]
@@ -406,7 +386,7 @@ pub enum CoordCommand {
         #[arg(long)]
         run_uuid: Option<String>,
     },
-    /// Run zero-worktree L4-A merge-tree pre-merge preview for the queue or selected runs.
+    /// Run zero-worktree L4-A merge-tree pre-merge preview (and optional L4-B verification).
     Preview {
         #[arg(long)]
         project: PathBuf,
@@ -414,6 +394,15 @@ pub enum CoordCommand {
         runs: Vec<String>,
         #[arg(long)]
         target_ref: Option<String>,
+        /// Run L4-B combined verification in an ephemeral worktree reusing build caches.
+        #[arg(long)]
+        verify: bool,
+        /// Shell verification command for `--verify` (defaults to run/project check config).
+        #[arg(long)]
+        check: Option<String>,
+        /// Bypass cached L4-B verification results and re-run checks.
+        #[arg(long)]
+        force: bool,
     },
     /// Show the per-branch project delivery queue.
     Queue {
@@ -514,6 +503,44 @@ pub enum CoordCommand {
         paths: Vec<String>,
         #[arg(long)]
         allow_all: bool,
+    },
+    /// Refresh a stacked dependent run's pinned parent candidate SHA and clear stale status.
+    RefreshDep {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        child: String,
+        #[arg(long)]
+        parent: String,
+        #[arg(long)]
+        oid: Option<String>,
+    },
+    /// Issue layered coordination advisories (native sidecar) / structured requests (MCP) for open cross-run collisions.
+    Negotiate {
+        #[arg(long)]
+        project: PathBuf,
+    },
+    /// List layered coordination advisories and structured MCP requests.
+    Requests {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        run_uuid: Option<String>,
+        #[arg(long)]
+        active: bool,
+    },
+    /// Respond to a structured coordination request (`accepted`, `cannot_avoid`, or `deferred`).
+    Respond {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        decision: String,
+        #[arg(long = "revised-path")]
+        revised_paths: Vec<String>,
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Read incremental project coordination events.
     Events {
@@ -659,12 +686,24 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
             project,
             runs,
             target_ref,
+            verify,
+            check,
+            force,
         } => {
             let filter = (!runs.is_empty()).then_some(runs.as_slice());
+            let check_argv = match check {
+                Some(script) if !script.trim().is_empty() => {
+                    vec!["/bin/sh".into(), "-c".into(), script]
+                }
+                _ => Vec::new(),
+            };
             Ok(Some(to_value(preview(
                 &project,
                 filter,
                 target_ref.as_deref(),
+                verify,
+                &check_argv,
+                force,
             )?)?))
         }
         CoordCommand::Queue {
@@ -759,6 +798,42 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
             paths,
             allow_all,
         } => Ok(Some(to_value(expand_scope(db, task, &paths, allow_all)?)?)),
+        CoordCommand::RefreshDep {
+            project,
+            child,
+            parent,
+            oid,
+        } => Ok(Some(to_value(refresh_dep(
+            &project,
+            &child,
+            &parent,
+            oid.as_deref(),
+        )?)?)),
+        CoordCommand::Negotiate { project } => {
+            Ok(Some(to_value(negotiator::coordinate_open_collisions(&project)?)?))
+        }
+        CoordCommand::Requests {
+            project,
+            run_uuid,
+            active,
+        } => Ok(Some(to_value(negotiator::list_requests(
+            &project,
+            run_uuid.as_deref(),
+            active,
+        )?)?)),
+        CoordCommand::Respond {
+            project,
+            request_id,
+            decision,
+            revised_paths,
+            reason,
+        } => Ok(Some(to_value(negotiator::respond(
+            &project,
+            &request_id,
+            &decision,
+            &revised_paths,
+            reason.as_deref(),
+        )?)?)),
         CoordCommand::Events {
             project,
             after,

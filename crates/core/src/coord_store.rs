@@ -725,6 +725,36 @@ impl CoordStore {
         Ok(())
     }
 
+    pub fn update_scope_expected_paths(
+        &mut self,
+        run_uuid: &str,
+        task_id: i64,
+        attempt: u32,
+        expected_paths: &[String],
+    ) -> Result<()> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expected_json = serde_json::to_string(expected_paths)?;
+        let changed = tx.execute(
+            "UPDATE qiao_coord_scopes SET expected_paths_json=?4, updated_at_ms=?5
+             WHERE run_uuid=?1 AND task_id=?2 AND attempt=?3",
+            params![run_uuid, task_id, attempt, expected_json, now],
+        )?;
+        if changed == 0 {
+            tx.execute(
+                "INSERT INTO qiao_coord_scopes(
+                    run_uuid, task_id, attempt, agent, expected_paths_json, allowed_paths_json,
+                    expanded_paths_json, violation_paths_json, updated_at_ms
+                 ) VALUES(?1,?2,?3,'mcp',?4,'[]','[]',NULL,?5)",
+                params![run_uuid, task_id, attempt, expected_json, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn expected_paths_for_run(&self, run_uuid: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
@@ -859,12 +889,13 @@ impl CoordStore {
                 ],
             )?;
         }
-        // Mark disappeared non-intentional collisions as resolved.
+        // Mark disappeared non-intentional non-L4-verify collisions as resolved.
         let mut to_resolve = Vec::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT collision_id FROM qiao_coord_collisions
-                 WHERE state NOT IN ('resolved', 'intentional')",
+                 WHERE state NOT IN ('resolved', 'intentional')
+                   AND detection_level != 'l4_verify'",
             )?;
             for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
                 let id = row?;
@@ -946,6 +977,58 @@ impl CoordStore {
             )?
     }
 
+    pub fn upsert_collision(&mut self, c: &CoordCollisionRecord) -> Result<()> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO qiao_coord_collisions(
+                collision_id, scope, detection_level, severity, state, path, symbol,
+                participants_json, merge_tree_conflict, first_seen_ms, updated_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(collision_id) DO UPDATE SET
+                scope=excluded.scope,
+                detection_level=excluded.detection_level,
+                severity=excluded.severity,
+                state=excluded.state,
+                path=excluded.path,
+                symbol=excluded.symbol,
+                participants_json=excluded.participants_json,
+                merge_tree_conflict=excluded.merge_tree_conflict,
+                updated_at_ms=excluded.updated_at_ms",
+            params![
+                c.collision_id,
+                c.scope.as_str(),
+                c.detection_level.as_str(),
+                c.severity.as_str(),
+                c.state.as_str(),
+                c.path,
+                c.symbol,
+                serde_json::to_string(&c.participants)?,
+                i32::from(c.merge_tree_conflict),
+                c.first_seen_ms,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn resolve_collision_by_id(&mut self, collision_id: &str) -> Result<()> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE qiao_coord_collisions SET state='resolved', updated_at_ms=?2 WHERE collision_id=?1",
+            params![collision_id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn save_preview(
         &mut self,
         preview_key: &str,
@@ -957,6 +1040,34 @@ impl CoordStore {
         merged_tree_oid: Option<&str>,
         conflicted_paths: &[String],
     ) -> Result<()> {
+        self.save_preview_with_verify(
+            preview_key,
+            kind,
+            target_ref,
+            target_tip_oid,
+            inputs,
+            merge_status,
+            merged_tree_oid,
+            conflicted_paths,
+            "skipped",
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_preview_with_verify(
+        &mut self,
+        preview_key: &str,
+        kind: PreviewKind,
+        target_ref: Option<&str>,
+        target_tip_oid: &str,
+        inputs: &[PreviewInputItem],
+        merge_status: PreviewMergeStatus,
+        merged_tree_oid: Option<&str>,
+        conflicted_paths: &[String],
+        verify_status: &str,
+        verify_log_path: Option<&Path>,
+    ) -> Result<()> {
         let now = now_epoch_ms();
         let tx = self
             .conn
@@ -964,12 +1075,14 @@ impl CoordStore {
         tx.execute(
             "INSERT INTO qiao_coord_previews(
                 preview_key, kind, target_ref, target_tip_oid, inputs_json,
-                merge_status, merged_tree_oid, conflicted_paths_json, verify_status, created_at_ms
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'skipped',?9)
+                merge_status, merged_tree_oid, conflicted_paths_json, verify_status, verify_log_path, created_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(preview_key) DO UPDATE SET
                 merge_status=excluded.merge_status,
                 merged_tree_oid=excluded.merged_tree_oid,
                 conflicted_paths_json=excluded.conflicted_paths_json,
+                verify_status=excluded.verify_status,
+                verify_log_path=COALESCE(excluded.verify_log_path, qiao_coord_previews.verify_log_path),
                 created_at_ms=excluded.created_at_ms",
             params![
                 preview_key,
@@ -980,11 +1093,381 @@ impl CoordStore {
                 merge_status.as_str(),
                 merged_tree_oid,
                 serde_json::to_string(conflicted_paths)?,
+                verify_status,
+                verify_log_path.map(|p| p.to_string_lossy().into_owned()),
                 now
             ],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Look up cached L4-B verification outcome `(verify_status, verify_log_path)` by `preview_key`.
+    pub fn cached_preview_verify(&self, preview_key: &str) -> Result<Option<(String, Option<PathBuf>)>> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT verify_status, verify_log_path FROM qiao_coord_previews WHERE preview_key=?1",
+                [preview_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(status), log)) if matches!(status.as_str(), "passed" | "failed") => {
+                Some((status, log.map(PathBuf::from)))
+            }
+            _ => None,
+        })
+    }
+
+    // ==================== Cross-Run Dependencies (Phase 3 Stacking) ====================
+
+    pub fn add_run_dep(
+        &mut self,
+        child_run_uuid: &str,
+        parent_run_uuid: &str,
+        dep_mode: &str,
+        pinned_parent_oid: Option<&str>,
+    ) -> Result<CoordRunDep> {
+        ensure!(
+            child_run_uuid != parent_run_uuid,
+            "run cannot depend on itself"
+        );
+        ensure!(
+            matches!(dep_mode, "after_delivery" | "candidate_sha"),
+            "invalid run dep_mode {dep_mode:?}"
+        );
+        if dep_mode == "candidate_sha" {
+            ensure!(
+                pinned_parent_oid.is_some_and(|s| !s.is_empty()),
+                "candidate_sha dependency requires pinned_parent_oid"
+            );
+        }
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Reject cycles: ensure `child_run_uuid` is not already an ancestor of `parent_run_uuid`.
+        let reaches_child: bool = tx.query_row(
+            "WITH RECURSIVE anc(id) AS (
+                SELECT parent_run_uuid FROM qiao_coord_run_deps WHERE child_run_uuid=?1
+                UNION
+                SELECT d.parent_run_uuid FROM qiao_coord_run_deps d JOIN anc a ON d.child_run_uuid=a.id
+             )
+             SELECT EXISTS(SELECT 1 FROM anc WHERE id=?2)",
+            params![parent_run_uuid, child_run_uuid],
+            |r| r.get(0),
+        )?;
+        ensure!(!reaches_child, "cross-run dependency would create a cycle");
+        tx.execute(
+            "INSERT INTO qiao_coord_run_deps(
+                child_run_uuid, parent_run_uuid, dep_mode, pinned_parent_oid, stale, created_at_ms
+             ) VALUES(?1,?2,?3,?4,0,?5)
+             ON CONFLICT(child_run_uuid, parent_run_uuid) DO UPDATE SET
+                dep_mode=excluded.dep_mode,
+                pinned_parent_oid=excluded.pinned_parent_oid,
+                stale=0",
+            params![child_run_uuid, parent_run_uuid, dep_mode, pinned_parent_oid, now],
+        )?;
+        append_event_tx(
+            &tx,
+            "run_dep_added",
+            Some(child_run_uuid),
+            Some(parent_run_uuid),
+            &json!({"dep_mode": dep_mode, "pinned_parent_oid": pinned_parent_oid}),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(CoordRunDep {
+            child_run_uuid: child_run_uuid.to_owned(),
+            parent_run_uuid: parent_run_uuid.to_owned(),
+            dep_mode: dep_mode.to_owned(),
+            pinned_parent_oid: pinned_parent_oid.map(str::to_owned),
+            stale: false,
+            created_at_ms: now,
+        })
+    }
+
+    pub fn list_run_deps(&self, child_run_uuid: Option<&str>) -> Result<Vec<CoordRunDep>> {
+        fn parse_run_dep(r: &rusqlite::Row<'_>) -> rusqlite::Result<CoordRunDep> {
+            Ok(CoordRunDep {
+                child_run_uuid: r.get(0)?,
+                parent_run_uuid: r.get(1)?,
+                dep_mode: r.get(2)?,
+                pinned_parent_oid: r.get(3)?,
+                stale: r.get::<_, i32>(4)? != 0,
+                created_at_ms: r.get(5)?,
+            })
+        }
+        let mut out = Vec::new();
+        let sql = if child_run_uuid.is_some() {
+            "SELECT child_run_uuid, parent_run_uuid, dep_mode, pinned_parent_oid, stale, created_at_ms
+             FROM qiao_coord_run_deps WHERE child_run_uuid=?1 ORDER BY created_at_ms ASC"
+        } else {
+            "SELECT child_run_uuid, parent_run_uuid, dep_mode, pinned_parent_oid, stale, created_at_ms
+             FROM qiao_coord_run_deps ORDER BY created_at_ms ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        if let Some(child) = child_run_uuid {
+            for row in stmt.query_map([child], parse_run_dep)? {
+                out.push(row?);
+            }
+        } else {
+            for row in stmt.query_map([], parse_run_dep)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn refresh_run_dep_pin(
+        &mut self,
+        child_run_uuid: &str,
+        parent_run_uuid: &str,
+        new_pinned_oid: &str,
+    ) -> Result<()> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE qiao_coord_run_deps
+             SET pinned_parent_oid=?3, stale=0
+             WHERE child_run_uuid=?1 AND parent_run_uuid=?2",
+            params![child_run_uuid, parent_run_uuid, new_pinned_oid],
+        )?;
+        ensure!(
+            changed == 1,
+            "run dependency ({child_run_uuid} -> {parent_run_uuid}) not found"
+        );
+        append_event_tx(
+            &tx,
+            "run_dep_refreshed",
+            Some(child_run_uuid),
+            Some(parent_run_uuid),
+            &json!({"pinned_parent_oid": new_pinned_oid}),
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ==================== Structured Coordination Requests (Phase 3 Negotiator) ====================
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_coord_request(
+        &mut self,
+        request_id: &str,
+        collision_id: &str,
+        target_run_uuid: &str,
+        target_task_id: i64,
+        target_attempt: u32,
+        delivery_mode: CoordRequestDeliveryMode,
+        request_kind: CoordRequestKind,
+        payload: &Value,
+        status: CoordRequestStatus,
+        expires_at_ms: Option<i64>,
+    ) -> Result<CoordRequestRecord> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO qiao_coord_requests(
+                request_id, collision_id, target_run_uuid, target_task_id, target_attempt,
+                delivery_mode, request_kind, payload_json, status, response_json,
+                created_at_ms, expires_at_ms, updated_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,?11,?10)",
+            params![
+                request_id,
+                collision_id,
+                target_run_uuid,
+                target_task_id,
+                target_attempt,
+                delivery_mode.as_str(),
+                request_kind.as_str(),
+                serde_json::to_string(payload)?,
+                status.as_str(),
+                now,
+                expires_at_ms,
+            ],
+        )?;
+        append_event_tx(
+            &tx,
+            "coord_request_created",
+            Some(target_run_uuid),
+            Some(request_id),
+            &json!({
+                "collision_id": collision_id,
+                "task_id": target_task_id,
+                "delivery_mode": delivery_mode.as_str(),
+                "request_kind": request_kind.as_str(),
+                "status": status.as_str(),
+            }),
+            now,
+        )?;
+        tx.commit()?;
+        self.get_coord_request(request_id)?
+            .context("created coord request missing")
+    }
+
+    pub fn get_coord_request(&self, request_id: &str) -> Result<Option<CoordRequestRecord>> {
+        self.conn
+            .query_row(
+                "SELECT request_id, collision_id, target_run_uuid, target_task_id, target_attempt,
+                        delivery_mode, request_kind, payload_json, status, response_json,
+                        created_at_ms, expires_at_ms, updated_at_ms
+                 FROM qiao_coord_requests WHERE request_id=?1",
+                [request_id],
+                parse_coord_request_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn has_active_coord_request(
+        &self,
+        collision_id: &str,
+        target_run_uuid: &str,
+        target_task_id: i64,
+        target_attempt: u32,
+    ) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM qiao_coord_requests
+                WHERE collision_id=?1 AND target_run_uuid=?2
+                  AND target_task_id=?3 AND target_attempt=?4
+                  AND status IN ('pending', 'delivered', 'accepted')
+             )",
+            params![collision_id, target_run_uuid, target_task_id, target_attempt],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn list_coord_requests(
+        &self,
+        run_uuid: Option<&str>,
+        active_only: bool,
+    ) -> Result<Vec<CoordRequestRecord>> {
+        let mut out = Vec::new();
+        let sql = match (run_uuid.is_some(), active_only) {
+            (true, true) => {
+                "SELECT request_id, collision_id, target_run_uuid, target_task_id, target_attempt,
+                        delivery_mode, request_kind, payload_json, status, response_json,
+                        created_at_ms, expires_at_ms, updated_at_ms
+                 FROM qiao_coord_requests
+                 WHERE target_run_uuid=?1 AND status IN ('pending', 'delivered')
+                 ORDER BY created_at_ms DESC"
+            }
+            (true, false) => {
+                "SELECT request_id, collision_id, target_run_uuid, target_task_id, target_attempt,
+                        delivery_mode, request_kind, payload_json, status, response_json,
+                        created_at_ms, expires_at_ms, updated_at_ms
+                 FROM qiao_coord_requests
+                 WHERE target_run_uuid=?1
+                 ORDER BY created_at_ms DESC"
+            }
+            (false, true) => {
+                "SELECT request_id, collision_id, target_run_uuid, target_task_id, target_attempt,
+                        delivery_mode, request_kind, payload_json, status, response_json,
+                        created_at_ms, expires_at_ms, updated_at_ms
+                 FROM qiao_coord_requests
+                 WHERE status IN ('pending', 'delivered')
+                 ORDER BY created_at_ms DESC"
+            }
+            (false, false) => {
+                "SELECT request_id, collision_id, target_run_uuid, target_task_id, target_attempt,
+                        delivery_mode, request_kind, payload_json, status, response_json,
+                        created_at_ms, expires_at_ms, updated_at_ms
+                 FROM qiao_coord_requests
+                 ORDER BY created_at_ms DESC"
+            }
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        if let Some(u) = run_uuid {
+            for row in stmt.query_map([u], parse_coord_request_row)? {
+                out.push(row??);
+            }
+        } else {
+            for row in stmt.query_map([], parse_coord_request_row)? {
+                out.push(row??);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_pending_requests_for_task(
+        &self,
+        run_uuid: &str,
+        task_id: i64,
+        attempt: u32,
+    ) -> Result<Vec<CoordRequestRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id, collision_id, target_run_uuid, target_task_id, target_attempt,
+                    delivery_mode, request_kind, payload_json, status, response_json,
+                    created_at_ms, expires_at_ms, updated_at_ms
+             FROM qiao_coord_requests
+             WHERE target_run_uuid=?1 AND target_task_id=?2 AND target_attempt=?3
+               AND status IN ('pending', 'delivered')
+             ORDER BY created_at_ms ASC",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![run_uuid, task_id, attempt], parse_coord_request_row)? {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    pub fn respond_coord_request(
+        &mut self,
+        request_id: &str,
+        new_status: CoordRequestStatus,
+        response: &Value,
+    ) -> Result<CoordRequestRecord> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target_run: Option<String> = tx
+            .query_row(
+                "SELECT target_run_uuid FROM qiao_coord_requests WHERE request_id=?1",
+                [request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let target_run = target_run.with_context(|| format!("unknown request_id {request_id}"))?;
+        tx.execute(
+            "UPDATE qiao_coord_requests
+             SET status=?2, response_json=?3, updated_at_ms=?4
+             WHERE request_id=?1",
+            params![request_id, new_status.as_str(), serde_json::to_string(response)?, now],
+        )?;
+        append_event_tx(
+            &tx,
+            "coord_request_responded",
+            Some(&target_run),
+            Some(request_id),
+            &json!({"status": new_status.as_str(), "response": response}),
+            now,
+        )?;
+        tx.commit()?;
+        self.get_coord_request(request_id)?
+            .context("updated coord request missing")
+    }
+
+    pub fn expire_timed_out_requests(&mut self) -> Result<usize> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = tx.execute(
+            "UPDATE qiao_coord_requests
+             SET status='timed_out', updated_at_ms=?1
+             WHERE status='pending' AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+            [now],
+        )?;
+        tx.commit()?;
+        Ok(count)
     }
 
     // ==================== Tickets & Dependencies ====================
@@ -1345,6 +1828,36 @@ impl CoordStore {
                AND trigger_stage='candidate_ready' AND state='pending'",
             params![run_uuid, candidate_oid, now],
         )?;
+        // Mark stacked child runs whose pinned `candidate_sha` no longer matches the parent's latest candidate.
+        let mut stale_children = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT child_run_uuid, pinned_parent_oid FROM qiao_coord_run_deps
+                 WHERE parent_run_uuid=?1 AND dep_mode='candidate_sha'
+                   AND pinned_parent_oid IS NOT NULL AND pinned_parent_oid != ?2
+                   AND stale=0",
+            )?;
+            for row in stmt.query_map(params![run_uuid, candidate_oid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                stale_children.push(row?);
+            }
+        }
+        for (child_uuid, old_oid) in stale_children {
+            tx.execute(
+                "UPDATE qiao_coord_run_deps SET stale=1
+                 WHERE child_run_uuid=?1 AND parent_run_uuid=?2",
+                params![child_uuid, run_uuid],
+            )?;
+            append_event_tx(
+                &tx,
+                "run_dep_stale",
+                Some(&child_uuid),
+                Some(run_uuid),
+                &json!({"old_parent_oid": old_oid, "new_parent_oid": candidate_oid}),
+                now,
+            )?;
+        }
         promote_satisfied_waiting_tx(&tx, now)?;
         tx.commit()?;
         Ok(())
@@ -2689,6 +3202,42 @@ fn parse_landed_contract_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<C
     })())
 }
 
+fn parse_coord_request_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<CoordRequestRecord>> {
+    let request_id: String = r.get(0)?;
+    let collision_id: String = r.get(1)?;
+    let target_run_uuid: String = r.get(2)?;
+    let target_task_id: i64 = r.get(3)?;
+    let target_attempt: u32 = r.get(4)?;
+    let delivery_mode: String = r.get(5)?;
+    let request_kind: String = r.get(6)?;
+    let payload_raw: String = r.get(7)?;
+    let status: String = r.get(8)?;
+    let response_raw: Option<String> = r.get(9)?;
+    let created_at_ms: i64 = r.get(10)?;
+    let expires_at_ms: Option<i64> = r.get(11)?;
+    let updated_at_ms: i64 = r.get(12)?;
+    Ok((|| {
+        Ok(CoordRequestRecord {
+            request_id,
+            collision_id,
+            target_run_uuid,
+            target_task_id,
+            target_attempt,
+            delivery_mode: CoordRequestDeliveryMode::parse(&delivery_mode)?,
+            request_kind: CoordRequestKind::parse(&request_kind)?,
+            payload: serde_json::from_str(&payload_raw)?,
+            status: CoordRequestStatus::parse(&status)?,
+            response: response_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+            created_at_ms,
+            expires_at_ms,
+            updated_at_ms,
+        })
+    })())
+}
+
 // ==================== Run-level Opt-Out Marker (keeps run.sqlite user_version = 5) ====================
 
 impl Inbox {
@@ -2767,6 +3316,57 @@ impl Inbox {
             Some((mode, group)) => Ok((RunRelationMode::parse(&mode)?, group)),
             None => Ok((RunRelationMode::Independent, None)),
         }
+    }
+
+    /// Persist a cross-run parent dependency lazily inside `run.sqlite` without touching v5 schema.
+    pub fn set_coord_parent_dep(
+        &self,
+        parent_run_uuid: &str,
+        dep_mode: &str,
+        pinned_parent_oid: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            !parent_run_uuid.trim().is_empty(),
+            "parent_run_uuid must not be empty"
+        );
+        ensure!(
+            matches!(dep_mode, "after_delivery" | "candidate_sha"),
+            "invalid dep_mode {dep_mode:?}"
+        );
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS qiao_coord_run_parent_dep(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                parent_run_uuid TEXT NOT NULL,
+                dep_mode TEXT NOT NULL,
+                pinned_parent_oid TEXT
+            ) WITHOUT ROWID;",
+        )?;
+        tx.execute(
+            "INSERT INTO qiao_coord_run_parent_dep(singleton, parent_run_uuid, dep_mode, pinned_parent_oid)
+             VALUES(1, ?1, ?2, ?3)
+             ON CONFLICT(singleton) DO UPDATE SET
+                parent_run_uuid=excluded.parent_run_uuid,
+                dep_mode=excluded.dep_mode,
+                pinned_parent_oid=excluded.pinned_parent_oid",
+            params![parent_run_uuid.trim(), dep_mode, pinned_parent_oid],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn coord_parent_dep(&self) -> Result<Option<(String, String, Option<String>)>> {
+        if !has_table(&self.conn, "qiao_coord_run_parent_dep")? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT parent_run_uuid, dep_mode, pinned_parent_oid FROM qiao_coord_run_parent_dep WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
     }
 }
 

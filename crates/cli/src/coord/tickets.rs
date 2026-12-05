@@ -133,7 +133,7 @@ pub fn submit(req: SubmitTicketRequest) -> Result<TicketSubmitResponse> {
         });
     }
 
-    let ticket = store.create_ticket(&NewTicketInput {
+    let mut ticket = store.create_ticket(&NewTicketInput {
         title,
         request: req.request,
         target_ref: project.branch.clone(),
@@ -155,6 +155,26 @@ pub fn submit(req: SubmitTicketRequest) -> Result<TicketSubmitResponse> {
         state: outcome.initial_state,
         deps: outcome.deps,
     })?;
+
+    // If any Run dependency with `wake_on = candidate_ready` already has a verified candidate,
+    // satisfy it immediately so the ticket wakes and stacks on that candidate_oid.
+    let mut satisfied_any = false;
+    for dep in &ticket.deps {
+        if dep.depends_on_kind == TicketDepKind::Run
+            && dep.trigger_stage == TicketWakeStage::CandidateReady
+            && dep.state == TicketDepState::Pending
+            && let Some(parent) = store.get_run(&dep.depends_on_id)?
+            && let Some(oid) = &parent.candidate_oid
+        {
+            let _ = store.on_run_candidate_ready(&parent.run_uuid, oid);
+            satisfied_any = true;
+        }
+    }
+    if satisfied_any
+        && let Some(refreshed) = store.get_ticket(ticket.ticket_id)?
+    {
+        ticket = refreshed;
+    }
 
     // Attempt immediate dispatch if capacity allows and ticket is ready (`queued_capacity`).
     let mut dispatched_run_uuid = None;
@@ -340,11 +360,44 @@ fn materialise_claimed_ticket(
     pipeline.coordination_context =
         brief::planner_coordination_context(project_root, None, &predecessor_runs)?;
 
-    // Submit pipeline (pinned to latest project HEAD!) without setting `qiao_coord_opt_out`;
+    // Submit pipeline (pinned to latest project HEAD, or stacked on an undelivered parent
+    // candidate when woken via `--wake-on candidate_ready`!) without setting `qiao_coord_opt_out`;
     // we register explicitly below with `source_ticket_id` and ticket scopes.
-    let pinned_now = git::project(project_root)?;
+    let mut pinned_now = git::project(project_root)?;
+    let (_, mut store) = open_store(project_root)?;
+    let mut stacked_parents: Vec<(String, String)> = Vec::new();
+    for dep in &ticket.deps {
+        if dep.depends_on_kind == TicketDepKind::Run
+            && matches!(dep.state, TicketDepState::Satisfied | TicketDepState::Pending)
+            && dep.trigger_stage == TicketWakeStage::CandidateReady
+            && let Some(parent) = store.get_run(&dep.depends_on_id)?
+            && parent.run_status != "delivered"
+            && let Some(oid) = dep
+                .resolved_oid
+                .as_deref()
+                .or(parent.candidate_oid.as_deref())
+            && git::validate_commit(&pinned_now, oid).is_ok()
+        {
+            stacked_parents.push((parent.run_uuid, oid.to_owned()));
+        }
+    }
+    let relation_mode = if let Some((_, first_oid)) = stacked_parents.first() {
+        pinned_now.base = first_oid.clone();
+        RunRelationMode::Dependent
+    } else {
+        RunRelationMode::Independent
+    };
+
     config::Config::load(Some(&pinned_now.root))?.apply_to(&mut pipeline);
     let _ids = crate::playbook::submit(&db_path, pipeline, &ticket.request, Some(&pinned_now))?;
+
+    if relation_mode == RunRelationMode::Dependent {
+        let rw_inbox = Inbox::open(&db_path)?;
+        rw_inbox.set_coord_relation(RunRelationMode::Dependent, None)?;
+        if let Some((parent_uuid, oid)) = stacked_parents.first() {
+            rw_inbox.set_coord_parent_dep(parent_uuid, "candidate_sha", Some(oid))?;
+        }
+    }
 
     let inbox = Inbox::open_read_only(&db_path)?;
     let run_uuid = inbox
@@ -353,7 +406,6 @@ fn materialise_claimed_ticket(
     let pinned = inbox.project()?.context("submitted run missing project")?;
     let (status, _) = inbox.task_counts()?;
 
-    let (_, mut store) = open_store(project_root)?;
     let mut expected = ticket.explicit_expected_paths.clone();
     for p in &ticket.predicted_expected_paths {
         if !expected.contains(p) {
@@ -368,13 +420,16 @@ fn materialise_claimed_ticket(
         base_oid: pinned.base.clone(),
         target_ref: pinned.branch.clone(),
         request_summary: ticket.title.clone(),
-        relation_mode: RunRelationMode::Independent,
+        relation_mode,
         alternative_group: None,
         run_status: status.to_owned(),
         candidate_task_id: None,
         candidate_oid: None,
         candidate_revision: None,
     })?;
+    for (parent_uuid, oid) in &stacked_parents {
+        store.add_run_dep(&run_uuid, parent_uuid, "candidate_sha", Some(oid))?;
+    }
     if !expected.is_empty() || !ticket.allowed_paths.is_empty() {
         store.upsert_scope(&run_uuid, 0, 1, "ticket", &expected, &ticket.allowed_paths)?;
     }

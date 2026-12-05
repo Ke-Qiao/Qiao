@@ -483,6 +483,126 @@ public struct CoordTicketRecordWire: Codable, Equatable, Identifiable, Sendable 
     }
 }
 
+public struct CoordRunDepWire: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { "\(childRunUUID)->\(parentRunUUID)" }
+    public let childRunUUID: String
+    public let parentRunUUID: String
+    public let depMode: String
+    public let pinnedParentOID: String?
+    public let stale: Bool
+    public let createdAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case childRunUUID = "child_run_uuid"
+        case parentRunUUID = "parent_run_uuid"
+        case depMode = "dep_mode"
+        case pinnedParentOID = "pinned_parent_oid"
+        case stale
+        case createdAtMs = "created_at_ms"
+    }
+}
+
+public enum CoordRequestDeliveryModeWire: String, Codable, Sendable, Equatable, Hashable {
+    case sidecarAdvisory = "sidecar_advisory"
+    case mcpStructured = "mcp_structured"
+    case boundaryHandoff = "boundary_handoff"
+
+    public var label: String {
+        switch self {
+        case .sidecarAdvisory: "原生侧车建议"
+        case .mcpStructured: "MCP 结构化请求"
+        case .boundaryHandoff: "边界交接"
+        }
+    }
+}
+
+public enum CoordRequestStatusWire: String, Codable, Sendable, Equatable, Hashable {
+    case pending
+    case delivered
+    case accepted
+    case cannotAvoid = "cannot_avoid"
+    case timedOut = "timed_out"
+    case superseded
+
+    public var label: String {
+        switch self {
+        case .pending: "等待响应"
+        case .delivered: "已投递"
+        case .accepted: "已采纳避让"
+        case .cannotAvoid: "无法避让"
+        case .timedOut: "已超时"
+        case .superseded: "已延期/替代"
+        }
+    }
+}
+
+public struct CoordRequestRecordWire: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { requestID }
+    public let requestID: String
+    public let collisionID: String
+    public let targetRunUUID: String
+    public let targetTaskID: Int64
+    public let targetAttempt: UInt32
+    public let deliveryMode: CoordRequestDeliveryModeWire
+    public let requestKind: String
+    public let status: CoordRequestStatusWire
+    public let createdAtMs: Int64
+    public let expiresAtMs: Int64?
+    public let updatedAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case collisionID = "collision_id"
+        case targetRunUUID = "target_run_uuid"
+        case targetTaskID = "target_task_id"
+        case targetAttempt = "target_attempt"
+        case deliveryMode = "delivery_mode"
+        case requestKind = "request_kind"
+        case status
+        case createdAtMs = "created_at_ms"
+        case expiresAtMs = "expires_at_ms"
+        case updatedAtMs = "updated_at_ms"
+    }
+}
+
+public struct PreviewInputItemWire: Codable, Equatable, Sendable {
+    public let runUUID: String
+    public let treeOID: String
+    public let isFinal: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case runUUID = "run_uuid"
+        case treeOID = "tree_oid"
+        case isFinal = "is_final"
+    }
+}
+
+public struct CoordPreviewResponseWire: Codable, Equatable, Sendable {
+    public let projectID: String
+    public let targetRef: String?
+    public let targetTipOID: String
+    public let mergeStatus: String
+    public let mergedTreeOID: String?
+    public let conflictedPaths: [String]
+    public let inputs: [PreviewInputItemWire]
+    public let verifyStatus: String?
+    public let verifyLogPath: String?
+    public let verifyError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case projectID = "project_id"
+        case targetRef = "target_ref"
+        case targetTipOID = "target_tip_oid"
+        case mergeStatus = "merge_status"
+        case mergedTreeOID = "merged_tree_oid"
+        case conflictedPaths = "conflicted_paths"
+        case inputs
+        case verifyStatus = "verify_status"
+        case verifyLogPath = "verify_log_path"
+        case verifyError = "verify_error"
+    }
+}
+
 public struct CoordStatusResponseWire: Codable, Equatable, Sendable {
     public let meta: CoordProjectMetaWire
     public let daemon: CoordDaemonStatusWire
@@ -493,6 +613,7 @@ public struct CoordStatusResponseWire: Codable, Equatable, Sendable {
     public let highCollisions: Int
     public let queueDepth: Int
     public let runs: [CoordRunRecordWire]
+    public let runDeps: [CoordRunDepWire]
 
     enum CodingKeys: String, CodingKey {
         case meta, daemon, runs
@@ -502,6 +623,21 @@ public struct CoordStatusResponseWire: Codable, Equatable, Sendable {
         case openCollisions = "open_collisions"
         case highCollisions = "high_collisions"
         case queueDepth = "queue_depth"
+        case runDeps = "run_deps"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        meta = try c.decode(CoordProjectMetaWire.self, forKey: .meta)
+        daemon = try c.decode(CoordDaemonStatusWire.self, forKey: .daemon)
+        activeRuns = try c.decode(Int.self, forKey: .activeRuns)
+        unlandedRuns = try c.decode(Int.self, forKey: .unlandedRuns)
+        pendingTickets = try c.decode(Int.self, forKey: .pendingTickets)
+        openCollisions = try c.decode(Int.self, forKey: .openCollisions)
+        highCollisions = try c.decode(Int.self, forKey: .highCollisions)
+        queueDepth = try c.decode(Int.self, forKey: .queueDepth)
+        runs = try c.decode([CoordRunRecordWire].self, forKey: .runs)
+        runDeps = try c.decodeIfPresent([CoordRunDepWire].self, forKey: .runDeps) ?? []
     }
 }
 

@@ -6,8 +6,8 @@ use qiao_core::{
     view::CodingStatus,
 };
 use qiao_mcp::{
-    ClaimCode, CodeStatus, FinishCode, LocalCodingHost, PreviewCodeDiff, library,
-    sessions::SessionRegistry,
+    ClaimCode, CodeStatus, CoordinationRespondArgs, FinishCode, LocalCodingHost, PreviewCodeDiff,
+    ProjectBoardArgs, SubmitTicketArgs, library, sessions::SessionRegistry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -79,6 +79,39 @@ impl Host {
                 library,
                 run.context("name exactly one run in the coding library")?,
             ),
+        }
+    }
+
+    fn resolve_coord_project(&self, run: Option<&str>, project: Option<&str>) -> Result<PathBuf> {
+        if let Some(proj) = project.filter(|p| !p.trim().is_empty()) {
+            return git::project_root(Path::new(proj));
+        }
+        if let Some(run_name) = run.filter(|r| !r.trim().is_empty()) {
+            let (db, _) = self.run_paths(Some(run_name))?;
+            let proj = Inbox::open_read_only(&db)?
+                .project()?
+                .with_context(|| format!("run {run_name:?} has no pinned Git project"))?;
+            return Ok(proj.root);
+        }
+        let dbs = self.databases(None)?;
+        let mut roots = std::collections::BTreeSet::new();
+        for (_, db) in dbs {
+            if let Ok(inbox) = Inbox::open_read_only(&db)
+                && let Ok(Some(proj)) = inbox.project()
+            {
+                roots.insert(proj.root);
+            }
+        }
+        if roots.len() == 1 {
+            return Ok(roots.into_iter().next().unwrap());
+        }
+        bail!("pass `run` or `project` to identify the target Git repository")
+    }
+
+    fn library_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::Library(path) => Some(path.clone()),
+            Self::Fixed { .. } => None,
         }
     }
 }
@@ -350,6 +383,7 @@ impl LocalCodingHost for Host {
         let mut task = serde_json::to_value(task)?;
         task["attempt"] = json!(args.attempt);
         task["key"] = json!(key);
+        let _ = crate::coord::register_run_from_db(&db, false);
         Ok(json!({"task":task,"worktree":tree.path}))
     }
 
@@ -432,6 +466,7 @@ impl LocalCodingHost for Host {
             change_json
         };
         let task = inbox.finish_external_code(args.id, args.attempt, &args.token, &result)?;
+        let _ = crate::coord::register_run_from_db(&db, false);
         let change = serde_json::from_str::<Value>(&result)?;
         Ok(json!({"id":task.id,"status":task.status,"change":change}))
     }
@@ -449,7 +484,71 @@ impl LocalCodingHost for Host {
                 &args.ack_guidance,
             )?;
         }
+        if let Ok(Some(project)) = inbox.project()
+            && let Ok(Some(run_uuid)) = inbox.run_uuid()
+            && let Ok(Some(store)) = crate::coord::open_store_read_only(&project.root)
+            && let Ok(reqs) = store.list_pending_requests_for_task(&run_uuid, args.id, args.attempt)
+        {
+            status.pending_coordination_requests = reqs
+                .into_iter()
+                .filter_map(|r| serde_json::to_value(r).ok())
+                .collect();
+        }
         Ok(status)
+    }
+
+    fn project_board(&self, _agent: &str, args: ProjectBoardArgs) -> Result<Value> {
+        let root = self.resolve_coord_project(args.run.as_deref(), args.project.as_deref())?;
+        Ok(serde_json::to_value(crate::coord::brief::build_brief(&root)?)?)
+    }
+
+    fn submit_ticket(&self, agent: &str, args: SubmitTicketArgs) -> Result<Value> {
+        use qiao_protocol::coordination::{TicketDepReason, TicketPriority, TriageMode};
+        let root = self.resolve_coord_project(args.run.as_deref(), args.project.as_deref())?;
+        let priority = match args.priority.as_deref() {
+            Some(p) => TicketPriority::parse(p)?,
+            None => TicketPriority::Normal,
+        };
+        let triage_mode = args
+            .triage_mode
+            .as_deref()
+            .map(TriageMode::parse)
+            .transpose()?;
+        let res = crate::coord::tickets::submit(crate::coord::tickets::SubmitTicketRequest {
+            project: root,
+            title: args.title,
+            request: args.request,
+            expected_paths: args.expected_paths,
+            allowed_paths: args.allowed_paths,
+            exclusive_resources: args.exclusive_resources,
+            depends_on: args.depends_on,
+            dep_reason: TicketDepReason::ConflictWait,
+            wake_on: None,
+            priority,
+            triage_mode,
+            dry_run: args.dry_run,
+            pipeline_json: None,
+            dispatch_json: None,
+            checks: Vec::new(),
+            capsule_json: None,
+            source_agent: Some(agent.to_owned()),
+            source_session_id: None,
+            library: self.library_root(),
+            no_start: args.no_start,
+        })?;
+        Ok(serde_json::to_value(res)?)
+    }
+
+    fn respond_coordination(&self, _agent: &str, args: CoordinationRespondArgs) -> Result<Value> {
+        let root = self.resolve_coord_project(args.run.as_deref(), args.project.as_deref())?;
+        let rec = crate::coord::negotiator::respond(
+            &root,
+            &args.request_id,
+            &args.decision,
+            &args.revised_write_paths,
+            args.reason.as_deref(),
+        )?;
+        Ok(serde_json::to_value(rec)?)
     }
 }
 

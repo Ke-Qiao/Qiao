@@ -84,6 +84,15 @@ pub fn enqueue(req: EnqueueRequest) -> Result<CoordDeliveryEntry> {
     // Ensure the run is registered in the coordination database before enqueuing.
     register_run_from_db(&req.db, false)?;
     let (_, mut store) = open_store(&pinned.root)?;
+    // Block enqueuing a stacked child whose pinned parent candidate became stale.
+    for dep in store.list_run_deps(Some(&run_uuid))? {
+        ensure!(
+            !dep.stale,
+            "run_dep_stale: parent run {} updated its candidate (pinned {:?}); rebase and run `qiao coord refresh-dep` before enqueuing",
+            dep.parent_run_uuid,
+            dep.pinned_parent_oid
+        );
+    }
     let meta = store.meta()?;
     let policy = req.approval_policy.unwrap_or(meta.default_approval_policy);
     let mode_str = match req.mode {
@@ -763,6 +772,34 @@ pub fn tick_queue(project_root: &Path) -> Result<bool> {
             continue;
         };
         if head.paused {
+            continue;
+        }
+        // Guard stacked dependent runs: block stale candidates and wait for undelivered parents.
+        let run_deps = store.list_run_deps(Some(&head.run_uuid))?;
+        if let Some(stale_dep) = run_deps.iter().find(|d| d.stale) {
+            if head.state != DeliveryQueueState::Failed {
+                let msg = format!(
+                    "run_dep_stale: parent run {} updated its candidate (pinned {:?}); rebase and run `qiao coord refresh-dep`",
+                    stale_dep.parent_run_uuid, stale_dep.pinned_parent_oid
+                );
+                store.set_delivery_state(head.entry_id, DeliveryQueueState::Failed, Some(&msg))?;
+                progressed = true;
+            }
+            continue;
+        }
+        let mut waiting_parent = false;
+        for dep in &run_deps {
+            if let Some(parent) = store.get_run(&dep.parent_run_uuid)? {
+                let _ = super::sync_run_record_if_present(&mut store, &parent.db_path);
+                if let Some(refreshed) = store.get_run(&dep.parent_run_uuid)?
+                    && refreshed.run_status != "delivered"
+                {
+                    waiting_parent = true;
+                    break;
+                }
+            }
+        }
+        if waiting_parent {
             continue;
         }
         match head.state {

@@ -445,6 +445,53 @@ private struct CoordTickOpPayload: Encodable, Sendable {
     }
 }
 
+private struct CoordPreviewOpPayload: Encodable, Sendable {
+    let op = "coord_preview"
+    let project: String
+    let runs: [String]?
+    let targetRef: String?
+    let verify: Bool
+    let check: [String]
+    let force: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, runs, verify, check, force
+        case targetRef = "target_ref"
+    }
+}
+
+private struct CoordNegotiateOpPayload: Encodable, Sendable {
+    let op = "coord_negotiate"
+    let project: String
+}
+
+private struct CoordRequestsOpPayload: Encodable, Sendable {
+    let op = "coord_requests"
+    let project: String
+    let runUUID: String?
+    let activeOnly: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, project
+        case runUUID = "run_uuid"
+        case activeOnly = "active_only"
+    }
+}
+
+private struct CoordRefreshDepOpPayload: Encodable, Sendable {
+    let op = "coord_refresh_dep"
+    let project: String
+    let childRunUUID: String
+    let parentRunUUID: String
+    let oid: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, oid
+        case childRunUUID = "child_run_uuid"
+        case parentRunUUID = "parent_run_uuid"
+    }
+}
+
 private struct TicketListOpPayload: Encodable, Sendable {
     let op = "ticket_list"
     let project: String
@@ -1054,6 +1101,59 @@ public actor QiaoIPCClient {
 
     public func coordTick(project: String, noStart: Bool = false) async throws -> CoordTickResponseWire? {
         try await supportedCall(.coordQueue, CoordTickOpPayload(project: project, noStart: noStart ? true : nil))
+    }
+
+    public func coordPreview(
+        project: String,
+        runs: [String]? = nil,
+        targetRef: String? = nil,
+        verify: Bool = false,
+        check: [String] = [],
+        force: Bool = false
+    ) async throws -> CoordPreviewResponseWire? {
+        try await supportedCall(
+            .coordCollisions,
+            CoordPreviewOpPayload(
+                project: project,
+                runs: runs,
+                targetRef: targetRef,
+                verify: verify,
+                check: check,
+                force: force
+            )
+        )
+    }
+
+    public func coordNegotiate(project: String) async throws -> [CoordRequestRecordWire]? {
+        try await supportedCall(.coordCollisions, CoordNegotiateOpPayload(project: project))
+    }
+
+    public func coordRequests(
+        project: String,
+        runUUID: String? = nil,
+        activeOnly: Bool = false
+    ) async throws -> [CoordRequestRecordWire]? {
+        try await supportedCall(
+            .coordCollisions,
+            CoordRequestsOpPayload(project: project, runUUID: runUUID, activeOnly: activeOnly)
+        )
+    }
+
+    public func coordRefreshDep(
+        project: String,
+        childRunUUID: String,
+        parentRunUUID: String,
+        oid: String? = nil
+    ) async throws -> CoordRunDepWire? {
+        try await supportedCall(
+            .coordStatus,
+            CoordRefreshDepOpPayload(
+                project: project,
+                childRunUUID: childRunUUID,
+                parentRunUUID: parentRunUUID,
+                oid: oid
+            )
+        )
     }
 
     public func ticketList(project: String, includeTerminal: Bool = false) async throws -> [CoordTicketRecordWire]? {

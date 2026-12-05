@@ -251,6 +251,43 @@ pub struct SubmitCoordOptions<'a> {
     pub disable_coord: bool,
     pub relation_mode: qiao_protocol::coordination::RunRelationMode,
     pub alternative_group: Option<&'a str>,
+    pub depends_on_run: Option<&'a str>,
+    pub dep_mode: Option<&'a str>,
+}
+
+pub fn resolve_parent_dep_for_submit(
+    project: &mut Project,
+    parent_run_uuid: &str,
+    requested_mode: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let (_, mut store) = crate::coord::open_store(&project.root)?;
+    let parent = store
+        .get_run(parent_run_uuid)?
+        .with_context(|| format!("unknown --depends-on-run {parent_run_uuid}"))?;
+    let _ = crate::coord::sync_run_record_if_present(&mut store, &parent.db_path);
+    let parent = store.get_run(parent_run_uuid)?.unwrap_or(parent);
+
+    let use_candidate = match requested_mode {
+        Some("candidate_sha") => true,
+        Some("after_delivery") => false,
+        Some(other) => {
+            anyhow::bail!("invalid --dep-mode {other:?}; expected after_delivery|candidate_sha")
+        }
+        None => parent.run_status != "delivered" && parent.candidate_oid.is_some(),
+    };
+
+    if use_candidate {
+        let oid = parent
+            .candidate_oid
+            .clone()
+            .context("parent run has no candidate commit yet for candidate_sha stacking")?;
+        git::validate_commit(project, &oid)
+            .with_context(|| format!("parent candidate commit {oid} is not accessible in repo"))?;
+        project.base = oid.clone();
+        Ok(("candidate_sha".into(), Some(oid)))
+    } else {
+        Ok(("after_delivery".into(), None))
+    }
 }
 
 pub fn submit_with_coord_opts(
@@ -258,8 +295,15 @@ pub fn submit_with_coord_opts(
     mut flow: Pipeline,
     request: &str,
     project: Option<&Path>,
-    opts: SubmitCoordOptions<'_>,
+    mut opts: SubmitCoordOptions<'_>,
 ) -> Result<BTreeMap<String, i64>> {
+    if opts.depends_on_run.is_some() {
+        ensure!(
+            opts.relation_mode != qiao_protocol::coordination::RunRelationMode::Alternative,
+            "--depends-on-run cannot be combined with --relation alternative"
+        );
+        opts.relation_mode = qiao_protocol::coordination::RunRelationMode::Dependent;
+    }
     if opts.relation_mode == qiao_protocol::coordination::RunRelationMode::Alternative {
         ensure!(
             opts.alternative_group.is_some_and(|g| !g.trim().is_empty()),
@@ -270,30 +314,58 @@ pub fn submit_with_coord_opts(
         project.is_some() || !flow.requires_project(),
         "provide a project to pin a Git baseline for coding and integration tasks"
     );
-    let pinned = project
+    let mut pinned = project
         .map(|path| git::project_for_run(path, db))
         .transpose()?;
-    let binding = pinned.as_ref().map(|p| &p.project);
-    crate::config::Config::load(binding.map(|p| p.root.as_path()))?.apply_to(&mut flow);
+    crate::config::Config::load(pinned.as_ref().map(|p| p.project.root.as_path()))?
+        .apply_to(&mut flow);
+
+    let mut parent_dep_record: Option<(String, String, Option<String>)> = None;
+    if !opts.disable_coord
+        && let Some(parent_uuid) = opts.depends_on_run
+    {
+        let proj = pinned
+            .as_mut()
+            .context("--depends-on-run requires a Git project")?;
+        let (mode, oid) =
+            resolve_parent_dep_for_submit(&mut proj.project, parent_uuid, opts.dep_mode)?;
+        parent_dep_record = Some((parent_uuid.to_owned(), mode, oid));
+    }
+
     if !opts.disable_coord
         && flow.coordination_context.is_none()
-        && let Some(project) = binding
-        && let Ok(Some(ctx)) =
-            crate::coord::brief::planner_coordination_context(&project.root, None, &[])
+        && let Some(project) = pinned.as_ref().map(|p| &p.project)
     {
-        flow.coordination_context = Some(ctx);
+        let preds: Vec<String> = opts
+            .depends_on_run
+            .map(|p| vec![p.to_owned()])
+            .unwrap_or_default();
+        if let Ok(Some(ctx)) =
+            crate::coord::brief::planner_coordination_context(&project.root, None, &preds)
+        {
+            flow.coordination_context = Some(ctx);
+        }
     }
-    let tasks = crate::playbook::submit(db, flow, request, binding)?;
+    let has_project = pinned.is_some();
+    let tasks =
+        crate::playbook::submit(db, flow, request, pinned.as_ref().map(|p| &p.project))?;
     if let Some(p) = pinned {
         p.persist();
     }
     if opts.disable_coord {
         Inbox::open(db)?.set_coord_opt_out()?;
-    } else if binding.is_some() {
+    } else if has_project {
         if opts.relation_mode != qiao_protocol::coordination::RunRelationMode::Independent
             || opts.alternative_group.is_some()
         {
             Inbox::open(db)?.set_coord_relation(opts.relation_mode, opts.alternative_group)?;
+        }
+        if let Some((parent_uuid, dep_mode, pinned_oid)) = &parent_dep_record {
+            Inbox::open(db)?.set_coord_parent_dep(
+                parent_uuid,
+                dep_mode,
+                pinned_oid.as_deref(),
+            )?;
         }
         let _ = crate::coord::register_run_from_db(db, false);
     }

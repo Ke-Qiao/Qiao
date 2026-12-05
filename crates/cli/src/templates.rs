@@ -113,6 +113,10 @@ pub struct Run {
     #[arg(long)]
     alternative_group: Option<String>,
     #[arg(long)]
+    depends_on_run: Option<String>,
+    #[arg(long)]
+    dep_mode: Option<String>,
+    #[arg(long)]
     auto: bool,
     #[arg(long)]
     library: Option<PathBuf>,
@@ -206,8 +210,7 @@ impl Run {
         let dir = library.join(&name);
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let db = dir.join("run.sqlite");
-        let pending = git::project_for_run(&self.project, &db)?;
-        let project = &pending.project;
+        let mut pending = git::project_for_run(&self.project, &db)?;
         let work = if let Some(root) = work_root {
             let parent = root.join(&name);
             fs::DirBuilder::new()
@@ -220,7 +223,7 @@ impl Run {
         };
         let mut opts = RunOptions {
             visual: cfg.visual,
-            project: Some(project.root.clone()),
+            project: Some(pending.project.root.clone()),
             work_dir: Some(work),
             check: check.map(|c| c.argv()).unwrap_or_default(),
             checks: cfg.checks,
@@ -234,12 +237,19 @@ impl Run {
         if !opts.check.is_empty() {
             opts.checks = None;
         }
-        let relation_mode = self
+        let mut relation_mode = self
             .relation
             .as_deref()
             .map(qiao_protocol::coordination::RunRelationMode::parse)
             .transpose()?
             .unwrap_or_default();
+        if self.depends_on_run.is_some() {
+            ensure!(
+                relation_mode != qiao_protocol::coordination::RunRelationMode::Alternative,
+                "--depends-on-run cannot be combined with --relation alternative"
+            );
+            relation_mode = qiao_protocol::coordination::RunRelationMode::Dependent;
+        }
         if relation_mode == qiao_protocol::coordination::RunRelationMode::Alternative {
             ensure!(
                 self.alternative_group
@@ -248,14 +258,34 @@ impl Run {
                 "alternative relation requires --alternative-group"
             );
         }
+        let mut parent_dep_record: Option<(String, String, Option<String>)> = None;
+        if !self.no_coord
+            && let Some(parent_uuid) = self.depends_on_run.as_deref()
+        {
+            let (mode, oid) = backend::resolve_parent_dep_for_submit(
+                &mut pending.project,
+                parent_uuid,
+                self.dep_mode.as_deref(),
+            )?;
+            parent_dep_record = Some((parent_uuid.to_owned(), mode, oid));
+        }
         if !self.no_coord
             && flow.coordination_context.is_none()
-            && let Ok(Some(ctx)) =
-                crate::coord::brief::planner_coordination_context(&project.root, None, &[])
         {
-            flow.coordination_context = Some(ctx);
+            let preds: Vec<String> = self
+                .depends_on_run
+                .as_deref()
+                .map(|p| vec![p.to_owned()])
+                .unwrap_or_default();
+            if let Ok(Some(ctx)) = crate::coord::brief::planner_coordination_context(
+                &pending.project.root,
+                None,
+                &preds,
+            ) {
+                flow.coordination_context = Some(ctx);
+            }
         }
-        let tasks = crate::playbook::submit(&db, flow, &self.request, Some(project))?;
+        let tasks = crate::playbook::submit(&db, flow, &self.request, Some(&pending.project))?;
         pending.persist();
         if self.no_coord {
             qiao_core::Inbox::open(&db)?.set_coord_opt_out()?;
@@ -265,6 +295,13 @@ impl Run {
             {
                 qiao_core::Inbox::open(&db)?
                     .set_coord_relation(relation_mode, self.alternative_group.as_deref())?;
+            }
+            if let Some((parent_uuid, dep_mode, pinned_oid)) = &parent_dep_record {
+                qiao_core::Inbox::open(&db)?.set_coord_parent_dep(
+                    parent_uuid,
+                    dep_mode,
+                    pinned_oid.as_deref(),
+                )?;
             }
             let _ = crate::coord::register_run_from_db(&db, false);
         }

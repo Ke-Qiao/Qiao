@@ -870,6 +870,126 @@ pub struct CoordBriefResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoordRunDep {
+    pub child_run_uuid: String,
+    pub parent_run_uuid: String,
+    pub dep_mode: String,
+    pub pinned_parent_oid: Option<String>,
+    pub stale: bool,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordRequestDeliveryMode {
+    SidecarAdvisory,
+    McpStructured,
+    BoundaryHandoff,
+}
+
+impl CoordRequestDeliveryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SidecarAdvisory => "sidecar_advisory",
+            Self::McpStructured => "mcp_structured",
+            Self::BoundaryHandoff => "boundary_handoff",
+        }
+    }
+
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "sidecar_advisory" => Ok(Self::SidecarAdvisory),
+            "mcp_structured" => Ok(Self::McpStructured),
+            "boundary_handoff" => Ok(Self::BoundaryHandoff),
+            other => anyhow::bail!("unknown delivery mode {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordRequestKind {
+    AvoidPath,
+    AvoidSymbol,
+    DeferTask,
+    RebaseRequired,
+}
+
+impl CoordRequestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AvoidPath => "avoid_path",
+            Self::AvoidSymbol => "avoid_symbol",
+            Self::DeferTask => "defer_task",
+            Self::RebaseRequired => "rebase_required",
+        }
+    }
+
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "avoid_path" => Ok(Self::AvoidPath),
+            "avoid_symbol" => Ok(Self::AvoidSymbol),
+            "defer_task" => Ok(Self::DeferTask),
+            "rebase_required" => Ok(Self::RebaseRequired),
+            other => anyhow::bail!("unknown coordination request kind {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordRequestStatus {
+    Pending,
+    Delivered,
+    Accepted,
+    CannotAvoid,
+    TimedOut,
+    Superseded,
+}
+
+impl CoordRequestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Accepted => "accepted",
+            Self::CannotAvoid => "cannot_avoid",
+            Self::TimedOut => "timed_out",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "delivered" => Ok(Self::Delivered),
+            "accepted" => Ok(Self::Accepted),
+            "cannot_avoid" => Ok(Self::CannotAvoid),
+            "timed_out" => Ok(Self::TimedOut),
+            "superseded" => Ok(Self::Superseded),
+            other => anyhow::bail!("unknown coordination request status {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoordRequestRecord {
+    pub request_id: String,
+    pub collision_id: String,
+    pub target_run_uuid: String,
+    pub target_task_id: i64,
+    pub target_attempt: u32,
+    pub delivery_mode: CoordRequestDeliveryMode,
+    pub request_kind: CoordRequestKind,
+    pub payload: serde_json::Value,
+    pub status: CoordRequestStatus,
+    pub response: Option<serde_json::Value>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoordStatusResponse {
     pub meta: CoordProjectMeta,
     pub daemon: CoordDaemonStatus,
@@ -880,6 +1000,8 @@ pub struct CoordStatusResponse {
     pub high_collisions: usize,
     pub queue_depth: usize,
     pub runs: Vec<CoordRunRecord>,
+    #[serde(default)]
+    pub run_deps: Vec<CoordRunDep>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -915,6 +1037,12 @@ pub struct CoordPreviewResponse {
     pub merged_tree_oid: Option<String>,
     pub conflicted_paths: Vec<String>,
     pub inputs: Vec<PreviewInputItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_log_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

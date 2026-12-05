@@ -143,6 +143,10 @@ enum Action {
         #[arg(long)]
         alternative_group: Option<String>,
         #[arg(long)]
+        depends_on_run: Option<String>,
+        #[arg(long)]
+        dep_mode: Option<String>,
+        #[arg(long)]
         project: Option<PathBuf>,
         request: String,
     },
@@ -210,6 +214,10 @@ enum Action {
         relation: Option<String>,
         #[arg(long)]
         alternative_group: Option<String>,
+        #[arg(long)]
+        depends_on_run: Option<String>,
+        #[arg(long)]
+        dep_mode: Option<String>,
         #[arg(long)]
         file: PathBuf,
         /// Read the export policy once at submission; cannot also set pipeline.export_policy_toml.
@@ -800,6 +808,8 @@ fn main() -> Result<ExitCode> {
             no_coord,
             relation,
             alternative_group,
+            depends_on_run,
+            dep_mode,
         } => {
             let relation_mode = relation
                 .as_deref()
@@ -817,6 +827,8 @@ fn main() -> Result<ExitCode> {
                     disable_coordination: no_coord,
                     relation_mode,
                     alternative_group,
+                    depends_on_run,
+                    dep_mode,
                 },
             )?)
         }
@@ -913,6 +925,8 @@ fn main() -> Result<ExitCode> {
             no_coord,
             relation,
             alternative_group,
+            depends_on_run,
+            dep_mode,
             export_policy,
             project,
             request,
@@ -958,6 +972,8 @@ fn main() -> Result<ExitCode> {
                     disable_coord: no_coord,
                     relation_mode,
                     alternative_group: alternative_group.as_deref(),
+                    depends_on_run: depends_on_run.as_deref(),
+                    dep_mode: dep_mode.as_deref(),
                 },
             )?)
         }
