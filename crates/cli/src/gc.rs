@@ -158,6 +158,17 @@ fn clean_one(db: &Path, opts: &Options, report: &mut Report) -> Result<()> {
                 git::project_root(project.git_root()?)? == project.git_root()?,
                 "project checkout moved"
             );
+            // RFC 4.5 / C10: never prune runs protected by active delivery queue entries,
+            // pending ticket dependencies, or active child run dependencies.
+            if let Ok(Some(prot)) = crate::coord::gc_protection_for_project(&project.root) {
+                let protected_uuid = inbox
+                    .run_uuid()?
+                    .is_some_and(|u| prot.protected_run_uuids.contains(&u));
+                if protected_uuid || prot.protected_db_paths.contains(&db) {
+                    report.skipped_active_runs.push(db.clone());
+                    return Ok(());
+                }
+            }
         }
         clean_git(&inbox, &db, pinned.as_ref(), opts, report)?;
         if !opts.keep_latest_attempt

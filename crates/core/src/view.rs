@@ -137,7 +137,7 @@ pub struct ProjectRunMetadata {
     pub approved: bool,
 }
 
-pub(crate) fn request_summary(request: &str) -> String {
+pub fn request_summary(request: &str) -> String {
     let clean = qiao_protocol::redaction::scrub_diagnostic(request);
     let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = line.chars();

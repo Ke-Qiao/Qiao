@@ -3,6 +3,7 @@
 
 pub mod activity;
 pub mod collisions;
+pub mod coordination;
 pub mod crypto;
 pub mod hub;
 pub mod lineage;

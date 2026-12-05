@@ -1,0 +1,822 @@
+//! Project-level coordination module: project identity, auto-registration, radar,
+//! brief, ticket intake/triage, delivery queue, and on-demand background coordinator.
+pub mod brief;
+pub mod daemon;
+pub mod merge_tree;
+pub mod queue;
+pub mod radar;
+pub mod tickets;
+pub mod triage;
+
+use crate::{backend, git};
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use qiao_core::{
+    Inbox,
+    coord_store::{CoordStore, GcProtection, RegisterRunInput},
+    crypto::sha256_hex,
+};
+use qiao_protocol::coordination::*;
+use serde_json::{Value, json, to_value};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+
+/// Resolve stable local project identity `(project_id, canonical_common_dir, state_dir)`
+/// using normalized `git --git-common-dir` (RFC Decision 1 & C9).
+pub fn project_identity(project_root: &Path) -> Result<(String, PathBuf, PathBuf)> {
+    let common_dir = git::common_dir(project_root)?.canonicalize()?;
+    let common_str = common_dir
+        .to_str()
+        .context("non-UTF8 Git common directory")?;
+    let project_id = sha256_hex(common_str.as_bytes())[..32].to_owned();
+    let base = match env::var_os("QIAO_COORD_STATE_DIR").filter(|v| !v.is_empty()) {
+        Some(custom) => PathBuf::from(custom),
+        None => qiao::network::state_dir(None, "Projects")?,
+    };
+    let state_dir = base.join(&project_id);
+    Ok((project_id, common_dir, state_dir))
+}
+
+pub fn open_store(project_root: &Path) -> Result<(String, CoordStore)> {
+    let (project_id, common_dir, state_dir) = project_identity(project_root)?;
+    let common_str = common_dir
+        .to_str()
+        .context("non-UTF8 Git common directory")?;
+    let store = CoordStore::open(&state_dir, &project_id, common_str)?;
+    Ok((project_id, store))
+}
+
+pub fn open_store_read_only(project_root: &Path) -> Result<Option<CoordStore>> {
+    let (_, _, state_dir) = project_identity(project_root)?;
+    CoordStore::open_read_only(&state_dir)
+}
+
+/// Auto-register or sync a run database into its project's `coordination.sqlite` (C21).
+/// Respects both explicit `disable_coord` and the run's persisted `qiao_coord_opt_out` marker.
+pub fn register_run_from_db(db: &Path, disable_coord: bool) -> Result<()> {
+    if disable_coord || !db.is_file() {
+        return Ok(());
+    }
+    let inbox = Inbox::open_read_only(db)?;
+    if inbox.is_coord_opted_out()? {
+        return Ok(());
+    }
+    let Some(project) = inbox.project()? else {
+        return Ok(());
+    };
+    let (_, mut store) = open_store(&project.root)?;
+    sync_run_record_if_present(&mut store, db)
+}
+
+/// Sync a run database's live status, candidate commit, approval, or abort into `store`.
+pub fn sync_run_record_if_present(store: &mut CoordStore, db: &Path) -> Result<()> {
+    if !db.is_file() {
+        return Ok(());
+    }
+    let inbox = Inbox::open_read_only(db)?;
+    if inbox.is_coord_opted_out()? {
+        return Ok(());
+    }
+    let Some(project) = inbox.project()? else {
+        return Ok(());
+    };
+    let Some(run_uuid) = inbox.run_uuid()? else {
+        return Ok(());
+    };
+    let meta = inbox.project_run_metadata()?;
+    let (raw_status, _) = inbox.task_counts()?;
+    let approval = inbox.approval()?;
+    let canonical_db = db.canonicalize()?;
+
+    // Find active integrator candidate if any.
+    let mut candidate_task_id = None;
+    let mut candidate_oid = None;
+    let mut candidate_revision = None;
+    if let Ok((_, tasks)) = inbox.inventory_tasks() {
+        for task in tasks.iter().rev() {
+            if task.agent == "integrator"
+                && let Ok((_, rec, _, Some(rev))) = inbox.review_candidate_with_revision(task.id)
+                && let Ok(change) = backend::task_change(&rec)
+            {
+                candidate_task_id = Some(task.id);
+                candidate_oid = Some(change.commit);
+                candidate_revision = Some(rev);
+                break;
+            }
+        }
+    }
+
+    let previous_status = store.get_run(&run_uuid)?.map(|r| r.run_status);
+    let effective_status = if approval.is_some() {
+        "delivered".to_owned()
+    } else {
+        raw_status.to_owned()
+    };
+
+    store.upsert_run(&RegisterRunInput {
+        run_uuid: run_uuid.clone(),
+        source_ticket_id: None,
+        db_path: canonical_db,
+        project_root: project.root.clone(),
+        base_oid: project.base.clone(),
+        target_ref: project.branch.clone(),
+        request_summary: meta
+            .request_summary
+            .unwrap_or_else(|| "(untitled run)".into()),
+        relation_mode: RunRelationMode::Independent,
+        alternative_group: None,
+        run_status: effective_status.clone(),
+        candidate_task_id,
+        candidate_oid: candidate_oid.clone(),
+        candidate_revision,
+    })?;
+
+    if let Some(oid) = &candidate_oid {
+        let _ = store.on_run_candidate_ready(&run_uuid, oid);
+    }
+
+    if let Some(app) = approval
+        && previous_status.as_deref() != Some("delivered")
+    {
+        let landed_oid = app
+            .delivery
+            .as_ref()
+            .map(|d| d.delivered_commit.as_str())
+            .unwrap_or(app.commit.as_str());
+        let target_ref = app
+            .delivery
+            .as_ref()
+            .map(|d| format!("refs/heads/{}", d.target_branch))
+            .or_else(|| project.branch.clone())
+            .unwrap_or_else(|| "HEAD".into());
+        let mut patterns = Vec::new();
+        let mut literals = Vec::new();
+        if let Ok(locks) = inbox.contract_locks() {
+            for lock in locks.locks.into_iter().filter(|l| l.active) {
+                for p in lock.locked_paths {
+                    if p.contains('*') || p.contains('?') || p.ends_with('/') {
+                        patterns.push(p);
+                    } else {
+                        literals.push(p);
+                    }
+                }
+            }
+        }
+        store.on_run_delivered(&run_uuid, &target_ref, landed_oid, &patterns, &literals)?;
+        let _ = queue::retire_expired_landed_contracts(store, &project.root, &target_ref);
+    } else if matches!(effective_status.as_str(), "failed" | "cancelled")
+        && !matches!(previous_status.as_deref(), Some("failed" | "cancelled" | "delivered"))
+    {
+        store.on_run_aborted(&run_uuid, &effective_status)?;
+    }
+
+    Ok(())
+}
+
+/// Query GC protection for a Git project (RFC 4.5 & C10).
+pub fn gc_protection_for_project(project_root: &Path) -> Result<Option<GcProtection>> {
+    let Ok(Some(store)) = open_store_read_only(project_root) else {
+        return Ok(None);
+    };
+    Ok(Some(store.gc_protection()?))
+}
+
+pub fn status(project_root: &Path) -> Result<CoordStatusResponse> {
+    let root = git::project_root(project_root)?;
+    let (_, mut store) = open_store(&root)?;
+    for run in store.list_runs(false)? {
+        let _ = sync_run_record_if_present(&mut store, &run.db_path);
+    }
+    let meta = store.meta()?;
+    let runs = store.list_runs(false)?;
+    let active_runs = runs
+        .iter()
+        .filter(|r| matches!(r.run_status.as_str(), "pending" | "running"))
+        .count();
+    let unlanded_runs = runs.iter().filter(|r| r.run_status == "completed").count();
+    let pending_tickets = store.list_tickets(false)?.len();
+    let collisions = store.list_collisions(None, false)?;
+    let open_collisions = collisions
+        .iter()
+        .filter(|c| c.state != CollisionState::Intentional)
+        .count();
+    let high_collisions = collisions
+        .iter()
+        .filter(|c| {
+            c.state != CollisionState::Intentional
+                && matches!(c.severity, CoordSeverity::High | CoordSeverity::Critical)
+        })
+        .count();
+    let queue_depth = store.list_delivery_queue(None, false)?.len();
+    let daemon_status = daemon::status(&root)?;
+    Ok(CoordStatusResponse {
+        meta,
+        daemon: daemon_status,
+        active_runs,
+        unlanded_runs,
+        pending_tickets,
+        open_collisions,
+        high_collisions,
+        queue_depth,
+        runs,
+    })
+}
+
+pub fn preview(
+    project_root: &Path,
+    run_uuids: Option<&[String]>,
+    target_ref: Option<&str>,
+) -> Result<CoordPreviewResponse> {
+    let project = git::project(project_root)?;
+    let (project_id, mut store) = open_store(&project.root)?;
+    let resolved_ref = target_ref
+        .map(str::to_owned)
+        .or_else(|| project.branch.clone());
+    let tip = match &resolved_ref {
+        Some(r) => git::git(&project.root, &["rev-parse", "--verify", &format!("{r}^{{commit}}")])?,
+        None => project.base.clone(),
+    };
+
+    let selected_runs: Vec<CoordRunRecord> = if let Some(uuids) = run_uuids {
+        let mut out = Vec::new();
+        for u in uuids {
+            out.push(
+                store
+                    .get_run(u)?
+                    .with_context(|| format!("unknown run_uuid {u}"))?,
+            );
+        }
+        out
+    } else {
+        // Default to active delivery queue order, or all unlanded runs.
+        let q = store.list_delivery_queue(resolved_ref.as_deref(), false)?;
+        if !q.is_empty() {
+            let mut out = Vec::new();
+            for entry in q {
+                if let Some(r) = store.get_run(&entry.run_uuid)? {
+                    out.push(r);
+                }
+            }
+            out
+        } else {
+            store.list_runs(false)?
+        }
+    };
+
+    let mut items = Vec::new();
+    for run in selected_runs {
+        if let Some(cand) = run.candidate_oid {
+            items.push((run.run_uuid, run.base_oid, cand, true));
+        } else if let Ok(inbox) = Inbox::open_read_only(&run.db_path)
+            && let Ok(Some(proj)) = inbox.project()
+            && let Ok(inputs) = inbox.radar_inputs()
+            && let Some(task) = inputs.tasks.first()
+        {
+            if let Some(commit) = task.commit.as_deref().filter(|_| task.status == "completed") {
+                items.push((run.run_uuid, proj.base, commit.to_owned(), true));
+            } else if let Some(tree) = task.native_cwd.as_deref().or(task.worktree.as_deref())
+                && let Ok(snap) = merge_tree::capture_ephemeral_commit(&proj, tree)
+            {
+                items.push((run.run_uuid, proj.base, snap, false));
+            }
+        }
+    }
+
+    let response = merge_tree::preview_sequence(
+        &project.root,
+        &project_id,
+        resolved_ref.as_deref(),
+        &tip,
+        &items,
+    )?;
+    let kind = if items.len() == 2 {
+        PreviewKind::Pairwise
+    } else {
+        PreviewKind::QueuePrefix
+    };
+    let key = merge_tree::preview_cache_key(kind, &tip, &response.inputs);
+    store.save_preview(
+        &key,
+        kind,
+        resolved_ref.as_deref(),
+        &tip,
+        &response.inputs,
+        response.merge_status,
+        response.merged_tree_oid.as_deref(),
+        &response.conflicted_paths,
+    )?;
+    Ok(response)
+}
+
+pub fn events(project_root: &Path, after: i64, limit: usize) -> Result<CoordEventsResponse> {
+    let root = git::project_root(project_root)?;
+    let Some(store) = open_store_read_only(&root)? else {
+        return Ok(CoordEventsResponse {
+            next_cursor: after,
+            events: Vec::new(),
+        });
+    };
+    let events = store.events(after, limit)?;
+    let next_cursor = events.last().map_or(after, |e| e.seq);
+    Ok(CoordEventsResponse {
+        next_cursor,
+        events,
+    })
+}
+
+pub fn mark_overlap(
+    project_root: &Path,
+    collision_id: &str,
+    intentional: bool,
+) -> Result<CoordCollisionRecord> {
+    let root = git::project_root(project_root)?;
+    let (_, mut store) = open_store(&root)?;
+    store.mark_collision_intentional(collision_id, intentional)
+}
+
+// ==================== CLI Subcommands ====================
+
+#[derive(Subcommand)]
+pub enum CoordCommand {
+    /// Print the bounded Active Project Board for agents before drafting tickets.
+    Brief {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+    /// Show project coordination status, active runs, ticket counts, and queue depth.
+    Status {
+        #[arg(long)]
+        project: PathBuf,
+    },
+    /// Scan and list project-wide (intra-run and cross-run) collisions (L1/L2/L4-A).
+    Collisions {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        run_uuid: Option<String>,
+    },
+    /// Run zero-worktree L4-A merge-tree pre-merge preview for the queue or selected runs.
+    Preview {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long = "run")]
+        runs: Vec<String>,
+        #[arg(long)]
+        target_ref: Option<String>,
+    },
+    /// Show the per-branch project delivery queue.
+    Queue {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        target_ref: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Enqueue a verified integration candidate into the project delivery queue.
+    Enqueue {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        task: i64,
+        #[arg(long)]
+        expect: String,
+        #[arg(long)]
+        review_revision: i64,
+        #[arg(long, default_value = "ff-only")]
+        mode: qiao_core::review::DeliveryMode,
+        #[arg(long)]
+        target_branch: Option<String>,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        approval_policy: Option<String>,
+        #[arg(long)]
+        no_daemon: bool,
+    },
+    /// Reorder active delivery queue entries for a target ref.
+    Reorder {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        target_ref: String,
+        #[arg(long = "entry", required = true)]
+        order: Vec<i64>,
+    },
+    /// Re-approve a delivery queue attempt that requires manual confirmation.
+    Reapprove {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        entry: i64,
+        #[arg(long)]
+        attempt: u32,
+        #[arg(long)]
+        expect: String,
+        #[arg(long)]
+        no_daemon: bool,
+    },
+    /// Continue verification after manually resolving a retained delivery queue conflict.
+    Resolve {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        entry: i64,
+    },
+    /// Pause or resume a delivery queue entry.
+    Pause {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        entry: i64,
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Cancel a pending delivery queue entry.
+    CancelDelivery {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        entry: i64,
+    },
+    /// Mark or unmark a collision as intentional overlap.
+    MarkOverlap {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        collision: String,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Read incremental project coordination events.
+    Events {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Update project coordination defaults (approval policy, max concurrent runs).
+    Config {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        approval_policy: Option<String>,
+        #[arg(long)]
+        max_concurrent_runs: Option<u32>,
+        #[arg(long)]
+        wake_stage: Option<String>,
+        #[arg(long)]
+        triage_mode: Option<String>,
+    },
+    /// Execute one synchronous coordinator pass (recovery + sync + queue + ticket dispatch).
+    Tick {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Ensure the background project coordinator is running.
+    Ensure {
+        #[arg(long)]
+        project: PathBuf,
+    },
+    /// Stop the background project coordinator.
+    Stop {
+        #[arg(long)]
+        project: PathBuf,
+    },
+    /// Internal entrypoint for the detached background project coordinator.
+    #[command(hide = true)]
+    Serve {
+        #[arg(long)]
+        project: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TicketCommand {
+    /// Submit a ticket for Tier 1 admission triage and scheduling.
+    Submit {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long = "expected-path")]
+        expected_paths: Vec<String>,
+        #[arg(long = "allowed-path")]
+        allowed_paths: Vec<String>,
+        #[arg(long = "resource")]
+        exclusive_resources: Vec<String>,
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+        #[arg(long, default_value = "conflict_wait")]
+        dep_reason: String,
+        #[arg(long)]
+        wake_on: Option<String>,
+        #[arg(long, default_value = "normal")]
+        priority: String,
+        #[arg(long)]
+        triage: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        pipeline_file: Option<PathBuf>,
+        #[arg(long)]
+        capsule: Option<PathBuf>,
+        #[arg(long)]
+        source_agent: Option<String>,
+        #[arg(long)]
+        library: Option<PathBuf>,
+        #[arg(long)]
+        no_start: bool,
+        #[arg(long = "check")]
+        check: Option<String>,
+        request: String,
+    },
+    /// List tickets in the project ticket pool.
+    List {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Inspect one ticket's triage evidence and dependency chain.
+    Show {
+        #[arg(long)]
+        project: PathBuf,
+        ticket_id: i64,
+    },
+    /// Manually resolve a ticket (parallel, wait, stack, merge, alternative, cancel).
+    Resolve {
+        #[arg(long)]
+        project: PathBuf,
+        ticket_id: i64,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value = "conflict_wait")]
+        dep_reason: String,
+        #[arg(long, default_value = "delivered")]
+        wake_on: String,
+        #[arg(long)]
+        into: Option<i64>,
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Cancel a pending ticket and release downstream conflict_wait dependencies.
+    Cancel {
+        #[arg(long)]
+        project: PathBuf,
+        ticket_id: i64,
+    },
+}
+
+pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> {
+    match cmd {
+        CoordCommand::Brief { project, format } => {
+            let res = brief::build_brief(&project)?;
+            if format == "md" || format == "markdown" {
+                print!("{}", res.markdown);
+                return Ok(None);
+            }
+            Ok(Some(to_value(res)?))
+        }
+        CoordCommand::Status { project } => Ok(Some(to_value(status(&project)?)?)),
+        CoordCommand::Collisions { project, run_uuid } => {
+            Ok(Some(to_value(radar::scan(&project, run_uuid.as_deref())?)?))
+        }
+        CoordCommand::Preview {
+            project,
+            runs,
+            target_ref,
+        } => {
+            let filter = (!runs.is_empty()).then_some(runs.as_slice());
+            Ok(Some(to_value(preview(
+                &project,
+                filter,
+                target_ref.as_deref(),
+            )?)?))
+        }
+        CoordCommand::Queue {
+            project,
+            target_ref,
+            all,
+        } => Ok(Some(to_value(queue::list(
+            &project,
+            target_ref.as_deref(),
+            all,
+        )?)?)),
+        CoordCommand::Enqueue {
+            project,
+            task,
+            expect,
+            review_revision,
+            mode,
+            target_branch,
+            message,
+            approval_policy,
+            no_daemon,
+        } => {
+            let policy = approval_policy
+                .as_deref()
+                .map(ApprovalPolicy::parse)
+                .transpose()?;
+            Ok(Some(to_value(queue::enqueue(queue::EnqueueRequest {
+                db: db.to_owned(),
+                project,
+                task,
+                expect,
+                review_revision,
+                mode,
+                target_branch,
+                message,
+                approval_policy: policy,
+                no_daemon,
+            })?)?))
+        }
+        CoordCommand::Reorder {
+            project,
+            target_ref,
+            order,
+        } => Ok(Some(to_value(queue::reorder(&project, &target_ref, &order)?)?)),
+        CoordCommand::Reapprove {
+            project,
+            entry,
+            attempt,
+            expect,
+            no_daemon,
+        } => Ok(Some(to_value(queue::reapprove(
+            &project, entry, attempt, &expect, no_daemon,
+        )?)?)),
+        CoordCommand::Resolve { project, entry } => {
+            Ok(Some(to_value(queue::continue_manual_resolution(&project, entry)?)?))
+        }
+        CoordCommand::Pause {
+            project,
+            entry,
+            resume,
+        } => Ok(Some(to_value(queue::set_paused(&project, entry, !resume)?)?)),
+        CoordCommand::CancelDelivery { project, entry } => {
+            Ok(Some(to_value(queue::cancel(&project, entry)?)?))
+        }
+        CoordCommand::MarkOverlap {
+            project,
+            collision,
+            clear,
+        } => Ok(Some(to_value(mark_overlap(&project, &collision, !clear)?)?)),
+        CoordCommand::Events {
+            project,
+            after,
+            limit,
+        } => Ok(Some(to_value(events(&project, after, limit)?)?)),
+        CoordCommand::Config {
+            project,
+            approval_policy,
+            max_concurrent_runs,
+            wake_stage,
+            triage_mode,
+        } => {
+            let root = git::project_root(&project)?;
+            let (_, mut store) = open_store(&root)?;
+            let policy = approval_policy
+                .as_deref()
+                .map(ApprovalPolicy::parse)
+                .transpose()?;
+            let wake = wake_stage
+                .as_deref()
+                .map(TicketWakeStage::parse)
+                .transpose()?;
+            let triage = triage_mode.as_deref().map(TriageMode::parse).transpose()?;
+            Ok(Some(to_value(store.update_config(
+                policy,
+                max_concurrent_runs,
+                wake,
+                triage,
+            )?)?))
+        }
+        CoordCommand::Tick { project, no_start } => {
+            let progressed = daemon::tick_once(&project, no_start)?;
+            Ok(Some(json!({"progressed": progressed})))
+        }
+        CoordCommand::Ensure { project } => Ok(Some(to_value(daemon::ensure(&project)?)?)),
+        CoordCommand::Stop { project } => Ok(Some(to_value(daemon::stop(&project)?)?)),
+        CoordCommand::Serve { project } => {
+            daemon::serve(&project)?;
+            Ok(None)
+        }
+    }
+}
+
+pub fn run_ticket_command(cmd: TicketCommand) -> Result<Value> {
+    match cmd {
+        TicketCommand::Submit {
+            project,
+            title,
+            expected_paths,
+            allowed_paths,
+            exclusive_resources,
+            depends_on,
+            dep_reason,
+            wake_on,
+            priority,
+            triage,
+            dry_run,
+            pipeline_file,
+            capsule,
+            source_agent,
+            library,
+            no_start,
+            check,
+            request,
+        } => {
+            let pipeline_json = pipeline_file
+                .as_deref()
+                .map(|p| {
+                    let bytes = qiao_sys::fs_private::read_regular_bounded(p, 1024 * 1024)?;
+                    Ok::<_, anyhow::Error>(String::from_utf8(bytes)?)
+                })
+                .transpose()?;
+            let capsule_json = capsule
+                .as_deref()
+                .map(|p| {
+                    let bytes = qiao_sys::fs_private::read_regular_bounded(p, 256 * 1024)?;
+                    Ok::<_, anyhow::Error>(String::from_utf8(bytes)?)
+                })
+                .transpose()?;
+            let checks = match check {
+                Some(script) if !script.trim().is_empty() => {
+                    vec!["/bin/sh".into(), "-c".into(), script]
+                }
+                _ => Vec::new(),
+            };
+            let res = tickets::submit(tickets::SubmitTicketRequest {
+                project,
+                title,
+                request,
+                expected_paths,
+                allowed_paths,
+                exclusive_resources,
+                depends_on,
+                dep_reason: TicketDepReason::parse(&dep_reason)?,
+                wake_on: wake_on.as_deref().map(TicketWakeStage::parse).transpose()?,
+                priority: TicketPriority::parse(&priority)?,
+                triage_mode: triage.as_deref().map(TriageMode::parse).transpose()?,
+                dry_run,
+                pipeline_json,
+                dispatch_json: None,
+                checks,
+                capsule_json,
+                source_agent,
+                source_session_id: None,
+                library,
+                no_start,
+            })?;
+            Ok(to_value(res)?)
+        }
+        TicketCommand::List { project, all } => {
+            Ok(to_value(json!({"tickets": tickets::list(&project, all)?}))?)
+        }
+        TicketCommand::Show { project, ticket_id } => {
+            Ok(to_value(tickets::show(&project, ticket_id)?)?)
+        }
+        TicketCommand::Resolve {
+            project,
+            ticket_id,
+            action,
+            after,
+            dep_reason,
+            wake_on,
+            into,
+            no_start,
+        } => {
+            let parsed_action: TicketResolveAction =
+                serde_json::from_value(json!(action)).with_context(|| {
+                    format!("unknown resolve action {action:?}; expected parallel|wait|stack|merge|alternative|cancel")
+                })?;
+            ensure!(
+                parsed_action != TicketResolveAction::Split,
+                "split action requires submitting child tickets"
+            );
+            Ok(to_value(tickets::resolve(
+                &project,
+                ticket_id,
+                parsed_action,
+                after.as_deref(),
+                TicketDepReason::parse(&dep_reason)?,
+                TicketWakeStage::parse(&wake_on)?,
+                into,
+                no_start,
+            )?)?)
+        }
+        TicketCommand::Cancel { project, ticket_id } => {
+            Ok(to_value(tickets::cancel(&project, ticket_id)?)?)
+        }
+    }
+}

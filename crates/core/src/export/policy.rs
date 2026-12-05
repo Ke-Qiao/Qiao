@@ -176,10 +176,10 @@ pub fn normalize_path(path: &str) -> Result<String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Glob(Vec<Vec<char>>);
+pub struct Glob(Vec<Vec<char>>);
 
 impl Glob {
-    pub(crate) fn parse(s: String) -> Result<Self> {
+    pub fn parse(s: String) -> Result<Self> {
         ensure!(
             !s.is_empty()
                 && s.len() <= 1024
@@ -198,7 +198,7 @@ impl Glob {
         self.matches_rooted(path)
     }
 
-    pub(crate) fn matches_rooted(&self, path: &[&str]) -> bool {
+    pub fn matches_rooted(&self, path: &[&str]) -> bool {
         // dp[k] means the first k path components matched the pattern so far.
         // ** consumes zero or more whole components; there is no recursive backtracking.
         let mut dp = vec![false; path.len() + 1];

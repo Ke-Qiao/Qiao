@@ -263,6 +263,112 @@ struct ApproveOpPayload: Encodable, Sendable {
     }
 }
 
+private struct CoordProjectOpPayload: Encodable, Sendable {
+    let op: String
+    let project: String
+}
+
+private struct CoordCollisionsOpPayload: Encodable, Sendable {
+    let op = "coord_collisions"
+    let project: String
+    let runUUID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, project
+        case runUUID = "run_uuid"
+    }
+}
+
+private struct CoordQueueOpPayload: Encodable, Sendable {
+    let op = "coord_queue"
+    let project: String
+    let targetRef: String?
+    let includeTerminal: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, project
+        case targetRef = "target_ref"
+        case includeTerminal = "include_terminal"
+    }
+}
+
+private struct CoordEnqueueOpPayload: Encodable, Sendable {
+    let op = "coord_enqueue"
+    let project: String?
+    let task: Int64
+    let expect: String
+    let reviewRevision: Int64
+    let mode: DeliveryMode?
+    let targetBranch: String?
+    let message: String?
+    let approvalPolicy: ApprovalPolicyWire?
+    let noDaemon: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, task, expect, mode, message
+        case reviewRevision = "review_revision"
+        case targetBranch = "target_branch"
+        case approvalPolicy = "approval_policy"
+        case noDaemon = "no_daemon"
+    }
+}
+
+private struct CoordReapproveOpPayload: Encodable, Sendable {
+    let op = "coord_reapprove"
+    let project: String
+    let entry: Int64
+    let attempt: UInt32
+    let expect: String
+    let noDaemon: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, entry, attempt, expect
+        case noDaemon = "no_daemon"
+    }
+}
+
+private struct CoordEntryOpPayload: Encodable, Sendable {
+    let op: String
+    let project: String
+    let entry: Int64
+}
+
+private struct CoordPauseOpPayload: Encodable, Sendable {
+    let op = "coord_pause"
+    let project: String
+    let entry: Int64
+    let paused: Bool
+}
+
+private struct CoordMarkOverlapOpPayload: Encodable, Sendable {
+    let op = "coord_mark_overlap"
+    let project: String
+    let collision: String
+    let intentional: Bool
+}
+
+private struct CoordTickOpPayload: Encodable, Sendable {
+    let op = "coord_tick"
+    let project: String
+    let noStart: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case op, project
+        case noStart = "no_start"
+    }
+}
+
+private struct TicketListOpPayload: Encodable, Sendable {
+    let op = "ticket_list"
+    let project: String
+    let includeTerminal: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, project
+        case includeTerminal = "include_terminal"
+    }
+}
+
 private struct ActivityOpPayload: Encodable, Sendable {
     let op = "activity"
     let task: Int64
@@ -739,6 +845,95 @@ public actor QiaoIPCClient {
             ApproveOpPayload(project: projectPath, task: task, expect: expectCommit, reviewRevision: reviewRevision, delivery: delivery)
         )
         return res.approved
+    }
+
+    // MARK: - Project Coordination (RFC v1.2)
+
+    public func coordStatus(project: String) async throws -> CoordStatusResponseWire? {
+        try await supportedCall(.coordStatus, CoordProjectOpPayload(op: "coord_status", project: project))
+    }
+
+    public func coordCollisions(project: String, runUUID: String? = nil) async throws -> CoordCollisionsResponseWire? {
+        try await supportedCall(.coordCollisions, CoordCollisionsOpPayload(project: project, runUUID: runUUID))
+    }
+
+    public func coordQueue(project: String, targetRef: String? = nil, includeTerminal: Bool = true) async throws -> CoordQueueResponseWire? {
+        try await supportedCall(.coordQueue, CoordQueueOpPayload(project: project, targetRef: targetRef, includeTerminal: includeTerminal))
+    }
+
+    public func coordEnqueue(
+        project: String?,
+        task: Int64,
+        expectCommit: String,
+        reviewRevision: Int64,
+        delivery: ApprovalDelivery = .init(),
+        approvalPolicy: ApprovalPolicyWire? = nil,
+        noDaemon: Bool = false
+    ) async throws -> CoordDeliveryEntryWire? {
+        try await supportedCall(
+            .coordQueue,
+            CoordEnqueueOpPayload(
+                project: project,
+                task: task,
+                expect: expectCommit,
+                reviewRevision: reviewRevision,
+                mode: delivery.mode,
+                targetBranch: delivery.targetBranch,
+                message: delivery.message,
+                approvalPolicy: approvalPolicy,
+                noDaemon: noDaemon ? true : nil
+            )
+        )
+    }
+
+    public func coordReapprove(
+        project: String,
+        entry: Int64,
+        attempt: UInt32,
+        expectCommit: String,
+        noDaemon: Bool = false
+    ) async throws -> CoordDeliveryEntryWire? {
+        try await supportedCall(
+            .coordQueue,
+            CoordReapproveOpPayload(
+                project: project,
+                entry: entry,
+                attempt: attempt,
+                expect: expectCommit,
+                noDaemon: noDaemon ? true : nil
+            )
+        )
+    }
+
+    public func coordResolve(project: String, entry: Int64) async throws -> CoordDeliveryEntryWire? {
+        try await supportedCall(.coordQueue, CoordEntryOpPayload(op: "coord_resolve", project: project, entry: entry))
+    }
+
+    public func coordPause(project: String, entry: Int64, paused: Bool) async throws -> CoordDeliveryEntryWire? {
+        try await supportedCall(.coordQueue, CoordPauseOpPayload(project: project, entry: entry, paused: paused))
+    }
+
+    public func coordCancelDelivery(project: String, entry: Int64) async throws -> CoordDeliveryEntryWire? {
+        try await supportedCall(.coordQueue, CoordEntryOpPayload(op: "coord_cancel_delivery", project: project, entry: entry))
+    }
+
+    public func coordMarkOverlap(project: String, collision: String, intentional: Bool) async throws -> CoordCollisionRecordWire? {
+        try await supportedCall(
+            .coordCollisions,
+            CoordMarkOverlapOpPayload(project: project, collision: collision, intentional: intentional)
+        )
+    }
+
+    public func coordTick(project: String, noStart: Bool = false) async throws -> CoordTickResponseWire? {
+        try await supportedCall(.coordQueue, CoordTickOpPayload(project: project, noStart: noStart ? true : nil))
+    }
+
+    public func ticketList(project: String, includeTerminal: Bool = false) async throws -> [CoordTicketRecordWire]? {
+        let result: TicketListResponseWire? = try await supportedCall(
+            .coordTickets,
+            TicketListOpPayload(project: project, includeTerminal: includeTerminal)
+        )
+        return result?.tickets
     }
 
     public func activity(

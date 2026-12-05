@@ -50,6 +50,7 @@ extension WorkbenchStore {
         runUsage = nil
         collisionReport = nil
         nextCollisionCheck = nil
+        nextCoordCheck = nil
         taskGuidance = [:]
         reviewVerdicts = []
         reviewVerdictsCursor = nil
@@ -117,6 +118,7 @@ extension WorkbenchStore {
 
     public func reloadBackendConfiguration() async {
         backendCapabilities = Set(BackendCapability.allCases)
+        coordination.reset()
         resetHubClient()
         statusMonitor.reset()
         resetAttachment()
@@ -257,6 +259,7 @@ extension WorkbenchStore {
             syncRunRecordMetadata(from: snap, sessions: sessions)
 
             await refreshCollisions(using: client, snapshot: snap, full: full, hasEvents: !fresh.isEmpty)
+            await refreshProjectCoordinationIfDue(using: client, snapshot: snap, full: full, hasEvents: !fresh.isEmpty)
             guard activeClient === client, snapshot?.cursor == snap.cursor else { return }
 
             if !isPreview, let currentRun = selectedRun {

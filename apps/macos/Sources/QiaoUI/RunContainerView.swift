@@ -60,10 +60,13 @@ public struct StandaloneRunWindowView: View {
 }
 
 struct RunContainerView: View {
+    private struct DeliveryQueueTarget: Identifiable { let id: String }
+
     @Bindable var store: WorkbenchStore
     @Bindable var ui: UIState
     @State private var archive: QiaoRunBundleWire?
     @State private var inspectingArchive = false
+    @State private var deliveryQueueTarget: DeliveryQueueTarget?
 
     var body: some View {
         content
@@ -71,6 +74,9 @@ struct RunContainerView: View {
             .toolbar(removing: .title)
             .toolbar { toolbarContent }
             .sheet(item: $archive) { ArchiveReplaySheet(bundle: $0) }
+            .sheet(item: $deliveryQueueTarget) { target in
+                DeliveryQueueSheet(store: ui.activeWorkspace(primaryStore: store).store, projectPath: target.id)
+            }
             .onChange(of: ui.archiveOpenToken) { _, _ in
                 openArchive(in: ui.activeWorkspace(primaryStore: store).store)
             }
@@ -215,6 +221,13 @@ struct RunContainerView: View {
                     if target.store.snapshot?.canEnqueue == true {
                         Button("追加任务…") { target.ui.appendingTo = run }
                             .disabled(target.store.isPerformingAction)
+                    }
+                    if let projectPath = target.store.snapshot?.project?.root ?? run.projectPath,
+                       !projectPath.isEmpty,
+                       target.store.backendCapabilities.contains(.coordQueue) {
+                        Button("项目协调与交付队列…") {
+                            deliveryQueueTarget = DeliveryQueueTarget(id: projectPath)
+                        }
                     }
                     Divider()
                     if target.store.backendCapabilities.contains(.exportBundle) {

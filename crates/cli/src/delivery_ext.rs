@@ -181,14 +181,14 @@ pub struct Create {
     dry_run: bool,
 }
 
-struct Candidate {
-    project: Project,
-    change: git::Change,
-    attempt: u32,
-    revision: i64,
+pub(crate) struct Candidate {
+    pub project: Project,
+    pub change: git::Change,
+    pub attempt: u32,
+    pub revision: i64,
 }
 impl Candidate {
-    fn read(inbox: &Inbox, target: &Target) -> Result<Self> {
+    pub(crate) fn read(inbox: &Inbox, target: &Target) -> Result<Self> {
         let (project, task, attempt, revision) =
             inbox.review_candidate_with_revision(target.task)?;
         ensure!(
@@ -209,14 +209,14 @@ impl Candidate {
             revision,
         })
     }
-    fn pin(&self, expect: &str, rev: i64) -> Result<()> {
+    pub(crate) fn pin(&self, expect: &str, rev: i64) -> Result<()> {
         ensure!(
             rev == self.revision && expect == self.change.commit,
             "stale review_revision or expected commit"
         );
         Ok(())
     }
-    fn checks(&self, inbox: &Inbox, task: i64) -> Result<(Checks, String)> {
+    pub(crate) fn checks(&self, inbox: &Inbox, task: i64) -> Result<(Checks, String)> {
         git::tested_candidate(&self.project, &self.change, &self.change.commit)?;
         let bound_log = |identity: &qiao_core::retry::CheckLogIdentity| {
             ensure!(
@@ -300,7 +300,7 @@ impl Candidate {
     }
 }
 
-fn resolve_ref(project: &Project, reference: &str) -> Result<String> {
+pub(crate) fn resolve_ref(project: &Project, reference: &str) -> Result<String> {
     ensure!(!reference.trim().is_empty(), "expected a Git ref");
     git::git(
         &project.root,

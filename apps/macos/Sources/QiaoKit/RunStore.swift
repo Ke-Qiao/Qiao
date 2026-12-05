@@ -487,6 +487,8 @@ public final class WorkbenchStore {
     public var backendCapabilities: Set<BackendCapability> = Set(BackendCapability.allCases)
     public internal(set) var collisionReport: CollisionReportWire?
     @ObservationIgnored var nextCollisionCheck: ContinuousClock.Instant?
+    public let coordination = ProjectCoordinationStore()
+    @ObservationIgnored var nextCoordCheck: ContinuousClock.Instant?
     public internal(set) var taskGuidance: [Int64: [GuidanceEntryWire]] = [:]
     public internal(set) var workerNodes: [HubNodeWire]?
     public internal(set) var workerNodesError: String?

@@ -1,0 +1,262 @@
+import Foundation
+import Observation
+
+@Observable
+@MainActor
+public final class ProjectCoordinationStore {
+    public var statusByProject: [String: CoordStatusResponseWire] = [:]
+    public var collisionsByProject: [String: CoordCollisionsResponseWire] = [:]
+    public var queueByProject: [String: CoordQueueResponseWire] = [:]
+    public var ticketsByProject: [String: [CoordTicketRecordWire]] = [:]
+    public var isLoadingByProject: [String: Bool] = [:]
+    public var errorByProject: [String: String] = [:]
+
+    public init() {}
+
+    public static func projectKey(for projectPath: String) -> String {
+        (projectPath as NSString).standardizingPath
+    }
+
+    public func status(for projectPath: String) -> CoordStatusResponseWire? {
+        statusByProject[Self.projectKey(for: projectPath)]
+    }
+
+    public func collisionsReport(for projectPath: String) -> CoordCollisionsResponseWire? {
+        collisionsByProject[Self.projectKey(for: projectPath)]
+    }
+
+    public func collisions(for projectPath: String) -> [CoordCollisionRecordWire] {
+        (collisionsByProject[Self.projectKey(for: projectPath)]?.collisions ?? []).sorted { lhs, rhs in
+            if lhs.state == .intentional && rhs.state != .intentional { return false }
+            if lhs.state != .intentional && rhs.state == .intentional { return true }
+            if lhs.severity.rank != rhs.severity.rank { return lhs.severity.rank > rhs.severity.rank }
+            return lhs.path < rhs.path
+        }
+    }
+
+    public func openCollisions(for projectPath: String) -> [CoordCollisionRecordWire] {
+        collisions(for: projectPath).filter { $0.state != .resolved && $0.state != .intentional }
+    }
+
+    public func highCollisionCount(for projectPath: String) -> Int {
+        openCollisions(for: projectPath).filter { $0.severity.rank >= CoordSeverityWire.high.rank }.count
+    }
+
+    public func queueResponse(for projectPath: String) -> CoordQueueResponseWire? {
+        queueByProject[Self.projectKey(for: projectPath)]
+    }
+
+    public func queueEntries(for projectPath: String) -> [CoordDeliveryEntryWire] {
+        queueByProject[Self.projectKey(for: projectPath)]?.entries ?? []
+    }
+
+    public func activeQueueEntries(for projectPath: String) -> [CoordDeliveryEntryWire] {
+        queueEntries(for: projectPath).filter { $0.state != .delivered && $0.state != .cancelled }
+    }
+
+    public func tickets(for projectPath: String) -> [CoordTicketRecordWire] {
+        ticketsByProject[Self.projectKey(for: projectPath)] ?? []
+    }
+
+    public func isLoading(for projectPath: String) -> Bool {
+        isLoadingByProject[Self.projectKey(for: projectPath)] ?? false
+    }
+
+    public func error(for projectPath: String) -> String? {
+        errorByProject[Self.projectKey(for: projectPath)]
+    }
+
+    public func hasVisibleBadge(for projectPath: String) -> Bool {
+        let activeQueue = activeQueueEntries(for: projectPath).count
+        let openColl = openCollisions(for: projectPath).count
+        let st = status(for: projectPath)
+        let pendingTickets = st?.pendingTickets ?? tickets(for: projectPath).count
+        let multiRunCount = (st?.activeRuns ?? 0) + (st?.unlandedRuns ?? 0)
+        return activeQueue > 0 || openColl > 0 || pendingTickets > 0 || multiRunCount > 1
+    }
+
+    public func reset() {
+        statusByProject = [:]
+        collisionsByProject = [:]
+        queueByProject = [:]
+        ticketsByProject = [:]
+        isLoadingByProject = [:]
+        errorByProject = [:]
+    }
+}
+
+extension WorkbenchStore {
+    public func refreshProjectCoordination(for projectPath: String) async {
+        guard !isPreview, let client = activeClient else { return }
+        await refreshProjectCoordination(for: projectPath, using: client)
+    }
+
+    func refreshProjectCoordinationIfDue(
+        using client: QiaoIPCClient,
+        snapshot snap: SnapshotWire,
+        full: Bool,
+        hasEvents: Bool
+    ) async {
+        guard !isPreview,
+              backendCapabilities.contains(.coordStatus),
+              let projectPath = snap.project?.root ?? selectedRun?.projectPath,
+              !projectPath.isEmpty else { return }
+        let active = snap.status == "running" || snap.status == "pending"
+            || !coordination.activeQueueEntries(for: projectPath).isEmpty
+        let now = ContinuousClock.now
+        guard full || (active ? now >= (nextCoordCheck ?? now) : hasEvents) else { return }
+        let next = now.advanced(by: .seconds(4))
+        nextCoordCheck = next
+        await refreshProjectCoordination(for: projectPath, using: client)
+    }
+
+    private func refreshProjectCoordination(for projectPath: String, using client: QiaoIPCClient) async {
+        let key = ProjectCoordinationStore.projectKey(for: projectPath)
+        coordination.isLoadingByProject[key] = true
+        defer { coordination.isLoadingByProject[key] = false }
+
+        async let st = backendCapabilities.contains(.coordStatus) ? (try? client.coordStatus(project: projectPath)) : nil
+        async let cols = backendCapabilities.contains(.coordCollisions) ? (try? client.coordCollisions(project: projectPath)) : nil
+        async let queue = backendCapabilities.contains(.coordQueue) ? (try? client.coordQueue(project: projectPath, includeTerminal: true)) : nil
+        async let tks = backendCapabilities.contains(.coordTickets) ? (try? client.ticketList(project: projectPath, includeTerminal: false)) : nil
+
+        let (statusResult, collisionsResult, queueResult, ticketsResult) = await (st, cols, queue, tks)
+        let unsupported = await client.unsupportedCapabilities
+        guard activeClient === client else { return }
+        if !unsupported.isEmpty { backendCapabilities.subtract(unsupported) }
+
+        if let statusResult { coordination.statusByProject[key] = statusResult }
+        if let collisionsResult { coordination.collisionsByProject[key] = collisionsResult }
+        if let queueResult { coordination.queueByProject[key] = queueResult }
+        if let ticketsResult { coordination.ticketsByProject[key] = ticketsResult }
+        coordination.errorByProject.removeValue(forKey: key)
+    }
+
+    @discardableResult
+    public func enqueueIntegrationCandidate(
+        _ candidate: ReviewCandidate,
+        delivery: ApprovalDelivery,
+        approvalPolicy: ApprovalPolicyWire = .autoOnCleanReplay
+    ) async throws -> CoordDeliveryEntryWire? {
+        guard candidate.isCurrent(in: self),
+              let client = activeClient,
+              let project = snapshot?.project?.root ?? selectedRun?.projectPath else {
+            throw QiaoAPIError(code: "stale_review", message: "审阅版本已更新，请重新查看候选。")
+        }
+        guard !isPerformingAction else { return nil }
+        bannerErrorMessage = nil
+        actionsInFlight += 1
+        defer { finishAction() }
+
+        let entry = try await client.coordEnqueue(
+            project: project,
+            task: candidate.taskID,
+            expectCommit: candidate.commit,
+            reviewRevision: candidate.reviewRevision,
+            delivery: delivery,
+            approvalPolicy: approvalPolicy
+        )
+        let unsupported = await client.unsupportedCapabilities
+        if !unsupported.isEmpty { backendCapabilities.subtract(unsupported) }
+        guard activeClient === client else { return entry }
+        await refreshProjectCoordination(for: project, using: client)
+        await refreshRun(using: client, full: true)
+        return entry
+    }
+
+    @discardableResult
+    public func reapproveDeliveryEntry(
+        projectPath: String,
+        entry: Int64,
+        attempt: UInt32,
+        expectCommit: String
+    ) async throws -> CoordDeliveryEntryWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.coordReapprove(
+            project: projectPath,
+            entry: entry,
+            attempt: attempt,
+            expectCommit: expectCommit
+        )
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        await refreshRun(using: client, full: true)
+        return updated
+    }
+
+    @discardableResult
+    public func continueDeliveryConflict(
+        projectPath: String,
+        entry: Int64
+    ) async throws -> CoordDeliveryEntryWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.coordResolve(project: projectPath, entry: entry)
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return updated
+    }
+
+    @discardableResult
+    public func togglePauseDelivery(
+        projectPath: String,
+        entry: Int64,
+        paused: Bool
+    ) async throws -> CoordDeliveryEntryWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.coordPause(project: projectPath, entry: entry, paused: paused)
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return updated
+    }
+
+    @discardableResult
+    public func cancelDeliveryEntry(
+        projectPath: String,
+        entry: Int64
+    ) async throws -> CoordDeliveryEntryWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.coordCancelDelivery(project: projectPath, entry: entry)
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return updated
+    }
+
+    @discardableResult
+    public func markCollisionIntentional(
+        projectPath: String,
+        collisionID: String,
+        intentional: Bool
+    ) async throws -> CoordCollisionRecordWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let updated = try await client.coordMarkOverlap(
+            project: projectPath,
+            collision: collisionID,
+            intentional: intentional
+        )
+        guard activeClient === client else { return updated }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return updated
+    }
+
+    @discardableResult
+    public func tickDeliveryQueue(projectPath: String) async throws -> Bool {
+        guard let client = activeClient, !isPerformingAction else { return false }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let res = try await client.coordTick(project: projectPath)
+        guard activeClient === client else { return res?.progressed ?? false }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        await refreshRun(using: client, full: true)
+        return res?.progressed ?? false
+    }
+}

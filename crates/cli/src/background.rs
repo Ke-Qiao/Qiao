@@ -645,6 +645,7 @@ mod tests {
             worktree_setup: None,
             check_idle_timeout_secs: None,
             check_wall_timeout_secs: None,
+            no_coord: false,
             check: vec![
                 "test-command".into(),
                 "two words".into(),

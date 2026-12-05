@@ -1,0 +1,255 @@
+import Foundation
+import Testing
+@testable import QiaoKit
+
+@Suite("Project Coordination Wire & Store (RFC v1.2)")
+struct ProjectCoordinationTests {
+    @Test func decodesStatusCollisionsQueueAndTicketsFromRustWireJSON() async throws {
+        let statusJSON = #"""
+        {
+          "meta": {
+            "project_id": "abcd1234",
+            "common_dir": "/tmp/demo/.git",
+            "default_approval_policy": "auto_on_clean_replay",
+            "max_concurrent_runs": 2,
+            "default_ticket_wake_stage": "delivered",
+            "default_triage_mode": "auto",
+            "created_at_ms": 1733400000000
+          },
+          "daemon": {
+            "state": "running",
+            "pid": 4242,
+            "started_at": 1733400000,
+            "ended_at": null,
+            "error": null,
+            "log": "/tmp/coord/abcd1234/daemon.log"
+          },
+          "active_runs": 2,
+          "unlanded_runs": 1,
+          "pending_tickets": 1,
+          "open_collisions": 1,
+          "high_collisions": 1,
+          "queue_depth": 2,
+          "runs": [
+            {
+              "run_uuid": "run-aaa",
+              "source_ticket_id": null,
+              "db_path": "/tmp/a/run.sqlite",
+              "project_root": "/tmp/demo",
+              "base_oid": "1111111",
+              "target_ref": "refs/heads/main",
+              "request_summary": "Add delivery queue",
+              "relation_mode": "independent",
+              "alternative_group": null,
+              "run_status": "running",
+              "candidate_task_id": null,
+              "candidate_oid": null,
+              "candidate_revision": null,
+              "last_observed_ms": 1733400001000,
+              "created_at_ms": 1733400000000
+            }
+          ]
+        }
+        """#
+        let status = try JSONDecoder().decode(CoordStatusResponseWire.self, from: Data(statusJSON.utf8))
+        #expect(status.meta.defaultApprovalPolicy == .autoOnCleanReplay)
+        #expect(status.daemon.state == "running")
+        #expect(status.daemon.pid == 4242)
+        #expect(status.activeRuns == 2)
+        #expect(status.runs.count == 1)
+
+        let collisionsJSON = #"""
+        {
+          "project_id": "abcd1234",
+          "checked_at": "2026-12-05T07:00:00Z",
+          "collisions": [
+            {
+              "collision_id": "col-high",
+              "scope": "cross_run",
+              "detection_level": "l4_merge_tree",
+              "severity": "high",
+              "state": "open",
+              "path": "src/shared.rs",
+              "symbol": null,
+              "participants": [
+                {
+                  "run_uuid": "run-aaa",
+                  "task_id": 1,
+                  "attempt": 1,
+                  "agent": "codex",
+                  "status": "claimed",
+                  "touch": "dirty",
+                  "base_hunks": [{"start": 10, "len": 4}]
+                },
+                {
+                  "run_uuid": "run-bbb",
+                  "task_id": 2,
+                  "attempt": 1,
+                  "agent": "claude",
+                  "status": "completed",
+                  "touch": "committed",
+                  "base_hunks": [{"start": 11, "len": 2}]
+                }
+              ],
+              "merge_tree_conflict": true,
+              "first_seen_ms": 1733400001000,
+              "updated_at_ms": 1733400002000
+            },
+            {
+              "collision_id": "col-intentional",
+              "scope": "cross_run",
+              "detection_level": "l1_path",
+              "severity": "medium",
+              "state": "intentional",
+              "path": "src/lib.rs",
+              "symbol": null,
+              "participants": [],
+              "merge_tree_conflict": false,
+              "first_seen_ms": 1733400001000,
+              "updated_at_ms": 1733400002000
+            }
+          ],
+          "scanned_runs": ["run-aaa", "run-bbb"],
+          "unreadable_runs": []
+        }
+        """#
+        let collisions = try JSONDecoder().decode(CoordCollisionsResponseWire.self, from: Data(collisionsJSON.utf8))
+        #expect(collisions.collisions.count == 2)
+        #expect(collisions.collisions[0].detectionLevel == .l4MergeTree)
+        #expect(collisions.collisions[0].mergeTreeConflict)
+        #expect(collisions.collisions[0].participants[0].baseHunks == [BaseHunkWire(start: 10, len: 4)])
+
+        let queueJSON = #"""
+        {
+          "project_id": "abcd1234",
+          "target_ref": "refs/heads/main",
+          "entries": [
+            {
+              "entry_id": 1,
+              "target_ref": "refs/heads/main",
+              "position": 1,
+              "run_uuid": "run-aaa",
+              "source_task_id": 3,
+              "source_commit_oid": "aaaaaaa1111111",
+              "source_review_revision": 2,
+              "delivery_mode": "ff-only",
+              "squash_message": null,
+              "approval_policy": "auto_on_clean_replay",
+              "approved_to_queue_at_ms": 1733400005000,
+              "state": "needs_reapproval",
+              "active_attempt": 1,
+              "paused": false,
+              "last_error": null,
+              "attempts": [
+                {
+                  "entry_id": 1,
+                  "attempt": 1,
+                  "expected_target_oid": "bbbbbbb2222222",
+                  "worktree_path": "/tmp/wt/entry-1",
+                  "pinned_ref": "refs/qiao/coord/queue/1/1",
+                  "replay_kind": "manual_mediated",
+                  "candidate_oid": "ccccccc3333333",
+                  "resolver_agent": null,
+                  "conflicted_paths": ["src/shared.rs"],
+                  "remerge_diff_excerpt": "diff --git a/src/shared.rs b/src/shared.rs",
+                  "remerge_diff_truncated": false,
+                  "check_status": "passed",
+                  "check_log_path": "/tmp/wt/entry-1/check.log",
+                  "reapproved_at_ms": null,
+                  "started_at_ms": 1733400005000,
+                  "ended_at_ms": 1733400008000
+                }
+              ],
+              "created_at_ms": 1733400005000,
+              "updated_at_ms": 1733400008000
+            },
+            {
+              "entry_id": 2,
+              "target_ref": "refs/heads/main",
+              "position": 2,
+              "run_uuid": "run-bbb",
+              "source_task_id": 4,
+              "source_commit_oid": "ddddddd4444444",
+              "source_review_revision": 1,
+              "delivery_mode": "ff-only",
+              "squash_message": null,
+              "approval_policy": "manual_reapprove",
+              "approved_to_queue_at_ms": 1733400006000,
+              "state": "delivered",
+              "active_attempt": 1,
+              "paused": false,
+              "last_error": null,
+              "attempts": [],
+              "created_at_ms": 1733400006000,
+              "updated_at_ms": 1733400009000
+            }
+          ],
+          "daemon": {
+            "state": "running",
+            "pid": 4242,
+            "started_at": 1733400000,
+            "ended_at": null,
+            "error": null,
+            "log": "/tmp/coord/abcd1234/daemon.log"
+          }
+        }
+        """#
+        let queue = try JSONDecoder().decode(CoordQueueResponseWire.self, from: Data(queueJSON.utf8))
+        #expect(queue.entries.count == 2)
+        #expect(queue.entries[0].shortTargetBranch == "main")
+        #expect(queue.entries[0].state == .needsReapproval)
+        #expect(queue.entries[0].attempts[0].replayKind == .manualMediated)
+
+        let ticketsJSON = #"""
+        {
+          "tickets": [
+            {
+              "ticket_id": 7,
+              "title": "Follow-up refactor",
+              "request": "Refactor shared helper",
+              "target_ref": "refs/heads/main",
+              "explicit_expected_paths": ["src/shared.rs"],
+              "predicted_expected_paths": [],
+              "priority": "normal",
+              "state": "queued_waiting",
+              "bound_run_uuid": null,
+              "deps": [
+                {
+                  "ticket_id": 7,
+                  "depends_on_kind": "run",
+                  "depends_on_id": "run-aaa",
+                  "dep_reason": "conflict_wait",
+                  "trigger_stage": "delivered",
+                  "state": "pending",
+                  "resolved_oid": null,
+                  "created_at_ms": 1733400006000,
+                  "resolved_at_ms": null
+                }
+              ],
+              "created_at_ms": 1733400006000,
+              "updated_at_ms": 1733400006000
+            }
+          ]
+        }
+        """#
+        let ticketList = try JSONDecoder().decode(TicketListResponseWire.self, from: Data(ticketsJSON.utf8))
+        #expect(ticketList.tickets.count == 1)
+        #expect(ticketList.tickets[0].state == .queuedWaiting)
+        #expect(ticketList.tickets[0].deps[0].dependsOnID == "run-aaa")
+
+        await MainActor.run {
+            let coordStore = ProjectCoordinationStore()
+            let key = ProjectCoordinationStore.projectKey(for: "/tmp/demo/")
+            coordStore.statusByProject[key] = status
+            coordStore.collisionsByProject[key] = collisions
+            coordStore.queueByProject[key] = queue
+            coordStore.ticketsByProject[key] = ticketList.tickets
+
+            #expect(coordStore.openCollisions(for: "/tmp/demo").count == 1)
+            #expect(coordStore.highCollisionCount(for: "/tmp/demo") == 1)
+            #expect(coordStore.activeQueueEntries(for: "/tmp/demo").count == 1)
+            #expect(coordStore.hasVisibleBadge(for: "/tmp/demo"))
+            #expect(!coordStore.hasVisibleBadge(for: "/tmp/other"))
+        }
+    }
+}

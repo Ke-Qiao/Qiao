@@ -16,7 +16,7 @@ pub struct Overlap {
     pub tasks: Vec<CollisionTask>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     High,
@@ -32,7 +32,7 @@ pub struct CollisionTask {
     pub touch: Touch,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Touch {
     Dirty,

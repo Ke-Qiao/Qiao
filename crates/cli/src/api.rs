@@ -104,6 +104,8 @@ pub(super) enum Operation {
         context_capsule: Option<qiao_core::capsule::ContextCapsule>,
         #[serde(default)]
         disable_playbook: bool,
+        #[serde(default)]
+        disable_coordination: bool,
     },
     SubmitAuto {
         request: String,
@@ -112,6 +114,8 @@ pub(super) enum Operation {
         context_capsule: Option<qiao_core::capsule::ContextCapsule>,
         #[serde(default)]
         disable_playbook: bool,
+        #[serde(default)]
+        disable_coordination: bool,
     },
     Enqueue {
         agent: String,
@@ -258,6 +262,131 @@ pub(super) enum Operation {
         message: Option<String>,
         cleanup: Option<bool>,
     },
+    CoordBrief {
+        project: PathBuf,
+    },
+    CoordStatus {
+        project: PathBuf,
+    },
+    CoordCollisions {
+        project: PathBuf,
+        #[serde(default)]
+        run_uuid: Option<String>,
+    },
+    CoordPreview {
+        project: PathBuf,
+        #[serde(default)]
+        runs: Option<Vec<String>>,
+        #[serde(default)]
+        target_ref: Option<String>,
+    },
+    CoordQueue {
+        project: PathBuf,
+        #[serde(default)]
+        target_ref: Option<String>,
+        #[serde(default)]
+        include_terminal: bool,
+    },
+    CoordEnqueue {
+        #[serde(default)]
+        project: Option<PathBuf>,
+        task: i64,
+        expect: String,
+        review_revision: i64,
+        #[serde(default)]
+        mode: Option<DeliveryMode>,
+        #[serde(default)]
+        target_branch: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        approval_policy: Option<qiao_protocol::coordination::ApprovalPolicy>,
+        #[serde(default)]
+        no_daemon: bool,
+    },
+    CoordReorder {
+        project: PathBuf,
+        target_ref: String,
+        order: Vec<i64>,
+    },
+    CoordReapprove {
+        project: PathBuf,
+        entry: i64,
+        attempt: u32,
+        expect: String,
+        #[serde(default)]
+        no_daemon: bool,
+    },
+    CoordResolve {
+        project: PathBuf,
+        entry: i64,
+    },
+    CoordPause {
+        project: PathBuf,
+        entry: i64,
+        paused: bool,
+    },
+    CoordCancelDelivery {
+        project: PathBuf,
+        entry: i64,
+    },
+    CoordMarkOverlap {
+        project: PathBuf,
+        collision: String,
+        #[serde(default = "default_true")]
+        intentional: bool,
+    },
+    CoordEvents {
+        project: PathBuf,
+        #[serde(default)]
+        after: i64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    CoordTick {
+        project: PathBuf,
+        #[serde(default)]
+        no_start: bool,
+    },
+    CoordEnsure {
+        project: PathBuf,
+    },
+    CoordStop {
+        project: PathBuf,
+    },
+    TicketSubmit(crate::coord::tickets::SubmitTicketRequest),
+    TicketList {
+        project: PathBuf,
+        #[serde(default)]
+        include_terminal: bool,
+    },
+    TicketShow {
+        project: PathBuf,
+        ticket_id: i64,
+    },
+    TicketResolve {
+        project: PathBuf,
+        ticket_id: i64,
+        action: qiao_protocol::coordination::TicketResolveAction,
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        dep_reason: qiao_protocol::coordination::TicketDepReason,
+        #[serde(default)]
+        wake_on: qiao_protocol::coordination::TicketWakeStage,
+        #[serde(default)]
+        into: Option<i64>,
+        #[serde(default)]
+        no_start: bool,
+    },
+    TicketCancel {
+        project: PathBuf,
+        ticket_id: i64,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
@@ -335,9 +464,16 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             project,
             context_capsule,
             disable_playbook,
+            disable_coordination,
         } => {
             pipeline.set_handoff(context_capsule, disable_playbook)?;
-            to_value(backend::submit(db, pipeline, &request, project.as_deref())?)?
+            to_value(backend::submit_with_coord(
+                db,
+                pipeline,
+                &request,
+                project.as_deref(),
+                disable_coordination,
+            )?)?
         }
         Operation::SubmitAuto {
             request,
@@ -345,6 +481,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             dispatch,
             context_capsule,
             disable_playbook,
+            disable_coordination,
         } => {
             let mut pipeline = crate::templates::auto(project.is_some())?;
             if let Some(dispatch) = dispatch {
@@ -356,7 +493,13 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
                 *limits = dispatch;
             }
             pipeline.set_handoff(context_capsule, disable_playbook)?;
-            to_value(backend::submit(db, pipeline, &request, project.as_deref())?)?
+            to_value(backend::submit_with_coord(
+                db,
+                pipeline,
+                &request,
+                project.as_deref(),
+                disable_coordination,
+            )?)?
         }
         Operation::Enqueue { agent, instruction } => {
             to_value(Inbox::open(db)?.enqueue(&agent, &instruction)?)?
@@ -386,7 +529,11 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::Start(options) => to_value(backend::start(db, &options)?)?,
         Operation::Resume {} => to_value(backend::resume(db)?)?,
         Operation::RunConfig {} => to_value(background::saved_config(db)?)?,
-        Operation::Cancel => json!({"changed":backend::existing(db)?.cancel_run()?}),
+        Operation::Cancel => {
+            let changed = backend::existing(db)?.cancel_run()?;
+            let _ = crate::coord::register_run_from_db(db, false);
+            json!({"changed": changed})
+        }
         Operation::Attempts { task } => to_value(Inbox::open_read_only(db)?.attempts(task)?)?,
         Operation::Activity {
             task,
@@ -547,6 +694,123 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             },
             cleanup,
         )?)?,
+        Operation::CoordBrief { project } => to_value(crate::coord::brief::build_brief(&project)?)?,
+        Operation::CoordStatus { project } => to_value(crate::coord::status(&project)?)?,
+        Operation::CoordCollisions { project, run_uuid } => {
+            to_value(crate::coord::radar::scan(&project, run_uuid.as_deref())?)?
+        }
+        Operation::CoordPreview {
+            project,
+            runs,
+            target_ref,
+        } => to_value(crate::coord::preview(
+            &project,
+            runs.as_deref(),
+            target_ref.as_deref(),
+        )?)?,
+        Operation::CoordQueue {
+            project,
+            target_ref,
+            include_terminal,
+        } => to_value(crate::coord::queue::list(
+            &project,
+            target_ref.as_deref(),
+            include_terminal,
+        )?)?,
+        Operation::CoordEnqueue {
+            project,
+            task,
+            expect,
+            review_revision,
+            mode,
+            target_branch,
+            message,
+            approval_policy,
+            no_daemon,
+        } => to_value(crate::coord::queue::enqueue(
+            crate::coord::queue::EnqueueRequest {
+                db: db.to_owned(),
+                project,
+                task,
+                expect,
+                review_revision,
+                mode: mode.unwrap_or_default(),
+                target_branch,
+                message,
+                approval_policy,
+                no_daemon,
+            },
+        )?)?,
+        Operation::CoordReorder {
+            project,
+            target_ref,
+            order,
+        } => to_value(crate::coord::queue::reorder(&project, &target_ref, &order)?)?,
+        Operation::CoordReapprove {
+            project,
+            entry,
+            attempt,
+            expect,
+            no_daemon,
+        } => to_value(crate::coord::queue::reapprove(
+            &project, entry, attempt, &expect, no_daemon,
+        )?)?,
+        Operation::CoordResolve { project, entry } => {
+            to_value(crate::coord::queue::continue_manual_resolution(&project, entry)?)?
+        }
+        Operation::CoordPause {
+            project,
+            entry,
+            paused,
+        } => to_value(crate::coord::queue::set_paused(&project, entry, paused)?)?,
+        Operation::CoordCancelDelivery { project, entry } => {
+            to_value(crate::coord::queue::cancel(&project, entry)?)?
+        }
+        Operation::CoordMarkOverlap {
+            project,
+            collision,
+            intentional,
+        } => to_value(crate::coord::mark_overlap(&project, &collision, intentional)?)?,
+        Operation::CoordEvents {
+            project,
+            after,
+            limit,
+        } => to_value(crate::coord::events(&project, after, limit.unwrap_or(100))?)?,
+        Operation::CoordTick { project, no_start } => {
+            json!({"progressed": crate::coord::daemon::tick_once(&project, no_start)?})
+        }
+        Operation::CoordEnsure { project } => to_value(crate::coord::daemon::ensure(&project)?)?,
+        Operation::CoordStop { project } => to_value(crate::coord::daemon::stop(&project)?)?,
+        Operation::TicketSubmit(req) => to_value(crate::coord::tickets::submit(req)?)?,
+        Operation::TicketList {
+            project,
+            include_terminal,
+        } => json!({"tickets": crate::coord::tickets::list(&project, include_terminal)?}),
+        Operation::TicketShow { project, ticket_id } => {
+            to_value(crate::coord::tickets::show(&project, ticket_id)?)?
+        }
+        Operation::TicketResolve {
+            project,
+            ticket_id,
+            action,
+            after,
+            dep_reason,
+            wake_on,
+            into,
+            no_start,
+        } => to_value(crate::coord::tickets::resolve(
+            &project,
+            ticket_id,
+            action,
+            after.as_deref(),
+            dep_reason,
+            wake_on,
+            into,
+            no_start,
+        )?)?,
+        Operation::TicketCancel { project, ticket_id } => {
+            to_value(crate::coord::tickets::cancel(&project, ticket_id)?)?
+        }
     })
 }
 

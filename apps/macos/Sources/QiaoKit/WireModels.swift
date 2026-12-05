@@ -932,6 +932,11 @@ public enum BackendCapability: String, CaseIterable, Sendable, Hashable {
     case timeline, analytics
     case exportBundle = "export_bundle"
     case inspectBundle = "inspect_bundle"
+    case coordBrief = "coord_brief"
+    case coordStatus = "coord_status"
+    case coordCollisions = "coord_collisions"
+    case coordQueue = "coord_queue"
+    case coordTickets = "ticket_list"
 }
 
 public struct TokenUsageWire: Codable, Sendable, Equatable, Hashable {

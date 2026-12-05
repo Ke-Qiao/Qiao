@@ -246,11 +246,12 @@ fn has_claimed_worker(db: &Path, inbox: &Inbox, tasks: &[Task]) -> Result<bool> 
     Ok(false)
 }
 
-pub fn submit(
+pub fn submit_with_coord(
     db: &Path,
     mut flow: Pipeline,
     request: &str,
     project: Option<&Path>,
+    disable_coord: bool,
 ) -> Result<BTreeMap<String, i64>> {
     ensure!(
         project.is_some() || !flow.requires_project(),
@@ -265,6 +266,11 @@ pub fn submit(
     if let Some(p) = pinned {
         p.persist();
     }
+    if disable_coord {
+        Inbox::open(db)?.set_coord_opt_out()?;
+    } else if binding.is_some() {
+        let _ = crate::coord::register_run_from_db(db, false);
+    }
     Ok(tasks)
 }
 
@@ -275,7 +281,14 @@ pub fn start(db: &Path, options: &RunOptions) -> Result<background::DriverStatus
         crate::config::Config::load(project.as_ref().map(|p| p.root.as_path()))?,
         db,
     );
-    launch(db, &opts, false)
+    if opts.no_coord {
+        existing(db)?.set_coord_opt_out()?;
+    }
+    let status = launch(db, &opts, false)?;
+    if !opts.no_coord && project.is_some() {
+        let _ = crate::coord::register_run_from_db(db, false);
+    }
+    Ok(status)
 }
 
 pub fn resume(db: &Path) -> Result<background::DriverStatus> {
@@ -501,6 +514,19 @@ pub fn approve_and_cleanup<'a>(
 }
 
 pub fn approve<'a>(
+    db: &Path,
+    path: &Path,
+    id: i64,
+    expect: &'a str,
+    review_revision: i64,
+    options: DeliveryOptions,
+) -> Result<Approved<'a>> {
+    let approved = approve_skip_coord_hook(db, path, id, expect, review_revision, options)?;
+    let _ = crate::coord::register_run_from_db(db, false);
+    Ok(approved)
+}
+
+pub(crate) fn approve_skip_coord_hook<'a>(
     db: &Path,
     path: &Path,
     id: i64,

@@ -140,6 +140,7 @@ struct ApprovalDeliverySheet: View {
     }
     @State private var branch = ""
     @State private var message = ""
+    @State private var approvalPolicy: ApprovalPolicyWire = .autoOnCleanReplay
     @State private var submitting = false
     @State private var error: String?
 
@@ -148,6 +149,9 @@ struct ApprovalDeliverySheet: View {
             return ApprovalDelivery(mode: mode == .branch ? .branch : .ffOnly, targetBranch: branch)
         }
         return ApprovalDelivery(mode: mode, targetBranch: branch, message: message, targetDir: targetDir)
+    }
+    private var canEnqueueDelivery: Bool {
+        !isFolder && (mode == .ffOnly || mode == .squash) && store.backendCapabilities.contains(.coordQueue)
     }
     private var reviewIsCurrent: Bool {
         candidate.isCurrent(in: store)
@@ -240,6 +244,14 @@ struct ApprovalDeliverySheet: View {
             if reverified != nil, reviewIsCurrent {
                 Label(standardGit ? "已同步最新内容并通过检查" : "变基复测已通过", systemImage: "checkmark.seal").font(.callout)
             }
+            if canEnqueueDelivery {
+                Picker("队列重放策略", selection: $approvalPolicy) {
+                    ForEach(ApprovalPolicyWire.allCases, id: \.self) { policy in
+                        Text(policy.label).tag(policy)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             if !reviewIsCurrent {
                 Text(standardGit ? "这次改动有了新版本。请关闭窗口，重新查看后再保存。" : "审阅版本已更新，请关闭后重新查看候选。")
@@ -252,6 +264,29 @@ struct ApprovalDeliverySheet: View {
                 }
                 Spacer()
                 Button("取消", role: .cancel) { dismiss() }
+                if canEnqueueDelivery {
+                    Button("加入交付队列") {
+                        let choice = delivery
+                        let target = candidate
+                        let policy = approvalPolicy
+                        guard reviewIsCurrent, !submitting else { return }
+                        submitting = true
+                        Task {
+                            defer { submitting = false }
+                            guard store.selectedRunID == target.runID else { return }
+                            do {
+                                _ = try await store.enqueueIntegrationCandidate(
+                                    target,
+                                    delivery: choice,
+                                    approvalPolicy: policy
+                                )
+                                dismiss()
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    }
+                    .disabled(!reviewIsCurrent || store.isPerformingAction)
+                    .help("交由项目交付队列按序自动重放、复测并落盘；即使主线已前进也可直接排队")
+                }
                 Button(standardGit ? "确认保存" : "确认交付") {
                     let choice = delivery
                     let target = candidate
@@ -279,7 +314,7 @@ struct ApprovalDeliverySheet: View {
         }
         .textFieldStyle(.roundedBorder)
         .padding(22)
-        .frame(width: 440)
+        .frame(width: 480)
         .disabled(submitting)
         .interactiveDismissDisabled(submitting)
         .onChange(of: standardGit) { _, enabled in

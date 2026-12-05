@@ -8,6 +8,7 @@ mod checks;
 mod coding_host;
 mod collisions;
 mod config;
+mod coord;
 mod delivery_ext;
 mod diff_attribution;
 mod gc;
@@ -83,6 +84,12 @@ enum Action {
     /// Browse and validate pipeline recipes.
     #[command(subcommand)]
     Recipes(qiao::recipes::CommandLine),
+    /// Project-level coordination: active board, cross-run radar, pre-merge preview and delivery queue.
+    #[command(subcommand)]
+    Coord(coord::CoordCommand),
+    /// Project ticket pool: admission triage, dependency wait queues and automatic wake-up.
+    #[command(subcommand)]
+    Ticket(coord::TicketCommand),
     #[command(flatten)]
     ServiceQuery(service_queries::Query),
     /// Diagnose worker executables, optional login status and run-library permissions.
@@ -129,6 +136,8 @@ enum Action {
         capsule: Option<PathBuf>,
         #[arg(long)]
         disable_playbook: bool,
+        #[arg(long)]
+        no_coord: bool,
         #[arg(long)]
         project: Option<PathBuf>,
         request: String,
@@ -191,6 +200,8 @@ enum Action {
         capsule: Option<PathBuf>,
         #[arg(long)]
         disable_playbook: bool,
+        #[arg(long)]
+        no_coord: bool,
         #[arg(long)]
         file: PathBuf,
         /// Read the export policy once at submission; cannot also set pipeline.export_policy_toml.
@@ -564,6 +575,10 @@ struct RunOptions {
     #[arg(long, value_enum)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check_mode: Option<CheckMode>,
+    /// Opt out of project-level coordination registration for this run.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_coord: bool,
     #[arg(last=true, num_args=1..)]
     #[serde(default, deserialize_with = "checks::deserialize_command")]
     check: Vec<String>,
@@ -702,6 +717,13 @@ fn main() -> Result<ExitCode> {
         Action::Hub(cmd) => print_json(&cmd.run()?),
         Action::Worker(cmd) => print_json(&cmd.run()?),
         Action::Recipes(cmd) => print_json(&cmd.run()?),
+        Action::Coord(cmd) => {
+            if let Some(value) = coord::run_coord_command(&db, cmd)? {
+                print_json(&value)?;
+            }
+            Ok(())
+        }
+        Action::Ticket(cmd) => print_json(&coord::run_ticket_command(cmd)?),
         Action::Doctor {
             check_auth,
             library,
@@ -767,6 +789,7 @@ fn main() -> Result<ExitCode> {
             request,
             capsule,
             disable_playbook,
+            no_coord,
         } => print_json(&api::dispatch(
             &db,
             api::Operation::SubmitAuto {
@@ -775,6 +798,7 @@ fn main() -> Result<ExitCode> {
                 dispatch: None,
                 context_capsule: capsule.as_deref().map(playbook::capsule_file).transpose()?,
                 disable_playbook,
+                disable_coordination: no_coord,
             },
         )?),
         Action::Validate { path, file } => {
@@ -867,6 +891,7 @@ fn main() -> Result<ExitCode> {
             file,
             capsule,
             disable_playbook,
+            no_coord,
             export_policy,
             project,
             request,
@@ -898,7 +923,13 @@ fn main() -> Result<ExitCode> {
                 ensure!(body.len() <= 256 * 1024, "export policy exceeds 256 KiB");
                 flow.export_policy_toml = Some(body);
             }
-            print_json(&backend::submit(&db, flow, &request, project.as_deref())?)
+            print_json(&backend::submit_with_coord(
+                &db,
+                flow,
+                &request,
+                project.as_deref(),
+                no_coord,
+            )?)
         }
         Action::Status { id, format } => {
             let inbox = Inbox::open_read_only(&db)?;
@@ -1086,6 +1117,7 @@ fn main() -> Result<ExitCode> {
                 concurrency,
                 check_idle_timeout_secs,
                 check_wall_timeout_secs,
+                no_coord: false,
             };
             options.apply_config(config::Config::load(options.project.as_deref())?, &db);
             let _driver = background::foreground_guard(&db)?;
@@ -1139,7 +1171,9 @@ fn main() -> Result<ExitCode> {
             attempt,
         } => runner::run_attempt(&db, &agent, task, attempt),
         Action::Cancel => {
-            print_json(&serde_json::json!({"changed": backend::existing(&db)?.cancel_run()?}))
+            let changed = backend::existing(&db)?.cancel_run()?;
+            let _ = coord::register_run_from_db(&db, false);
+            print_json(&serde_json::json!({"changed": changed}))
         }
         Action::DiffAttribution { task } => print_json(&diff_attribution::read(&db, task)?),
         Action::ReviseComments {

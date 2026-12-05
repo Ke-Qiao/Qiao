@@ -107,6 +107,8 @@ pub struct Run {
     #[arg(long)]
     disable_playbook: bool,
     #[arg(long)]
+    no_coord: bool,
+    #[arg(long)]
     auto: bool,
     #[arg(long)]
     library: Option<PathBuf>,
@@ -223,12 +225,18 @@ impl Run {
             concurrency: self.concurrency.or(cfg.concurrency),
             check_idle_timeout_secs: None,
             check_wall_timeout_secs: None,
+            no_coord: self.no_coord,
         };
         if !opts.check.is_empty() {
             opts.checks = None;
         }
         let tasks = crate::playbook::submit(&db, flow, &self.request, Some(project))?;
         pending.persist();
+        if self.no_coord {
+            qiao_core::Inbox::open(&db)?.set_coord_opt_out()?;
+        } else {
+            let _ = crate::coord::register_run_from_db(&db, false);
+        }
         let driver = backend::launch(&db, &opts, false)
             .with_context(|| format!("start run at {}", db.display()))?;
         let started = json!({"run":name,"database":db,"work_dir":opts.work_dir,"tasks":tasks,"driver":driver,"check":opts.check,"checks":opts.checks,"check_mode":opts.check_mode.unwrap_or_default(),

@@ -88,6 +88,7 @@ struct RunHeader: View {
     @State private var showsAllAlerts = false
     @State private var showsBatchModels = false
     @State private var showsHealLedger = false
+    @State private var showsDeliveryQueue = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -137,6 +138,19 @@ struct RunHeader: View {
                                 .frame(maxHeight: 420)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                }
+                if let projectPath = snapshot.project?.root ?? run.projectPath,
+                   !projectPath.isEmpty,
+                   store.backendCapabilities.contains(.coordQueue),
+                   store.coordination.hasVisibleBadge(for: projectPath) {
+                    Button { showsDeliveryQueue = true } label: {
+                        ProjectCoordinationCapsule(store: store, projectPath: projectPath)
+                    }
+                    .buttonStyle(.plain)
+                    .help("查看项目级跨 Run 冲突雷达、待命工单与交付队列")
+                    .sheet(isPresented: $showsDeliveryQueue) {
+                        DeliveryQueueSheet(store: store, projectPath: projectPath)
+                    }
                 }
             }
 
