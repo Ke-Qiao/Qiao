@@ -13,9 +13,16 @@ enum WebPreviewLocator {
         let components = rootPath.split(separator: "/")
         guard !components.contains("."), !components.contains("..") else { return nil }
         var root = URL(filePath: "/", directoryHint: .isDirectory)
-        for component in components {
+        for (index, component) in components.enumerated() {
             root.append(component: String(component), directoryHint: .notDirectory)
-            guard fileType(root) == .typeDirectory else { return nil }
+            let kind = fileType(root)
+            if kind == .typeDirectory { continue }
+            // macOS system root symlinks (/var -> private/var, /tmp -> private/tmp, /etc -> private/etc)
+            // remain present even after URL.resolvingSymlinksInPath().
+            if index == 0, kind == .typeSymbolicLink, ["var", "tmp", "etc"].contains(String(component)) {
+                continue
+            }
+            return nil
         }
 
         let html = changedPaths.filter {
@@ -93,7 +100,10 @@ struct WebPreviewSource: Equatable, Sendable {
     }
 
     func locate() async -> URL? {
-        if let project, project.resolvingSymlinksInPath().pathComponents == worktree.pathComponents { return nil }
+        if let project,
+           project.resolvingSymlinksInPath().pathComponents == worktree.resolvingSymlinksInPath().pathComponents {
+            return nil
+        }
         let document = await DiffParser.shared.parse(diff)
         let reviewedPaths = document.files.filter { !$0.isDeleted }.map(\.path)
         return WebPreviewLocator.locate(worktree: worktree, changedPaths: reviewedPaths + touchedPaths)
