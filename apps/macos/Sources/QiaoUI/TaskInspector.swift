@@ -12,6 +12,7 @@ struct TaskInspector: View {
     let snapshot: SnapshotWire
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openSettings) private var openSettings
     @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
     @State private var retryFeedback = ""
     @State private var persistentGuidance = ""
@@ -63,6 +64,11 @@ struct TaskInspector: View {
         return last
     }
 
+    var standardFailureDiagnostic: FriendlyDiagnostic? {
+        guard !store.developerMode, task.status == "failed" else { return nil }
+        return FriendlyDiagnostics.explain(task.result ?? activeAttempt?.result ?? "")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -89,7 +95,7 @@ struct TaskInspector: View {
                         case .changes:
                             InspectorChangesSection(store: store, ui: ui, task: task)
                         case .history:
-                            InspectorHistorySection(store: store, task: task)
+                            history
                                 .environment(\.showsNativeLaunchDetails, store.developerMode)
                         }
                     }
@@ -119,6 +125,29 @@ struct TaskInspector: View {
                 queuedChoice = .nativeDefault
             }
             queuedEffort = (attempt?.requestedReasoningEffort ?? preference.effort).map(ModelSelectionChoice.specific) ?? .inherit
+        }
+    }
+
+    @ViewBuilder
+    private var history: some View {
+        let attempts = store.taskAttempts[task.id] ?? []
+        if !store.developerMode, attempts.contains(where: { $0.status == "failed" }) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(attempts.reversed())) { attempt in
+                    let failed = attempt.status == "failed"
+                    let verdict = task.role == "review" ? store.reviewVerdicts.first {
+                        $0.taskID == task.id && $0.attempt == attempt.number
+                    } : nil
+                    AttemptRow(task: task, attempt: failed ? attempt.withoutResult : attempt,
+                               isLast: attempt.number == attempts.first?.number, verdict: verdict)
+                    if failed {
+                        FriendlyErrorCard(diagnostic: FriendlyDiagnostics.explain(attempt.result ?? ""))
+                            .padding(.bottom, Space.m)
+                    }
+                }
+            }
+        } else {
+            InspectorHistorySection(store: store, task: task)
         }
     }
 
@@ -254,7 +283,8 @@ struct TaskInspector: View {
            store.backendCapabilities.contains(.activity),
            let stream = store.taskActivityStreams[task.id],
            (!stream.events.isEmpty || task.status == "claimed") {
-            AgentActivityTimeline(stream: stream, attempt: store.taskAttempts[task.id]?.first { $0.number == stream.attempt })
+            AgentActivityTimeline(stream: stream, attempt: store.taskAttempts[task.id]?.first { $0.number == stream.attempt },
+                                  developerMode: store.developerMode)
                 .id("\(task.id)-\(stream.attempt)")
         }
     }
@@ -266,18 +296,25 @@ struct TaskInspector: View {
     @ViewBuilder
     private var decisionBanner: some View {
         if let conflict = integrationConflict, let runID = store.selectedRunID {
-            if store.developerMode {
-                ConflictResolverView(store: store, ui: ui, runID: runID, task: task, conflict: conflict, canResolve: runIsLive)
-                    .id(conflict.expectedAttempt)
+            ConflictResolverView(store: store, ui: ui, runID: runID, task: task, conflict: conflict, canResolve: runIsLive)
+                .id(conflict.expectedAttempt)
+        } else if let diagnostic = standardFailureDiagnostic {
+            if diagnostic.recommendedAction == .openSettings {
+                FriendlyErrorCard(diagnostic: diagnostic, action: {
+                    ui.requestedSettingsCategory = .agents
+                    openSettings()
+                })
+            } else if runIsLive, [.resumeDriver, .retryTask].contains(diagnostic.recommendedAction) {
+                FriendlyErrorCard(diagnostic: diagnostic, action: retryFailedTask, actionKind: .retryTask,
+                                  actionDisabled: activeAttempt == nil || store.isPerformingAction)
             } else {
-                Callout(tint: .orange, symbol: "arrow.triangle.branch") {
-                    Text(conflict.phase.title).font(.headline)
-                    DisclosureGroup("高级干预选项（开发者）") {
-                        ConflictResolverView(store: store, ui: ui, runID: runID, task: task,
-                                             conflict: conflict, canResolve: runIsLive)
-                            .id(conflict.expectedAttempt)
-                    }
+                FriendlyErrorCard(diagnostic: diagnostic)
+            }
+            if runIsLive {
+                DisclosureGroup("重试选项") {
+                    VStack(alignment: .leading, spacing: Space.m) { retryControls }
                 }
+                .font(Typo.callout)
             }
         } else if task.status == "failed" && runIsLive {
             VStack(alignment: .leading, spacing: 12) {
@@ -290,32 +327,7 @@ struct TaskInspector: View {
                         .textSelection(.enabled)
                         .lineLimit(10)
                 }
-                TextField("本次重试反馈（可选）", text: $retryFeedback, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .lineLimit(1...5)
-                if task.isNative { modelCatalogStatus }
-                HStack {
-                    if task.isNative {
-                        ModelMenu(title: "模型", models: models, selection: $retryChoice, allowInherit: true)
-                    }
-                    Spacer()
-                    Button(retryFeedbackText.isEmpty ? "重试" : "带反馈重试") {
-                        guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
-                        let submitted = retryFeedbackText
-                        Task {
-                            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
-                            let accepted = await store.retryTask(
-                                task.id,
-                                expectedAttempt: number,
-                                choice: task.isNative ? retryChoice : .inherit,
-                                feedback: submitted.isEmpty ? nil : submitted
-                            )
-                            if accepted, retryFeedbackText == submitted { retryFeedback = "" }
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(activeAttempt == nil || store.isPerformingAction)
-                }
+                retryControls
             }
             .padding(Space.m)
             .tileSurface(cornerRadius: Radius.card)
@@ -329,6 +341,35 @@ struct TaskInspector: View {
             }
             .padding(Space.m)
             .tileSurface(cornerRadius: Radius.card)
+        }
+    }
+
+    @ViewBuilder
+    private var retryControls: some View {
+        TextField("本次重试反馈（可选）", text: $retryFeedback, axis: .vertical)
+            .textFieldStyle(.roundedBorder)
+            .lineLimit(1...5)
+        if task.isNative { modelCatalogStatus }
+        HStack {
+            if task.isNative {
+                ModelMenu(title: "模型", models: models, selection: $retryChoice, allowInherit: true)
+            }
+            Spacer()
+            Button(retryFeedbackText.isEmpty ? "重试" : "带反馈重试", action: retryFailedTask)
+                .buttonStyle(.borderedProminent)
+                .disabled(activeAttempt == nil || store.isPerformingAction)
+        }
+    }
+
+    private func retryFailedTask() {
+        guard let runID = store.selectedRunID, let number = activeAttempt?.number else { return }
+        let submitted = retryFeedbackText
+        Task {
+            guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
+            let accepted = await store.retryTask(task.id, expectedAttempt: number,
+                                                 choice: task.isNative ? retryChoice : .inherit,
+                                                 feedback: submitted.isEmpty ? nil : submitted)
+            if accepted, retryFeedbackText == submitted { retryFeedback = "" }
         }
     }
 
@@ -379,6 +420,11 @@ struct TaskInspector: View {
                 WebPreviewButton(store: store, task: task, available: $webPreview)
             }
             completedWorkView
+        case "failed" where !store.developerMode:
+            if liveWork?.worktreeExists == true || (task.isIntegrator && checkLogStream != nil) {
+                DisclosureGroup("查看工作现场与检查日志") { stoppedOrFailedWorkView }
+                    .font(Typo.callout)
+            }
         default:
             stoppedOrFailedWorkView
         }
@@ -922,6 +968,16 @@ struct TaskInspector: View {
 }
 
 // MARK: - Supporting Subviews
+
+private extension AttemptWire {
+    /// The history row keeps its measurements and verdict. The adjacent card presents the failure text once.
+    var withoutResult: AttemptWire {
+        AttemptWire(number: number, status: status, requestedModel: requestedModel,
+                    requestedReasoningEffort: requestedReasoningEffort, modelSelected: modelSelected,
+                    nativeProcess: nativeProcess, usage: usage, startedAtMs: startedAtMs, endedAtMs: endedAtMs,
+                    worktree: worktree, conflict: conflict)
+    }
+}
 
 struct ClaimRecoveryView: View {
     @Bindable var store: WorkbenchStore

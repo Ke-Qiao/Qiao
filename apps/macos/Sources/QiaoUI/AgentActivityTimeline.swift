@@ -5,6 +5,7 @@ import SwiftUI
 struct AgentActivityTimeline: View {
     let stream: TaskActivityStreamState
     var attempt: AttemptWire?
+    let developerMode: Bool
     @State private var expanded = false
 
     struct MappedActivityItem {
@@ -40,6 +41,7 @@ struct AgentActivityTimeline: View {
     }
 
     var body: some View {
+        let events = developerMode ? stream.events : FriendlyActivityCopy.condenseForStandardMode(stream.events)
         VStack(alignment: .leading, spacing: Space.s) {
             HStack(spacing: 6) {
                 SectionLabel("实时动态（第 \(stream.attempt) 次尝试）")
@@ -53,15 +55,16 @@ struct AgentActivityTimeline: View {
                 }
             }
 
-            if stream.events.isEmpty {
-                Text("等待代理上报回合动态…")
+            if events.isEmpty {
+                Text(developerMode ? "等待代理上报回合动态…" : "正在等待助手的第一条进度…")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .padding(.vertical, 4)
             } else {
                 LazyVStack(alignment: .leading, spacing: 5) {
-                    ForEach(expanded ? stream.events[...] : stream.events.suffix(12)) { event in
+                    ForEach(expanded ? events[...] : events.suffix(12)) { event in
                         let mapped = Self.mapKind(event.kind)
+                        let summary = developerMode ? Self.summary(for: event) : FriendlyActivityCopy.summary(for: event)
                         HStack(spacing: Space.s) {
                             Text(TimeFormat.date(event.timestamp).map(TimeFormat.clock) ?? "")
                                 .font(Typo.mono)
@@ -74,23 +77,23 @@ struct AgentActivityTimeline: View {
                                 .foregroundStyle(mapped.tint)
                                 .frame(width: 14)
 
-                            Text(Self.summary(for: event))
+                            Text(summary)
                                 .font(Typo.callout)
                                 .foregroundStyle(event.kind == "turn_failed" ? .red : .primary)
                                 .lineLimit(expanded ? nil : 1)
 
                             Spacer(minLength: 0)
                         }
-                        .help(mapped.isUnknown ? "原始类型：\(event.kind)" : Self.summary(for: event))
+                        .help(developerMode && mapped.isUnknown ? "原始类型：\(event.kind)" : summary)
                     }
 
-                    if stream.events.count > 12 {
-                        Button(expanded ? "收起到最近 12 条" : "展开全部 \(stream.events.count) 条") { expanded.toggle() }
+                    if events.count > 12 {
+                        Button(expanded ? "收起到最近 12 条" : "展开全部 \(events.count) 条") { expanded.toggle() }
                             .buttonStyle(.link)
                             .font(.caption2)
                     }
                     if stream.truncated {
-                        Text("超过 512 条，后续动态已省略。")
+                        Text(developerMode ? "超过 512 条，后续动态已省略。" : "记录较长，仅显示开头和最近的进度。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

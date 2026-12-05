@@ -50,12 +50,29 @@ struct RunInspector: View {
     let run: RunRecord
     @Environment(\.rerunDestination) private var rerunDestination
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     @State private var copied: String?
     @State private var evidence: ReviewCandidate?
     @State private var showsUsageDetails = false
     @State private var isDriverLogExpanded = false
     @State private var didAutoExpandLog = false
+
+    var standardDriverDiagnostic: FriendlyDiagnostic? {
+        guard !store.developerMode, let driver = store.driverStatus else { return nil }
+        if let error = driver.error, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return FriendlyDiagnostics.explain(error)
+        }
+        guard ["failed", "interrupted"].contains(driver.state) else { return nil }
+        return FriendlyDiagnostic(category: .unknown, title: "后台运行已中断", explanation: "Qiao 没有收到具体的停止原因。",
+                                  suggestion: "请查看运行状态，再继续未完成的工作。", recommendedAction: .resumeDriver,
+                                  technicalDetails: "")
+    }
+
+    var canResumeDriver: Bool {
+        guard store.savedRunConfig != nil, let driver = store.driverStatus else { return false }
+        return store.snapshot?.hasResumableLocalQueue == true || ["failed", "interrupted"].contains(driver.state)
+    }
 
     var body: some View {
         ScrollView {
@@ -90,7 +107,22 @@ struct RunInspector: View {
                     }
                 }
 
-                if let driver = store.driverStatus,
+                if let diagnostic = standardDriverDiagnostic {
+                    if diagnostic.recommendedAction == .openSettings {
+                        FriendlyErrorCard(diagnostic: diagnostic, action: {
+                            ui.requestedSettingsCategory = .agents
+                            openSettings()
+                        })
+                        if canResumeDriver {
+                            Button("恢复运行") { Task { await store.resumeDriver() } }
+                                .disabled(store.isPerformingAction)
+                        }
+                    } else {
+                        FriendlyErrorCard(diagnostic: diagnostic,
+                                          action: canResumeDriver ? { Task { await store.resumeDriver() } } : nil,
+                                          actionKind: .resumeDriver, actionDisabled: store.isPerformingAction)
+                    }
+                } else if store.developerMode, let driver = store.driverStatus,
                    let errorText = driver.error?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !errorText.isEmpty {
                     Callout(tint: .red, symbol: "exclamationmark.octagon.fill") {
@@ -279,6 +311,14 @@ struct RunInspector: View {
         .onChange(of: store.driverStatus?.state) { _, _ in
             autoExpandDriverLogIfNeeded()
         }
+        .onChange(of: store.developerMode) { _, developerMode in
+            if developerMode {
+                autoExpandDriverLogIfNeeded()
+            } else {
+                isDriverLogExpanded = false
+                didAutoExpandLog = false
+            }
+        }
         .task(id: store.driverStatus?.log) {
             if isDriverLogExpanded {
                 await store.refreshDriverLogTail(force: true)
@@ -287,7 +327,7 @@ struct RunInspector: View {
     }
 
     private func autoExpandDriverLogIfNeeded() {
-        guard !didAutoExpandLog,
+        guard store.developerMode, !didAutoExpandLog,
               let state = store.driverStatus?.state,
               ["failed", "interrupted"].contains(state) else { return }
         didAutoExpandLog = true

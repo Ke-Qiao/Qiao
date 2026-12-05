@@ -50,7 +50,7 @@ struct ActivityTaskHistory {
     }
 
     func detail(for event: RunEventWire, review: ReviewWire? = nil, plan: DispatchPlanRecord? = nil,
-                approval: ApprovalWire? = nil) -> ActivityDetail {
+                approval: ApprovalWire? = nil, developerMode: Bool = true) -> ActivityDetail {
         guard event.taskID == task.id else { return ActivityDetail() }
         switch event.kind {
         case "task_status", "snapshot":
@@ -58,7 +58,8 @@ struct ActivityTaskHistory {
             let current = currentState == event.seq
             let raw = attempt?.result ?? (current ? task.result : nil)
             if event.status == "failed" {
-                return ActivityDetail(summary: Self.firstLine(raw), isFailure: true)
+                let summary = developerMode ? Self.firstLine(raw) : raw.map { FriendlyDiagnostics.explain($0).title }
+                return ActivityDetail(summary: summary, isFailure: true)
             }
             guard event.status == "completed" else { return ActivityDetail() }
             let parsed = ParsedTaskResult.parse(raw: raw, agent: task.agent, status: event.status, role: task.role)
@@ -72,13 +73,19 @@ struct ActivityTaskHistory {
                    !review.logTruncated, let log = review.checkLog, case .passed = TestOutcome.parse(log) {
                     detail.testsPassed = true
                 }
+                if !developerMode {
+                    detail = ActivityDetail(summary: stat.map { "修改了 \($0.files) 个文件" } ?? "已整理文件改动",
+                                            testsPassed: detail.testsPassed)
+                }
                 return detail
             case .dispatchPlan(let recorded):
                 let published = current ? plan ?? recorded : recorded
-                return ActivityDetail(summary: Self.firstLine(published.summary), badge: "已派发 \(published.tasks.count) 项")
+                let badge = developerMode ? "已派发 \(published.tasks.count) 项" : "已安排 \(published.tasks.count) 项任务"
+                return ActivityDetail(summary: Self.firstLine(published.summary), badge: badge)
             case .text, .none:
                 if current, let plan {
-                    return ActivityDetail(summary: Self.firstLine(plan.summary), badge: "已派发 \(plan.tasks.count) 项")
+                    let badge = developerMode ? "已派发 \(plan.tasks.count) 项" : "已安排 \(plan.tasks.count) 项任务"
+                    return ActivityDetail(summary: Self.firstLine(plan.summary), badge: badge)
                 }
                 return ActivityDetail(summary: Self.firstLine(parsed.briefSummary))
             }
@@ -86,12 +93,19 @@ struct ActivityTaskHistory {
             guard let feedback = feedbackByEvent[event.seq] else { return ActivityDetail() }
             return ActivityDetail(summary: Self.firstLine(feedback.feedback), badge: "第 \(feedback.attempt) 次尝试")
         case "review_ready":
+            if !developerMode {
+                let version = event.status.hasPrefix("r") ? Int64(event.status.dropFirst()) : nil
+                return ActivityDetail(badge: FriendlyActivityCopy.reviewVersion(version))
+            }
             let commit = review.flatMap { review in
                 review.taskID == task.id && review.reviewRevision.map({ "r\($0)" }) == event.status ? review.commit : nil
             }
             return ActivityDetail(commit: commit, badge: event.status)
         case "review_approved":
             guard event.seq == latestApproval, let approval, approval.taskID == task.id else { return ActivityDetail() }
+            if !developerMode {
+                return ActivityDetail(badge: FriendlyActivityCopy.reviewVersion(approval.reviewRevision))
+            }
             return ActivityDetail(summary: approval.targetBranch.map { "交付分支 \($0)" },
                                   commit: approval.deliveredCommit ?? approval.commit,
                                   badge: approval.reviewRevision.map { "r\($0)" })

@@ -116,39 +116,70 @@ struct ConflictResolverView: View {
     var body: some View {
         Callout(tint: conflict.phase.tint, symbol: "arrow.triangle.branch") {
             Text(conflict.phase.title).font(.headline)
-            if let summary = conflict.summary { Text(summary).font(.caption).textSelection(.enabled) }
-            ForEach(conflict.paths, id: \.self) { path in
-                Text(verbatim: path).font(.callout.monospaced()).textSelection(.enabled)
-            }
-            if [.resolutionFailed, .checkFailed].contains(conflict.phase), let result = task.result {
-                Text(result).font(.caption).textSelection(.enabled)
-            }
-            Text(verbatim: conflict.worktree).font(.caption.monospaced()).textSelection(.enabled)
-            HStack {
-                Button("在访达中显示") { Platform.reveal(conflict.worktree) }
-                Button("复制工作树路径") { ui.copy(conflict.worktree, feedback: "已复制冲突工作树路径") }
-            }
-            .buttonStyle(.link)
-            if canResolve {
-                if store.backendCapabilities.contains(.resolveConflict), conflict.phase.offersResolver {
-                    resolverControls
+            if store.developerMode {
+                conflictDetails
+                if canResolve {
+                    if offersAIResolution {
+                        Divider()
+                        resolverOptions
+                        resolverButton
+                    }
+                    manualControls
                 }
-                Divider()
-                Text("手动处理时，在上面的工作树中解决冲突并提交合并，再继续集成检查。").font(.caption)
-                Button("继续集成") {
-                    guard let attempt = conflict.expectedAttempt else { return }
-                    Task {
-                        guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
-                        await store.continueIntegration(taskID: task.id, expectedAttempt: attempt)
+            } else {
+                if offersAIResolution {
+                    Text("多位助手改到了同一处内容，点下方按钮即可让 AI 自动协调合并，无需你手动处理代码冲突。")
+                        .font(Typo.callout)
+                    resolverButton
+                }
+                DisclosureGroup("手动处理（开发者）") {
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        conflictDetails
+                        if offersAIResolution { resolverOptions }
+                        if canResolve { manualControls }
                     }
                 }
-                .disabled(conflict.expectedAttempt == nil || store.isPerformingAction)
+                .font(Typo.callout)
             }
         }
     }
 
-    @ViewBuilder private var resolverControls: some View {
+    private var offersAIResolution: Bool {
+        canResolve && conflict.phase.offersResolver && store.backendCapabilities.contains(.resolveConflict)
+    }
+
+    @ViewBuilder private var conflictDetails: some View {
+        if let summary = conflict.summary {
+            Text(store.developerMode ? summary : FriendlyDiagnostics.sanitized(summary)).font(.caption).textSelection(.enabled)
+        }
+        ForEach(conflict.paths, id: \.self) { path in
+            Text(verbatim: path).font(.callout.monospaced()).textSelection(.enabled)
+        }
+        if [.resolutionFailed, .checkFailed].contains(conflict.phase), let result = task.result {
+            Text(store.developerMode ? result : FriendlyDiagnostics.sanitized(result)).font(.caption).textSelection(.enabled)
+        }
+        Text(verbatim: conflict.worktree).font(.caption.monospaced()).textSelection(.enabled)
+        HStack {
+            Button("在访达中显示") { Platform.reveal(conflict.worktree) }
+            Button("复制工作树路径") { ui.copy(conflict.worktree, feedback: "已复制冲突工作树路径") }
+        }
+        .buttonStyle(.link)
+    }
+
+    @ViewBuilder private var manualControls: some View {
         Divider()
+        Text("手动处理时，在上面的工作树中解决冲突并提交合并，再继续集成检查。").font(.caption)
+        Button("继续集成") {
+            guard let attempt = conflict.expectedAttempt else { return }
+            Task {
+                guard store.selectedRunID == runID, store.selectedTaskID == task.id else { return }
+                await store.continueIntegration(taskID: task.id, expectedAttempt: attempt)
+            }
+        }
+        .disabled(conflict.expectedAttempt == nil || store.isPerformingAction)
+    }
+
+    @ViewBuilder private var resolverOptions: some View {
         Picker("调解代理", selection: $agent) {
             ForEach(TaskWire.nativeAgents, id: \.self) { Text(RoleStyle.name($0)).tag($0) }
         }
@@ -169,6 +200,9 @@ struct ConflictResolverView: View {
             Text("CLI 默认").tag("")
             ForEach(RoleModelPreference.efforts(for: agent), id: \.self) { Text($0).tag($0) }
         }
+    }
+
+    private var resolverButton: some View {
         Button("AI 调解冲突") {
             guard let attempt = conflict.expectedAttempt else { return }
             let modelID = model.trimmingCharacters(in: .whitespacesAndNewlines)

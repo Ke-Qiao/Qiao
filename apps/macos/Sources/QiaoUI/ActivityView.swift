@@ -116,7 +116,8 @@ struct ActivityView: View {
                                         onSelect: task.map { task in { inspect(task) } }) {
                                 let detail = task.flatMap { task in
                                     histories[task.id]?.detail(for: event, review: store.taskReviews[task.id],
-                                                               plan: store.dispatchPlans[task.id], approval: snapshot.approval)
+                                                               plan: store.dispatchPlans[task.id], approval: snapshot.approval,
+                                                               developerMode: store.developerMode)
                                 }
                                 sentence(for: event, task: task, detail: detail ?? ActivityDetail())
                             }
@@ -181,7 +182,7 @@ struct ActivityView: View {
                         ui.activityFilter = item
                     }
                 } label: {
-                    Text(item.rawValue)
+                    Text(store.developerMode ? item.rawValue : standardFilterLabel(item))
                         .font(Typo.callout.weight(active ? .semibold : .regular))
                         .foregroundStyle(active ? Color.accentColor : Color.secondary)
                         .padding(.horizontal, Space.m)
@@ -196,6 +197,15 @@ struct ActivityView: View {
         }
     }
 
+    private func standardFilterLabel(_ filter: ActivityEventFilter) -> String {
+        switch filter {
+        case .all: "全部"
+        case .transitions: "任务进度"
+        case .issues: "问题与修改"
+        case .modelsAndMerge: "模型与交付"
+        }
+    }
+
     private func dismissInspector() {
         onActivatePane?()
         if ui.isShowingInspector {
@@ -206,7 +216,8 @@ struct ActivityView: View {
     }
 
     private func sentence(for event: RunEventWire, task: TaskWire?, detail: ActivityDetail) -> some View {
-        let title = Text("\(Text(subject(task)).foregroundStyle(.primary).fontWeight(.medium))  \(Self.verb(event))")
+        let verb = store.developerMode ? Self.verb(event) : FriendlyActivityCopy.summary(for: event)
+        let title = Text("\(Text(subject(task)).foregroundStyle(.primary).fontWeight(.medium))  \(verb)")
             .foregroundStyle(.secondary)
 
         return HStack(alignment: .top, spacing: Space.s) {
@@ -276,7 +287,7 @@ struct ActivityView: View {
     ]
 
     private func unknownEventTooltip(for event: RunEventWire) -> String? {
-        guard !Self.knownEventKinds.contains(event.kind) else { return nil }
+        guard store.developerMode, !Self.knownEventKinds.contains(event.kind) else { return nil }
         return "原始事件类型：\(event.kind)（状态：\(event.status)）"
     }
 

@@ -16,7 +16,8 @@ struct FlightPlot {
     let duration: Double
     let markers: [Marker]
 
-    @MainActor init(_ timeline: TimelineWire, events: [RunEventWire], activity: [TimelineSpanWire.ID: TaskActivityStreamState]) {
+    @MainActor init(_ timeline: TimelineWire, events: [RunEventWire], activity: [TimelineSpanWire.ID: TaskActivityStreamState],
+                    developerMode: Bool = true) {
         let start = timeline.runStartedAt.flatMap(Self.date)
         origin = start
         duration = Double(timeline.totalDurationMs)
@@ -27,13 +28,18 @@ struct FlightPlot {
             return Marker(id: id, ms: ms, label: label, attempt: attempt)
         }
         let run = events.compactMap { event in
-            marker(event.timestamp, "event-\(event.seq)", [event.taskID.map { "#\($0)" }, ActivityView.verb(event)]
+            let task = event.taskID.map { developerMode ? "#\($0)" : "任务 \($0)" }
+            let summary = developerMode ? ActivityView.verb(event) : FriendlyActivityCopy.summary(for: event)
+            return marker(event.timestamp, "event-\(event.seq)", [task, summary]
                 .compactMap { $0 }.joined(separator: " · "))
         }
         let turns = timeline.spans.flatMap { span in
+            // Replay keeps the start marker so scrubbing between start and finish shows the in-flight action.
             (activity[span.id]?.events ?? []).compactMap { event in
-                marker(event.timestamp, "activity-\(span.taskID)-\(span.attempt)-\(event.seq)",
-                       "\(span.nodeSlug) · \(span.attempt) · \(AgentActivityTimeline.summary(for: event))", attempt: span.id)
+                let label = developerMode
+                    ? "\(span.nodeSlug) · \(span.attempt) · \(AgentActivityTimeline.summary(for: event))"
+                    : "任务 \(span.taskID) · 第 \(span.attempt) 次尝试 · \(FriendlyActivityCopy.summary(for: event))"
+                return marker(event.timestamp, "activity-\(span.taskID)-\(span.attempt)-\(event.seq)", label, attempt: span.id)
             }
         }
         markers = (run + turns).sorted { $0.ms < $1.ms }
@@ -88,7 +94,8 @@ struct FlightRecorderView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if let timeline {
-                    FlightChart(timeline: timeline, events: store.events, activity: activity, selected: $selected)
+                    FlightChart(timeline: timeline, events: store.events, activity: activity, selected: $selected,
+                                developerMode: store.developerMode)
                     if let capsule {
                         DisclosureGroup("会话胶囊 · \(capsule.sourceTitle)") {
                             Text(capsule.distilledSummary).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
@@ -154,10 +161,10 @@ private struct FlightChart: View {
     private let labelWidth: CGFloat = 136
 
     init(timeline: TimelineWire, events: [RunEventWire], activity: [TimelineSpanWire.ID: TaskActivityStreamState],
-         selected: Binding<TimelineSpanWire.ID?>) {
+         selected: Binding<TimelineSpanWire.ID?>, developerMode: Bool) {
         self.timeline = timeline
         self.activity = activity
-        self.plot = FlightPlot(timeline, events: events, activity: activity)
+        self.plot = FlightPlot(timeline, events: events, activity: activity, developerMode: developerMode)
         self._selected = selected
     }
 
@@ -325,6 +332,7 @@ private struct FlightChart: View {
 
 struct ArchiveReplaySheet: View {
     let bundle: QiaoRunBundleWire
+    @AppStorage(WorkbenchStore.developerModeKey) private var developerMode = false
     @Environment(\.dismiss) private var dismiss
     @State private var selected: TimelineSpanWire.ID?
 
@@ -343,7 +351,8 @@ struct ArchiveReplaySheet: View {
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    FlightChart(timeline: payload.timeline, events: payload.events, activity: [:], selected: $selected)
+                    FlightChart(timeline: payload.timeline, events: payload.events, activity: [:], selected: $selected,
+                                developerMode: developerMode)
                     if let selected {
                         if let task = payload.snapshot.tasks.first(where: { $0.id == selected.taskID }) {
                             DisclosureGroup("任务指令与结果") {
