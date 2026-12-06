@@ -278,6 +278,7 @@ pub fn run_semantic_review(req: SemanticReviewRequest<'_>) -> Result<CoordSemant
         WorkerHooks {
             on_start: &|_| Ok(()),
             on_activity: &|_| Ok(()),
+            ..Default::default()
         },
     )
     .with_context(|| format!("cross-run semantic review with agent {agent} failed"))?;

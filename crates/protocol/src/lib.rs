@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod hub;
 pub mod lineage;
 pub mod placement;
+pub mod questions;
 pub mod redaction;
 
 pub const NATIVE_AGENT_IDS: [&str; 3] = ["codex", "claude", "agy-cli"];

@@ -6,5 +6,6 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 getrandom = { version = "0.4", default-features = false }
+schemars = "1"
 serde.workspace = true
 serde_json.workspace = true

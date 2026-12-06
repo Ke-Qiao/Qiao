@@ -202,7 +202,7 @@ fn resolve_claim(inbox: &mut Inbox, task: &Task, outcome: Result<AttemptResult>)
             if inbox.is_cancelled()? {
                 bail!("run cancelled");
             }
-            let detail = format!("{err:#}");
+            let detail = format!("{err:#}").replace(token, "[REDACTED:claim_receipt]");
             let feedback = if err.is::<crate::adversarial_review::FailedCheck>() {
                 let attempt = inbox.claimed_attempt_number(task.id, token)?;
                 inbox.failed_check_feedback(task.id, attempt, &detail)?
@@ -463,11 +463,29 @@ fn native_output(
         qiao_agents::models::ensure_available_with_proxy(agent, id, &proxy, &cancel)
             .map_err(classify_native_error)?;
     }
+    let contract = inbox.task_contract(task.id)?;
+    let attempt = inbox.claimed_attempt_number(task.id, token)?;
+    let interactive = contract.required_role != TaskRole::Review;
+    let agy_questions = interactive && agent == "agy-cli";
+    let ask_mcp = if interactive && matches!(agent, "codex" | "claude") {
+        Some(qiao_agents::AskMcpConfig {
+            qiao_bin: std::env::current_exe()?,
+            db_path: inbox.database_path()?.to_owned(),
+            task_id: task.id,
+            attempt,
+            token: token.to_owned(),
+        })
+    } else {
+        None
+    };
     let run_native = |cwd: &Path,
                       edit: bool,
                       codex_cargo_target_dir: Option<&Path>,
                       cache_env: &[(String, PathBuf)]| {
         let mut instruction = task.instruction.clone();
+        if ask_mcp.is_some() && contract.required_output == RequiredOutput::GitCandidate {
+            instruction.push_str("\nUse ask_user only for a product decision or destructive action that the request and codebase cannot resolve. Decide routine implementation details yourself.");
+        }
         let sidecar = edit
             .then(|| crate::steering::NativeGuidance::new(cwd))
             .transpose()?;
@@ -484,7 +502,26 @@ fn native_output(
             }
             Ok(false)
         };
-        qiao_agents::run_observed_with_options(
+        let waiting = || inbox.has_pending_question(task.id, attempt);
+        let question_owner = std::cell::RefCell::new(None);
+        let ask = |input| {
+            let (card, owner) = inbox.ask_task_question_with_owner(task.id, attempt, token, input)?;
+            question_owner.replace(Some(owner));
+            Ok(card.id)
+        };
+        let answer = |id| {
+            let card = inbox.get_question(id)?;
+            match card.status.as_str() {
+                "pending" => Ok(None),
+                "answered" | "skipped" => Ok(Some(qiao_agents::QuestionResolution {
+                    skipped: card.status == "skipped",
+                    answers: card.answers.unwrap_or_default(),
+                })),
+                "cancelled" => bail!("question cancelled"),
+                status => bail!("unknown question status {status}"),
+            }
+        };
+        let outcome = qiao_agents::run_observed_with_options(
             agent,
             cwd,
             &instruction,
@@ -494,12 +531,16 @@ fn native_output(
                 reasoning_effort: reasoning_effort.as_deref(),
                 timeouts,
                 codex_cargo_target_dir,
+                ask_mcp: ask_mcp.as_ref(),
                 cache_env,
                 worker_proxy: Some(&proxy),
                 ..Default::default()
             },
             &poll,
             qiao_agents::WorkerHooks {
+                is_waiting_for_user: interactive.then_some(&waiting),
+                on_question: agy_questions.then_some(&ask),
+                poll_question: agy_questions.then_some(&answer),
                 on_start: &|pid| {
                     record_process(inbox, task.id, token, cwd, pid, None)?;
                     inbox.record_operator_delivery(task.id, token, &guidance, true)
@@ -510,9 +551,12 @@ fn native_output(
                 },
             },
         )
-        .map_err(classify_native_error)
+        .map_err(classify_native_error);
+        if interactive {
+            inbox.cancel_pending_questions_for_task(task.id, attempt)?;
+        }
+        outcome
     };
-    let contract = inbox.task_contract(task.id)?;
     if contract.required_role == TaskRole::Review {
         return crate::adversarial_review::run(inbox, task, project, target, |cwd| {
             run_native(cwd, false, None, &[])
@@ -1285,6 +1329,21 @@ pub(super) fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn echoed_mcp_argv_does_not_expose_the_claim_receipt_in_task_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Inbox::open(&root.path().join("run.sqlite"))?;
+        let task = db.enqueue("codex", "Plan a release")?;
+        let claim = db.claim_attempt("codex", task.id, 1)?.unwrap();
+        let token = claim.token.as_deref().unwrap();
+        let detail = format!(r#"invalid arguments ["mcp-ask","--token","{token}"]"#);
+        let task = resolve_claim(&mut db, &claim, Err(anyhow::anyhow!(detail)))?;
+        let message = task.result.unwrap();
+        assert!(message.contains("[REDACTED:claim_receipt]"));
+        assert!(!message.contains(token));
+        Ok(())
+    }
 
     #[test]
     fn a_failed_check_after_resolution_keeps_the_merge_and_queues_healing() -> Result<()> {

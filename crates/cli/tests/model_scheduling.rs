@@ -506,7 +506,8 @@ case "$1" in
     --version) echo '1.5.18'; exit 0;;
 esac
 dir=$(dirname "$0")
-case "$(cat)" in
+if test "$1" = --input-format; then IFS= read -r input; else input=$(cat); fi
+case "$input" in
     *BRANCH_LEFT*) side=left; other=right;;
     *BRANCH_RIGHT*) side=right; other=left;;
     *) exit 3;;

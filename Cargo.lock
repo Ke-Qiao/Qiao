@@ -746,6 +746,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "url",
 ]
 
@@ -782,6 +783,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "getrandom",
+ "schemars",
  "serde",
  "serde_json",
 ]

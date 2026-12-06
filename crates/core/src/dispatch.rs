@@ -152,9 +152,10 @@ impl Dispatch {
              {{\"summary\":\"shared context\",\"tasks\":[{{\"agent\":\"<role>\",\"instruction\":\"specific assignment\"}}]}}. \
              Return 1–{} tasks. Choose each agent from [{}]. Optional role, model, reasoning_effort, expected_write_paths and allowed_write_paths must be valid for that agent. Use role code for MCP coding; workers feeding an integrator must produce Git candidates. Give a task an optional unique id and add needs:[\"id\"] to any task that depends on it. \
              References can point forward or backward in this plan. Independent tasks can run concurrently. \
-             Workers receive the summary, the user request, their own assignment and the results of their direct dependencies.",
+             Workers receive the summary, the user request, their own assignment and the results of their direct dependencies.\n{}",
             self.max_tasks,
-            self.agents.join(", ")
+            self.agents.join(", "),
+            crate::PLANNING_QUESTION_GUIDANCE
         )
     }
 

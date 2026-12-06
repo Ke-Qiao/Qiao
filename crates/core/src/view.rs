@@ -31,6 +31,8 @@ pub struct Snapshot {
     pub next_retry_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub agent_cooldowns: Vec<AgentCooldown>,
+    #[serde(default)]
+    pub pending_questions: Vec<crate::questions::TaskQuestionCard>,
 }
 
 #[derive(Serialize)]
@@ -576,6 +578,7 @@ impl Inbox {
         let can_continue_conversation = status != "cancelled"
             && project.is_none()
             && crate::conversation::latest_text_turn(&tx)?.is_some();
+        let pending_questions = self.pending_questions()?;
         tx.commit()?;
         Ok(Snapshot {
             project,
@@ -591,6 +594,7 @@ impl Inbox {
             review_gate_passed,
             next_retry_at_ms,
             agent_cooldowns,
+            pending_questions,
         })
     }
 

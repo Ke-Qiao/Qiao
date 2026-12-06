@@ -164,6 +164,7 @@ fn run_resolver(
                 inbox.record_activity(task.id, token, event)?;
                 Ok(())
             },
+            ..Default::default()
         },
     )?;
     ensure!(!cancel()?, "run cancelled");

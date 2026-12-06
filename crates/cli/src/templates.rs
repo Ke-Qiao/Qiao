@@ -93,7 +93,7 @@ pub fn auto(project: bool) -> Result<Pipeline> {
     } else {
         Ok(serde_json::from_value(
             json!({"nodes":[{"id":"auto","agent":"agy-cli","role":"plan",
-        "instruction":"根据用户描述的目标自主规划步骤并完成文本交付。"}]}),
+        "instruction":format!("根据用户描述的目标自主规划步骤并完成文本交付。\n{}", qiao_core::PLANNING_QUESTION_GUIDANCE)}]}),
         )?)
     }
 }

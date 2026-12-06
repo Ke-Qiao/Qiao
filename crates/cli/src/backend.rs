@@ -37,6 +37,15 @@ pub fn existing(db: &Path) -> Result<Inbox> {
     Inbox::open_existing(db)
 }
 
+pub fn answer_question(
+    db: &Path,
+    question_id: i64,
+    answers: Vec<qiao_protocol::questions::QuestionAnswer>,
+    skipped: bool,
+) -> Result<qiao_core::questions::TaskQuestionCard> {
+    existing(db)?.answer_question(question_id, answers, skipped)
+}
+
 pub fn continue_task(
     db: &Path,
     parent: i64,

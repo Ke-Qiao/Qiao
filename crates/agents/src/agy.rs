@@ -3,6 +3,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::process::Command;
+mod interaction;
+pub(super) use interaction::interact;
 
 pub(super) async fn command(
     binary: &Path,
@@ -182,6 +184,7 @@ printf '%s\n' '{"event":"init"}' '{"event":"step_update","step_update":{"step_ty
                 WorkerHooks {
                     on_start: &|_| Ok(()),
                     on_activity: observe,
+                    ..Default::default()
                 },
             ))
         };

@@ -348,6 +348,15 @@ enum Action {
         #[arg(long, requires = "expected_attempt")]
         default_effort: bool,
     },
+    /// Serve the interactive question tool for a single claimed native attempt.
+    McpAsk {
+        #[arg(long)]
+        task: i64,
+        #[arg(long)]
+        attempt: u32,
+        #[arg(long)]
+        token: String,
+    },
     /// Start the stdio MCP server bound to one role.
     Mcp {
         #[arg(long)]
@@ -908,6 +917,10 @@ fn main() -> Result<ExitCode> {
             effort.as_deref(),
             default_effort,
         )?),
+        Action::McpAsk { task, attempt, token } => {
+            ensure!(explicit_db, "mcp-ask requires --db");
+            qiao_mcp::serve_ask(&db, task, attempt, &token)
+        }
         Action::Mcp {
             agent,
             coding_work_dir,

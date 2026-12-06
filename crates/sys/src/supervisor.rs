@@ -1,7 +1,7 @@
 //! Cross-platform supervised child execution:
 //! - Windows: `CreateJobObjectW` (`KILL_ON_JOB_CLOSE`, no breakaway) attached inside
 //!   `CreateProcessW` via `PROC_THREAD_ATTRIBUTE_JOB_LIST` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
-//!   + `CREATE_SUSPENDED`, verifying `IsProcessInJob` and recording `(pid, CreationTime)`
+//!   and `CREATE_SUSPENDED`, verifying `IsProcessInJob` and recording `(pid, CreationTime)`
 //!   before `ResumeThread` or writing a single byte of prompt input.
 //! - Linux: Optional per-attempt delegated cgroup v2 (`StrictCgroupV2` via `cgroup.kill`)
 //!   or `setsid` + `killpg` (`BestEffortSession`).
@@ -26,6 +26,18 @@ use tokio::{
 };
 
 pub type ObserveLine<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+
+/// Input returned by the interactive protocol handler. Bytes are sent verbatim.
+pub enum InteractiveAction {
+    Continue,
+    SendFollowUp(Vec<u8>),
+    Finish,
+}
+
+/// A complete stdout line, or a timer tick on which the handler can check for a reply.
+pub type InteractiveHandler<'a> = dyn FnMut(Option<&[u8]>) -> Result<InteractiveAction> + 'a;
+
+const QUESTION_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionTimeouts {
@@ -278,7 +290,11 @@ fn network_diagnostic(raw: &str, limit: usize) -> String {
 // An early CLI error can close stdin before a long prompt fits in the pipe. Drain the
 // diagnostic streams and observe its exit status before reporting the incomplete delivery.
 async fn deliver_input(mut stdin: impl AsyncWrite + Unpin, input: &[u8]) -> Result<Option<String>> {
-    match stdin.write_all(input).await {
+    let delivery = async {
+        stdin.write_all(input).await?;
+        stdin.flush().await
+    };
+    match delivery.await {
         Ok(()) => Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(Some(format!(
             "agent closed stdin before receiving its input: {e}"
@@ -343,38 +359,48 @@ impl<R: AsyncRead + Unpin> AsyncRead for ActivityReader<'_, R> {
 async fn wait_for_timeout(
     timeouts: ExecutionTimeouts,
     tracker: &ActivityTracker,
+    is_waiting_for_user: Option<&dyn Fn() -> Result<bool>>,
 ) -> anyhow::Error {
-    let wall_deadline = tracker.start + timeouts.wall;
-    let Some(idle) = timeouts.idle else {
-        tokio::time::sleep_until(wall_deadline).await;
-        return anyhow::anyhow!(
-            "agent CLI timed out after {:.1}s (wall-time limit)",
-            timeouts.wall.as_secs_f32()
-        );
-    };
+    let mut wall_deadline = tracker.start + timeouts.wall;
+    let mut paused_since = None;
     loop {
-        let idle_deadline = tracker.last_activity() + idle;
-        if idle_deadline >= wall_deadline {
-            tokio::time::sleep_until(wall_deadline).await;
-            return anyhow::anyhow!(
-                "agent CLI timed out after {:.1}s (wall-time limit)",
-                timeouts.wall.as_secs_f32()
-            );
-        }
-        tokio::time::sleep_until(idle_deadline).await;
         let now = Instant::now();
+        if let Some(waiting) = is_waiting_for_user {
+            match waiting().context("read pending task question") {
+                Err(error) => return error,
+                Ok(true) => {
+                    paused_since.get_or_insert(now);
+                    tokio::time::sleep(QUESTION_POLL).await;
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            if let Some(start) = paused_since.take() {
+                wall_deadline += now - start;
+                tracker.mark();
+            }
+        }
         if now >= wall_deadline {
             return anyhow::anyhow!(
                 "agent CLI timed out after {:.1}s (wall-time limit)",
                 timeouts.wall.as_secs_f32()
             );
         }
-        if now >= tracker.last_activity() + idle {
-            return anyhow::anyhow!(
-                "agent CLI timed out after {:.1}s without output (idle limit)",
-                idle.as_secs_f32()
-            );
+        let mut next_check = wall_deadline;
+        if let Some(idle) = timeouts.idle {
+            let idle_deadline = tracker.last_activity() + idle;
+            if now >= idle_deadline {
+                return anyhow::anyhow!(
+                    "agent CLI timed out after {:.1}s without output (idle limit)",
+                    idle.as_secs_f32()
+                );
+            }
+            next_check = next_check.min(idle_deadline);
         }
+        if is_waiting_for_user.is_some() {
+            next_check = next_check.min(now + QUESTION_POLL);
+        }
+        tokio::time::sleep_until(next_check).await;
     }
 }
 
@@ -387,21 +413,96 @@ async fn read_limited(reader: impl AsyncRead + Unpin, max: usize) -> Result<Vec<
 
 async fn read_stdout(
     reader: impl AsyncRead + Unpin,
-    observer: Option<&mut ObserveLine<'_>>,
+    mut observer: Option<&mut ObserveLine<'_>>,
+    mut handler: Option<&mut InteractiveHandler<'_>>,
+    mut followups: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
 ) -> Result<Vec<u8>> {
     const MAX: usize = 8 << 20;
-    let Some(observer) = observer else {
+    if observer.is_none() && handler.is_none() {
         return read_limited(reader, MAX).await;
-    };
+    }
     let mut reader = BufReader::new(reader.take(MAX as u64 + 1));
     let mut data = Vec::new();
+    let mut start = 0;
+    let mut tick = tokio::time::interval_at(Instant::now() + QUESTION_POLL, QUESTION_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let start = data.len();
-        if reader.read_until(b'\n', &mut data).await? == 0 {
+        // read_until retains partial bytes across a tick, including a final unterminated line.
+        let read = tokio::select! {
+            biased;
+            _ = tick.tick(), if followups.is_some() => {
+                tokio::task::yield_now().await;
+                None
+            }
+            count = reader.read_until(b'\n', &mut data) => Some(count?),
+        };
+        ensure!(data.len() <= MAX, "agent output exceeded {MAX} bytes");
+        if read == Some(0) && start == data.len() {
             return Ok(data);
         }
-        ensure!(data.len() <= MAX, "agent output exceeded {MAX} bytes");
-        observer(&data[start..])?;
+        let event = read.map(|_| &data[start..]);
+        if let Some(line) = event {
+            if let Some(observe) = observer.as_mut() {
+                observe(line)?;
+            }
+            start = data.len();
+        }
+        if let Some(handle) = handler.as_mut() {
+            match handle(event)? {
+                InteractiveAction::Continue => {}
+                InteractiveAction::SendFollowUp(input) => {
+                    let tx = followups
+                        .as_ref()
+                        .context("follow-up after final agent result")?;
+                    // If the writer encountered a broken pipe it already recorded the delivery
+                    // error. Continue draining stdout/stderr for the agent's actual exit reason.
+                    let _ = tx.send(input).await;
+                }
+                InteractiveAction::Finish => followups = None,
+            }
+        }
+    }
+}
+
+async fn exchange(
+    mut stdin: impl AsyncWrite + Unpin,
+    stdout: impl AsyncRead + Unpin,
+    input: &[u8],
+    observer: Option<&mut ObserveLine<'_>>,
+    handler: Option<&mut InteractiveHandler<'_>>,
+) -> Result<(Option<String>, Vec<u8>)> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let followups = handler.is_some().then_some(tx);
+    let write = async move {
+        if let Some(error) = deliver_input(&mut stdin, input).await? {
+            return Ok(Some(error));
+        }
+        while let Some(bytes) = rx.recv().await {
+            if let Some(error) = deliver_input(&mut stdin, &bytes).await? {
+                return Ok(Some(error));
+            }
+        }
+        Ok(None)
+    };
+    tokio::try_join!(write, read_stdout(stdout, observer, handler, followups))
+}
+
+// An agent can exit with a question outstanding while a grandchild still holds a
+// pipe open. Terminate remaining members on that exit, then collect buffered output.
+async fn collect_until_exit<T, S>(
+    io: impl Future<Output = Result<T>>,
+    wait: impl Future<Output = Result<S>>,
+    question_hooks: bool,
+    close_descendants: impl FnOnce(),
+) -> Result<(T, S)> {
+    if question_hooks {
+        tokio::try_join!(io, async {
+            let status = wait.await?;
+            close_descendants();
+            Ok(status)
+        })
+    } else {
+        Ok((io.await?, wait.await?))
     }
 }
 
@@ -530,7 +631,6 @@ pub async fn invoke_detailed_with_timeouts(
     Ok(outcome)
 }
 
-#[cfg(unix)]
 pub async fn collect_with_timeouts(
     cmd: &mut Command,
     cwd: &Path,
@@ -539,6 +639,76 @@ pub async fn collect_with_timeouts(
     cancel: &dyn Fn() -> Result<bool>,
     on_start: Option<&dyn Fn(u32) -> Result<()>>,
     on_line: Option<&mut ObserveLine<'_>>,
+) -> Result<InvocationOutcome> {
+    collect_with_hooks(cmd, cwd, input, timeouts, cancel, on_start, on_line, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn collect_with_hooks(
+    cmd: &mut Command,
+    cwd: &Path,
+    input: &[u8],
+    timeouts: ExecutionTimeouts,
+    cancel: &dyn Fn() -> Result<bool>,
+    on_start: Option<&dyn Fn(u32) -> Result<()>>,
+    on_line: Option<&mut ObserveLine<'_>>,
+    is_waiting_for_user: Option<&dyn Fn() -> Result<bool>>,
+) -> Result<InvocationOutcome> {
+    collect(
+        cmd,
+        cwd,
+        input,
+        timeouts,
+        cancel,
+        on_start,
+        on_line,
+        is_waiting_for_user,
+        None,
+    )
+    .await
+}
+
+/// Keep stdin open until Finish or stdout EOF. Callbacks must return promptly.
+/// While an answer is pending, return Continue and check again on timer ticks.
+/// Like collect_with_hooks, the outcome retains exit errors for check_result.
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_interactive(
+    cmd: &mut Command,
+    cwd: &Path,
+    input: &[u8],
+    timeouts: ExecutionTimeouts,
+    cancel: &dyn Fn() -> Result<bool>,
+    on_start: Option<&dyn Fn(u32) -> Result<()>>,
+    on_line: Option<&mut ObserveLine<'_>>,
+    is_waiting_for_user: Option<&dyn Fn() -> Result<bool>>,
+    on_event: &mut InteractiveHandler<'_>,
+) -> Result<InvocationOutcome> {
+    collect(
+        cmd,
+        cwd,
+        input,
+        timeouts,
+        cancel,
+        on_start,
+        on_line,
+        is_waiting_for_user,
+        Some(on_event),
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn collect(
+    cmd: &mut Command,
+    cwd: &Path,
+    input: &[u8],
+    timeouts: ExecutionTimeouts,
+    cancel: &dyn Fn() -> Result<bool>,
+    on_start: Option<&dyn Fn(u32) -> Result<()>>,
+    on_line: Option<&mut ObserveLine<'_>>,
+    is_waiting_for_user: Option<&dyn Fn() -> Result<bool>>,
+    on_event: Option<&mut InteractiveHandler<'_>>,
 ) -> Result<InvocationOutcome> {
     use nix::{
         sys::signal::{Signal, killpg},
@@ -590,6 +760,8 @@ pub async fn collect_with_timeouts(
     let stderr = child.stderr.take().unwrap();
     let tracker = ActivityTracker::new();
     let mut stderr_bytes = Vec::new();
+    let question_hooks = on_event.is_some() || is_waiting_for_user.is_some();
+    let mut group_closed_at_exit = false;
 
     let operation = async {
         if let Some(on_start) = on_start {
@@ -603,12 +775,27 @@ pub async fn collect_with_timeouts(
             inner: stderr,
             tracker: &tracker,
         };
-        let (delivery_error, out, ()) = tokio::try_join!(
-            deliver_input(stdin, input),
-            read_stdout(tracked_stdout, on_line),
-            read_stderr(tracked_stderr, &mut stderr_bytes)
-        )?;
-        let status = child.wait().await?;
+        let io = async {
+            let (output, ()) = tokio::try_join!(
+                exchange(stdin, tracked_stdout, input, on_line, on_event),
+                read_stderr(tracked_stderr, &mut stderr_bytes)
+            )?;
+            Ok(output)
+        };
+        let ((delivery_error, out), status) = collect_until_exit(
+            io,
+            async { Ok(child.wait().await?) },
+            question_hooks,
+            || {
+                let _ = killpg(group, Signal::SIGKILL);
+                group_closed_at_exit = true;
+                #[cfg(target_os = "linux")]
+                if let Some(leaf) = &cgroup_leaf {
+                    leaf.kill();
+                }
+            },
+        )
+        .await?;
         let exit_error = (!status.success()).then(|| {
             format!(
                 "agent CLI exited with {status}; {}",
@@ -629,12 +816,15 @@ pub async fn collect_with_timeouts(
         biased;
         error = cancelled => Err(error),
         result = operation => result,
-        error = wait_for_timeout(timeouts, &tracker) => Err(error),
+        error = wait_for_timeout(timeouts, &tracker, is_waiting_for_user) => Err(error),
     };
 
     #[cfg(target_os = "linux")]
     let (containment, cgroup_cleanup) = if let Some(leaf) = cgroup_leaf {
-        (ContainmentLevel::StrictCgroupV2, Some(leaf.kill_and_drain()))
+        (
+            ContainmentLevel::StrictCgroupV2,
+            Some(leaf.kill_and_drain()),
+        )
     } else {
         (ContainmentLevel::BestEffortSession, None)
     };
@@ -642,7 +832,9 @@ pub async fn collect_with_timeouts(
     #[cfg(target_os = "macos")]
     let containment = ContainmentLevel::StrictKernelGeneration;
 
-    let signalled = killpg(group, Signal::SIGKILL).is_ok();
+    // Once the root was reaped, a stale group ID could be reused while buffered
+    // output is being drained. Its descendants were already signalled at exit.
+    let signalled = group_closed_at_exit || killpg(group, Signal::SIGKILL).is_ok();
     if child.id().is_some() {
         if !signalled {
             let _ = child.start_kill();
@@ -694,8 +886,12 @@ mod linux_cgroup {
             self.dir.join("cgroup.procs")
         }
 
-        pub(super) fn kill_and_drain(self) -> CleanupStatus {
+        pub(super) fn kill(&self) {
             let _ = std::fs::write(self.dir.join("cgroup.kill"), b"1\n");
+        }
+
+        pub(super) fn kill_and_drain(self) -> CleanupStatus {
+            self.kill();
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             let mut empty = false;
             while std::time::Instant::now() < deadline {
@@ -718,14 +914,15 @@ mod linux_cgroup {
 
     impl Drop for CgroupLeaf {
         fn drop(&mut self) {
-            let _ = std::fs::write(self.dir.join("cgroup.kill"), b"1\n");
+            self.kill();
             let _ = std::fs::remove_dir(&self.dir);
         }
     }
 }
 
 #[cfg(windows)]
-pub async fn collect_with_timeouts(
+#[allow(clippy::too_many_arguments)]
+async fn collect(
     cmd: &mut Command,
     cwd: &Path,
     input: &[u8],
@@ -733,6 +930,8 @@ pub async fn collect_with_timeouts(
     cancel: &dyn Fn() -> Result<bool>,
     on_start: Option<&dyn Fn(u32) -> Result<()>>,
     on_line: Option<&mut ObserveLine<'_>>,
+    is_waiting_for_user: Option<&dyn Fn() -> Result<bool>>,
+    on_event: Option<&mut InteractiveHandler<'_>>,
 ) -> Result<InvocationOutcome> {
     use crate::win_cmd::{encode_batch_command_line, encode_msvcrt_command_line, is_batch_script};
     use std::{
@@ -801,7 +1000,8 @@ pub async fn collect_with_timeouts(
                 let _ = TerminateJobObject(self.0, 1);
             }
             let deadline = std::time::Instant::now() + wait_limit;
-            let mut buf = vec![0u8; size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + 64 * size_of::<usize>()];
+            let mut buf =
+                vec![0u8; size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + 64 * size_of::<usize>()];
             while std::time::Instant::now() < deadline {
                 let ok = unsafe {
                     QueryInformationJobObject(
@@ -856,7 +1056,10 @@ pub async fn collect_with_timeouts(
             unsafe {
                 let _ = InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
             }
-            ensure!(size > 0, "InitializeProcThreadAttributeList returned zero size");
+            ensure!(
+                size > 0,
+                "InitializeProcThreadAttributeList returned zero size"
+            );
             let mut buf = vec![0u8; size];
             let ok = unsafe {
                 InitializeProcThreadAttributeList(
@@ -1037,7 +1240,9 @@ pub async fn collect_with_timeouts(
     let mut in_job = 0i32;
     if unsafe { IsProcessInJob(proc_handle.0, job.0, &mut in_job) } == 0 || in_job == 0 {
         let _ = job.terminate_and_drain(Duration::from_secs(2));
-        bail!("refusing to start uncontained Windows process (nested Job hierarchy rejected containment)");
+        bail!(
+            "refusing to start uncontained Windows process (nested Job hierarchy rejected containment)"
+        );
     }
 
     // Record identity while the child is still suspended at instruction 0.
@@ -1061,9 +1266,8 @@ pub async fn collect_with_timeouts(
     let stdout = tokio::fs::File::from_std(std::fs::File::from(OwnedHandle::from(stdout_rx)));
     let stderr = tokio::fs::File::from_std(std::fs::File::from(OwnedHandle::from(stderr_rx)));
 
-    let wait_proc = RawWinHandle(proc_handle.0);
-    std::mem::forget(proc_handle);
     let mut wait_task = tokio::task::spawn_blocking(move || -> Result<u32> {
+        let wait_proc = proc_handle;
         let rc = unsafe { WaitForSingleObject(wait_proc.0, INFINITE) };
         ensure!(rc == WAIT_OBJECT_0, "WaitForSingleObject failed ({rc})");
         let mut code = 1u32;
@@ -1084,14 +1288,24 @@ pub async fn collect_with_timeouts(
             inner: stderr,
             tracker: &tracker,
         };
-        let (delivery_error, out, ()) = tokio::try_join!(
-            deliver_input(stdin, input),
-            read_stdout(tracked_stdout, on_line),
-            read_stderr(tracked_stderr, &mut stderr_bytes)
-        )?;
-        let exit_code = (&mut wait_task)
-            .await
-            .context("join Windows process waiter")??;
+        let question_hooks = on_event.is_some() || is_waiting_for_user.is_some();
+        let io = async {
+            let (output, ()) = tokio::try_join!(
+                exchange(stdin, tracked_stdout, input, on_line, on_event),
+                read_stderr(tracked_stderr, &mut stderr_bytes)
+            )?;
+            Ok(output)
+        };
+        let wait = async {
+            (&mut wait_task)
+                .await
+                .context("join Windows process waiter")?
+        };
+        let ((delivery_error, out), exit_code) =
+            collect_until_exit(io, wait, question_hooks, || unsafe {
+                let _ = TerminateJobObject(job.0, 1);
+            })
+            .await?;
         let exit_error = (exit_code != 0).then(|| {
             format!(
                 "agent CLI exited with code {exit_code}; {}",
@@ -1112,7 +1326,7 @@ pub async fn collect_with_timeouts(
         biased;
         error = cancelled => Err(error),
         result = operation => result,
-        error = wait_for_timeout(timeouts, &tracker) => Err(error),
+        error = wait_for_timeout(timeouts, &tracker, is_waiting_for_user) => Err(error),
     };
 
     let cleanup = job.terminate_and_drain(Duration::from_secs(2));
@@ -1132,6 +1346,9 @@ pub async fn collect_with_timeouts(
         cleanup,
     })
 }
+
+#[cfg(test)]
+mod question_tests;
 
 #[cfg(test)]
 mod tests {

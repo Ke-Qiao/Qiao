@@ -252,7 +252,7 @@ pub fn serve_coding(
     unified: bool,
 ) -> Result<()> {
     validate_agent(agent)?;
-    let mut tool_router = Worker::coding_tools();
+    let mut tool_router = Worker::coding_tools() + Worker::question_tools();
     if unified {
         tool_router += Worker::inbox_tools() + Worker::discovery_tools() + Worker::coord_tools();
     }

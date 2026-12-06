@@ -229,6 +229,7 @@ fn run_read_only_triage_agent(
         WorkerHooks {
             on_start: &|_| Ok(()),
             on_activity: &|_| Ok(()),
+            ..Default::default()
         },
     )
     .context("tier 2 AI triage execution failed")?;

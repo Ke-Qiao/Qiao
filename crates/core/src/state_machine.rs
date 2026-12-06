@@ -1460,7 +1460,7 @@ fn replay_lease_receipt(
     Ok(Some(view))
 }
 
-fn compute_lease_currently_active(conn: &Connection, claim_seq: i64, now_ms: i64) -> Result<bool> {
+pub(crate) fn compute_lease_currently_active(conn: &Connection, claim_seq: i64, now_ms: i64) -> Result<bool> {
     let cancelled: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM qiao_events WHERE kind='run_cancelled')",
         [],

@@ -7,6 +7,7 @@ mod observer;
 mod probes;
 mod process;
 mod proxy;
+mod questions;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use claude::ClaudeToolsProfile;
@@ -16,7 +17,9 @@ pub use discovery::{
 pub use probes::{ProbedAgent, agy_version_supported, parse_cli_version, probe_environment};
 pub use proxy::{ProxyDiagnostic, WorkerProxy};
 use qiao_protocol::activity::Observation;
+use qiao_protocol::questions::QuestionPromptInput;
 pub use qiao_sys::supervisor::ExecutionTimeouts;
+pub use questions::{AskMcpConfig, QuestionResolution};
 use std::{path::Path, time::Duration};
 
 pub const DEFAULT_AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -35,6 +38,7 @@ pub struct ExecutionOptions<'a> {
     pub cache_env: &'a [(String, std::path::PathBuf)],
     pub worker_proxy: Option<&'a WorkerProxy>,
     pub claude_tools_profile: Option<ClaudeToolsProfile>,
+    pub ask_mcp: Option<&'a AskMcpConfig>,
 }
 
 impl Default for ExecutionOptions<'_> {
@@ -47,6 +51,7 @@ impl Default for ExecutionOptions<'_> {
             cache_env: &[],
             worker_proxy: None,
             claude_tools_profile: None,
+            ask_mcp: None,
         }
     }
 }
@@ -113,6 +118,7 @@ pub fn run_cancellable_with_start(
         WorkerHooks {
             on_start,
             on_activity: &|_| Ok(()),
+            ..Default::default()
         },
     )
 }
@@ -120,6 +126,21 @@ pub fn run_cancellable_with_start(
 pub struct WorkerHooks<'a> {
     pub on_start: &'a dyn Fn(u32) -> Result<()>,
     pub on_activity: &'a dyn Fn(&Observation) -> Result<()>,
+    pub is_waiting_for_user: Option<&'a dyn Fn() -> Result<bool>>,
+    pub on_question: Option<&'a dyn Fn(QuestionPromptInput) -> Result<i64>>,
+    pub poll_question: Option<&'a dyn Fn(i64) -> Result<Option<QuestionResolution>>>,
+}
+
+impl Default for WorkerHooks<'_> {
+    fn default() -> Self {
+        Self {
+            on_start: &|_| Ok(()),
+            on_activity: &|_| Ok(()),
+            is_waiting_for_user: None,
+            on_question: None,
+            poll_question: None,
+        }
+    }
 }
 
 /// Observe only normalized activity and reported counters from the task CLI.
@@ -132,7 +153,16 @@ pub fn run_observed(
     cancel: &dyn Fn() -> Result<bool>,
     hooks: WorkerHooks<'_>,
 ) -> Result<String> {
-    run_observed_with_effort(agent, project, instruction, edit, model, None, cancel, hooks)
+    run_observed_with_effort(
+        agent,
+        project,
+        instruction,
+        edit,
+        model,
+        None,
+        cancel,
+        hooks,
+    )
 }
 
 /// Observe normalized activity with optional model and reasoning effort overrides.
@@ -229,6 +259,8 @@ async fn execute(
             &env_proxy
         }
     };
+    // The file guard keeps the per-attempt Claude config alive through child exit.
+    let claude_config;
     let mut cmd = match agent {
         "codex" => {
             codex::command(
@@ -239,14 +271,24 @@ async fn execute(
                 options.reasoning_effort,
                 options.codex_cargo_target_dir,
                 options.cache_env,
+                options.ask_mcp,
                 proxy,
                 cancel,
             )
             .await?
         }
         "claude" => {
-            let mut cmd =
-                claude::command(binary, edit, options.model, options.claude_tools_profile)?;
+            claude_config = options
+                .ask_mcp
+                .map(|ask| claude::ask_config(ask, project))
+                .transpose()?;
+            let mut cmd = claude::command(
+                binary,
+                edit,
+                options.model,
+                options.claude_tools_profile,
+                claude_config.as_ref().map(|file| file.path()),
+            )?;
             // Older run templates accepted Codex-only effort values for Claude.
             if let Some(effort) = options.reasoning_effort
                 && qiao_protocol::CLAUDE_REASONING_EFFORTS.contains(&effort)
@@ -285,7 +327,19 @@ async fn execute(
         instruction.as_bytes()
     };
     let mut observations = observer::Stream::new(agent, project, hooks.on_activity);
-    let output = qiao_sys::supervisor::collect_with_timeouts(
+    if agent == "agy-cli" && (hooks.on_question.is_some() || hooks.poll_question.is_some()) {
+        return agy::interact(
+            &mut cmd,
+            project,
+            input,
+            options.timeouts,
+            cancel,
+            hooks,
+            observations,
+        )
+        .await;
+    }
+    let output = qiao_sys::supervisor::collect_with_hooks(
         &mut cmd,
         project,
         input,
@@ -293,6 +347,7 @@ async fn execute(
         cancel,
         Some(hooks.on_start),
         Some(&mut |line| observations.line(line)),
+        hooks.is_waiting_for_user,
     )
     .await
     .with_context(|| format!("running {agent}"))?;
@@ -347,6 +402,7 @@ fi
                 WorkerHooks {
                     on_start: &|_| panic!("catalog process must not trigger task start"),
                     on_activity: &|_| panic!("catalog must not emit task activity"),
+                    ..Default::default()
                 },
             ))
             .unwrap_err();
@@ -414,7 +470,8 @@ printf "%s\n" "$result"
                                     assert_eq!(reported.replace(Some(pid)), None);
                                     Ok(())
                                 },
-                                on_activity: &|_| Ok(())
+                                on_activity: &|_| Ok(()),
+                                ..Default::default()
                             },
                         ))
                         .unwrap(),
@@ -518,6 +575,7 @@ esac
                         observed.borrow_mut().push(serde_json::to_value(event)?);
                         Ok(())
                     },
+                    ..Default::default()
                 },
             ))?;
             assert_eq!(result, "finished");
@@ -568,6 +626,7 @@ esac
                 WorkerHooks {
                     on_start: &|_| Ok(()),
                     on_activity: &|_| Ok(()),
+                    ..Default::default()
                 },
             )?;
             assert_eq!(reply, "done");
@@ -644,6 +703,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
                 None,
                 None,
                 &[],
+                None,
                 &WorkerProxy::default(),
                 &|| Ok(false),
             ))
@@ -710,6 +770,7 @@ exit "$(cat code)"
                         WorkerHooks {
                             on_start: &|_| Ok(()),
                             on_activity: &|_| Ok(()),
+                            ..Default::default()
                         },
                     ))
                     .unwrap_err();
@@ -762,6 +823,7 @@ exit "$(cat exit-code)"
                         WorkerHooks {
                             on_start: &|_| Ok(()),
                             on_activity: &|_| Ok(()),
+                            ..Default::default()
                         },
                     ))
                     .unwrap_err()
@@ -830,6 +892,7 @@ esac
             WorkerHooks {
                 on_start: &|_| Ok(()),
                 on_activity: &|_| Ok(()),
+                ..Default::default()
             },
         ))?;
         assert_eq!(reply, "ok");
@@ -863,6 +926,7 @@ esac
                 WorkerHooks {
                     on_start: &|_| panic!("invalid effort must not launch codex"),
                     on_activity: &|_| Ok(()),
+                    ..Default::default()
                 },
             ))
             .unwrap_err();
@@ -909,6 +973,7 @@ esac
             WorkerHooks {
                 on_start: &|_| Ok(()),
                 on_activity: &|_| Ok(()),
+                ..Default::default()
             },
         ))?;
         assert_eq!(reply, "ok");
@@ -930,10 +995,14 @@ esac
             WorkerHooks {
                 on_start: &|_| Ok(()),
                 on_activity: &|_| Ok(()),
+                ..Default::default()
             },
         ))?;
         assert_eq!(reply, "ok");
-        assert_eq!(fs::metadata(&cache_dir)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(&cache_dir)?.permissions().mode() & 0o777,
+            0o700
+        );
         let args = fs::read_to_string(home.path().join("observed-args"))?;
         let expected_root = format!(
             "sandbox_workspace_write.writable_roots=[{}]",
@@ -959,6 +1028,7 @@ esac
             WorkerHooks {
                 on_start: &|_| Ok(()),
                 on_activity: &|_| Ok(()),
+                ..Default::default()
             },
         ))?;
         assert_eq!(reply, "ok");
@@ -984,6 +1054,7 @@ esac
                 WorkerHooks {
                     on_start: &|_| Ok(()),
                     on_activity: &|_| Ok(()),
+                    ..Default::default()
                 },
             ))
             .unwrap_err();

@@ -1,3 +1,5 @@
+mod ask;
+pub use ask::serve_ask;
 mod coding;
 pub mod library;
 pub mod sessions;
@@ -150,14 +152,14 @@ impl Worker {
         }
     }
 
-    fn with_receipt(
+    fn with_receipt<T>(
         &self,
         run: Option<&str>,
         id: i64,
         token: &str,
         read_only: bool,
-        action: impl FnOnce(&mut Inbox) -> Result<Value>,
-    ) -> Result<Value> {
+        action: impl FnOnce(&mut Inbox) -> Result<T>,
+    ) -> Result<T> {
         match &self.backend {
             Backend::Fixed { writer, reader } => {
                 ensure!(run.is_none(), "omit run for a fixed inbox");
@@ -278,7 +280,7 @@ pub fn serve(db: &Path, agent: &str) -> Result<()> {
             reader: Mutex::new(Inbox::open_read_only(db)?),
         },
         name: "qiao-inbox",
-        tool_router: Worker::inbox_tools(),
+        tool_router: Worker::inbox_tools() + Worker::question_tools(),
     };
     serve_worker(worker, agent, SessionRegistry::for_database(db)?)
 }
@@ -307,6 +309,7 @@ pub fn smoke(binary: &Path, args: &[String]) -> Result<Vec<String>> {
                     .collect();
                 names.sort();
                 for expected in [
+                    "ask_user",
                     "claim_task",
                     "complete_task",
                     "preview_plan",

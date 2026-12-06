@@ -90,6 +90,7 @@ fn unified_library_discovers_claims_previews_and_delivers_for_custom_roles() -> 
     assert_eq!(
         names,
         [
+            "ask_user",
             "claim_code",
             "claim_task",
             "code_status",
@@ -417,7 +418,7 @@ fn legacy_coding_library_keeps_its_catalog_and_registers_once_after_handshake() 
         .clone();
     let mut names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["claim_code", "code_status", "finish_code"]);
+    assert_eq!(names, ["ask_user", "claim_code", "code_status", "finish_code"]);
     host.request("tools/list", json!({"_meta":meta}));
     let live = sessions::list_library(tmp.path())?;
     assert_eq!(live.len(), 1);
@@ -446,7 +447,7 @@ fn legacy_mcp_host_claims_completes_and_disconnects() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names, ["claim_task", "complete_task", "preview_plan"]);
+    assert_eq!(names, ["ask_user", "claim_task", "complete_task", "preview_plan"]);
     let claim = host.request("tools/call", json!({"name":"claim_task","arguments":{}}));
     let task = &claim["result"]["structuredContent"]["task"];
     assert_eq!(task["id"], expected.id);

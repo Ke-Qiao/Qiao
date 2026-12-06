@@ -168,6 +168,17 @@ pub(super) enum Operation {
         start_driver: bool,
     },
     Snapshot,
+    Questions {
+        #[serde(default)]
+        task: Option<i64>,
+    },
+    AnswerQuestion {
+        question_id: i64,
+        #[serde(default)]
+        answers: Vec<qiao_protocol::questions::QuestionAnswer>,
+        #[serde(default)]
+        skipped: bool,
+    },
     Status {
         #[serde(alias = "id")]
         task: Option<i64>,
@@ -527,6 +538,10 @@ fn default_true() -> bool {
 
 pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
     Ok(match op {
+        Operation::Questions { task } => to_value(Inbox::open_read_only(db)?.list_questions(task)?)?,
+        Operation::AnswerQuestion { question_id, answers, skipped } => {
+            to_value(backend::answer_question(db, question_id, answers, skipped)?)?
+        }
         Operation::ContextCapsule => to_value(Inbox::open_read_only(db)?.context_capsule()?)?,
         Operation::PlaybookRead { project } => to_value(crate::playbook::show(&project)?)?,
         Operation::PlaybookDistill {

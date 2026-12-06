@@ -1,4 +1,4 @@
-//! A run journal contains identifiers and state changes only. A snapshot is
+//! The operator journal records state changes and optional event metadata. A snapshot is
 //! stamped when a legacy database is migrated, not when the task last changed.
 
 use crate::Inbox;
@@ -13,6 +13,16 @@ pub struct RunEvent {
     pub kind: String,
     pub status: String,
     pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
+
+pub(crate) fn has_event_payload(conn: &rusqlite::Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('qiao_events') WHERE name='payload_json')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
@@ -65,10 +75,16 @@ impl Inbox {
         if !self.has_journal()? {
             return Ok(Vec::new());
         }
-        let mut stmt=self.conn.prepare(
-            "SELECT seq,task_id,kind,status,timestamp FROM qiao_events WHERE seq>?1 ORDER BY seq LIMIT ?2",
-        )?;
-        Ok(stmt
+        let tx = self.conn.unchecked_transaction()?;
+        let payload = if has_event_payload(&tx)? {
+            "payload_json"
+        } else {
+            "NULL"
+        };
+        let mut stmt = tx.prepare(&format!(
+            "SELECT seq,task_id,kind,status,timestamp,{payload} FROM qiao_events WHERE seq>?1 ORDER BY seq LIMIT ?2"
+        ))?;
+        let events = stmt
             .query_map(params![after, limit as i64], |r| {
                 Ok(RunEvent {
                     seq: r.get(0)?,
@@ -76,9 +92,13 @@ impl Inbox {
                     kind: r.get(2)?,
                     status: r.get(3)?,
                     timestamp: r.get(4)?,
+                    payload: crate::inbox::json_column(r, 5)?,
                 })
             })?
-            .collect::<rusqlite::Result<_>>()?)
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        tx.commit()?;
+        Ok(events)
     }
 
     pub fn is_cancelled(&self) -> Result<bool> {

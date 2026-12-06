@@ -213,6 +213,23 @@ pub(crate) fn has_table(conn: &Connection, table: &str) -> Result<bool> {
     )?)
 }
 
+pub(crate) fn json_column<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(index)?
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()
+}
+
 pub(crate) fn has_task_contracts(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qiao_task_contracts')",
@@ -350,13 +367,17 @@ impl Inbox {
         // Reopening a current database does not acquire a migration write lock.
         if schema_version(&db)? == (APP_ID, SCHEMA_VERSION)
             && has_table(&db, "qiao_attempt_details")?
+            && has_table(&db, "qiao_task_questions")?
+            && has_table(&db, "qiao_task_question_owners")?
         {
+            crate::questions::reconcile_on_open(&db)?;
             return Ok(Self { conn: db });
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (app_id, version) = schema_version(&tx)?;
         if (app_id, version) == (APP_ID, SCHEMA_VERSION) {
             crate::retry::install_attempt_tracking(&tx)?;
+            crate::questions::migrate(&tx)?;
             tx.commit()?;
             return Ok(Self { conn: db });
         }
@@ -372,6 +393,7 @@ impl Inbox {
             }
             crate::state_machine::migrate_v5(&tx, Some(&path))?;
             crate::retry::install_attempt_tracking(&tx)?;
+            crate::questions::migrate(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(Self { conn: db });
@@ -421,6 +443,7 @@ impl Inbox {
         crate::models::migrate(&tx)?;
         crate::state_machine::migrate_v5(&tx, Some(&path))?;
         crate::retry::install_attempt_tracking(&tx)?;
+        crate::questions::migrate(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self { conn: db })
@@ -828,6 +851,7 @@ impl Inbox {
             "INSERT OR IGNORE INTO qiao_task_cancellations VALUES(?1,?2)",
             params![id, attempt],
         )?;
+        crate::questions::cancel_for_attempt(&tx, id, attempt)?;
         tx.commit()?;
         Ok(())
     }

@@ -8,6 +8,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
+/// Guidance shared by standalone plans, subsequent turns and dispatch planners.
+pub const PLANNING_QUESTION_GUIDANCE: &str = r#"请求和仓库无法解答影响需求、架构或方向的关键问题时才提问。每轮 1–4 题，每题 2–5 个选项并标出推荐项。界面自带“其他”。最多两轮。使用 ask_user 工具；AGY CLI 也可以单独输出如下 JSON 块并等待回答。
+```qiao-questions
+{"title":"交付目标","questions":[{"id":"scope","question":"首版交付什么？","options":[{"label":"试点版","recommended":true},{"label":"完整版本"}]}]}
+```
+信息足够时直接输出最终方案或要求的派单 JSON。"#;
+
 const USER_REQUEST: &str = "\n\nUser request\n";
 const HISTORY_TURNS: usize = 8;
 const EXCERPT_BYTES: usize = 4096;
@@ -152,7 +159,7 @@ fn conversation_instruction(
     policy: &ExportPolicy,
 ) -> Result<String> {
     let mut prompt = format!(
-        "Task [{key}]\n继续上一轮自由规划对话，结合历史上下文回应用户的补充说明并输出更新后的完整方案。\n\nConversation history"
+        "Task [{key}]\n继续上一轮自由规划对话，结合历史上下文回应用户的补充说明并输出更新后的完整方案。\n{PLANNING_QUESTION_GUIDANCE}\n\nConversation history"
     );
     let history_budget = limit
         .checked_sub(prompt.len() + USER_REQUEST.len() + message.len())

@@ -148,6 +148,7 @@ pub fn mediate_delivery_conflict(req: &MediationRequest<'_>) -> Result<Mediation
         WorkerHooks {
             on_start: &|_| Ok(()),
             on_activity: &|_| Ok(()),
+            ..Default::default()
         },
     )
     .with_context(|| {

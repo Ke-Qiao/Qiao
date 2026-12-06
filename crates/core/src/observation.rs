@@ -127,6 +127,9 @@ fn public_kind(raw: &str) -> &str {
         "snapshot"
         | "task_created"
         | "task_status"
+        | "question_asked"
+        | "question_answered"
+        | "question_cancelled"
         | "run_cancelled"
         | "model_selected"
         | "model_policy_changed"
@@ -144,6 +147,8 @@ fn public_kind(raw: &str) -> &str {
 
 fn public_status(kind: &str, raw: &str) -> Option<String> {
     match raw {
+        "pending" if kind == "question_asked" => Some(raw.into()),
+        "answered" | "skipped" if kind == "question_answered" => Some(raw.into()),
         "queued" | "claimed" | "completed" | "failed" | "blocked" | "cancelled" | "approved"
         | "manual" | "automatic" | "info" | "warning" | "action_needed" => Some(raw.into()),
         "max_revisions" | "max_tokens" | "usage_unknown"

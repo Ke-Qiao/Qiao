@@ -13,6 +13,7 @@ pub(super) struct Stream<'a> {
     pending: BTreeMap<String, Tool>,
     report: &'a dyn Fn(&Observation) -> Result<()>,
     terminal: bool,
+    agy_prior_usage: Option<TokenUsage>,
 }
 
 impl<'a> Stream<'a> {
@@ -27,11 +28,19 @@ impl<'a> Stream<'a> {
             pending: BTreeMap::new(),
             report,
             terminal: false,
+            agy_prior_usage: None,
         }
     }
 
     pub(super) fn terminal_seen(&self) -> bool {
         self.terminal
+    }
+
+    // AGY emits a separate result for each stream-json turn. Only the final
+    // observation may close the task, and its counters cover all reported turns.
+    pub(super) fn agy_question_turn(&mut self, result: &Value) {
+        let usage = reported_usage("agy-cli", &result["usage"]);
+        self.agy_prior_usage = combined_usage(self.agy_prior_usage, usage);
     }
 
     pub(super) fn line(&mut self, bytes: &[u8]) -> Result<()> {
@@ -170,7 +179,10 @@ impl<'a> Stream<'a> {
             } else {
                 &event
             };
-            reported_usage(self.agent, &terminal["usage"])
+            combined_usage(
+                self.agy_prior_usage,
+                reported_usage(self.agent, &terminal["usage"]),
+            )
         } else {
             None
         };
@@ -181,6 +193,19 @@ impl<'a> Stream<'a> {
             detail: tool.detail,
         })
     }
+}
+
+fn combined_usage(prior: Option<TokenUsage>, current: Option<TokenUsage>) -> Option<TokenUsage> {
+    let (Some(a), Some(b)) = (prior, current) else {
+        return prior.or(current);
+    };
+    let add = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
+    Some(TokenUsage {
+        input_tokens: add(a.input_tokens, b.input_tokens),
+        output_tokens: add(a.output_tokens, b.output_tokens),
+        cache_read_tokens: add(a.cache_read_tokens, b.cache_read_tokens),
+        cache_write_tokens: add(a.cache_write_tokens, b.cache_write_tokens),
+    })
 }
 
 #[derive(Clone, Default)]

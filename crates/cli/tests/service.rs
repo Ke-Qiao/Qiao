@@ -17,6 +17,259 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn question_input() -> Value {
+    json!({"title":"Release audience","questions":[{"id":"scope","question":"Who gets access?",
+        "options":[{"label":"Pilot","recommended":true},{"label":"Everyone"}]}]})
+}
+
+fn send_question(host: &mut mcp::Host, arguments: Value) {
+    host.send(json!({"jsonrpc":"2.0","id":27,"method":"tools/call",
+        "params":{"name":"ask_user","arguments":arguments}}));
+}
+
+#[test]
+fn mcp_ask_waits_for_ipc_answer_on_the_same_claim() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("run.sqlite");
+    let mut inbox = Inbox::open(&db)?;
+    let id = inbox.enqueue("codex", "Plan a release")?.id;
+    let claim = inbox.claim_attempt("codex", id, 1)?.unwrap();
+    let mut host = mcp::Host::spawn(
+        Command::new(env!("CARGO_BIN_EXE_qiao"))
+            .args(["mcp-ask", "--db"])
+            .arg(&db)
+            .args([
+                "--task",
+                &id.to_string(),
+                "--attempt",
+                "1",
+                "--token",
+                claim.token.as_deref().unwrap(),
+            ]),
+    );
+    host.initialize("native-test");
+    let catalog = host.request("tools/list", json!({}))["result"]["tools"].clone();
+    let tools = catalog.as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "ask_user");
+    let mut invalid = question_input();
+    invalid["token"] = json!("override");
+    assert!(host.call("ask_user", invalid).is_err());
+
+    send_question(&mut host, question_input());
+    wait_for(|| inbox.has_pending_question(id, 1))?;
+    let cards = request(&db, json!({"op":"questions","task":id}))?;
+    let card = &cards[0];
+    let question_id = card["id"].as_i64().unwrap();
+    assert_eq!(card["task_id"], id);
+    assert_eq!(card["attempt"], 1);
+    assert_eq!(card["status"], "pending");
+    assert_eq!(card["allow_skip"], true);
+    assert!(card.get("answers").is_none());
+    assert_eq!(
+        request(&db, json!({"op":"snapshot"}))?["pending_questions"],
+        cards
+    );
+    assert_eq!(inbox.get(id)?.status, "claimed");
+    assert!(matches!(
+        host.receive(Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    let answers =
+        json!([{"question_id":"scope","selected_labels":["Pilot"],"custom_text":"Internal staff"}]);
+    let started = Instant::now();
+    let updated = request(
+        &db,
+        json!({"op":"answer_question","question_id":question_id,"answers":answers}),
+    )?;
+    let reply = host.receive(Duration::from_secs(1))?;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(reply["id"], 27);
+    let content = &reply["result"]["structuredContent"];
+    assert_eq!(content["question_id"], question_id);
+    assert_eq!(content["status"], "answered");
+    assert_eq!(content["answers"], answers);
+    assert!(content["summary"].as_str().unwrap().contains("Pilot"));
+    assert_eq!(updated["answers"], answers);
+    assert!(updated["answered_at_ms"].is_i64());
+    assert_eq!(request(&db, json!({"op":"questions"}))?, json!([updated]));
+    assert_eq!(
+        request(&db, json!({"op":"snapshot"}))?["pending_questions"],
+        json!([])
+    );
+    assert!(
+        request(
+            &db,
+            json!({"op":"answer_question","question_id":question_id,"skipped":true})
+        )
+        .is_err()
+    );
+    assert_eq!(inbox.get(id)?.status, "claimed");
+    host.close();
+    Ok(())
+}
+
+#[test]
+fn external_ask_user_checks_role_and_receipt_and_propagates_skip_and_cancel() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("run.sqlite");
+    let mut inbox = Inbox::open(&db)?;
+    let id = inbox.enqueue("planner", "Draft a plan")?.id;
+    let mut host = mcp::Host::start_as(&db, "planner");
+    host.initialize("external-test");
+    let claim = host.call("claim_task", json!({}))?;
+    let mut args = question_input();
+    args["id"] = json!(id);
+    args["token"] = claim["task"]["token"].clone();
+
+    let mut other = mcp::Host::start_as(&db, "another-role");
+    other.initialize("external-wrong-role");
+    assert!(other.call("ask_user", args.clone()).is_err());
+    other.close();
+
+    send_question(&mut host, args.clone());
+    wait_for(|| inbox.has_pending_question(id, 1))?;
+    host.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":27,"reason":"Withdraw this question"}}));
+    wait_for(|| Ok(!inbox.has_pending_question(id, 1)?))?;
+    assert_eq!(inbox.list_questions(Some(id))?[0].status, "cancelled");
+
+    send_question(&mut host, args.clone());
+    wait_for(|| inbox.has_pending_question(id, 1))?;
+    let first = inbox.pending_questions()?.remove(0);
+    request(
+        &db,
+        json!({"op":"answer_question","question_id":first.id,"skipped":true}),
+    )?;
+    let reply = host.receive(Duration::from_secs(1))?;
+    assert_eq!(reply["result"]["structuredContent"]["status"], "skipped");
+
+    send_question(&mut host, args);
+    wait_for(|| inbox.has_pending_question(id, 1))?;
+    inbox.cancel_run()?;
+    let reply = host.receive(Duration::from_secs(1))?;
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled")
+    );
+    assert!(inbox.pending_questions()?.is_empty());
+    host.close();
+    Ok(())
+}
+
+#[test]
+fn coding_mcp_ask_user_resumes_its_claimed_worktree() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = project(root.path())?;
+    let db = root.path().join("run.sqlite");
+    let ids = request(
+        &db,
+        json!({"op":"submit","project":repo,"request":"Build a pilot","pipeline":{
+            "nodes":[{"id":"edit","agent":"external","role":"code","instruction":"Implement the release."}]
+        }}),
+    )?;
+    let mut host = mcp::Host::spawn(
+        Command::new(env!("CARGO_BIN_EXE_qiao"))
+            .arg("--db")
+            .arg(&db)
+            .args(["mcp", "--agent", "external", "--coding-work-dir"])
+            .arg(root.path().join("trees")),
+    );
+    host.initialize("code-test");
+    let claim = host.call("claim_code", json!({"id":ids["edit"],"attempt":1}))?;
+    let task = &claim["task"];
+    let id = task["id"].as_i64().context("expected coding claim")?;
+    let mut args = question_input();
+    args["id"] = json!(id);
+    args["token"] = task["token"].clone();
+    send_question(&mut host, args);
+    let inbox = Inbox::open_read_only(&db)?;
+    wait_for(|| inbox.has_pending_question(id, 1))?;
+    let question = inbox.pending_questions()?.remove(0);
+    let answers = json!([{"question_id":"scope","selected_labels":["Pilot"]}]);
+    request(
+        &db,
+        json!({"op":"answer_question","question_id":question.id,"answers":answers}),
+    )?;
+    let reply = host.receive(Duration::from_secs(1))?;
+    assert_eq!(reply["result"]["structuredContent"]["answers"], answers);
+    let state = host.call(
+        "code_status",
+        json!({"id":id,"attempt":1,"token":task["token"]}),
+    )?;
+    assert_eq!(state["status"], "claimed");
+    assert!(std::path::Path::new(claim["worktree"].as_str().unwrap()).is_dir());
+    host.close();
+    Ok(())
+}
+
+#[test]
+fn killed_mcp_ask_releases_its_card_and_same_claim_can_ask_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("run.sqlite");
+    let mut inbox = Inbox::open(&db)?;
+    let id = inbox.enqueue("planner", "Plan a release")?.id;
+    let claim = inbox.claim_attempt("planner", id, 1)?.unwrap();
+    let start = || {
+        let mut host = mcp::Host::spawn(
+            Command::new(env!("CARGO_BIN_EXE_qiao"))
+                .args(["mcp-ask", "--db"])
+                .arg(&db)
+                .args([
+                    "--task",
+                    &id.to_string(),
+                    "--attempt",
+                    "1",
+                    "--token",
+                    claim.token.as_deref().unwrap(),
+                ]),
+        );
+        host.initialize("crash-test");
+        host
+    };
+    let mut first = start();
+    send_question(&mut first, question_input());
+    wait_for(|| inbox.has_pending_question(id, 1))?;
+    let gone = inbox.pending_questions()?.remove(0);
+    first.child.kill()?;
+    first.child.wait()?;
+    assert_eq!(
+        request(&db, json!({"op":"snapshot"}))?["pending_questions"],
+        json!([])
+    );
+    assert_eq!(
+        request(&db, json!({"op":"questions"}))?[0]["status"],
+        "cancelled"
+    );
+    assert!(
+        request(
+            &db,
+            json!({"op":"answer_question","question_id":gone.id,"skipped":true})
+        )
+        .is_err()
+    );
+
+    let mut second = start();
+    send_question(&mut second, question_input());
+    wait_for(|| inbox.has_pending_question(id, 1))?;
+    let next = inbox.pending_questions()?.remove(0);
+    assert!(next.id > gone.id);
+    request(
+        &db,
+        json!({"op":"answer_question","question_id":next.id,"skipped":true}),
+    )?;
+    assert_eq!(
+        second.receive(Duration::from_secs(1))?["result"]["structuredContent"]["status"],
+        "skipped"
+    );
+    second.close();
+    Ok(())
+}
+
 fn wait_for(mut check: impl FnMut() -> Result<bool>) -> Result<()> {
     let start = Instant::now();
     while !check()? {
@@ -180,7 +433,7 @@ fn submit_auto_uses_the_goal_with_or_without_a_project() -> Result<()> {
         r###"#!/bin/sh
 set -eu
 if test "$1" = --version; then echo 1.5.21; exit; fi
-input=$(cat)
+IFS= read -r input
 case "$input" in
     *"Dispatch result contract"*)
         case "$input" in

@@ -18,6 +18,7 @@ pub mod observation;
 pub mod operator_steering;
 pub mod pipeline;
 pub mod quarantine;
+pub mod questions;
 pub mod radar;
 pub mod retry;
 pub mod review;
@@ -28,6 +29,7 @@ pub mod state_machine;
 pub mod view;
 pub mod write_scope;
 
+pub use conversation::PLANNING_QUESTION_GUIDANCE;
 pub use events::RunEvent;
 pub use inbox::{Inbox, Task};
 pub use review::Approval;
