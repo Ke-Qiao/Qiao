@@ -37,6 +37,49 @@ fn open_regular_nonblocking(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
+/// Append a /dev/fd argument for a checked input file. A subsequent rename or
+/// symlink replacement cannot redirect the child to another file.
+#[cfg(target_os = "macos")]
+pub fn add_regular_file_argument(
+    command: &mut std::process::Command,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    let file = open_regular_nonblocking(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "expected a regular file at {}",
+        path.display()
+    );
+    ensure!(
+        metadata.len() <= max_bytes,
+        "input file exceeds {max_bytes} bytes"
+    );
+    // A host may start with a standard descriptor closed. File::try_clone
+    // duplicates above the standard descriptors before Command sets up stdio.
+    let file = if file.as_raw_fd() <= 2 {
+        file.try_clone()?
+    } else {
+        file
+    };
+    command.arg(format!("/dev/fd/{}", file.as_raw_fd()));
+    // SAFETY: the closure owns the open file through spawn. After fork it only
+    // reads descriptor flags and clears close-on-exec for this one descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            let fd = file.as_raw_fd();
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn open_regular_nonblocking(path: &Path) -> Result<File> {
     use std::os::windows::io::AsRawHandle;
@@ -89,6 +132,31 @@ pub fn create_private_dir_all(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inherited_file_argument_retains_the_checked_file() -> Result<()> {
+        use std::{
+            os::unix::fs::symlink,
+            process::{Command, Stdio},
+        };
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("info");
+        let replacement = tmp.path().join("replacement");
+        fs::write(&path, b"checked")?;
+        fs::write(&replacement, b"other")?;
+        let mut cmd = Command::new("/bin/cat");
+        cmd.stdin(Stdio::null()).stderr(Stdio::null());
+        assert!(add_regular_file_argument(&mut cmd, &path, 3).is_err());
+        add_regular_file_argument(&mut cmd, &path, 7)?;
+        fs::remove_file(&path)?;
+        symlink(replacement, &path)?;
+        assert!(add_regular_file_argument(&mut cmd, &path, 7).is_err());
+        let output = cmd.output()?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"checked");
+        Ok(())
+    }
 
     #[test]
     fn bounded_read_accepts_regular_files_and_rejects_oversized_or_symlinked_targets() -> Result<()>

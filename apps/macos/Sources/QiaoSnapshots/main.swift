@@ -357,6 +357,13 @@ MainActor.assumeIsolated {
             render("17-external-session-\(suffix)", size: size, dark: dark) { QiaoRootView(store: store, ui: ui) }
             UserDefaults.standard.removeObject(forKey: DemoData.externalSessionsExpandedKey)
         }
+        // 18. Magpie-style Agent Settings window (active native CLIs + MCP hosts + unconfigured + installable)
+        do {
+            let store = DemoData.makeAgentSettingsStore()
+            render("18-settings-agents-\(suffix)", size: CGSize(width: 820, height: 740), dark: dark, window: false) {
+                QiaoSettingsView(store: store, initialCategory: .agents)
+            }
+        }
     }
 
     if baselineDirectory != nil {

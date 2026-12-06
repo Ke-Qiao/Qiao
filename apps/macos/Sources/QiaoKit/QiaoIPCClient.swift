@@ -6,6 +6,37 @@ private struct SimpleOpPayload: Encodable, Sendable {
     let op: String
 }
 
+private struct AgentEnvironmentPayload: Encodable, Sendable {
+    let op = "agent_environment"
+    let library: String?
+    let checkAuth: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, library
+        case checkAuth = "check_auth"
+    }
+}
+
+private struct SetupHostPayload: Encodable, Sendable {
+    let op = "setup_host"
+    let host: String
+    let library: String?
+    let agent: String?
+    let write: Bool
+    let dryRun: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, host, library, agent, write
+        case dryRun = "dry_run"
+    }
+}
+
+private struct RemoveHostSetupPayload: Encodable, Sendable {
+    let op = "remove_host_setup"
+    let host: String
+    let library: String?
+}
+
 private struct HubRequest: Encodable, Sendable {
     let op: String
     let stateDir: String?
@@ -592,6 +623,7 @@ public actor QiaoIPCClient {
     public let databaseURL: URL
     private let catalogConfiguration: ModelCatalogConfiguration
     private let workerProxyConfiguration: WorkerProxyConfiguration
+    private let agentBinaryOverrides: AgentBinaryOverrides
 
     private var process: Process?
     private var stdinHandle: FileHandle?
@@ -605,12 +637,14 @@ public actor QiaoIPCClient {
     public init(
         executableURL: URL, databaseURL: URL,
         catalogConfiguration: ModelCatalogConfiguration = .load(),
-        workerProxyConfiguration: WorkerProxyConfiguration = .launchOverride()
+        workerProxyConfiguration: WorkerProxyConfiguration = .launchOverride(),
+        agentBinaryOverrides: AgentBinaryOverrides = .load()
     ) {
         self.executableURL = executableURL
         self.databaseURL = databaseURL
         self.catalogConfiguration = catalogConfiguration
         self.workerProxyConfiguration = workerProxyConfiguration
+        self.agentBinaryOverrides = agentBinaryOverrides
     }
 
     public func close() {
@@ -631,6 +665,39 @@ public actor QiaoIPCClient {
 
     public func inventory() async throws -> InventoryWire {
         try await call(SimpleOpPayload(op: "inventory"))
+    }
+
+    public func agentEnvironment(library: URL? = nil, checkAuth: Bool = false) async throws -> AgentEnvironmentWire? {
+        try await supportedCall(
+            .agentEnvironment,
+            AgentEnvironmentPayload(library: library?.path(percentEncoded: false), checkAuth: checkAuth)
+        )
+    }
+
+    public func setupHost(
+        _ host: String,
+        library: URL? = nil,
+        agent: String? = nil,
+        write: Bool = false,
+        dryRun: Bool = false
+    ) async throws -> SetupHostResultWire? {
+        try await supportedCall(
+            .setupHost,
+            SetupHostPayload(
+                host: host,
+                library: library?.path(percentEncoded: false),
+                agent: agent,
+                write: write,
+                dryRun: dryRun
+            )
+        )
+    }
+
+    public func removeHostSetup(_ host: String, library: URL? = nil) async throws -> RemoveHostSetupResultWire? {
+        try await supportedCall(
+            .removeHostSetup,
+            RemoveHostSetupPayload(host: host, library: library?.path(percentEncoded: false))
+        )
     }
 
     /// A nil result identifies a helper predating the operation. An empty list is a successful reply.
@@ -1430,7 +1497,8 @@ public actor QiaoIPCClient {
         }
         let proc = Process()
         proc.executableURL = executableURL
-        let environment = catalogConfiguration.environment(inheriting: ProcessInfo.processInfo.environment)
+        let baseWithOverrides = agentBinaryOverrides.environment(inheriting: ProcessInfo.processInfo.environment)
+        let environment = catalogConfiguration.environment(inheriting: baseWithOverrides)
         proc.environment = try workerProxyConfiguration.environment(inheriting: environment)
         proc.arguments = ["--db", databaseURL.path(percentEncoded: false), "api"]
 

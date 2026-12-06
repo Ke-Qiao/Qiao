@@ -1,6 +1,8 @@
 import Foundation
 
 public struct RoleModelPreference: Equatable, Sendable {
+    public static let didChangeNotification = Notification.Name("io.qiao.roleModelPreferenceChanged")
+
     public var model: String?
     public var effort: String?
 
@@ -32,6 +34,9 @@ public struct RoleModelPreference: Equatable, Sendable {
         let key = "io.qiao.modelPreference." + agent
         if entry.isEmpty { defaults.removeObject(forKey: key) }
         else { defaults.set(entry, forKey: key) }
+        if defaults === UserDefaults.standard {
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: agent)
+        }
     }
 }
 

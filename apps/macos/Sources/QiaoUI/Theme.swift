@@ -89,8 +89,16 @@ enum RoleStyle {
     static func tint(_ agent: String) -> Color {
         switch agent {
         case "agy", "agy-cli": return .indigo
-        case "claude": return .orange
-        case "codex": return .teal
+        case "claude", "claude-desktop": return .orange
+        case "codex", "codex-mcp": return .teal
+        case "cursor", "cursor-cli": return .cyan
+        case "gemini-cli": return .blue
+        case "opencode": return .mint
+        case "deepseek-harness": return .blue
+        case "hermes": return .purple
+        case "grok": return .gray
+        case "pi": return .pink
+        case "deveco-code": return .green
         case "integrator": return .green
         default: return .gray
         }
@@ -100,7 +108,18 @@ enum RoleStyle {
         switch agent {
         case "agy", "agy-cli": return "sparkle"
         case "claude": return "chevron.left.forwardslash.chevron.right"
+        case "claude-desktop": return "desktopcomputer"
         case "codex": return "terminal"
+        case "codex-mcp": return "cable.connector"
+        case "cursor": return "cursorarrow.rays"
+        case "cursor-cli": return "terminal"
+        case "gemini-cli": return "sparkles"
+        case "opencode": return "curlybraces"
+        case "deepseek-harness": return "cpu"
+        case "hermes": return "bolt.horizontal.circle"
+        case "grok": return "slash.circle"
+        case "pi": return "command"
+        case "deveco-code": return "square.stack.3d.up"
         case "integrator": return "arrow.triangle.merge"
         case "aider": return "wrench.adjustable"
         default: return "person.crop.circle"
@@ -112,7 +131,18 @@ enum RoleStyle {
         case "agy-cli": return "AGY CLI"
         case "agy": return "AGY"
         case "claude": return "Claude"
+        case "claude-desktop": return "Claude Desktop"
         case "codex": return "Codex"
+        case "codex-mcp": return "Codex MCP"
+        case "cursor": return "Cursor"
+        case "cursor-cli": return "Cursor CLI"
+        case "gemini-cli": return "Gemini CLI"
+        case "opencode": return "OpenCode"
+        case "deepseek-harness": return "DeepSeek Harness"
+        case "hermes": return "Hermes Agent"
+        case "grok": return "Grok Build"
+        case "pi": return "Pi"
+        case "deveco-code": return "DevEco Code"
         case "integrator": return "集成器"
         case "aider": return "Aider"
         default: return agent
@@ -123,6 +153,7 @@ enum RoleStyle {
         switch adapter {
         case "native": return "本机 CLI"
         case "mcp": return "MCP 代理"
+        case "mcp_host": return "MCP 宿主"
         case "builtin": return "内置"
         case "discovery_only": return "仅发现"
         default: return adapter

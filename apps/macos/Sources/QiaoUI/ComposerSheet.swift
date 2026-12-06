@@ -186,6 +186,12 @@ struct ComposerSheet: View {
             capsule = initialCapsule
             title = initialTitle
             showsAdvanced = !initialTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !store.isPreview {
+                autoDispatch = DispatchWire(
+                    agents: AgentEnablementConfiguration.load().defaultDispatchAgents(),
+                    maxTasks: DispatchWire.autoDefaults.maxTasks
+                )
+            }
             if appendingTo != nil { singleAgent = "agy" }
             store.templateStore.reload()
 

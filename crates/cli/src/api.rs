@@ -1,6 +1,6 @@
 //! Versioned local IPC for trusted desktop clients. A connection is bound to
 //! one run by the spawning process. Dropping the pipe does not stop a driver.
-use crate::{RunOptions, backend, background, check_log, inventory};
+use crate::{RunOptions, backend, background, check_log, inventory, setup};
 use anyhow::{Context, Result, ensure};
 use qiao_core::{
     Inbox,
@@ -71,6 +71,28 @@ pub(super) enum Operation {
     Recipes { project: Option<PathBuf> },
     Doctor,
     Inventory,
+    AgentEnvironment {
+        #[serde(default)]
+        library: Option<PathBuf>,
+        #[serde(default)]
+        check_auth: bool,
+    },
+    SetupHost {
+        host: setup::Host,
+        #[serde(default)]
+        library: Option<PathBuf>,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        write: bool,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    RemoveHostSetup {
+        host: setup::Host,
+        #[serde(default)]
+        library: Option<PathBuf>,
+    },
     ProjectRuns {
         project: Option<PathBuf>,
         library: Option<PathBuf>,
@@ -529,6 +551,29 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::Recipes { project } => qiao::recipes::list(project.as_deref())?,
         Operation::Doctor => to_value(qiao_agents::discover())?,
         Operation::Inventory => to_value(inventory::inspect(db)?)?,
+        Operation::AgentEnvironment {
+            library,
+            check_auth,
+        } => inventory::agent_environment(Some(db), library.as_deref(), check_auth)?,
+        Operation::SetupHost {
+            host,
+            library,
+            agent,
+            write,
+            dry_run,
+        } => {
+            ensure!(!(write && dry_run), "write and dry_run are mutually exclusive");
+            setup::run(
+                host,
+                crate::library_or_default(library)?,
+                agent,
+                write,
+                dry_run,
+            )?
+        }
+        Operation::RemoveHostSetup { host, library } => {
+            setup::remove(host, &crate::library_or_default(library)?)?
+        }
         Operation::ProjectRuns { project, library } => {
             let library = crate::project_library(project.as_deref(), library)?;
             to_value(crate::project_runs::list(project.as_deref(), &library)?)?

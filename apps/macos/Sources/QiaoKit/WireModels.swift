@@ -932,6 +932,9 @@ public enum BackendCapability: String, CaseIterable, Sendable, Hashable {
     case timeline, analytics
     case exportBundle = "export_bundle"
     case inspectBundle = "inspect_bundle"
+    case agentEnvironment = "agent_environment"
+    case setupHost = "setup_host"
+    case removeHostSetup = "remove_host_setup"
     case coordBrief = "coord_brief"
     case coordStatus = "coord_status"
     case coordCollisions = "coord_collisions"

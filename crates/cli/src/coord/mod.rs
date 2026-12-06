@@ -73,6 +73,9 @@ pub fn register_run_from_db(db: &Path, disable_coord: bool) -> Result<()> {
     let Some(project) = inbox.project()? else {
         return Ok(());
     };
+    if project.workspace_kind != qiao_core::pipeline::WorkspaceKind::Git {
+        return Ok(());
+    }
     let (_, mut store) = open_store(&project.root)?;
     sync_run_record_if_present(&mut store, db)
 }
@@ -89,6 +92,9 @@ pub fn sync_run_record_if_present(store: &mut CoordStore, db: &Path) -> Result<(
     let Some(project) = inbox.project()? else {
         return Ok(());
     };
+    if project.workspace_kind != qiao_core::pipeline::WorkspaceKind::Git {
+        return Ok(());
+    }
     let Some(run_uuid) = inbox.run_uuid()? else {
         return Ok(());
     };

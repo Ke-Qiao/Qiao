@@ -543,6 +543,8 @@ public final class WorkbenchStore {
     public var resolvedExecutableURL: URL?
     public internal(set) var backendVersion: String?
     public internal(set) var environmentInventory: InventoryWire?
+    public var agentEnvironment: AgentEnvironmentWire?
+    public var isProbingAgentEnvironment = false
     public var bannerErrorMessage: String?
 
     public let isPreview: Bool
@@ -672,6 +674,7 @@ public final class WorkbenchStore {
             resetHubClient()
             backendVersion = nil
             environmentInventory = nil
+            agentEnvironment = nil
             discoveredTools = []
         }
         resolvedExecutableURL = located

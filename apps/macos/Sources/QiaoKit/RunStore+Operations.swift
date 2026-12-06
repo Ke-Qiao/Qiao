@@ -12,8 +12,10 @@ public struct RerunDraft: Equatable, Sendable {
 extension WorkbenchStore {
     // MARK: - Environment Diagnostics & Catalog Probing
 
-    public func refreshEnvironmentDiagnostics() async {
+    public func refreshEnvironmentDiagnostics(checkAuth: Bool = false) async {
         guard let bin = resolvedExecutableURL else { return }
+        isProbingAgentEnvironment = true
+        defer { isProbingAgentEnvironment = false }
         let probeDB = storageRootURL.appendingPathComponent("probe-nonexistent.sqlite")
         let client = QiaoIPCClient(executableURL: bin, databaseURL: probeDB)
         defer { Task { await client.close() } }
@@ -21,21 +23,83 @@ extension WorkbenchStore {
         async let library = BackendLocator.diagnosticOutput(from: bin, arguments: ["inventory", "--library", managedRunsRootURL.path])
         async let doctor = client.doctor()
         async let missingReviewReads = client.unavailableReviewReads()
-        let (versionData, libraryData, agents) = await (version, library, try? doctor)
+        async let probedAgents = client.agentEnvironment(library: managedRunsRootURL, checkAuth: checkAuth)
+        let (versionData, libraryData, agents, agentEnv) = await (version, library, try? doctor, try? probedAgents)
         let libraryInventory = libraryData.flatMap { try? JSONDecoder().decode(InventoryWire.self, from: $0) }
         let probedInventory: InventoryWire?
         if let libraryInventory { probedInventory = libraryInventory }
         else { probedInventory = try? await client.inventory() }
         let unavailable = await missingReviewReads
+        let clientUnsupported = await client.unsupportedCapabilities
         guard bin == resolvedExecutableURL else { return }
         backendCapabilities.subtract(unavailable)
+        backendCapabilities.subtract(clientUnsupported)
         backendVersion = versionData.flatMap { data in
             let version = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             return version.isEmpty ? nil : version
         }
         environmentInventory = probedInventory
+        if let agentEnv { agentEnvironment = agentEnv }
         discoveredTools = agents ?? []
         if selectedRun == nil { inventory = probedInventory }
+    }
+
+    public func refreshAgentEnvironment(checkAuth: Bool = false) async {
+        guard !isPreview, let bin = resolvedExecutableURL else { return }
+        isProbingAgentEnvironment = true
+        defer { isProbingAgentEnvironment = false }
+        let probeDB = selectedRun.map { URL(fileURLWithPath: $0.databasePath) }
+            ?? storageRootURL.appendingPathComponent("probe-nonexistent.sqlite")
+        let client = QiaoIPCClient(executableURL: bin, databaseURL: probeDB)
+        defer { Task { await client.close() } }
+        do {
+            if let env = try await client.agentEnvironment(library: managedRunsRootURL, checkAuth: checkAuth) {
+                guard bin == resolvedExecutableURL else { return }
+                agentEnvironment = env
+            }
+        } catch {
+            if bin == resolvedExecutableURL {
+                let unsupported = await client.unsupportedCapabilities
+                backendCapabilities.subtract(unsupported)
+            }
+        }
+    }
+
+    public func setupMCPHost(
+        _ host: String,
+        agent: String? = nil,
+        write: Bool,
+        dryRun: Bool = false
+    ) async throws -> SetupHostResultWire {
+        let bin = try requireExecutable()
+        let probeDB = storageRootURL.appendingPathComponent("probe-nonexistent.sqlite")
+        let client = QiaoIPCClient(executableURL: bin, databaseURL: probeDB)
+        defer { Task { await client.close() } }
+        guard let result = try await client.setupHost(
+            host,
+            library: managedRunsRootURL,
+            agent: agent,
+            write: write,
+            dryRun: dryRun
+        ) else {
+            throw QiaoAPIError(code: "unsupported_operation", message: "请更新 Qiao 后端以支持一键配置 MCP 宿主。")
+        }
+        if write {
+            await refreshEnvironmentDiagnostics()
+        }
+        return result
+    }
+
+    public func removeMCPHostSetup(_ host: String) async throws -> RemoveHostSetupResultWire {
+        let bin = try requireExecutable()
+        let probeDB = storageRootURL.appendingPathComponent("probe-nonexistent.sqlite")
+        let client = QiaoIPCClient(executableURL: bin, databaseURL: probeDB)
+        defer { Task { await client.close() } }
+        guard let result = try await client.removeHostSetup(host, library: managedRunsRootURL) else {
+            throw QiaoAPIError(code: "unsupported_operation", message: "请更新 Qiao 后端以支持移除 MCP 宿主配置。")
+        }
+        await refreshEnvironmentDiagnostics()
+        return result
     }
 
     public func refreshExternalAgentProjects(customRoots: ExternalAgentDiscovery.SearchRoots? = nil, force: Bool = true) async {

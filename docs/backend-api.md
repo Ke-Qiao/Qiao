@@ -22,6 +22,9 @@
 | --- | --- | --- |
 | `doctor` | 无 | 返回 Codex、Claude、AGY CLI（`agy-cli`）的 `[{id,executable}]`。完整工具、登录和运行库诊断见下方的 `qiao doctor` 命令 |
 | `inventory` | 无 | 本机工具、运行绑定的 `project`、执行器 `driver` 及逐角色的任务和 MCP 会话。选择尚未创建的数据库时，可先查看本机工具 |
+| `agent_environment` | 可选 `library`、布尔 `check_auth` | 返回 `{runs,agents}`，含 CLI 与桌面版本、登录状态，以及各 MCP 宿主的配置与在线会话。默认跳过登录检查 |
+| `setup_host` | `host`，可选 `library`、`agent`、布尔 `write`、`dry_run` | 验证 MCP 握手，返回与 `qiao setup` 相同的配置预览、握手结果和 `mcp_setup`。只有 `write:true` 写入宿主配置，不能与 `dry_run:true` 同用 |
+| `remove_host_setup` | `host`，可选 `library` | 从该宿主配置中移除 `qiao`，返回 `{host,config_path,removed,mcp_setup}`。条目或文件不存在时 `removed` 为 false |
 | `project_runs` | 可选 `project`、`library` | 返回运行库中的 `runs`、跳过数量和 `truncated`。传入 `project` 可按项目筛选。排序和字段见「查看运行库」 |
 | `context_capsule` | 无 | 当前运行保存的脱敏会话胶囊。未传入胶囊或旧库中没有胶囊时返回 `null` |
 | `playbook_read` | `project` | 项目守则的 `{path,markdown}`。文件缺失时 `markdown` 为 `null` |
@@ -451,13 +454,17 @@ qiao --db "$DB" create-pr --project "$PROJECT" --task 3 --expect "$COMMIT" --rev
 
 ## 配置宿主与诊断
 
-`setup` 通过 CLI 运行。使用 `qiao setup <agy|claude-desktop|cursor|codex> --library <Runs绝对路径>` 可生成宿主配置并验证 MCP 握手。`--agent <角色>` 可覆盖默认角色。省略 `--library` 时，macOS 使用 `~/Library/Application Support/Qiao/Runs`。
+CLI 和 IPC 均接受 `agy`、`claude-desktop`、`cursor` 和 `codex` 四种宿主名。使用 `qiao setup <宿主> --library <Runs绝对路径>` 可生成宿主配置并验证 MCP 握手。`--agent <角色>` 可覆盖默认角色。省略 `--library` 时，macOS 使用 `~/Library/Application Support/Qiao/Runs`。
 
 | 命令 | 结果 |
 | --- | --- |
 | `qiao setup cursor --library "$RUNS" --dry-run` | 在临时运行库校验工具，返回预览的 `config`、`config_path`、`library` 和 `smoke.tools`。 |
 | `qiao setup cursor --library "$RUNS" --write` | 在选定的私有运行库握手后合并宿主配置，成功时 `written` 为 true。默认调用也在选定库握手，仅 `--write` 写入宿主配置。 |
+| `qiao setup cursor --library "$RUNS" --remove` | 移除 Cursor 配置中的 Qiao 条目，保留其他服务器。可重复执行。`--remove` 与 `--write`、`--dry-run`、`--agent` 互斥。 |
+| `qiao agents --library "$RUNS"` | 与 `agent_environment` 返回同一结构。可加 `--check-auth` 检查 Codex 和 Claude 登录，仅返回状态。可加全局 `--db` 纳入指定数据库的在线会话。 |
 | `qiao doctor --library "$RUNS" --check-auth` | 返回 `tools`、`runs` 和上述 `worker_proxy` 诊断。`tools[]` 分别给出 Codex、Claude、AGY CLI（`agy-cli`）、Git、AGY 的 `id`、`executable`、`desktop_app`、`auth`。可省略的 `--check-auth` 启用本机 CLI 登录探测。`runs` 报告路径、状态及预期权限 `0700`。 |
+
+`agents[]` 按 `native`、`mcp_host` 和 `discovery_only` 排列。每项包含 `id`、`kind`、`executable`、`executable_source`、`cli_version`、`desktop_app`、`desktop_version`、`auth`、`min_version`、`version_supported`、`mcp_host`、`mcp_setup` 和 `sessions`。只有检测到 AGY CLI 版本低于 `1.5.18` 时，`version_supported` 才为 false。MCP 宿主的 `mcp_setup` 给出配置路径、是否已配置、实际命令和角色、运行库匹配情况及读取错误。会话按默认或已配置的角色匹配，按会话 ID 去重。其他工具的 `mcp_setup` 为 `null`，`sessions` 为空数组。
 
 宿主使用 `qiao mcp --agent <角色> --library "$RUNS"` 连接整个运行库。每个运行位于 `$RUNS/<run>/run.sqlite`。一条连接提供以下九项工具。旧的单库 `--db` 和编码库 `--coding-library` 入口仍可使用。[MCP 字段和宿主示例](plugin.md)
 

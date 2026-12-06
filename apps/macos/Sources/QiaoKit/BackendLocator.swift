@@ -84,11 +84,13 @@ public enum BackendLocator {
 
     /// Read a short diagnostic response without blocking the UI or starting a run.
     static func diagnosticOutput(from executable: URL, arguments: [String]) async -> Data? {
-        await Task.detached(priority: .utility) {
+        let overrides = AgentBinaryOverrides.load()
+        return await Task.detached(priority: .utility) {
             let process = Process()
             let output = Pipe()
             process.executableURL = executable
             process.arguments = arguments
+            process.environment = overrides.environment(inheriting: ProcessInfo.processInfo.environment)
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice

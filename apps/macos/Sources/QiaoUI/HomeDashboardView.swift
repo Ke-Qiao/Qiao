@@ -51,6 +51,7 @@ struct HomeDashboardView: View {
     @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     @State private var draft = HomeLaunchDraft()
+    @State private var hasCustomizedDispatch = false
     @State private var showsAdvancedVerification = false
     @State private var isLaunching = false
     @State private var launchError: String?
@@ -116,8 +117,16 @@ struct HomeDashboardView: View {
             if let project = draft.project { ROIDashboardView(store: store, project: project) }
         }
         .onAppear {
+            if !store.isPreview && !hasCustomizedDispatch {
+                draft.dispatch.agents = AgentEnablementConfiguration.load().defaultDispatchAgents()
+            }
             if draft.projectPath == nil, let first = availableProjectPaths.first {
                 draft.selectProject(first, in: store)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AgentEnablementConfiguration.didChangeNotification)) { _ in
+            if !store.isPreview && !hasCustomizedDispatch {
+                draft.dispatch.agents = AgentEnablementConfiguration.load().defaultDispatchAgents()
             }
         }
         .onChange(of: store.externalAgentProjects) { _, updated in
@@ -329,7 +338,13 @@ struct HomeDashboardView: View {
             Divider().opacity(0.6)
 
             if draft.project != nil {
-                AutoDispatchSettings(dispatch: $draft.dispatch)
+                AutoDispatchSettings(dispatch: Binding(
+                    get: { draft.dispatch },
+                    set: {
+                        draft.dispatch = $0
+                        hasCustomizedDispatch = true
+                    }
+                ))
 
                 if store.developerMode {
                     verificationOptions

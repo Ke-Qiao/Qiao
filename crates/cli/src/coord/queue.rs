@@ -48,6 +48,10 @@ pub fn enqueue(req: EnqueueRequest) -> Result<CoordDeliveryEntry> {
     let pinned = inbox
         .project()?
         .context("delivery queue requires a Git project")?;
+    ensure!(
+        pinned.workspace_kind == qiao_core::pipeline::WorkspaceKind::Git,
+        "delivery queue requires a Git project"
+    );
     let project_path = req.project.as_deref().unwrap_or(&pinned.root);
     let target = delivery_ext::Target {
         project: project_path.to_owned(),

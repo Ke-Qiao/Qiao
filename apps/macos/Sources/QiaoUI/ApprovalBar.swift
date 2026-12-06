@@ -151,7 +151,7 @@ struct ApprovalDeliverySheet: View {
         return ApprovalDelivery(mode: mode, targetBranch: branch, message: message, targetDir: targetDir)
     }
     private var canEnqueueDelivery: Bool {
-        !isFolder && (mode == .ffOnly || mode == .squash) && store.backendCapabilities.contains(.coordQueue)
+        !isFolder && !standardGit && (mode == .ffOnly || mode == .squash) && store.backendCapabilities.contains(.coordQueue)
     }
     private var reviewIsCurrent: Bool {
         candidate.isCurrent(in: store)
@@ -240,10 +240,6 @@ struct ApprovalDeliverySheet: View {
                 }
                 if mode == .squash { TextField("提交说明（可选）", text: $message, axis: .vertical).lineLimit(1...4) }
             }
-            if !standardGit { Text(summary).font(.callout).foregroundStyle(.secondary) }
-            if reverified != nil, reviewIsCurrent {
-                Label(standardGit ? "已同步最新内容并通过检查" : "变基复测已通过", systemImage: "checkmark.seal").font(.callout)
-            }
             if canEnqueueDelivery {
                 Picker("队列重放策略", selection: $approvalPolicy) {
                     ForEach(ApprovalPolicyWire.allCases, id: \.self) { policy in
@@ -251,6 +247,10 @@ struct ApprovalDeliverySheet: View {
                     }
                 }
                 .pickerStyle(.menu)
+            }
+            if !standardGit { Text(summary).font(.callout).foregroundStyle(.secondary) }
+            if reverified != nil, reviewIsCurrent {
+                Label(standardGit ? "已同步最新内容并通过检查" : "变基复测已通过", systemImage: "checkmark.seal").font(.callout)
             }
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             if !reviewIsCurrent {

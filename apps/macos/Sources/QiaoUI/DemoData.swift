@@ -351,6 +351,156 @@ public enum DemoData {
             )
         ])
         store.modelCatalogs["codex"] = decode(["agent": "codex", "source": "codex_cli", "models": ["gpt-5.3-codex", "gpt-5.3-codex-mini"]])
+        store.agentEnvironment = demoAgentEnvironment(now: now)
+    }
+
+    public static func makeAgentSettingsStore() -> WorkbenchStore {
+        let store = makeStore(.review)
+        store.modelCatalogs["codex"] = decode(["agent": "codex", "source": "codex_cli", "models": ["gpt-6.2-astra", "gpt-5.3-codex", "gpt-5.3-codex-mini"]])
+        store.modelCatalogs["claude"] = decode(["agent": "claude", "source": "claude_cli", "models": ["claude-opus-4-6", "claude-sonnet-4-5"]])
+        store.modelCatalogs["agy-cli"] = decode(["agent": "agy-cli", "source": "agy_cli", "models": ["gemini-4-neon-high", "gemini-4-argon"]])
+        return store
+    }
+
+    private static func demoAgentEnvironment(now: Date) -> AgentEnvironmentWire {
+        let onlineSession = session(now: now)
+        let runsPath = "/Users/ke-qiao/Library/Application Support/Qiao/Runs"
+        return AgentEnvironmentWire(
+            runs: RunsDiagnosticWire(path: runsPath, status: "ok", mode: "0700", expectedMode: "0700"),
+            agents: [
+                AgentEnvironmentItemWire(
+                    id: "codex",
+                    kind: "native",
+                    executable: "/Users/ke-qiao/.local/bin/codex",
+                    executableSource: "local_bin",
+                    cliVersion: "0.173.0-alpha.4.1",
+                    desktopApp: "/Applications/Codex.app",
+                    desktopVersion: "26.1123.101703",
+                    auth: "authenticated"
+                ),
+                AgentEnvironmentItemWire(
+                    id: "claude",
+                    kind: "native",
+                    executable: "/Users/ke-qiao/Library/Application Support/Claude/claude-code/2.1.331/5cdc5c10ac5c/claude.app/Contents/MacOS/claude",
+                    executableSource: "claude_desktop",
+                    cliVersion: "2.1.331",
+                    desktopApp: "/Applications/Claude.app",
+                    desktopVersion: "7.37095.0",
+                    auth: "authenticated"
+                ),
+                AgentEnvironmentItemWire(
+                    id: "agy-cli",
+                    kind: "native",
+                    executable: "/Users/ke-qiao/.local/bin/agy",
+                    executableSource: "local_bin",
+                    cliVersion: "1.5.23",
+                    desktopApp: "/Applications/Antigravity.app",
+                    desktopVersion: "2.38.0",
+                    auth: "host_managed",
+                    minVersion: "1.5.18",
+                    versionSupported: true
+                ),
+                AgentEnvironmentItemWire(
+                    id: "agy",
+                    kind: "mcp_host",
+                    executable: "/Users/ke-qiao/.local/bin/agy",
+                    executableSource: "local_bin",
+                    cliVersion: "1.5.23",
+                    desktopApp: "/Applications/Antigravity.app",
+                    desktopVersion: "2.38.0",
+                    auth: "host_managed",
+                    mcpHost: "agy",
+                    mcpSetup: MCPHostSetupStatusWire(
+                        host: "agy",
+                        defaultRole: "agy",
+                        configPath: "/Users/ke-qiao/.gemini/config/mcp_config.json",
+                        configExists: true,
+                        configured: true,
+                        configuredRole: "agy",
+                        configuredLibrary: runsPath,
+                        configuredBinary: "/usr/local/bin/qiao",
+                        libraryMatches: true
+                    ),
+                    sessions: [onlineSession]
+                ),
+                AgentEnvironmentItemWire(
+                    id: "cursor",
+                    kind: "mcp_host",
+                    executable: "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+                    executableSource: "app_bundle",
+                    cliVersion: "3.23.12",
+                    desktopApp: "/Applications/Cursor.app",
+                    desktopVersion: "3.23.12",
+                    auth: "not_applicable",
+                    mcpHost: "cursor",
+                    mcpSetup: MCPHostSetupStatusWire(
+                        host: "cursor",
+                        defaultRole: "cursor",
+                        configPath: "/Users/ke-qiao/.cursor/mcp.json",
+                        configExists: false,
+                        configured: false
+                    )
+                ),
+                AgentEnvironmentItemWire(
+                    id: "claude-desktop",
+                    kind: "mcp_host",
+                    desktopApp: "/Applications/Claude.app",
+                    desktopVersion: "7.37095.0",
+                    auth: "not_applicable",
+                    mcpHost: "claude-desktop",
+                    mcpSetup: MCPHostSetupStatusWire(
+                        host: "claude-desktop",
+                        defaultRole: "claude-desktop",
+                        configPath: "/Users/ke-qiao/Library/Application Support/Claude/claude_desktop_config.json",
+                        configExists: true,
+                        configured: false
+                    )
+                ),
+                AgentEnvironmentItemWire(
+                    id: "codex-mcp",
+                    kind: "mcp_host",
+                    executable: "/Users/ke-qiao/.local/bin/codex",
+                    executableSource: "local_bin",
+                    cliVersion: "0.173.0-alpha.4.1",
+                    desktopApp: "/Applications/Codex.app",
+                    desktopVersion: "26.1123.101703",
+                    auth: "not_applicable",
+                    mcpHost: "codex",
+                    mcpSetup: MCPHostSetupStatusWire(
+                        host: "codex",
+                        defaultRole: "codex-mcp",
+                        configPath: "/Users/ke-qiao/.codex/config.toml",
+                        configExists: true,
+                        configured: false
+                    )
+                ),
+                AgentEnvironmentItemWire(
+                    id: "deepseek-harness",
+                    kind: "discovery_only",
+                    desktopApp: "/Applications/DeepSeek Harness.app",
+                    desktopVersion: "0.2.0-rc.2"
+                ),
+                AgentEnvironmentItemWire(
+                    id: "hermes",
+                    kind: "discovery_only",
+                    executable: "/Users/ke-qiao/.local/bin/hermes",
+                    executableSource: "local_bin"
+                ),
+                AgentEnvironmentItemWire(
+                    id: "grok",
+                    kind: "discovery_only",
+                    executable: "/Users/ke-qiao/.local/bin/grok",
+                    executableSource: "local_bin",
+                    cliVersion: "1.0.92"
+                ),
+                AgentEnvironmentItemWire(id: "aider", kind: "discovery_only"),
+                AgentEnvironmentItemWire(id: "gemini-cli", kind: "discovery_only"),
+                AgentEnvironmentItemWire(id: "opencode", kind: "discovery_only"),
+                AgentEnvironmentItemWire(id: "cursor-cli", kind: "discovery_only"),
+                AgentEnvironmentItemWire(id: "pi", kind: "discovery_only"),
+                AgentEnvironmentItemWire(id: "deveco-code", kind: "discovery_only")
+            ]
+        )
     }
 
     private static func fillRunning(_ store: WorkbenchStore, now: Date) {

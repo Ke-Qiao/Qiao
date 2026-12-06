@@ -211,6 +211,9 @@ impl Run {
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let db = dir.join("run.sqlite");
         let mut pending = git::project_for_run(&self.project, &db)?;
+        let project_root = pending.project.root.clone();
+        let is_git_project =
+            pending.project.workspace_kind == qiao_core::pipeline::WorkspaceKind::Git;
         let work = if let Some(root) = work_root {
             let parent = root.join(&name);
             fs::DirBuilder::new()
@@ -223,7 +226,7 @@ impl Run {
         };
         let mut opts = RunOptions {
             visual: cfg.visual,
-            project: Some(pending.project.root.clone()),
+            project: Some(project_root),
             work_dir: Some(work),
             check: check.map(|c| c.argv()).unwrap_or_default(),
             checks: cfg.checks,
@@ -262,6 +265,7 @@ impl Run {
         if !self.no_coord
             && let Some(parent_uuid) = self.depends_on_run.as_deref()
         {
+            ensure!(is_git_project, "--depends-on-run requires a Git project");
             let (mode, oid) = backend::resolve_parent_dep_for_submit(
                 &mut pending.project,
                 parent_uuid,
@@ -269,9 +273,7 @@ impl Run {
             )?;
             parent_dep_record = Some((parent_uuid.to_owned(), mode, oid));
         }
-        if !self.no_coord
-            && flow.coordination_context.is_none()
-        {
+        if !self.no_coord && is_git_project && flow.coordination_context.is_none() {
             let preds: Vec<String> = self
                 .depends_on_run
                 .as_deref()
@@ -289,7 +291,7 @@ impl Run {
         pending.persist();
         if self.no_coord {
             qiao_core::Inbox::open(&db)?.set_coord_opt_out()?;
-        } else {
+        } else if is_git_project {
             if relation_mode != qiao_protocol::coordination::RunRelationMode::Independent
                 || self.alternative_group.is_some()
             {
