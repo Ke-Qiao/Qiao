@@ -67,9 +67,10 @@ fn all_setup_hosts_emit_and_merge_runnable_configs_in_private_test_home() -> Res
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         assert!(tools.contains(&"list_runs"));
         assert!(tools.contains(&"claim_code"));
+        assert!(tools.contains(&"ask_user"));
         assert!(tools.contains(&"get_project_board"));
         assert!(!path.exists());
         if host == "agy" {
