@@ -55,6 +55,13 @@ pub enum CommandLine {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Inspect multi-machine reported scopes and active fenced leases for a project_id.
+    Coord {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        project_id: String,
+    },
 }
 
 impl CommandLine {
@@ -83,8 +90,17 @@ impl CommandLine {
                 advertise_mdns,
             } => start(&state_dir(dir.as_deref(), "Hub")?, bind, advertise_mdns),
             Self::Nodes { state_dir } => nodes(state_dir.as_deref()),
+            Self::Coord {
+                state_dir,
+                project_id,
+            } => coord_state(state_dir.as_deref(), &project_id),
         }
     }
+}
+
+pub fn coord_state(dir: Option<&Path>, project_id: &str) -> Result<Value> {
+    let (scopes, leases) = HubStore::inspect_coord(&state_dir(dir, "Hub")?, project_id, now_ms())?;
+    Ok(json!({"project_id": project_id, "scopes": scopes, "leases": leases}))
 }
 
 pub fn nodes(dir: Option<&Path>) -> Result<Value> {
@@ -295,6 +311,52 @@ struct Register {
     bundle_digest: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportCoordScope {
+    project_id: String,
+    run_uuid: String,
+    task_id: i64,
+    #[serde(default = "first_attempt")]
+    attempt: u32,
+    #[serde(default)]
+    expected_paths: Vec<String>,
+    #[serde(default)]
+    observed_paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcquireCoordLease {
+    project_id: String,
+    resource_key: String,
+    run_uuid: String,
+    task_id: Option<i64>,
+    #[serde(default = "default_hub_lease_ttl_ms")]
+    ttl_ms: i64,
+}
+fn default_hub_lease_ttl_ms() -> i64 {
+    120_000
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewCoordLease {
+    project_id: String,
+    resource_key: String,
+    fence_token: i64,
+    #[serde(default = "default_hub_lease_ttl_ms")]
+    ttl_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseCoordLease {
+    project_id: String,
+    resource_key: String,
+    fence_token: i64,
+}
+
 fn body<T: DeserializeOwned>(value: Value) -> Result<T> {
     Ok(serde_json::from_value(value)?)
 }
@@ -386,6 +448,66 @@ fn serve_http(dir: &Path, pins: &Pins, mut stream: impl Read + Write) -> Result<
                 )?;
                 Ok(json!({"registered":true}))
             }
+            (Some("POST"), Some("/v1/coord/scopes")) => {
+                let r: ReportCoordScope = body(value)?;
+                let rec = store.report_coord_scope(
+                    &principal,
+                    &r.project_id,
+                    &r.run_uuid,
+                    r.task_id,
+                    r.attempt,
+                    &r.expected_paths,
+                    &r.observed_paths,
+                    now,
+                )?;
+                Ok(serde_json::to_value(rec)?)
+            }
+            (Some("GET"), Some(p)) if p.starts_with("/v1/coord/scopes/") => {
+                let project_id = p.trim_start_matches("/v1/coord/scopes/");
+                ensure!(attrs.is_empty(), "unexpected coord scopes listing fields");
+                Ok(json!({"project_id": project_id, "scopes": store.list_coord_scopes(project_id)?}))
+            }
+            (Some("POST"), Some("/v1/coord/leases/acquire")) => {
+                let r: AcquireCoordLease = body(value)?;
+                let rec = store.acquire_coord_lease(
+                    &principal,
+                    &r.project_id,
+                    &r.resource_key,
+                    &r.run_uuid,
+                    r.task_id,
+                    r.ttl_ms,
+                    now,
+                )?;
+                Ok(serde_json::to_value(rec)?)
+            }
+            (Some("POST"), Some("/v1/coord/leases/renew")) => {
+                let r: RenewCoordLease = body(value)?;
+                let rec = store.renew_coord_lease(
+                    &principal,
+                    &r.project_id,
+                    &r.resource_key,
+                    r.fence_token,
+                    r.ttl_ms,
+                    now,
+                )?;
+                Ok(serde_json::to_value(rec)?)
+            }
+            (Some("POST"), Some("/v1/coord/leases/release")) => {
+                let r: ReleaseCoordLease = body(value)?;
+                store.release_coord_lease(
+                    &principal,
+                    &r.project_id,
+                    &r.resource_key,
+                    r.fence_token,
+                    now,
+                )?;
+                Ok(json!({"released":true}))
+            }
+            (Some("GET"), Some(p)) if p.starts_with("/v1/coord/leases/") => {
+                let project_id = p.trim_start_matches("/v1/coord/leases/");
+                ensure!(attrs.is_empty(), "unexpected coord leases listing fields");
+                Ok(json!({"project_id": project_id, "leases": store.list_coord_leases(project_id, now)?}))
+            }
             _ => bail!("unknown Hub operation"),
         }
     })();
@@ -397,10 +519,13 @@ fn serve_http(dir: &Path, pins: &Pins, mut stream: impl Read + Write) -> Result<
                 "unauthorized node" => "401 Unauthorized",
                 "node principal mismatch"
                 | "receipt principal or platform mismatch"
-                | "unknown node reservation" => "403 Forbidden",
+                | "unknown node reservation"
+                | "lease principal mismatch" => "403 Forbidden",
                 "reservation unavailable"
                 | "node is offline, cooling down or at capacity"
-                | "conflicting receipt replay" => "409 Conflict",
+                | "conflicting receipt replay"
+                | "lease unavailable"
+                | "stale fence token" => "409 Conflict",
                 "unknown Hub operation" => "404 Not Found",
                 _ => "400 Bad Request",
             };

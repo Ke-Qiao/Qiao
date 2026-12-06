@@ -208,3 +208,31 @@ pub fn verify_check_receipt(
     );
     Ok(())
 }
+
+/// Remote worker write-scope & observed-path telemetry reported to the Hub (Phase 4).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HubScopeReport {
+    pub project_id: String,
+    pub run_uuid: String,
+    pub task_id: i64,
+    pub attempt: u32,
+    pub node_id: String,
+    #[serde(default)]
+    pub expected_paths: Vec<String>,
+    #[serde(default)]
+    pub observed_paths: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Multi-machine fenced exclusive-resource lease coordinated by the Hub (Phase 4).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HubLeaseRecord {
+    pub project_id: String,
+    pub resource_key: String,
+    pub holder_node_id: String,
+    pub holder_run_uuid: String,
+    pub holder_task_id: Option<i64>,
+    pub fence_token: i64,
+    pub expires_at_ms: i64,
+    pub updated_at_ms: i64,
+}

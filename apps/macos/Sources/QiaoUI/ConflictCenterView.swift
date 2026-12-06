@@ -34,6 +34,10 @@ struct ConflictCenterView: View {
         store.coordination.preview(for: projectPath)
     }
 
+    private var semanticResult: CoordSemanticReviewResponseWire? {
+        store.coordination.semanticReview(for: projectPath)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -43,6 +47,7 @@ struct ConflictCenterView: View {
                     Text("全部级别").tag(Optional<DetectionLevelWire>.none)
                     Text("L4 验证").tag(Optional<DetectionLevelWire>.some(.l4Verify))
                     Text("L4 预合并").tag(Optional<DetectionLevelWire>.some(.l4MergeTree))
+                    Text("L3 符号").tag(Optional<DetectionLevelWire>.some(.l3Symbol))
                     Text("L2 区间").tag(Optional<DetectionLevelWire>.some(.l2Hunk))
                     Text("L1 路径").tag(Optional<DetectionLevelWire>.some(.l1Path))
                 }
@@ -67,6 +72,16 @@ struct ConflictCenterView: View {
 
                 Button {
                     perform {
+                        _ = try await store.runSemanticReview(projectPath: projectPath)
+                    }
+                } label: {
+                    Label("AI 语义冲突审阅", systemImage: "brain")
+                }
+                .controlSize(.small)
+                .disabled(busy || store.isPerformingAction)
+
+                Button {
+                    perform {
                         _ = try await store.triggerAutoCoordination(projectPath: projectPath)
                     }
                 } label: {
@@ -80,6 +95,10 @@ struct ConflictCenterView: View {
 
             if let preview = previewResult {
                 previewBanner(preview)
+            }
+
+            if let semantic = semanticResult {
+                semanticReviewBanner(semantic)
             }
 
             if let report = store.coordination.collisionsReport(for: projectPath), !report.unreadableRuns.isEmpty {
@@ -144,6 +163,34 @@ struct ConflictCenterView: View {
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.row))
     }
 
+    private func semanticReviewBanner(_ review: CoordSemanticReviewResponseWire) -> some View {
+        let passed = review.verdict == "approve"
+        let failed = review.verdict == "request_changes"
+        let tint: Color = passed ? .green : (failed ? .red : .orange)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Image(systemName: passed ? "checkmark.seal.fill" : (failed ? "exclamationmark.octagon.fill" : "info.circle.fill"))
+                    .foregroundStyle(tint)
+                Text("跨 Run 语义审阅：\(review.verdict)\(review.reviewerAgent.map { " · \($0)" } ?? "")")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+            }
+            if !review.summary.isEmpty {
+                Text(review.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(review.findings.prefix(4)) { finding in
+                Text("[\(finding.severity)] \(finding.title) — \(finding.detail)")
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.row))
+    }
+
     private func coordRequestRow(_ req: CoordRequestRecordWire) -> some View {
         HStack(spacing: 8) {
             Text("Run \(req.targetRunUUID.prefix(8)) · #\(req.targetTaskID)")
@@ -182,6 +229,9 @@ struct ConflictCenterView: View {
                     .font(.caption.monospaced().weight(.semibold))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if let sym = col.symbol, !sym.isEmpty {
+                    badge("ƒ \(sym)", tint: .purple)
+                }
                 badge(col.scope == .crossRun ? "跨 Run" : "单 Run", tint: .secondary)
                 badge(col.detectionLevel.shortLabel, tint: .secondary)
                 badge(

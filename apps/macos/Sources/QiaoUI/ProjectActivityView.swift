@@ -27,12 +27,54 @@ struct ProjectActivityView: View {
         store.coordination.tickets(for: projectPath)
     }
 
+    private var leases: [CoordLeaseRecordWire] {
+        store.coordination.leases(for: projectPath)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             runsSection
+            if !leases.isEmpty {
+                leasesSection
+            }
             ticketsSection
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var leasesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SectionLabel("独占资源租约（Fenced Leases）")
+            ForEach(leases) { lease in
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield")
+                        .foregroundStyle(lease.state == .active ? Color.orange : Color.purple)
+                    Text(verbatim: lease.resourceKey)
+                        .font(.caption.monospaced().weight(.semibold))
+                    coordBadge(lease.state.label, tint: lease.state == .active ? .orange : .purple)
+                    coordBadge("fence #\(lease.fenceToken)", tint: .secondary)
+                    if let holder = lease.holderRunUUID {
+                        Text("Run \(holder.prefix(8))")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("释放租约") {
+                        perform {
+                            _ = try await store.releaseExclusiveLease(
+                                projectPath: projectPath,
+                                resourceKey: lease.resourceKey
+                            )
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .disabled(busy || store.isPerformingAction)
+                }
+                .padding(10)
+                .tileSurface()
+            }
+        }
     }
 
     private var runsSection: some View {

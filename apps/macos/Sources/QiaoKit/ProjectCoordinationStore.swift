@@ -8,6 +8,7 @@ public final class ProjectCoordinationStore {
     public var briefByProject: [String: CoordBriefResponseWire] = [:]
     public var collisionsByProject: [String: CoordCollisionsResponseWire] = [:]
     public var previewByProject: [String: CoordPreviewResponseWire] = [:]
+    public var semanticReviewByProject: [String: CoordSemanticReviewResponseWire] = [:]
     public var requestsByProject: [String: [CoordRequestRecordWire]] = [:]
     public var queueByProject: [String: CoordQueueResponseWire] = [:]
     public var ticketsByProject: [String: [CoordTicketRecordWire]] = [:]
@@ -69,6 +70,14 @@ public final class ProjectCoordinationStore {
         previewByProject[Self.projectKey(for: projectPath)]
     }
 
+    public func semanticReview(for projectPath: String) -> CoordSemanticReviewResponseWire? {
+        semanticReviewByProject[Self.projectKey(for: projectPath)]
+    }
+
+    public func leases(for projectPath: String) -> [CoordLeaseRecordWire] {
+        statusByProject[Self.projectKey(for: projectPath)]?.leases ?? []
+    }
+
     public func requests(for projectPath: String) -> [CoordRequestRecordWire] {
         requestsByProject[Self.projectKey(for: projectPath)] ?? []
     }
@@ -103,6 +112,7 @@ public final class ProjectCoordinationStore {
         briefByProject = [:]
         collisionsByProject = [:]
         previewByProject = [:]
+        semanticReviewByProject = [:]
         requestsByProject = [:]
         queueByProject = [:]
         ticketsByProject = [:]
@@ -457,5 +467,36 @@ extension WorkbenchStore {
         guard activeClient === client else { return dep }
         await refreshProjectCoordination(for: projectPath, using: client)
         return dep
+    }
+
+    @discardableResult
+    public func runSemanticReview(
+        projectPath: String,
+        agent: String? = nil
+    ) async throws -> CoordSemanticReviewResponseWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let review = try await client.coordSemanticReview(project: projectPath, agent: agent)
+        guard activeClient === client else { return review }
+        if let review {
+            coordination.semanticReviewByProject[ProjectCoordinationStore.projectKey(for: projectPath)] = review
+        }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return review
+    }
+
+    @discardableResult
+    public func releaseExclusiveLease(
+        projectPath: String,
+        resourceKey: String
+    ) async throws -> CoordLeaseRecordWire? {
+        guard let client = activeClient, !isPerformingAction else { return nil }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let rec = try await client.coordLeaseRelease(project: projectPath, resourceKey: resourceKey)
+        guard activeClient === client else { return rec }
+        await refreshProjectCoordination(for: projectPath, using: client)
+        return rec
     }
 }

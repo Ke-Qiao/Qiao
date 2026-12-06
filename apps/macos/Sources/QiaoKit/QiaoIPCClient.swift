@@ -492,6 +492,46 @@ private struct CoordRefreshDepOpPayload: Encodable, Sendable {
     }
 }
 
+private struct CoordLeasesOpPayload: Encodable, Sendable {
+    let op = "coord_leases"
+    let project: String
+    let includeFree: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, project
+        case includeFree = "include_free"
+    }
+}
+
+private struct CoordLeaseReleaseOpPayload: Encodable, Sendable {
+    let op = "coord_lease_release"
+    let project: String
+    let resourceKey: String
+    let runUUID: String?
+    let fenceToken: Int64?
+    let unlanded: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, unlanded
+        case resourceKey = "resource_key"
+        case runUUID = "run_uuid"
+        case fenceToken = "fence_token"
+    }
+}
+
+private struct CoordSemanticReviewOpPayload: Encodable, Sendable {
+    let op = "coord_semantic_review"
+    let project: String
+    let runs: [String]?
+    let targetRef: String?
+    let agent: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, project, runs, agent
+        case targetRef = "target_ref"
+    }
+}
+
 private struct TicketListOpPayload: Encodable, Sendable {
     let op = "ticket_list"
     let project: String
@@ -1152,6 +1192,52 @@ public actor QiaoIPCClient {
                 childRunUUID: childRunUUID,
                 parentRunUUID: parentRunUUID,
                 oid: oid
+            )
+        )
+    }
+
+    public func coordLeases(
+        project: String,
+        includeFree: Bool = false
+    ) async throws -> [CoordLeaseRecordWire]? {
+        try await supportedCall(
+            .coordStatus,
+            CoordLeasesOpPayload(project: project, includeFree: includeFree)
+        )
+    }
+
+    public func coordLeaseRelease(
+        project: String,
+        resourceKey: String,
+        runUUID: String? = nil,
+        fenceToken: Int64? = nil,
+        unlanded: Bool = false
+    ) async throws -> CoordLeaseRecordWire? {
+        try await supportedCall(
+            .coordStatus,
+            CoordLeaseReleaseOpPayload(
+                project: project,
+                resourceKey: resourceKey,
+                runUUID: runUUID,
+                fenceToken: fenceToken,
+                unlanded: unlanded
+            )
+        )
+    }
+
+    public func coordSemanticReview(
+        project: String,
+        runs: [String]? = nil,
+        targetRef: String? = nil,
+        agent: String? = nil
+    ) async throws -> CoordSemanticReviewResponseWire? {
+        try await supportedCall(
+            .coordCollisions,
+            CoordSemanticReviewOpPayload(
+                project: project,
+                runs: runs,
+                targetRef: targetRef,
+                agent: agent
             )
         )
     }

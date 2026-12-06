@@ -864,9 +864,78 @@ pub struct CoordBriefResponse {
     pub unlanded_runs: Vec<BriefRunItem>,
     pub pending_tickets: Vec<BriefTicketItem>,
     pub landed_contracts: Vec<CoordLandedContract>,
+    #[serde(default)]
+    pub active_leases: Vec<CoordLeaseRecord>,
     pub open_collisions: usize,
     pub markdown: String,
     pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordLeaseState {
+    Active,
+    ReleasedUnlanded,
+    Free,
+}
+
+impl CoordLeaseState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::ReleasedUnlanded => "released_unlanded",
+            Self::Free => "free",
+        }
+    }
+
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "active" => Ok(Self::Active),
+            "released_unlanded" => Ok(Self::ReleasedUnlanded),
+            "free" => Ok(Self::Free),
+            other => anyhow::bail!("unknown lease state {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoordLeaseRecord {
+    pub resource_key: String,
+    pub holder_run_uuid: Option<String>,
+    pub holder_task_id: Option<i64>,
+    pub holder_attempt: Option<u32>,
+    pub fence_token: i64,
+    pub state: CoordLeaseState,
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub associated_globs: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoordSemanticFinding {
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub runs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoordSemanticReviewResponse {
+    pub project_id: String,
+    pub target_ref: Option<String>,
+    pub target_tip_oid: String,
+    pub runs: Vec<String>,
+    pub reviewer_agent: Option<String>,
+    pub verdict: String,
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<CoordSemanticFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1002,6 +1071,8 @@ pub struct CoordStatusResponse {
     pub runs: Vec<CoordRunRecord>,
     #[serde(default)]
     pub run_deps: Vec<CoordRunDep>,
+    #[serde(default)]
+    pub leases: Vec<CoordLeaseRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

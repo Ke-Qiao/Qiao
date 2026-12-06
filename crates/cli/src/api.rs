@@ -397,6 +397,51 @@ pub(super) enum Operation {
         #[serde(default)]
         reason: Option<String>,
     },
+    CoordLeases {
+        project: PathBuf,
+        #[serde(default)]
+        include_free: bool,
+    },
+    CoordLeaseAcquire {
+        project: PathBuf,
+        resource_key: String,
+        run_uuid: String,
+        #[serde(default)]
+        task_id: Option<i64>,
+        #[serde(default)]
+        attempt: Option<u32>,
+        #[serde(default)]
+        ttl_ms: Option<i64>,
+        #[serde(default)]
+        associated_globs: Vec<String>,
+    },
+    CoordLeaseRenew {
+        project: PathBuf,
+        resource_key: String,
+        run_uuid: String,
+        fence_token: i64,
+        #[serde(default)]
+        ttl_ms: Option<i64>,
+    },
+    CoordLeaseRelease {
+        project: PathBuf,
+        resource_key: String,
+        #[serde(default)]
+        run_uuid: Option<String>,
+        #[serde(default)]
+        fence_token: Option<i64>,
+        #[serde(default)]
+        unlanded: bool,
+    },
+    CoordSemanticReview {
+        project: PathBuf,
+        #[serde(default)]
+        runs: Option<Vec<String>>,
+        #[serde(default)]
+        target_ref: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
+    },
     CoordEvents {
         project: PathBuf,
         #[serde(default)]
@@ -918,6 +963,66 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             &decision,
             &revised_write_paths,
             reason.as_deref(),
+        )?)?,
+        Operation::CoordLeases {
+            project,
+            include_free,
+        } => to_value(crate::coord::leases::list(&project, include_free)?)?,
+        Operation::CoordLeaseAcquire {
+            project,
+            resource_key,
+            run_uuid,
+            task_id,
+            attempt,
+            ttl_ms,
+            associated_globs,
+        } => to_value(crate::coord::leases::acquire(
+            &project,
+            &resource_key,
+            &run_uuid,
+            task_id,
+            attempt,
+            ttl_ms,
+            &associated_globs,
+        )?)?,
+        Operation::CoordLeaseRenew {
+            project,
+            resource_key,
+            run_uuid,
+            fence_token,
+            ttl_ms,
+        } => to_value(crate::coord::leases::renew(
+            &project,
+            &resource_key,
+            &run_uuid,
+            fence_token,
+            ttl_ms,
+        )?)?,
+        Operation::CoordLeaseRelease {
+            project,
+            resource_key,
+            run_uuid,
+            fence_token,
+            unlanded,
+        } => to_value(crate::coord::leases::release(
+            &project,
+            &resource_key,
+            run_uuid.as_deref(),
+            fence_token,
+            unlanded,
+        )?)?,
+        Operation::CoordSemanticReview {
+            project,
+            runs,
+            target_ref,
+            agent,
+        } => to_value(crate::coord::semantic_review::run_semantic_review(
+            crate::coord::semantic_review::SemanticReviewRequest {
+                project_root: &project,
+                run_uuids: runs.as_deref(),
+                target_ref: target_ref.as_deref(),
+                agent: agent.as_deref(),
+            },
         )?)?,
         Operation::CoordEvents {
             project,

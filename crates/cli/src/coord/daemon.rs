@@ -213,7 +213,8 @@ pub fn tick_once(project_root: &Path, no_start_tickets: bool) -> Result<bool> {
     let root = git::project_root(project_root)?;
     let (_, mut store) = open_store(&root)?;
 
-    // 1. Crash recovery for dispatching tickets (C19) and delivery queue (C8).
+    // 1. Crash recovery for dispatching tickets (C19), delivery queue (C8), and expired leases.
+    let _ = store.expire_stale_leases();
     let recovered_tickets = store.recover_dispatching_tickets()?;
     if !no_start_tickets {
         for (_, maybe_db) in recovered_tickets {
@@ -316,6 +317,7 @@ pub fn serve(project_root: &Path) -> Result<()> {
 
         let mut busy = woken;
         if let Ok((_, mut store)) = open_store(&root) {
+            let _ = store.expire_stale_leases();
             if let Ok(runs) = store.list_runs(false) {
                 for run in &runs {
                     let _ = sync_run_record_if_present(&mut store, &run.db_path);

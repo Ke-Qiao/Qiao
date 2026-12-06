@@ -208,6 +208,34 @@ pub fn evaluate_tier1(store: &CoordStore, input: &TriageInput<'_>) -> Result<Tri
         }
     }
 
+    // 2b. Active / released-unlanded Fenced Leases on `exclusive_resources` (Phase 4)
+    if !input.exclusive_resources.is_empty() {
+        for lease in store.list_leases(false)? {
+            if input.exclusive_resources.contains(&lease.resource_key)
+                && let Some(holder_run) = lease.holder_run_uuid
+            {
+                let already = deps
+                    .iter()
+                    .any(|d| d.depends_on_kind == TicketDepKind::Run && d.depends_on_id == holder_run);
+                if !already {
+                    deps.push(NewTicketDep {
+                        depends_on_kind: TicketDepKind::Run,
+                        depends_on_id: holder_run.clone(),
+                        dep_reason: TicketDepReason::ConflictWait,
+                        trigger_stage: TicketWakeStage::Delivered,
+                    });
+                }
+                overlaps_evidence.push(json!({
+                    "kind": "exclusive_lease_held",
+                    "resource_key": lease.resource_key,
+                    "holder_run_uuid": holder_run,
+                    "lease_state": lease.state.as_str(),
+                    "fence_token": lease.fence_token,
+                }));
+            }
+        }
+    }
+
     // 3. Pending Tickets (Active Frontier part 2 — Reservation Barrier against starvation, RFC 3.4 & C18)
     let pending_tickets = store.list_tickets(false)?;
     let mut dispatching_count: u32 = 0;

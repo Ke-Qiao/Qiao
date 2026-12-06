@@ -603,6 +603,76 @@ public struct CoordPreviewResponseWire: Codable, Equatable, Sendable {
     }
 }
 
+public enum CoordLeaseStateWire: String, Codable, Sendable, Equatable, Hashable {
+    case active
+    case releasedUnlanded = "released_unlanded"
+    case free
+
+    public var label: String {
+        switch self {
+        case .active: "独占持有中"
+        case .releasedUnlanded: "待落盘锁定"
+        case .free: "已释放"
+        }
+    }
+}
+
+public struct CoordLeaseRecordWire: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { resourceKey }
+    public let resourceKey: String
+    public let holderRunUUID: String?
+    public let holderTaskID: Int64?
+    public let holderAttempt: UInt32?
+    public let fenceToken: Int64
+    public let state: CoordLeaseStateWire
+    public let expiresAtMs: Int64?
+    public let associatedGlobs: [String]
+    public let updatedAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case resourceKey = "resource_key"
+        case holderRunUUID = "holder_run_uuid"
+        case holderTaskID = "holder_task_id"
+        case holderAttempt = "holder_attempt"
+        case fenceToken = "fence_token"
+        case state
+        case expiresAtMs = "expires_at_ms"
+        case associatedGlobs = "associated_globs"
+        case updatedAtMs = "updated_at_ms"
+    }
+}
+
+public struct CoordSemanticFindingWire: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { "\(severity):\(title)" }
+    public let severity: String
+    public let title: String
+    public let detail: String
+    public let files: [String]
+    public let runs: [String]
+}
+
+public struct CoordSemanticReviewResponseWire: Codable, Equatable, Sendable {
+    public let projectID: String
+    public let targetRef: String?
+    public let targetTipOID: String
+    public let runs: [String]
+    public let reviewerAgent: String?
+    public let verdict: String
+    public let summary: String
+    public let findings: [CoordSemanticFindingWire]
+    public let collisionID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case projectID = "project_id"
+        case targetRef = "target_ref"
+        case targetTipOID = "target_tip_oid"
+        case runs
+        case reviewerAgent = "reviewer_agent"
+        case verdict, summary, findings
+        case collisionID = "collision_id"
+    }
+}
+
 public struct CoordStatusResponseWire: Codable, Equatable, Sendable {
     public let meta: CoordProjectMetaWire
     public let daemon: CoordDaemonStatusWire
@@ -614,9 +684,10 @@ public struct CoordStatusResponseWire: Codable, Equatable, Sendable {
     public let queueDepth: Int
     public let runs: [CoordRunRecordWire]
     public let runDeps: [CoordRunDepWire]
+    public let leases: [CoordLeaseRecordWire]
 
     enum CodingKeys: String, CodingKey {
-        case meta, daemon, runs
+        case meta, daemon, runs, leases
         case activeRuns = "active_runs"
         case unlandedRuns = "unlanded_runs"
         case pendingTickets = "pending_tickets"
@@ -638,6 +709,7 @@ public struct CoordStatusResponseWire: Codable, Equatable, Sendable {
         queueDepth = try c.decode(Int.self, forKey: .queueDepth)
         runs = try c.decode([CoordRunRecordWire].self, forKey: .runs)
         runDeps = try c.decodeIfPresent([CoordRunDepWire].self, forKey: .runDeps) ?? []
+        leases = try c.decodeIfPresent([CoordLeaseRecordWire].self, forKey: .leases) ?? []
     }
 }
 

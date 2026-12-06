@@ -536,11 +536,23 @@ fn native_output(
     }
     let project = project.context("a Git project is required for a coding task")?;
     if let Some(path) = target(task.id, inbox.claimed_attempt_number(task.id, token)?) {
-        let previous = crate::steering::prior_change(
-            inbox,
-            task.id,
-            inbox.claimed_attempt_number(task.id, token)?,
-        )?;
+        let attempt_num = inbox.claimed_attempt_number(task.id, token)?;
+        let exclusive_resources = inbox.task_exclusive_resources(task.id).unwrap_or_default();
+        let lease_guard = if !exclusive_resources.is_empty()
+            && !inbox.is_coord_opted_out().unwrap_or(false)
+            && let Ok(Some(run_uuid)) = inbox.run_uuid()
+        {
+            Some(crate::coord::leases::TaskLeaseGuard::acquire_all(
+                &project.root,
+                &run_uuid,
+                task.id,
+                attempt_num,
+                &exclusive_resources,
+            )?)
+        } else {
+            None
+        };
+        let previous = crate::steering::prior_change(inbox, task.id, attempt_num)?;
         let ancestors = inbox
             .worktree_inputs(task.id)?
             .into_iter()
@@ -624,6 +636,9 @@ fn native_output(
                 let _ = crate::coord::register_run_from_db(&db_path, false);
             }
             return Err(err);
+        }
+        if let Some(guard) = lease_guard {
+            guard.commit_unlanded()?;
         }
         return Ok(change_json);
     }

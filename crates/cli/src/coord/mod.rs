@@ -2,19 +2,22 @@
 //! brief, ticket intake/triage, delivery queue, and on-demand background coordinator.
 pub mod brief;
 pub mod daemon;
+pub mod leases;
 pub mod mediation;
 pub mod merge_tree;
 pub mod negotiator;
 pub mod preview;
 pub mod queue;
 pub mod radar;
+pub mod semantic_review;
+pub mod symbols;
 pub mod tickets;
 pub mod triage;
 pub mod triage_ai;
 
 use crate::{backend, git};
 use anyhow::{Context, Result, ensure};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use qiao_core::{
     Inbox,
     coord_store::{CoordStore, GcProtection, RegisterRunInput},
@@ -144,7 +147,14 @@ pub fn sync_run_record_if_present(store: &mut CoordStore, db: &Path) -> Result<(
     if let Ok(Some((parent_uuid, dep_mode, pinned_oid))) = inbox.coord_parent_dep() {
         let existing = store.list_run_deps(Some(&run_uuid)).unwrap_or_default();
         if !existing.iter().any(|d| d.parent_run_uuid == parent_uuid) {
-            let _ = store.add_run_dep(&run_uuid, &parent_uuid, &dep_mode, pinned_oid.as_deref());
+            if store
+                .add_run_dep(&run_uuid, &parent_uuid, &dep_mode, pinned_oid.as_deref())
+                .is_ok()
+                && let Some(oid) = pinned_oid.as_deref()
+                && let Ok((project_id, _, _)) = project_identity(&project.root)
+            {
+                pin_dep_ref(&project.root, &project_id, &run_uuid, &parent_uuid, oid);
+            }
         }
     }
 
@@ -268,6 +278,7 @@ pub fn status(project_root: &Path) -> Result<CoordStatusResponse> {
         .count();
     let queue_depth = store.list_delivery_queue(None, false)?.len();
     let run_deps = store.list_run_deps(None)?;
+    let leases = store.list_leases(false)?;
     let daemon_status = daemon::status(&root)?;
     Ok(CoordStatusResponse {
         meta,
@@ -280,6 +291,7 @@ pub fn status(project_root: &Path) -> Result<CoordStatusResponse> {
         queue_depth,
         runs,
         run_deps,
+        leases,
     })
 }
 
@@ -327,6 +339,20 @@ pub fn mark_overlap(
     store.mark_collision_intentional(collision_id, intentional)
 }
 
+pub(crate) fn pin_dep_ref(
+    project_root: &Path,
+    project_id: &str,
+    child_run_uuid: &str,
+    parent_run_uuid: &str,
+    pinned_oid: &str,
+) {
+    let ref_name = format!("refs/qiao/coord/{project_id}/deps/{child_run_uuid}/{parent_run_uuid}");
+    let _ = git::git(
+        project_root,
+        &["update-ref", "--no-deref", &ref_name, pinned_oid],
+    );
+}
+
 pub fn refresh_dep(
     project_root: &Path,
     child_run_uuid: &str,
@@ -334,7 +360,7 @@ pub fn refresh_dep(
     oid: Option<&str>,
 ) -> Result<CoordRunDep> {
     let root = git::project_root(project_root)?;
-    let (_, mut store) = open_store(&root)?;
+    let (project_id, mut store) = open_store(&root)?;
     if let Some(parent) = store.get_run(parent_run_uuid)? {
         let _ = sync_run_record_if_present(&mut store, &parent.db_path);
     }
@@ -356,6 +382,7 @@ pub fn refresh_dep(
         }
     };
     store.refresh_run_dep_pin(child_run_uuid, parent_run_uuid, &resolved_oid)?;
+    pin_dep_ref(&root, &project_id, child_run_uuid, parent_run_uuid, &resolved_oid);
     store
         .list_run_deps(Some(child_run_uuid))?
         .into_iter()
@@ -364,6 +391,220 @@ pub fn refresh_dep(
 }
 
 // ==================== CLI Subcommands ====================
+
+#[derive(Args)]
+pub struct PreviewArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long = "run")]
+    pub runs: Vec<String>,
+    #[arg(long)]
+    pub target_ref: Option<String>,
+    /// Run L4-B combined verification in an ephemeral worktree reusing build caches.
+    #[arg(long)]
+    pub verify: bool,
+    /// Shell verification command for `--verify` (defaults to run/project check config).
+    #[arg(long)]
+    pub check: Option<String>,
+    /// Bypass cached L4-B verification results and re-run checks.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args)]
+pub struct EnqueueArgs {
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    #[arg(long)]
+    pub task: i64,
+    #[arg(long)]
+    pub expect: String,
+    #[arg(long)]
+    pub review_revision: i64,
+    #[arg(long, default_value = "ff-only")]
+    pub mode: qiao_core::review::DeliveryMode,
+    #[arg(long)]
+    pub target_branch: Option<String>,
+    #[arg(long)]
+    pub message: Option<String>,
+    #[arg(long)]
+    pub approval_policy: Option<String>,
+    #[arg(long)]
+    pub no_daemon: bool,
+}
+
+#[derive(Args)]
+pub struct ReapproveArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long)]
+    pub entry: i64,
+    #[arg(long)]
+    pub attempt: u32,
+    #[arg(long)]
+    pub expect: String,
+    #[arg(long)]
+    pub no_daemon: bool,
+}
+
+#[derive(Args)]
+pub struct ResolveDeliveryArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long)]
+    pub entry: i64,
+    /// Optional native coding agent (e.g. codex, claude) for AI conflict mediation (C11).
+    #[arg(long)]
+    pub agent: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub effort: Option<String>,
+}
+
+#[derive(Args)]
+pub struct RespondArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long)]
+    pub request_id: String,
+    #[arg(long)]
+    pub decision: String,
+    #[arg(long = "revised-path")]
+    pub revised_paths: Vec<String>,
+    #[arg(long)]
+    pub reason: Option<String>,
+}
+
+#[derive(Args)]
+pub struct LeaseAcquireArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long)]
+    pub resource: String,
+    #[arg(long)]
+    pub run_uuid: String,
+    #[arg(long)]
+    pub task: Option<i64>,
+    #[arg(long)]
+    pub attempt: Option<u32>,
+    #[arg(long)]
+    pub ttl_ms: Option<i64>,
+    #[arg(long = "glob")]
+    pub globs: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct LeaseRenewArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long)]
+    pub resource: String,
+    #[arg(long)]
+    pub run_uuid: String,
+    #[arg(long)]
+    pub fence: i64,
+    #[arg(long)]
+    pub ttl_ms: Option<i64>,
+}
+
+#[derive(Args)]
+pub struct LeaseReleaseArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long)]
+    pub resource: String,
+    #[arg(long)]
+    pub run_uuid: Option<String>,
+    #[arg(long)]
+    pub fence: Option<i64>,
+    #[arg(long)]
+    pub unlanded: bool,
+}
+
+#[derive(Args)]
+pub struct SemanticReviewArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long = "run")]
+    pub runs: Vec<String>,
+    #[arg(long)]
+    pub target_ref: Option<String>,
+    #[arg(long)]
+    pub agent: Option<String>,
+}
+
+#[derive(Args)]
+pub struct CoordConfigArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long)]
+    pub approval_policy: Option<String>,
+    #[arg(long)]
+    pub max_concurrent_runs: Option<u32>,
+    #[arg(long)]
+    pub wake_stage: Option<String>,
+    #[arg(long)]
+    pub triage_mode: Option<String>,
+}
+
+#[derive(Args)]
+pub struct TicketSubmitArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    #[arg(long)]
+    pub title: Option<String>,
+    #[arg(long = "expected-path")]
+    pub expected_paths: Vec<String>,
+    #[arg(long = "allowed-path")]
+    pub allowed_paths: Vec<String>,
+    #[arg(long = "resource")]
+    pub exclusive_resources: Vec<String>,
+    #[arg(long = "depends-on")]
+    pub depends_on: Vec<String>,
+    #[arg(long, default_value = "conflict_wait")]
+    pub dep_reason: String,
+    #[arg(long)]
+    pub wake_on: Option<String>,
+    #[arg(long, default_value = "normal")]
+    pub priority: String,
+    #[arg(long)]
+    pub triage: Option<String>,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub pipeline_file: Option<PathBuf>,
+    #[arg(long)]
+    pub capsule: Option<PathBuf>,
+    #[arg(long)]
+    pub source_agent: Option<String>,
+    #[arg(long)]
+    pub library: Option<PathBuf>,
+    #[arg(long)]
+    pub no_start: bool,
+    #[arg(long = "check")]
+    pub check: Option<String>,
+    pub request: String,
+}
+
+#[derive(Args)]
+pub struct TicketResolveArgs {
+    #[arg(long)]
+    pub project: PathBuf,
+    pub ticket_id: i64,
+    #[arg(long)]
+    pub action: String,
+    #[arg(long)]
+    pub after: Option<String>,
+    #[arg(long, default_value = "conflict_wait")]
+    pub dep_reason: String,
+    #[arg(long, default_value = "delivered")]
+    pub wake_on: String,
+    #[arg(long)]
+    pub into: Option<i64>,
+    #[arg(long)]
+    pub no_start: bool,
+}
 
 #[derive(Subcommand)]
 pub enum CoordCommand {
@@ -387,23 +628,7 @@ pub enum CoordCommand {
         run_uuid: Option<String>,
     },
     /// Run zero-worktree L4-A merge-tree pre-merge preview (and optional L4-B verification).
-    Preview {
-        #[arg(long)]
-        project: PathBuf,
-        #[arg(long = "run")]
-        runs: Vec<String>,
-        #[arg(long)]
-        target_ref: Option<String>,
-        /// Run L4-B combined verification in an ephemeral worktree reusing build caches.
-        #[arg(long)]
-        verify: bool,
-        /// Shell verification command for `--verify` (defaults to run/project check config).
-        #[arg(long)]
-        check: Option<String>,
-        /// Bypass cached L4-B verification results and re-run checks.
-        #[arg(long)]
-        force: bool,
-    },
+    Preview(PreviewArgs),
     /// Show the per-branch project delivery queue.
     Queue {
         #[arg(long)]
@@ -414,26 +639,7 @@ pub enum CoordCommand {
         all: bool,
     },
     /// Enqueue a verified integration candidate into the project delivery queue.
-    Enqueue {
-        #[arg(long)]
-        project: Option<PathBuf>,
-        #[arg(long)]
-        task: i64,
-        #[arg(long)]
-        expect: String,
-        #[arg(long)]
-        review_revision: i64,
-        #[arg(long, default_value = "ff-only")]
-        mode: qiao_core::review::DeliveryMode,
-        #[arg(long)]
-        target_branch: Option<String>,
-        #[arg(long)]
-        message: Option<String>,
-        #[arg(long)]
-        approval_policy: Option<String>,
-        #[arg(long)]
-        no_daemon: bool,
-    },
+    Enqueue(EnqueueArgs),
     /// Reorder active delivery queue entries for a target ref.
     Reorder {
         #[arg(long)]
@@ -444,32 +650,9 @@ pub enum CoordCommand {
         order: Vec<i64>,
     },
     /// Re-approve a delivery queue attempt that requires manual confirmation.
-    Reapprove {
-        #[arg(long)]
-        project: PathBuf,
-        #[arg(long)]
-        entry: i64,
-        #[arg(long)]
-        attempt: u32,
-        #[arg(long)]
-        expect: String,
-        #[arg(long)]
-        no_daemon: bool,
-    },
+    Reapprove(ReapproveArgs),
     /// Resolve a retained delivery queue conflict (manually, or via `--agent` AI mediation).
-    Resolve {
-        #[arg(long)]
-        project: PathBuf,
-        #[arg(long)]
-        entry: i64,
-        /// Optional native coding agent (e.g. codex, claude) for AI conflict mediation (C11).
-        #[arg(long)]
-        agent: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        effort: Option<String>,
-    },
+    Resolve(ResolveDeliveryArgs),
     /// Pause or resume a delivery queue entry.
     Pause {
         #[arg(long)]
@@ -530,18 +713,22 @@ pub enum CoordCommand {
         active: bool,
     },
     /// Respond to a structured coordination request (`accepted`, `cannot_avoid`, or `deferred`).
-    Respond {
+    Respond(RespondArgs),
+    /// List exclusive logical resource Fenced Leases for this project.
+    Leases {
         #[arg(long)]
         project: PathBuf,
         #[arg(long)]
-        request_id: String,
-        #[arg(long)]
-        decision: String,
-        #[arg(long = "revised-path")]
-        revised_paths: Vec<String>,
-        #[arg(long)]
-        reason: Option<String>,
+        all: bool,
     },
+    /// Acquire a fenced exclusive lease on a logical resource key.
+    LeaseAcquire(LeaseAcquireArgs),
+    /// Renew an active fenced lease using its exact fencing token.
+    LeaseRenew(LeaseRenewArgs),
+    /// Release a fenced lease (free immediately, or hold as `released_unlanded` until run delivery).
+    LeaseRelease(LeaseReleaseArgs),
+    /// Run read-only cross-run AI semantic contradiction review across active/unlanded runs.
+    SemanticReview(SemanticReviewArgs),
     /// Read incremental project coordination events.
     Events {
         #[arg(long)]
@@ -552,18 +739,7 @@ pub enum CoordCommand {
         limit: usize,
     },
     /// Update project coordination defaults (approval policy, max concurrent runs).
-    Config {
-        #[arg(long)]
-        project: PathBuf,
-        #[arg(long)]
-        approval_policy: Option<String>,
-        #[arg(long)]
-        max_concurrent_runs: Option<u32>,
-        #[arg(long)]
-        wake_stage: Option<String>,
-        #[arg(long)]
-        triage_mode: Option<String>,
-    },
+    Config(CoordConfigArgs),
     /// Execute one synchronous coordinator pass (recovery + sync + queue + ticket dispatch).
     Tick {
         #[arg(long)]
@@ -592,43 +768,7 @@ pub enum CoordCommand {
 #[derive(Subcommand)]
 pub enum TicketCommand {
     /// Submit a ticket for Tier 1 admission triage and scheduling.
-    Submit {
-        #[arg(long)]
-        project: PathBuf,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long = "expected-path")]
-        expected_paths: Vec<String>,
-        #[arg(long = "allowed-path")]
-        allowed_paths: Vec<String>,
-        #[arg(long = "resource")]
-        exclusive_resources: Vec<String>,
-        #[arg(long = "depends-on")]
-        depends_on: Vec<String>,
-        #[arg(long, default_value = "conflict_wait")]
-        dep_reason: String,
-        #[arg(long)]
-        wake_on: Option<String>,
-        #[arg(long, default_value = "normal")]
-        priority: String,
-        #[arg(long)]
-        triage: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        pipeline_file: Option<PathBuf>,
-        #[arg(long)]
-        capsule: Option<PathBuf>,
-        #[arg(long)]
-        source_agent: Option<String>,
-        #[arg(long)]
-        library: Option<PathBuf>,
-        #[arg(long)]
-        no_start: bool,
-        #[arg(long = "check")]
-        check: Option<String>,
-        request: String,
-    },
+    Submit(Box<TicketSubmitArgs>),
     /// List tickets in the project ticket pool.
     List {
         #[arg(long)]
@@ -643,23 +783,7 @@ pub enum TicketCommand {
         ticket_id: i64,
     },
     /// Manually resolve a ticket (parallel, wait, stack, merge, alternative, cancel).
-    Resolve {
-        #[arg(long)]
-        project: PathBuf,
-        ticket_id: i64,
-        #[arg(long)]
-        action: String,
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long, default_value = "conflict_wait")]
-        dep_reason: String,
-        #[arg(long, default_value = "delivered")]
-        wake_on: String,
-        #[arg(long)]
-        into: Option<i64>,
-        #[arg(long)]
-        no_start: bool,
-    },
+    Resolve(TicketResolveArgs),
     /// Cancel a pending ticket and release downstream conflict_wait dependencies.
     Cancel {
         #[arg(long)]
@@ -682,14 +806,14 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
         CoordCommand::Collisions { project, run_uuid } => {
             Ok(Some(to_value(radar::scan(&project, run_uuid.as_deref())?)?))
         }
-        CoordCommand::Preview {
+        CoordCommand::Preview(PreviewArgs {
             project,
             runs,
             target_ref,
             verify,
             check,
             force,
-        } => {
+        }) => {
             let filter = (!runs.is_empty()).then_some(runs.as_slice());
             let check_argv = match check {
                 Some(script) if !script.trim().is_empty() => {
@@ -715,7 +839,7 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
             target_ref.as_deref(),
             all,
         )?)?)),
-        CoordCommand::Enqueue {
+        CoordCommand::Enqueue(EnqueueArgs {
             project,
             task,
             expect,
@@ -725,7 +849,7 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
             message,
             approval_policy,
             no_daemon,
-        } => {
+        }) => {
             let policy = approval_policy
                 .as_deref()
                 .map(ApprovalPolicy::parse)
@@ -748,22 +872,22 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
             target_ref,
             order,
         } => Ok(Some(to_value(queue::reorder(&project, &target_ref, &order)?)?)),
-        CoordCommand::Reapprove {
+        CoordCommand::Reapprove(ReapproveArgs {
             project,
             entry,
             attempt,
             expect,
             no_daemon,
-        } => Ok(Some(to_value(queue::reapprove(
+        }) => Ok(Some(to_value(queue::reapprove(
             &project, entry, attempt, &expect, no_daemon,
         )?)?)),
-        CoordCommand::Resolve {
+        CoordCommand::Resolve(ResolveDeliveryArgs {
             project,
             entry,
             agent,
             model,
             effort,
-        } => {
+        }) => {
             if let Some(agent) = agent {
                 let resolver = qiao_core::pipeline::ConflictResolver {
                     agent,
@@ -821,31 +945,89 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
             run_uuid.as_deref(),
             active,
         )?)?)),
-        CoordCommand::Respond {
+        CoordCommand::Respond(RespondArgs {
             project,
             request_id,
             decision,
             revised_paths,
             reason,
-        } => Ok(Some(to_value(negotiator::respond(
+        }) => Ok(Some(to_value(negotiator::respond(
             &project,
             &request_id,
             &decision,
             &revised_paths,
             reason.as_deref(),
         )?)?)),
+        CoordCommand::Leases { project, all } => {
+            Ok(Some(to_value(leases::list(&project, all)?)?))
+        }
+        CoordCommand::LeaseAcquire(LeaseAcquireArgs {
+            project,
+            resource,
+            run_uuid,
+            task,
+            attempt,
+            ttl_ms,
+            globs,
+        }) => Ok(Some(to_value(leases::acquire(
+            &project,
+            &resource,
+            &run_uuid,
+            task,
+            attempt,
+            ttl_ms,
+            &globs,
+        )?)?)),
+        CoordCommand::LeaseRenew(LeaseRenewArgs {
+            project,
+            resource,
+            run_uuid,
+            fence,
+            ttl_ms,
+        }) => Ok(Some(to_value(leases::renew(
+            &project, &resource, &run_uuid, fence, ttl_ms,
+        )?)?)),
+        CoordCommand::LeaseRelease(LeaseReleaseArgs {
+            project,
+            resource,
+            run_uuid,
+            fence,
+            unlanded,
+        }) => Ok(Some(to_value(leases::release(
+            &project,
+            &resource,
+            run_uuid.as_deref(),
+            fence,
+            unlanded,
+        )?)?)),
+        CoordCommand::SemanticReview(SemanticReviewArgs {
+            project,
+            runs,
+            target_ref,
+            agent,
+        }) => {
+            let filter = (!runs.is_empty()).then_some(runs.as_slice());
+            Ok(Some(to_value(semantic_review::run_semantic_review(
+                semantic_review::SemanticReviewRequest {
+                    project_root: &project,
+                    run_uuids: filter,
+                    target_ref: target_ref.as_deref(),
+                    agent: agent.as_deref(),
+                },
+            )?)?))
+        }
         CoordCommand::Events {
             project,
             after,
             limit,
         } => Ok(Some(to_value(events(&project, after, limit)?)?)),
-        CoordCommand::Config {
+        CoordCommand::Config(CoordConfigArgs {
             project,
             approval_policy,
             max_concurrent_runs,
             wake_stage,
             triage_mode,
-        } => {
+        }) => {
             let root = git::project_root(&project)?;
             let (_, mut store) = open_store(&root)?;
             let policy = approval_policy
@@ -879,26 +1061,27 @@ pub fn run_coord_command(db: &Path, cmd: CoordCommand) -> Result<Option<Value>> 
 
 pub fn run_ticket_command(cmd: TicketCommand) -> Result<Value> {
     match cmd {
-        TicketCommand::Submit {
-            project,
-            title,
-            expected_paths,
-            allowed_paths,
-            exclusive_resources,
-            depends_on,
-            dep_reason,
-            wake_on,
-            priority,
-            triage,
-            dry_run,
-            pipeline_file,
-            capsule,
-            source_agent,
-            library,
-            no_start,
-            check,
-            request,
-        } => {
+        TicketCommand::Submit(args) => {
+            let TicketSubmitArgs {
+                project,
+                title,
+                expected_paths,
+                allowed_paths,
+                exclusive_resources,
+                depends_on,
+                dep_reason,
+                wake_on,
+                priority,
+                triage,
+                dry_run,
+                pipeline_file,
+                capsule,
+                source_agent,
+                library,
+                no_start,
+                check,
+                request,
+            } = *args;
             let pipeline_json = pipeline_file
                 .as_deref()
                 .map(|p| {
@@ -949,7 +1132,7 @@ pub fn run_ticket_command(cmd: TicketCommand) -> Result<Value> {
         TicketCommand::Show { project, ticket_id } => {
             Ok(to_value(tickets::show(&project, ticket_id)?)?)
         }
-        TicketCommand::Resolve {
+        TicketCommand::Resolve(TicketResolveArgs {
             project,
             ticket_id,
             action,
@@ -958,7 +1141,7 @@ pub fn run_ticket_command(cmd: TicketCommand) -> Result<Value> {
             wake_on,
             into,
             no_start,
-        } => {
+        }) => {
             let parsed_action: TicketResolveAction =
                 serde_json::from_value(json!(action)).with_context(|| {
                     format!("unknown resolve action {action:?}; expected parallel|wait|stack|merge|alternative|cancel")

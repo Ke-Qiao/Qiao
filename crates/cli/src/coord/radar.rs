@@ -1,5 +1,5 @@
-//! Project-wide collision radar: scans intra-run and cross-run coding attempts (L1 + L2 + L4-A).
-use super::{merge_tree, open_store, sync_run_record_if_present};
+//! Project-wide collision radar: scans intra-run and cross-run coding attempts (L1 + L2 + L3 + L4-A).
+use super::{merge_tree, open_store, symbols, sync_run_record_if_present};
 use crate::git;
 use anyhow::Result;
 use qiao_core::{Inbox, crypto::sha256_hex, pipeline::Project, radar::RadarTask, state_machine::now_epoch_ms};
@@ -8,9 +8,33 @@ use qiao_protocol::{
     coordination::*,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
+
+const MAX_SYMBOL_BLOB_BYTES: usize = 1024 * 1024;
+
+fn load_base_source(
+    cache: &mut HashMap<(String, String), Option<String>>,
+    root: &Path,
+    base_oid: &str,
+    path: &str,
+) -> Option<String> {
+    let key = (base_oid.to_owned(), path.to_owned());
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let spec = format!("{base_oid}:{path}");
+    let loaded = git::git_bytes(root, &["show", &spec]).ok().and_then(|bytes| {
+        if bytes.len() <= MAX_SYMBOL_BLOB_BYTES && !bytes.contains(&0) {
+            String::from_utf8(bytes).ok()
+        } else {
+            None
+        }
+    });
+    cache.insert(key, loaded.clone());
+    loaded
+}
 
 #[derive(Default, Clone)]
 struct ObservedPath {
@@ -188,6 +212,7 @@ pub fn scan(
     let mut scanned_runs = Vec::new();
     let mut unreadable_runs = Vec::new();
     let mut units: Vec<UnitSnapshot> = Vec::new();
+    let mut source_cache: HashMap<(String, String), Option<String>> = HashMap::new();
     // Track intra-run dependencies so we don't flag serial ancestor/descendant coding tasks within a run.
     let mut intra_deps: BTreeMap<String, BTreeSet<(i64, i64)>> = BTreeMap::new();
 
@@ -229,11 +254,14 @@ pub fn scan(
                     &name,
                 )
                 .unwrap_or_default();
+                let touched_symbols = load_base_source(&mut source_cache, &project.root, &project.base, &name)
+                    .map(|src| symbols::symbols_for_hunks(&name, &src, &hunks))
+                    .unwrap_or_default();
                 obs_files.push(ObservedFileChange {
                     path: name.clone(),
                     touch: Touch::Committed,
                     base_hunks: hunks,
-                    symbols: vec![],
+                    symbols: touched_symbols,
                 });
                 paths.insert(
                     name,
@@ -286,11 +314,15 @@ pub fn scan(
                                 .ok()
                         })
                         .unwrap_or_default();
+                    let touched_symbols =
+                        load_base_source(&mut source_cache, &project.root, &project.base, name)
+                            .map(|src| symbols::symbols_for_hunks(name, &src, &hunks))
+                            .unwrap_or_default();
                     obs_files.push(ObservedFileChange {
                         path: name.clone(),
                         touch: seen.touch(),
                         base_hunks: hunks,
-                        symbols: vec![],
+                        symbols: touched_symbols,
                     });
                 }
                 let _ = store.upsert_observed_changes(
@@ -332,6 +364,50 @@ pub fn scan(
                 is_final: false,
                 snapshot_commit: None,
                 paths: BTreeMap::new(),
+                expected_paths,
+            });
+        }
+    }
+
+    // Fold any remote multi-machine worker scopes reported to the local Hub (Phase 4).
+    let hub_dir_override = std::env::var_os("QIAO_HUB_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Ok(hub_dir) = qiao::network::state_dir(hub_dir_override.as_deref(), "Hub")
+        && let Ok((remote_scopes, _)) = qiao_core::hub_store::HubStore::inspect_coord(&hub_dir, &project_id, now)
+    {
+        let local_pairs: BTreeSet<(String, i64)> =
+            units.iter().map(|u| (u.run_uuid.clone(), u.task_id)).collect();
+        for remote in remote_scopes {
+            if local_pairs.contains(&(remote.run_uuid.clone(), remote.task_id)) {
+                continue;
+            }
+            let mut paths = BTreeMap::new();
+            for p in remote.observed_paths {
+                paths.insert(
+                    p,
+                    ObservedPath {
+                        tracked_dirty: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            let expected_paths: BTreeSet<String> = remote.expected_paths.into_iter().collect();
+            if paths.is_empty() && expected_paths.is_empty() {
+                continue;
+            }
+            units.push(UnitSnapshot {
+                run_uuid: remote.run_uuid,
+                relation_mode: RunRelationMode::Independent,
+                alternative_group: None,
+                base_oid: String::new(),
+                task_id: remote.task_id,
+                attempt: remote.attempt,
+                agent: format!("remote:{}", remote.node_id),
+                status: "claimed".into(),
+                is_final: false,
+                snapshot_commit: None,
+                paths,
                 expected_paths,
             });
         }
@@ -385,7 +461,9 @@ pub fn scan(
                 && a.alternative_group == b.alternative_group;
 
             // Compute common merge base & L4-A merge-tree once for the pair if observed paths overlap.
-            let common_base = if a.base_oid == b.base_oid {
+            let common_base = if a.base_oid.is_empty() || b.base_oid.is_empty() {
+                None
+            } else if a.base_oid == b.base_oid {
                 Some(a.base_oid.clone())
             } else {
                 merge_tree::merge_base(&root, &a.base_oid, &b.base_oid)?
@@ -422,12 +500,29 @@ pub fn scan(
                     .unwrap_or_default();
                 let dist = merge_tree::min_hunk_distance(&hunks_a, &hunks_b);
                 let mt_conflict = pair_merge_conflicts.contains(&path);
+                let shared_symbols: Vec<String> = common_base
+                    .as_deref()
+                    .and_then(|base| load_base_source(&mut source_cache, &root, base, &path))
+                    .map(|src| {
+                        let sa: BTreeSet<String> =
+                            symbols::symbols_for_hunks(&path, &src, &hunks_a)
+                                .into_iter()
+                                .collect();
+                        let sb: BTreeSet<String> =
+                            symbols::symbols_for_hunks(&path, &src, &hunks_b)
+                                .into_iter()
+                                .collect();
+                        sa.intersection(&sb).cloned().collect()
+                    })
+                    .unwrap_or_default();
+                let symbol_label = (!shared_symbols.is_empty()).then(|| shared_symbols.join(", "));
 
-                let (level, severity, state) = if is_alternative_pair {
+                let (level, severity, state, symbol) = if is_alternative_pair {
                     (
                         DetectionLevel::L1Path,
                         CoordSeverity::Info,
                         CollisionState::Intentional,
+                        None,
                     )
                 } else if mt_conflict {
                     let sev = if a.is_final
@@ -438,19 +533,30 @@ pub fn scan(
                     } else {
                         CoordSeverity::Medium
                     };
-                    (DetectionLevel::L4MergeTree, sev, CollisionState::Open)
+                    (DetectionLevel::L4MergeTree, sev, CollisionState::Open, symbol_label)
+                } else if symbol_label.is_some() {
+                    // L3 symbol overlap: even when git merge-tree is clean and hunks are far apart,
+                    // modifying the exact same function/type warrants symbol-level coordination.
+                    (
+                        DetectionLevel::L3Symbol,
+                        CoordSeverity::Medium,
+                        CollisionState::Open,
+                        symbol_label,
+                    )
                 } else if let Some(d) = dist {
                     if d <= 3 {
                         (
                             DetectionLevel::L2Hunk,
                             CoordSeverity::Medium,
                             CollisionState::Monitoring,
+                            None,
                         )
                     } else {
                         (
                             DetectionLevel::L2Hunk,
                             CoordSeverity::Low,
                             CollisionState::Monitoring,
+                            None,
                         )
                     }
                 } else {
@@ -458,6 +564,7 @@ pub fn scan(
                         DetectionLevel::L1Path,
                         CoordSeverity::Low,
                         CollisionState::Monitoring,
+                        None,
                     )
                 };
 
@@ -475,7 +582,7 @@ pub fn scan(
                         severity,
                         state,
                         path,
-                        symbol: None,
+                        symbol,
                         participants: vec![
                             CoordCollisionParticipant {
                                 run_uuid: a.run_uuid.clone(),

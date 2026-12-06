@@ -4,7 +4,10 @@ use crate::inbox::has_table;
 use anyhow::{Context, Result, ensure};
 use qiao_protocol::{
     crypto::{random_hex, sha256_hex},
-    hub::{Capabilities, CheckReceipt, HEARTBEAT_TTL_MS, HubNode, hex_of_len},
+    hub::{
+        Capabilities, CheckReceipt, HEARTBEAT_TTL_MS, HubLeaseRecord, HubNode, HubScopeReport,
+        hex_of_len,
+    },
     lineage::{CleanupStatus, ContainmentLevel},
     placement::RedispatchPolicy,
 };
@@ -27,7 +30,29 @@ CREATE TABLE IF NOT EXISTS qiao_hub_slots(run_uuid TEXT NOT NULL, task_id INTEGE
     PRIMARY KEY(run_uuid,task_id,attempt));
 CREATE INDEX IF NOT EXISTS qiao_hub_active_slots ON qiao_hub_slots(node_id,released);
 CREATE TABLE IF NOT EXISTS qiao_hub_receipts(reservation_id TEXT NOT NULL, kind TEXT NOT NULL, spec TEXT NOT NULL,
-    body TEXT NOT NULL, PRIMARY KEY(reservation_id,kind,spec));";
+    body TEXT NOT NULL, PRIMARY KEY(reservation_id,kind,spec));
+CREATE TABLE IF NOT EXISTS qiao_hub_coord_scopes(
+    project_id TEXT NOT NULL,
+    run_uuid TEXT NOT NULL,
+    task_id INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    node_id TEXT NOT NULL,
+    expected_paths_json TEXT NOT NULL DEFAULT '[]',
+    observed_paths_json TEXT NOT NULL DEFAULT '[]',
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(project_id, run_uuid, task_id, attempt)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS qiao_hub_coord_leases(
+    project_id TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    holder_node_id TEXT NOT NULL,
+    holder_run_uuid TEXT NOT NULL,
+    holder_task_id INTEGER,
+    fence_token INTEGER NOT NULL DEFAULT 1,
+    expires_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(project_id, resource_key)
+) WITHOUT ROWID;";
 
 pub struct HubStore(Connection);
 
@@ -364,5 +389,329 @@ impl HubStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    // ==================== Multi-Machine Coordination (Phase 4) ====================
+
+    fn ensure_coord_tables(&self) -> Result<()> {
+        self.0.execute_batch(
+            "CREATE TABLE IF NOT EXISTS qiao_hub_coord_scopes(
+                project_id TEXT NOT NULL,
+                run_uuid TEXT NOT NULL,
+                task_id INTEGER NOT NULL,
+                attempt INTEGER NOT NULL,
+                node_id TEXT NOT NULL,
+                expected_paths_json TEXT NOT NULL DEFAULT '[]',
+                observed_paths_json TEXT NOT NULL DEFAULT '[]',
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(project_id, run_uuid, task_id, attempt)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS qiao_hub_coord_leases(
+                project_id TEXT NOT NULL,
+                resource_key TEXT NOT NULL,
+                holder_node_id TEXT NOT NULL,
+                holder_run_uuid TEXT NOT NULL,
+                holder_task_id INTEGER,
+                fence_token INTEGER NOT NULL DEFAULT 1,
+                expires_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(project_id, resource_key)
+             ) WITHOUT ROWID;",
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_coord_scope(
+        &mut self,
+        p: &NodePrincipal,
+        project_id: &str,
+        run_uuid: &str,
+        task_id: i64,
+        attempt: u32,
+        expected_paths: &[String],
+        observed_paths: &[String],
+        now: i64,
+    ) -> Result<HubScopeReport> {
+        ensure!(
+            hex_of_len(project_id, 32)
+                && (1..=96).contains(&run_uuid.len())
+                && run_uuid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                && task_id >= 0
+                && attempt > 0,
+            "invalid coordination scope identifier"
+        );
+        ensure!(
+            expected_paths.len() <= 512 && observed_paths.len() <= 512,
+            "too many reported scope paths"
+        );
+        self.ensure_coord_tables()?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO qiao_hub_coord_scopes(
+                project_id, run_uuid, task_id, attempt, node_id,
+                expected_paths_json, observed_paths_json, updated_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(project_id, run_uuid, task_id, attempt) DO UPDATE SET
+                node_id=excluded.node_id,
+                expected_paths_json=excluded.expected_paths_json,
+                observed_paths_json=excluded.observed_paths_json,
+                updated_at_ms=excluded.updated_at_ms",
+            params![
+                project_id,
+                run_uuid,
+                task_id,
+                attempt,
+                p.id(),
+                serde_json::to_string(expected_paths)?,
+                serde_json::to_string(observed_paths)?,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(HubScopeReport {
+            project_id: project_id.to_owned(),
+            run_uuid: run_uuid.to_owned(),
+            task_id,
+            attempt,
+            node_id: p.id().to_owned(),
+            expected_paths: expected_paths.to_vec(),
+            observed_paths: observed_paths.to_vec(),
+            updated_at_ms: now,
+        })
+    }
+
+    pub fn list_coord_scopes(&self, project_id: &str) -> Result<Vec<HubScopeReport>> {
+        if !has_table(&self.0, "qiao_hub_coord_scopes")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.0.prepare(
+            "SELECT project_id, run_uuid, task_id, attempt, node_id,
+                    expected_paths_json, observed_paths_json, updated_at_ms
+             FROM qiao_hub_coord_scopes
+             WHERE project_id=?1
+             ORDER BY updated_at_ms DESC",
+        )?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query([project_id])?;
+        while let Some(r) = rows.next()? {
+            let exp_raw: String = r.get(5)?;
+            let obs_raw: String = r.get(6)?;
+            out.push(HubScopeReport {
+                project_id: r.get(0)?,
+                run_uuid: r.get(1)?,
+                task_id: r.get(2)?,
+                attempt: r.get(3)?,
+                node_id: r.get(4)?,
+                expected_paths: serde_json::from_str(&exp_raw)?,
+                observed_paths: serde_json::from_str(&obs_raw)?,
+                updated_at_ms: r.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_coord_lease(
+        &mut self,
+        p: &NodePrincipal,
+        project_id: &str,
+        resource_key: &str,
+        run_uuid: &str,
+        task_id: Option<i64>,
+        ttl_ms: i64,
+        now: i64,
+    ) -> Result<HubLeaseRecord> {
+        ensure!(
+            hex_of_len(project_id, 32)
+                && !resource_key.trim().is_empty()
+                && resource_key.len() <= 128
+                && resource_key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+                && (1..=96).contains(&run_uuid.len())
+                && ttl_ms > 0
+                && ttl_ms <= 3_600_000,
+            "invalid Hub lease request"
+        );
+        self.ensure_coord_tables()?;
+        let expires_at = now.saturating_add(ttl_ms);
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, i64, i64)> = tx
+            .query_row(
+                "SELECT holder_node_id, holder_run_uuid, fence_token, expires_at_ms
+                 FROM qiao_hub_coord_leases WHERE project_id=?1 AND resource_key=?2",
+                params![project_id, resource_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let next_fence = match existing {
+            None => 1,
+            Some((holder_node, holder_run, cur_fence, exp)) => {
+                let expired = exp <= now;
+                let same_owner = holder_node == p.id() && holder_run == run_uuid;
+                ensure!(expired || same_owner, "lease unavailable");
+                cur_fence + 1
+            }
+        };
+        tx.execute(
+            "INSERT INTO qiao_hub_coord_leases(
+                project_id, resource_key, holder_node_id, holder_run_uuid,
+                holder_task_id, fence_token, expires_at_ms, updated_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(project_id, resource_key) DO UPDATE SET
+                holder_node_id=excluded.holder_node_id,
+                holder_run_uuid=excluded.holder_run_uuid,
+                holder_task_id=excluded.holder_task_id,
+                fence_token=excluded.fence_token,
+                expires_at_ms=excluded.expires_at_ms,
+                updated_at_ms=excluded.updated_at_ms",
+            params![
+                project_id,
+                resource_key,
+                p.id(),
+                run_uuid,
+                task_id,
+                next_fence,
+                expires_at,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(HubLeaseRecord {
+            project_id: project_id.to_owned(),
+            resource_key: resource_key.to_owned(),
+            holder_node_id: p.id().to_owned(),
+            holder_run_uuid: run_uuid.to_owned(),
+            holder_task_id: task_id,
+            fence_token: next_fence,
+            expires_at_ms: expires_at,
+            updated_at_ms: now,
+        })
+    }
+
+    pub fn renew_coord_lease(
+        &mut self,
+        p: &NodePrincipal,
+        project_id: &str,
+        resource_key: &str,
+        fence_token: i64,
+        ttl_ms: i64,
+        now: i64,
+    ) -> Result<HubLeaseRecord> {
+        ensure!(ttl_ms > 0 && ttl_ms <= 3_600_000, "invalid Hub lease ttl");
+        self.ensure_coord_tables()?;
+        let expires_at = now.saturating_add(ttl_ms);
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, Option<i64>, i64, i64)> = tx
+            .query_row(
+                "SELECT holder_node_id, holder_run_uuid, holder_task_id, fence_token, expires_at_ms
+                 FROM qiao_hub_coord_leases WHERE project_id=?1 AND resource_key=?2",
+                params![project_id, resource_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let (holder_node, holder_run, holder_task, cur_fence, exp) =
+            row.context("stale fence token")?;
+        ensure!(holder_node == p.id(), "lease principal mismatch");
+        ensure!(cur_fence == fence_token && exp > now, "stale fence token");
+        tx.execute(
+            "UPDATE qiao_hub_coord_leases SET expires_at_ms=?3, updated_at_ms=?4
+             WHERE project_id=?1 AND resource_key=?2",
+            params![project_id, resource_key, expires_at, now],
+        )?;
+        tx.commit()?;
+        Ok(HubLeaseRecord {
+            project_id: project_id.to_owned(),
+            resource_key: resource_key.to_owned(),
+            holder_node_id: holder_node,
+            holder_run_uuid: holder_run,
+            holder_task_id: holder_task,
+            fence_token: cur_fence,
+            expires_at_ms: expires_at,
+            updated_at_ms: now,
+        })
+    }
+
+    pub fn release_coord_lease(
+        &mut self,
+        p: &NodePrincipal,
+        project_id: &str,
+        resource_key: &str,
+        fence_token: i64,
+        now: i64,
+    ) -> Result<()> {
+        self.ensure_coord_tables()?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT holder_node_id, fence_token FROM qiao_hub_coord_leases
+                 WHERE project_id=?1 AND resource_key=?2",
+                params![project_id, resource_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (holder_node, cur_fence) = row.context("stale fence token")?;
+        ensure!(holder_node == p.id(), "lease principal mismatch");
+        ensure!(cur_fence == fence_token, "stale fence token");
+        tx.execute(
+            "UPDATE qiao_hub_coord_leases SET expires_at_ms=?3, updated_at_ms=?3
+             WHERE project_id=?1 AND resource_key=?2",
+            params![project_id, resource_key, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_coord_leases(&self, project_id: &str, now: i64) -> Result<Vec<HubLeaseRecord>> {
+        if !has_table(&self.0, "qiao_hub_coord_leases")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.0.prepare(
+            "SELECT project_id, resource_key, holder_node_id, holder_run_uuid,
+                    holder_task_id, fence_token, expires_at_ms, updated_at_ms
+             FROM qiao_hub_coord_leases
+             WHERE project_id=?1 AND expires_at_ms > ?2
+             ORDER BY resource_key ASC",
+        )?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query(params![project_id, now])?;
+        while let Some(r) = rows.next()? {
+            out.push(HubLeaseRecord {
+                project_id: r.get(0)?,
+                resource_key: r.get(1)?,
+                holder_node_id: r.get(2)?,
+                holder_run_uuid: r.get(3)?,
+                holder_task_id: r.get(4)?,
+                fence_token: r.get(5)?,
+                expires_at_ms: r.get(6)?,
+                updated_at_ms: r.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn inspect_coord(
+        dir: &Path,
+        project_id: &str,
+        now: i64,
+    ) -> Result<(Vec<HubScopeReport>, Vec<HubLeaseRecord>)> {
+        match Self::open_read_only(dir)? {
+            Some(store) => Ok((
+                store.list_coord_scopes(project_id)?,
+                store.list_coord_leases(project_id, now)?,
+            )),
+            None => Ok((Vec::new(), Vec::new())),
+        }
     }
 }

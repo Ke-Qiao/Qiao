@@ -427,8 +427,10 @@ fn materialise_claimed_ticket(
         candidate_oid: None,
         candidate_revision: None,
     })?;
+    let (project_id, _, _) = project_identity(project_root)?;
     for (parent_uuid, oid) in &stacked_parents {
         store.add_run_dep(&run_uuid, parent_uuid, "candidate_sha", Some(oid))?;
+        super::pin_dep_ref(&pinned.root, &project_id, &run_uuid, parent_uuid, oid);
     }
     if !expected.is_empty() || !ticket.allowed_paths.is_empty() {
         store.upsert_scope(&run_uuid, 0, 1, "ticket", &expected, &ticket.allowed_paths)?;

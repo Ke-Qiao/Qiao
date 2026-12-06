@@ -18,6 +18,7 @@ pub fn build_brief(project_root: &Path) -> Result<CoordBriefResponse> {
     let mut unlanded_runs = Vec::new();
     let mut pending_tickets = Vec::new();
     let mut landed_contracts = Vec::new();
+    let mut active_leases = Vec::new();
     let mut open_collisions = 0;
 
     if let Some(store) = store {
@@ -74,6 +75,7 @@ pub fn build_brief(project_root: &Path) -> Result<CoordBriefResponse> {
             });
         }
         landed_contracts = store.active_landed_contracts(project.branch.as_deref())?;
+        active_leases = store.list_leases(false)?;
         open_collisions = store
             .list_collisions(None, false)?
             .into_iter()
@@ -89,6 +91,7 @@ pub fn build_brief(project_root: &Path) -> Result<CoordBriefResponse> {
         &unlanded_runs,
         &pending_tickets,
         &landed_contracts,
+        &active_leases,
         open_collisions,
         BRIEF_MAX_BYTES,
     );
@@ -102,6 +105,7 @@ pub fn build_brief(project_root: &Path) -> Result<CoordBriefResponse> {
         unlanded_runs,
         pending_tickets,
         landed_contracts,
+        active_leases,
         open_collisions,
         markdown,
         truncated,
@@ -117,6 +121,7 @@ fn render_markdown(
     unlanded_runs: &[BriefRunItem],
     pending_tickets: &[BriefTicketItem],
     landed_contracts: &[CoordLandedContract],
+    active_leases: &[CoordLeaseRecord],
     open_collisions: usize,
     limit: usize,
 ) -> (String, bool) {
@@ -207,6 +212,25 @@ fn render_markdown(
                 all.join(", ")
             );
         }
+    }
+
+    if !active_leases.is_empty() {
+        let _ = writeln!(out, "## Active Exclusive Leases ({})", active_leases.len());
+        for l in active_leases {
+            let holder = l
+                .holder_run_uuid
+                .as_deref()
+                .map(|u| &u[..u.len().min(12)])
+                .unwrap_or("none");
+            let _ = writeln!(
+                out,
+                "- `{}` [{} / fence={}] held by `{holder}`",
+                l.resource_key,
+                l.state.as_str(),
+                l.fence_token
+            );
+        }
+        out.push('\n');
     }
 
     truncate_utf8(out, limit)

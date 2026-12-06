@@ -104,6 +104,8 @@ pub struct Node {
     pub expected_write_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusive_resources: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_created_paths: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -663,6 +665,17 @@ impl Pipeline {
                 &node.allowed_write_paths,
                 role,
             )?;
+            for key in &node.exclusive_resources {
+                let k = key.trim();
+                ensure!(
+                    !k.is_empty()
+                        && k.len() <= 128
+                        && k.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b)),
+                    "invalid exclusive_resources key {key:?} on node {}",
+                    node.id
+                );
+            }
             let entry = resolved_services
                 .entry(node.agent.clone())
                 .or_insert_with(|| {
@@ -1023,6 +1036,16 @@ impl Inbox {
             .and_then(|n| n.retry_policy.as_ref())
             .or(template.retry_policy.as_ref())
             .cloned())
+    }
+
+    pub fn task_exclusive_resources(&self, id: i64) -> Result<Vec<String>> {
+        let Some(template) = self.pipeline_template()? else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .task_template_node(&template, id)?
+            .map(|n| n.exclusive_resources.clone())
+            .unwrap_or_default())
     }
 
     pub fn effective_retry_policy(&self, id: i64) -> Result<RetryPolicy> {

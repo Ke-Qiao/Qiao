@@ -68,6 +68,10 @@ impl Env {
             repo.join("lib.rs"),
             "fn a() {\n    let x = 1;\n}\n\n\n\n\n\n\nfn b() {\n    let y = 2;\n}\n",
         )?;
+        fs::write(
+            repo.join("processor.rs"),
+            "pub struct Processor;\n\nimpl Processor {\n    pub fn handle_payment(&self) -> u32 {\n        let step1 = 1;\n        let s2 = 2;\n        let s3 = 3;\n        let s4 = 4;\n        let s5 = 5;\n        let s6 = 6;\n        let s7 = 7;\n        let s8 = 8;\n        let s9 = 9;\n        let s10 = 10;\n        let s11 = 11;\n        let s12 = 12;\n        let step_end = step1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10 + s11 + s12;\n        step_end\n    }\n\n    pub fn handle_refund(&self) -> u32 {\n        let r = 1;\n        r\n    }\n}\n",
+        )?;
         fs::create_dir_all(repo.join("tests/contract"))?;
         fs::write(repo.join("tests/contract/auth.rs"), "pub const AUTH_V: u32 = 1;\n")?;
         git(&repo, &["add", "."])?;
@@ -95,6 +99,15 @@ case "$prompt" in
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"resolved"}}'
     echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}'
     exit 0 ;;
+  *"Cross-Run Adversarial Semantic Reviewer"*)
+    case "$prompt" in
+      *"expects_secs"*)
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"verdict\":\"request_changes\",\"summary\":\"Timeout unit mismatch between producer and consumer\",\"findings\":[{\"severity\":\"critical\",\"title\":\"Timeout ms vs secs mismatch\",\"detail\":\"timeout.txt returns ms while caller.txt expects secs\",\"files\":[\"timeout.txt\",\"caller.txt\"],\"runs\":[]}]}"}}' ;;
+      *)
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"verdict\":\"approve\",\"summary\":\"All cross-run contracts aligned\",\"findings\":[]}"}}' ;;
+    esac
+    echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}'
+    exit 0 ;;
 esac
 task_line=$(printf '%s\n' "$prompt" | sed -n '2p')
 case "$task_line" in
@@ -112,6 +125,12 @@ case "$task_line" in
       *"FIX_TO_MS"*) echo "expects_ms" > caller.txt ;;
       *) echo "expects_secs" > caller.txt ;;
     esac ;;
+  *"L3_PAY_TOP"*)
+    sed 's/let step1 = 1;/let step1 = 100;/' processor.rs > processor.rs.tmp && mv processor.rs.tmp processor.rs ;;
+  *"L3_PAY_BOT"*)
+    sed 's/let step_end = /let step_end = 1 + /' processor.rs > processor.rs.tmp && mv processor.rs.tmp processor.rs ;;
+  *"L3_REFUND"*)
+    sed 's/let r = 1;/let r = 99;/' processor.rs > processor.rs.tmp && mv processor.rs.tmp processor.rs ;;
   *"HOLD_LIB_EDIT"*)
     printf 'fn a() {\n    let x = 100;\n}\n\n\n\n\n\n\nfn b() {\n    let y = 2;\n}\n' > lib.rs
     if test -n "${QIAO_TEST_READY_FILE:-}"; then touch "$QIAO_TEST_READY_FILE"; fi
@@ -2155,5 +2174,486 @@ fn p3_mcp_unified_host_board_ticket_and_coordination_respond() -> Result<()> {
         }),
     )?;
     assert_eq!(mcp_reply["status"], "cannot_avoid", "{mcp_reply}");
+    Ok(())
+}
+
+/// Phase 4 (L3 Symbol Analysis): Distant edits inside the SAME function (`Processor::handle_payment`)
+/// where L4-A `git merge-tree` is clean and L2 line distance > 3 are elevated to `l3_symbol` / `medium`
+/// with exact qualified symbol attribution, while edits in a sibling method (`Processor::handle_refund`)
+/// stay `l2_hunk` / `low` with no false symbol collision.
+#[test]
+fn p4_l3_symbol_collision_detects_same_function_distant_hunks_while_allowing_sibling_methods()
+-> Result<()> {
+    let env = Env::new()?;
+    let (_db_a, run_a, _, _, _) =
+        env.create_verified_run("l3-pay-top", &env.repo, "L3_PAY_TOP", None)?;
+    let (_db_b, run_b, _, _, _) =
+        env.create_verified_run("l3-pay-bot", &env.repo, "L3_PAY_BOT", None)?;
+    let (_db_c, run_c, _, _, _) =
+        env.create_verified_run("l3-refund", &env.repo, "L3_REFUND", None)?;
+
+    let radar = env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+    let cols = radar["collisions"].as_array().unwrap();
+
+    // Pair (run_a, run_b): opposite ends of `Processor::handle_payment` -> L3 symbol hit!
+    let same_fn = cols
+        .iter()
+        .find(|c| {
+            c["path"] == "processor.rs" && {
+                let ps = c["participants"].as_array().unwrap();
+                ps.iter().any(|p| p["run_uuid"] == run_a)
+                    && ps.iter().any(|p| p["run_uuid"] == run_b)
+            }
+        })
+        .context("expected processor.rs collision for run_a + run_b")?;
+    assert_eq!(same_fn["merge_tree_conflict"], false, "{same_fn}");
+    assert_eq!(same_fn["detection_level"], "l3_symbol", "{same_fn}");
+    assert_eq!(same_fn["severity"], "medium", "{same_fn}");
+    assert_eq!(same_fn["symbol"], "Processor::handle_payment", "{same_fn}");
+
+    // Pair (run_a, run_c): `handle_payment` vs `handle_refund` inside same `impl Processor` -> L2 low, no symbol overlap!
+    let diff_fn = cols
+        .iter()
+        .find(|c| {
+            c["path"] == "processor.rs" && {
+                let ps = c["participants"].as_array().unwrap();
+                ps.iter().any(|p| p["run_uuid"] == run_a)
+                    && ps.iter().any(|p| p["run_uuid"] == run_c)
+            }
+        })
+        .context("expected processor.rs pair for run_a + run_c")?;
+    assert_eq!(diff_fn["detection_level"], "l2_hunk", "{diff_fn}");
+    assert_eq!(diff_fn["severity"], "low", "{diff_fn}");
+    assert!(diff_fn["symbol"].is_null(), "{diff_fn}");
+    Ok(())
+}
+
+/// Phase 4 (Fenced Leases): `exclusive_resources` enforces mutual exclusion across runs,
+/// monotonic `fence_token` validation, TTL expiry takeover, `released_unlanded` lock retention
+/// until delivery, and automatic release on delivery.
+#[test]
+fn p4_exclusive_resources_fenced_lease_mutual_exclusion_ttl_and_unlanded_protection() -> Result<()> {
+    let env = Env::new()?;
+
+    // 1. Run A declares `exclusive_resources: ["migration:coord-db"]` and runs to verified candidate.
+    let p_a = env.root.join("lease-a.json");
+    fs::write(
+        &p_a,
+        serde_json::to_vec(&json!({
+            "nodes": [
+                {
+                    "id": "code",
+                    "agent": "codex",
+                    "role": "code",
+                    "exclusive_resources": ["migration:coord-db"],
+                    "instruction": "Execute MAKE_FILE_A"
+                },
+                {"id": "verify", "agent": "integrator", "needs": ["code"], "instruction": "verify"}
+            ]
+        }))?,
+    )?;
+    let db_a = env.root.join("lease-a.sqlite");
+    let ids_a = env.cli(
+        Some(&db_a),
+        &[
+            "pipeline", "--file", p_a.to_str().unwrap(),
+            "--project", env.repo.to_str().unwrap(),
+            "Run A holding migration lease",
+        ],
+    )?;
+    stdout(
+        env.cmd(Some(&db_a))
+            .args([
+                "drive",
+                "--project", env.repo.to_str().unwrap(),
+                "--work-dir", env.root.join("lease-a-work").to_str().unwrap(),
+                "--", "true",
+            ])
+            .output()?,
+    )?;
+    let run_a = qiao_core::Inbox::open_read_only(&db_a)?.run_uuid()?.unwrap();
+    let verify_a = ids_a["verify"].as_i64().unwrap();
+    let rev_a = env.cli(Some(&db_a), &["review", &verify_a.to_string()])?;
+
+    // Lease must now be in `released_unlanded` state (fence_token = 1) visible in `coord leases` & `brief`!
+    let leases = env.cli(None, &["coord", "leases", "--project", env.repo.to_str().unwrap()])?;
+    let lease_a = leases
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["resource_key"] == "migration:coord-db")
+        .context("expected released_unlanded lease for migration:coord-db")?;
+    assert_eq!(lease_a["state"], "released_unlanded", "{lease_a}");
+    assert_eq!(lease_a["holder_run_uuid"], run_a, "{lease_a}");
+    assert_eq!(lease_a["fence_token"], 1, "{lease_a}");
+
+    // Ticket declaring `--resource migration:coord-db` must route to `defer_after` waiting on Run A!
+    let ticket_dry = env.cli(
+        None,
+        &[
+            "ticket", "submit",
+            "--project", env.repo.to_str().unwrap(),
+            "--resource", "migration:coord-db",
+            "--triage", "rules",
+            "--dry-run",
+            "Add next DB migration",
+        ],
+    )?;
+    assert_eq!(ticket_dry["decision"], "defer_after", "{ticket_dry}");
+
+    // Competing Run B declaring the same `exclusive_resources` fails with `lease_conflict` while A is unlanded!
+    let db_b = env.root.join("lease-b.sqlite");
+    let _ = env.cli(
+        Some(&db_b),
+        &[
+            "pipeline", "--file", p_a.to_str().unwrap(),
+            "--project", env.repo.to_str().unwrap(),
+            "Run B contending migration lease",
+        ],
+    )?;
+    let drive_b = env
+        .cmd(Some(&db_b))
+        .args([
+            "drive",
+            "--project", env.repo.to_str().unwrap(),
+            "--work-dir", env.root.join("lease-b-work").to_str().unwrap(),
+            "--", "true",
+        ])
+        .output()?;
+    assert!(!drive_b.status.success(), "competing run must be blocked by unlanded lease");
+    assert!(
+        String::from_utf8_lossy(&drive_b.stderr).contains("lease_conflict"),
+        "expected lease_conflict: {}",
+        String::from_utf8_lossy(&drive_b.stderr)
+    );
+
+    // 2. Deliver Run A -> lease automatically frees!
+    env.cli(
+        Some(&db_a),
+        &[
+            "coord", "enqueue",
+            "--task", &verify_a.to_string(),
+            "--expect", rev_a["commit"].as_str().unwrap(),
+            "--review-revision", &rev_a["review_revision"].as_i64().unwrap().to_string(),
+            "--no-daemon",
+        ],
+    )?;
+    env.cli(None, &["coord", "tick", "--project", env.repo.to_str().unwrap(), "--no-start"])?;
+    env.cli(None, &["coord", "tick", "--project", env.repo.to_str().unwrap(), "--no-start"])?;
+    let leases_after = env.cli(None, &["coord", "leases", "--project", env.repo.to_str().unwrap()])?;
+    assert!(
+        leases_after.as_array().unwrap().is_empty(),
+        "delivery must automatically free unlanded leases: {leases_after}"
+    );
+
+    // 3. Explicit CLI Fenced Lease mutual exclusion + TTL expiry + monotonic fencing token check!
+    let run_b = qiao_core::Inbox::open_read_only(&db_b)?.run_uuid()?.unwrap();
+    let l1 = env.cli(
+        None,
+        &[
+            "coord", "lease-acquire",
+            "--project", env.repo.to_str().unwrap(),
+            "--resource", "protocol:worker-v2",
+            "--run-uuid", &run_a,
+            "--ttl-ms", "30000",
+        ],
+    )?;
+    assert_eq!(l1["fence_token"], 1, "{l1}");
+
+    // Competing acquire while TTL is active MUST fail.
+    let contend = env
+        .cmd(None)
+        .args([
+            "coord", "lease-acquire",
+            "--project", env.repo.to_str().unwrap(),
+            "--resource", "protocol:worker-v2",
+            "--run-uuid", &run_b,
+            "--ttl-ms", "60000",
+        ])
+        .output()?;
+    assert!(!contend.status.success(), "live lease must reject competing acquire");
+    assert!(
+        String::from_utf8_lossy(&contend.stderr).contains("lease_conflict"),
+        "expected lease_conflict: {}",
+        String::from_utf8_lossy(&contend.stderr)
+    );
+
+    // Renew with a short 250ms TTL, wait for expiry -> competing acquire takes over with fence_token = 2!
+    let _ = env.cli(
+        None,
+        &[
+            "coord", "lease-renew",
+            "--project", env.repo.to_str().unwrap(),
+            "--resource", "protocol:worker-v2",
+            "--run-uuid", &run_a,
+            "--fence", "1",
+            "--ttl-ms", "250",
+        ],
+    )?;
+    thread::sleep(Duration::from_millis(350));
+    let l2 = env.cli(
+        None,
+        &[
+            "coord", "lease-acquire",
+            "--project", env.repo.to_str().unwrap(),
+            "--resource", "protocol:worker-v2",
+            "--run-uuid", &run_b,
+            "--ttl-ms", "60000",
+        ],
+    )?;
+    assert_eq!(l2["fence_token"], 2, "{l2}");
+    assert_eq!(l2["holder_run_uuid"], run_b, "{l2}");
+
+    // Old holder attempting renew with stale fence_token=1 MUST fail with `stale_fence_token`!
+    let stale_renew = env
+        .cmd(None)
+        .args([
+            "coord", "lease-renew",
+            "--project", env.repo.to_str().unwrap(),
+            "--resource", "protocol:worker-v2",
+            "--run-uuid", &run_a,
+            "--fence", "1",
+        ])
+        .output()?;
+    assert!(!stale_renew.status.success());
+    assert!(
+        String::from_utf8_lossy(&stale_renew.stderr).contains("stale_fence_token"),
+        "expected stale_fence_token: {}",
+        String::from_utf8_lossy(&stale_renew.stderr)
+    );
+    Ok(())
+}
+
+/// Phase 4 (Cross-Run Semantic Review): Read-only adversarial reviewer detects a semantic
+/// contradiction across disjoint files (`timeout.txt` ms vs `caller.txt` secs), raises a
+/// `l4_semantic:*` critical collision, degrades safely when offline, and resolves once fixed.
+#[test]
+fn p4_cross_run_semantic_review_detects_unit_mismatch_and_offline_fallback() -> Result<()> {
+    let env = Env::new()?;
+    let (_db_a, run_a, _, _, _) =
+        env.create_verified_run("sem-a", &env.repo, "L4B_TIMEOUT_MS", None)?;
+    let (db_b, run_b, verify_b, _, _) =
+        env.create_verified_run("sem-b", &env.repo, "L4B_CALLER_SECS", None)?;
+
+    // 1. Offline mode safely returns `verdict = skipped`.
+    let offline_out = stdout(
+        env.cmd(None)
+            .env("QIAO_COORD_SEMANTIC_OFFLINE", "1")
+            .args([
+                "coord", "semantic-review",
+                "--project", env.repo.to_str().unwrap(),
+                "--run", &run_a,
+                "--run", &run_b,
+            ])
+            .output()?,
+    )?;
+    let offline_resp: Value = serde_json::from_str(&offline_out)?;
+    assert_eq!(offline_resp["verdict"], "skipped", "{offline_resp}");
+
+    // 2. Active semantic review catches the ms vs secs unit contradiction!
+    let rev1 = env.cli(
+        None,
+        &[
+            "coord", "semantic-review",
+            "--project", env.repo.to_str().unwrap(),
+            "--run", &run_a,
+            "--run", &run_b,
+            "--agent", "codex",
+        ],
+    )?;
+    assert_eq!(rev1["verdict"], "request_changes", "{rev1}");
+    assert_eq!(rev1["findings"].as_array().unwrap().len(), 1, "{rev1}");
+    let cid = rev1["collision_id"]
+        .as_str()
+        .context("expected l4_semantic collision_id")?
+        .to_owned();
+    assert!(cid.starts_with("l4_semantic:"), "{cid}");
+
+    // Collision persists across regular radar scans.
+    let cols = env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+    assert!(
+        cols["collisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["collision_id"] == cid && c["severity"] == "critical"),
+        "expected semantic collision in radar: {cols}"
+    );
+
+    // 3. Fix Run B (`FIX_TO_MS`) and re-run semantic review -> approve + auto-resolves collision!
+    let snap_b = env.api(&db_b, json!({"op": "snapshot"}))?;
+    let code_b = snap_b["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["agent"] == "codex")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let _ = env.cli(
+        Some(&db_b),
+        &["revise", &code_b.to_string(), "--expected-attempt", "1", "FIX_TO_MS"],
+    )?;
+    let _ = env.cli(
+        Some(&db_b),
+        &[
+            "drive",
+            "--project", env.repo.to_str().unwrap(),
+            "--work-dir", env.root.join("sem-b-work").to_str().unwrap(),
+            "--", "/bin/sh", "-c", "true",
+        ],
+    )?;
+    let _ = env.cli(Some(&db_b), &["review", &verify_b.to_string()])?;
+
+    let rev2 = env.cli(
+        None,
+        &[
+            "coord", "semantic-review",
+            "--project", env.repo.to_str().unwrap(),
+            "--run", &run_a,
+            "--run", &run_b,
+            "--agent", "codex",
+        ],
+    )?;
+    assert_eq!(rev2["verdict"], "approve", "{rev2}");
+    assert!(rev2["collision_id"].is_null(), "{rev2}");
+
+    let cols_after = env.cli(None, &["coord", "collisions", "--project", env.repo.to_str().unwrap()])?;
+    assert!(
+        cols_after["collisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["collision_id"] != cid),
+        "semantic collision should be resolved after approve: {cols_after}"
+    );
+    Ok(())
+}
+
+/// Phase 4 (Hub Multi-Machine Extension): Authenticated remote workers report observed write
+/// scopes and coordinate fenced exclusive leases via `HubStore` / `qiao hub coord`, and remote
+/// worker edits surface automatically in the local project's Collision Radar.
+#[test]
+fn p4_hub_multi_machine_remote_scope_and_fenced_lease_coordination() -> Result<()> {
+    use qiao_core::hub_store::HubStore;
+    use qiao_protocol::hub::Capabilities;
+    use qiao_protocol::placement::{TargetArch, TargetOs};
+    use std::collections::BTreeSet;
+
+    let env = Env::new()?;
+    let hub_dir = env.root.join("hub_state");
+
+    // Local Run A edits `lib.rs`.
+    let (_db_a, _run_a, _, _, _) =
+        env.create_verified_run("hub-local", &env.repo, "EDIT_FN_A", None)?;
+    let status = env.cli(None, &["coord", "status", "--project", env.repo.to_str().unwrap()])?;
+    let project_id = status["meta"]["project_id"].as_str().unwrap().to_owned();
+
+    // Open HubStore, enroll & pair two remote worker nodes (`node_a`, `node_b`).
+    let mut hub = HubStore::open(&hub_dir)?;
+    let now = qiao_core::state_machine::now_epoch_ms();
+    let caps = Capabilities {
+        os: TargetOs::Linux,
+        arch: TargetArch::X86_64,
+        labels: BTreeSet::new(),
+        tools: ["codex".to_owned()].into_iter().collect(),
+        max_concurrency: 2,
+    };
+    let (tok_a, _) = hub.enroll(300, now)?;
+    let (node_a_id, bearer_a) = hub.pair(&tok_a, "remote-linux-a", &caps, now)?;
+    let (tok_b, _) = hub.enroll(300, now)?;
+    let (node_b_id, bearer_b) = hub.pair(&tok_b, "remote-linux-b", &caps, now)?;
+    let principal_a = hub.authenticate(&bearer_a)?;
+    let principal_b = hub.authenticate(&bearer_b)?;
+
+    // 1. Remote `node_a` reports editing `lib.rs` on `run-remote-1`!
+    let scope = hub.report_coord_scope(
+        &principal_a,
+        &project_id,
+        "run-remote-1",
+        7,
+        1,
+        &["lib.rs".into()],
+        &["lib.rs".into()],
+        now,
+    )?;
+    assert_eq!(scope.node_id, node_a_id);
+
+    // Local `coord collisions` (pointed at `QIAO_HUB_STATE_DIR`) detects collision with `remote:<node_a_id>`!
+    let cols_out = stdout(
+        env.cmd(None)
+            .env("QIAO_HUB_STATE_DIR", &hub_dir)
+            .args(["coord", "collisions", "--project", env.repo.to_str().unwrap()])
+            .output()?,
+    )?;
+    let cols: Value = serde_json::from_str(&cols_out)?;
+    let remote_agent_label = format!("remote:{node_a_id}");
+    assert!(
+        cols["collisions"].as_array().unwrap().iter().any(|c| {
+            c["path"] == "lib.rs"
+                && c["participants"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["run_uuid"] == "run-remote-1" && p["agent"] == remote_agent_label)
+        }),
+        "expected remote Hub worker scope collision in local radar: {cols}"
+    );
+
+    // 2. Multi-machine Fenced Lease coordination across `node_a` and `node_b`:
+    let lease_a = hub.acquire_coord_lease(
+        &principal_a,
+        &project_id,
+        "schema:proto-v3",
+        "run-remote-1",
+        Some(7),
+        60_000,
+        now,
+    )?;
+    assert_eq!(lease_a.fence_token, 1);
+    assert_eq!(lease_a.holder_node_id, node_a_id);
+
+    // Competing node_b cannot steal active lease!
+    let steal = hub.acquire_coord_lease(
+        &principal_b,
+        &project_id,
+        "schema:proto-v3",
+        "run-remote-2",
+        Some(8),
+        60_000,
+        now,
+    );
+    assert!(steal.is_err() && steal.unwrap_err().to_string().contains("lease unavailable"));
+
+    // Competing node_b cannot renew or release node_a's lease!
+    let hijack = hub.release_coord_lease(&principal_b, &project_id, "schema:proto-v3", 1, now);
+    assert!(hijack.is_err() && hijack.unwrap_err().to_string().contains("lease principal mismatch"));
+
+    // CLI `qiao hub coord --project-id <id> --state-dir <dir>` lists both remote scope & active lease!
+    let hub_cli = env.cli(
+        None,
+        &[
+            "hub", "coord",
+            "--state-dir", hub_dir.to_str().unwrap(),
+            "--project-id", &project_id,
+        ],
+    )?;
+    assert_eq!(hub_cli["scopes"].as_array().unwrap().len(), 1, "{hub_cli}");
+    assert_eq!(hub_cli["leases"].as_array().unwrap().len(), 1, "{hub_cli}");
+    assert_eq!(hub_cli["leases"][0]["resource_key"], "schema:proto-v3");
+
+    // node_a releases -> node_b acquires with monotonically bumped `fence_token = 2`!
+    hub.release_coord_lease(&principal_a, &project_id, "schema:proto-v3", 1, now + 10)?;
+    let lease_b = hub.acquire_coord_lease(
+        &principal_b,
+        &project_id,
+        "schema:proto-v3",
+        "run-remote-2",
+        Some(8),
+        60_000,
+        now + 20,
+    )?;
+    assert_eq!(lease_b.fence_token, 2);
+    assert_eq!(lease_b.holder_node_id, node_b_id);
     Ok(())
 }

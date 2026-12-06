@@ -386,4 +386,51 @@ struct ProjectCoordinationTests {
         #expect(req.status == .pending)
         #expect(req.targetTaskID == 5)
     }
+
+    @Test func decodesPhase4LeasesAndSemanticReviewWireJSON() throws {
+        let leaseJSON = #"""
+        {
+          "resource_key": "migration:coord-db",
+          "holder_run_uuid": "run-lease-1",
+          "holder_task_id": 2,
+          "holder_attempt": 1,
+          "fence_token": 3,
+          "state": "released_unlanded",
+          "expires_at_ms": null,
+          "associated_globs": ["migrations/**"],
+          "updated_at_ms": 1733400009000
+        }
+        """#
+        let lease = try JSONDecoder().decode(CoordLeaseRecordWire.self, from: Data(leaseJSON.utf8))
+        #expect(lease.resourceKey == "migration:coord-db")
+        #expect(lease.fenceToken == 3)
+        #expect(lease.state == .releasedUnlanded)
+
+        let semanticJSON = #"""
+        {
+          "project_id": "abcd1234",
+          "target_ref": "refs/heads/main",
+          "target_tip_oid": "1111111111111111",
+          "runs": ["run-a", "run-b"],
+          "reviewer_agent": "claude",
+          "verdict": "request_changes",
+          "summary": "Unit mismatch between timeout producer and consumer",
+          "findings": [
+            {
+              "severity": "critical",
+              "title": "Timeout ms vs secs mismatch",
+              "detail": "Run A returns 30000 ms while Run B passes it into Duration::from_secs",
+              "files": ["timeout.txt", "caller.txt"],
+              "runs": ["run-a", "run-b"]
+            }
+          ],
+          "collision_id": "l4_semantic:1234567890abcdef"
+        }
+        """#
+        let semantic = try JSONDecoder().decode(CoordSemanticReviewResponseWire.self, from: Data(semanticJSON.utf8))
+        #expect(semantic.verdict == "request_changes")
+        #expect(semantic.findings.count == 1)
+        #expect(semantic.findings[0].severity == "critical")
+        #expect(semantic.collisionID == "l4_semantic:1234567890abcdef")
+    }
 }

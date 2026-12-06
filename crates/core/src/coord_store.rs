@@ -1470,6 +1470,316 @@ impl CoordStore {
         Ok(count)
     }
 
+    // ==================== Exclusive Resource Fenced Leases (Phase 4) ====================
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_lease(
+        &mut self,
+        resource_key: &str,
+        holder_run_uuid: &str,
+        holder_task_id: Option<i64>,
+        holder_attempt: Option<u32>,
+        ttl_ms: i64,
+        associated_globs: &[String],
+    ) -> Result<CoordLeaseRecord> {
+        let key = resource_key.trim();
+        ensure!(
+            !key.is_empty()
+                && key.len() <= 128
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b)),
+            "invalid exclusive resource key {resource_key:?}"
+        );
+        ensure!(ttl_ms > 0, "lease ttl_ms must be positive");
+        let now = now_epoch_ms();
+        let expires_at = now.saturating_add(ttl_ms);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(Option<String>, Option<i64>, Option<u32>, i64, String, Option<i64>)> =
+            tx.query_row(
+                "SELECT holder_run_uuid, holder_task_id, holder_attempt, fence_token, state, expires_at_ms
+                 FROM qiao_coord_leases WHERE resource_key=?1",
+                [key],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let next_fence = match existing {
+            None => 1,
+            Some((ref cur_run, cur_task, cur_attempt, cur_fence, ref state, exp)) => {
+                let expired = state == "active" && exp.is_some_and(|e| e <= now);
+                let same_holder = cur_run.as_deref() == Some(holder_run_uuid)
+                    && cur_task == holder_task_id
+                    && cur_attempt == holder_attempt;
+                if state == "free" || expired || same_holder {
+                    cur_fence + 1
+                } else {
+                    bail!(
+                        "lease_conflict: resource {key:?} is held by run {} (state={state}, fence={cur_fence})",
+                        cur_run.as_deref().unwrap_or("unknown")
+                    );
+                }
+            }
+        };
+
+        tx.execute(
+            "INSERT INTO qiao_coord_leases(
+                resource_key, holder_run_uuid, holder_task_id, holder_attempt,
+                fence_token, state, expires_at_ms, associated_globs_json, updated_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,'active',?6,?7,?8)
+             ON CONFLICT(resource_key) DO UPDATE SET
+                holder_run_uuid=excluded.holder_run_uuid,
+                holder_task_id=excluded.holder_task_id,
+                holder_attempt=excluded.holder_attempt,
+                fence_token=excluded.fence_token,
+                state='active',
+                expires_at_ms=excluded.expires_at_ms,
+                associated_globs_json=excluded.associated_globs_json,
+                updated_at_ms=excluded.updated_at_ms",
+            params![
+                key,
+                holder_run_uuid,
+                holder_task_id,
+                holder_attempt,
+                next_fence,
+                expires_at,
+                serde_json::to_string(associated_globs)?,
+                now
+            ],
+        )?;
+        append_event_tx(
+            &tx,
+            "lease_acquired",
+            Some(holder_run_uuid),
+            Some(key),
+            &json!({
+                "resource_key": key,
+                "fence_token": next_fence,
+                "task_id": holder_task_id,
+                "expires_at_ms": expires_at,
+            }),
+            now,
+        )?;
+        tx.commit()?;
+        self.get_lease(key)?.context("acquired lease missing")
+    }
+
+    pub fn renew_lease(
+        &mut self,
+        resource_key: &str,
+        holder_run_uuid: &str,
+        fence_token: i64,
+        ttl_ms: i64,
+    ) -> Result<CoordLeaseRecord> {
+        ensure!(ttl_ms > 0, "lease ttl_ms must be positive");
+        let now = now_epoch_ms();
+        let expires_at = now.saturating_add(ttl_ms);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(Option<String>, i64, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT holder_run_uuid, fence_token, state, expires_at_ms
+                 FROM qiao_coord_leases WHERE resource_key=?1",
+                [resource_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (cur_run, cur_fence, state, exp) =
+            row.with_context(|| format!("unknown lease {resource_key:?}"))?;
+        ensure!(
+            state == "active" && exp.is_none_or(|e| e > now),
+            "stale_fence_token: lease {resource_key:?} is no longer active (state={state})"
+        );
+        ensure!(
+            cur_run.as_deref() == Some(holder_run_uuid) && cur_fence == fence_token,
+            "stale_fence_token: expected holder {holder_run_uuid} fence {fence_token}, current holder {:?} fence {cur_fence}",
+            cur_run
+        );
+        tx.execute(
+            "UPDATE qiao_coord_leases SET expires_at_ms=?2, updated_at_ms=?3 WHERE resource_key=?1",
+            params![resource_key, expires_at, now],
+        )?;
+        tx.commit()?;
+        self.get_lease(resource_key)?.context("renewed lease missing")
+    }
+
+    pub fn release_lease(
+        &mut self,
+        resource_key: &str,
+        holder_run_uuid: Option<&str>,
+        expected_fence_token: Option<i64>,
+        unlanded: bool,
+    ) -> Result<CoordLeaseRecord> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(Option<String>, i64, String)> = tx
+            .query_row(
+                "SELECT holder_run_uuid, fence_token, state FROM qiao_coord_leases WHERE resource_key=?1",
+                [resource_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (cur_run, cur_fence, _state) =
+            row.with_context(|| format!("unknown lease {resource_key:?}"))?;
+        if let Some(expected_run) = holder_run_uuid {
+            ensure!(
+                cur_run.as_deref() == Some(expected_run),
+                "stale_fence_token: lease {resource_key:?} is held by {:?}, not {expected_run}",
+                cur_run
+            );
+        }
+        if let Some(expected_fence) = expected_fence_token {
+            ensure!(
+                cur_fence == expected_fence,
+                "stale_fence_token: lease {resource_key:?} has fence {cur_fence}, not {expected_fence}"
+            );
+        }
+        let next_state = if unlanded { "released_unlanded" } else { "free" };
+        if unlanded {
+            tx.execute(
+                "UPDATE qiao_coord_leases
+                 SET state='released_unlanded', expires_at_ms=NULL, updated_at_ms=?2
+                 WHERE resource_key=?1",
+                params![resource_key, now],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE qiao_coord_leases
+                 SET state='free', holder_run_uuid=NULL, holder_task_id=NULL,
+                     holder_attempt=NULL, expires_at_ms=NULL, updated_at_ms=?2
+                 WHERE resource_key=?1",
+                params![resource_key, now],
+            )?;
+        }
+        append_event_tx(
+            &tx,
+            "lease_released",
+            cur_run.as_deref(),
+            Some(resource_key),
+            &json!({"resource_key": resource_key, "state": next_state, "fence_token": cur_fence}),
+            now,
+        )?;
+        tx.commit()?;
+        self.get_lease(resource_key)?.context("released lease missing")
+    }
+
+    pub fn verify_lease_fence(
+        &self,
+        resource_key: &str,
+        holder_run_uuid: &str,
+        fence_token: i64,
+    ) -> Result<()> {
+        let now = now_epoch_ms();
+        let row: Option<(Option<String>, i64, String, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT holder_run_uuid, fence_token, state, expires_at_ms
+                 FROM qiao_coord_leases WHERE resource_key=?1",
+                [resource_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (cur_run, cur_fence, state, exp) =
+            row.with_context(|| format!("stale_fence_token: lease {resource_key:?} not found"))?;
+        let active_ok = state == "active" && exp.is_none_or(|e| e > now);
+        ensure!(
+            active_ok && cur_run.as_deref() == Some(holder_run_uuid) && cur_fence == fence_token,
+            "stale_fence_token: lease {resource_key:?} fencing check failed (state={state}, holder={:?}, fence={cur_fence}, expected_fence={fence_token})",
+            cur_run
+        );
+        Ok(())
+    }
+
+    pub fn get_lease(&self, resource_key: &str) -> Result<Option<CoordLeaseRecord>> {
+        self.conn
+            .query_row(
+                "SELECT resource_key, holder_run_uuid, holder_task_id, holder_attempt,
+                        fence_token, state, expires_at_ms, associated_globs_json, updated_at_ms
+                 FROM qiao_coord_leases WHERE resource_key=?1",
+                [resource_key],
+                parse_lease_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn list_leases(&self, include_free: bool) -> Result<Vec<CoordLeaseRecord>> {
+        let now = now_epoch_ms();
+        let sql = if include_free {
+            "SELECT resource_key, holder_run_uuid, holder_task_id, holder_attempt,
+                    fence_token, state, expires_at_ms, associated_globs_json, updated_at_ms
+             FROM qiao_coord_leases ORDER BY resource_key ASC"
+        } else {
+            "SELECT resource_key, holder_run_uuid, holder_task_id, holder_attempt,
+                    fence_token, state, expires_at_ms, associated_globs_json, updated_at_ms
+             FROM qiao_coord_leases
+             WHERE state='released_unlanded'
+                OR (state='active' AND (expires_at_ms IS NULL OR expires_at_ms > ?1))
+             ORDER BY resource_key ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut out = Vec::new();
+        if include_free {
+            for row in stmt.query_map([], parse_lease_row)? {
+                out.push(row??);
+            }
+        } else {
+            for row in stmt.query_map([now], parse_lease_row)? {
+                out.push(row??);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn expire_stale_leases(&mut self) -> Result<usize> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expired: Vec<(String, Option<String>, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT resource_key, holder_run_uuid, fence_token
+                 FROM qiao_coord_leases
+                 WHERE state='active' AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+            )?;
+            stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (key, holder, fence) in &expired {
+            tx.execute(
+                "UPDATE qiao_coord_leases
+                 SET state='free', holder_run_uuid=NULL, holder_task_id=NULL,
+                     holder_attempt=NULL, expires_at_ms=NULL, updated_at_ms=?2
+                 WHERE resource_key=?1",
+                params![key, now],
+            )?;
+            append_event_tx(
+                &tx,
+                "lease_expired",
+                holder.as_deref(),
+                Some(key),
+                &json!({"resource_key": key, "expired_fence_token": fence}),
+                now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(expired.len())
+    }
+
     // ==================== Tickets & Dependencies ====================
 
     pub fn create_ticket(&mut self, input: &NewTicketInput) -> Result<CoordTicketRecord> {
@@ -1902,7 +2212,9 @@ impl CoordStore {
         }
         // Release any leases held by this run.
         tx.execute(
-            "UPDATE qiao_coord_leases SET state='free', holder_run_uuid=NULL, updated_at_ms=?2
+            "UPDATE qiao_coord_leases
+             SET state='free', holder_run_uuid=NULL, holder_task_id=NULL,
+                 holder_attempt=NULL, expires_at_ms=NULL, updated_at_ms=?2
              WHERE holder_run_uuid=?1",
             params![run_uuid, now],
         )?;
@@ -1954,6 +2266,14 @@ impl CoordStore {
             "UPDATE qiao_coord_runs SET run_status=?2, last_observed_ms=?3
              WHERE run_uuid=?1 AND run_status NOT IN ('delivered', 'superseded')",
             params![run_uuid, final_status, now],
+        )?;
+        // Release any leases held by this aborted run.
+        tx.execute(
+            "UPDATE qiao_coord_leases
+             SET state='free', holder_run_uuid=NULL, holder_task_id=NULL,
+                 holder_attempt=NULL, expires_at_ms=NULL, updated_at_ms=?2
+             WHERE holder_run_uuid=?1",
+            params![run_uuid, now],
         )?;
         // Release conflict_wait deps
         tx.execute(
@@ -3198,6 +3518,31 @@ fn parse_landed_contract_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<C
             literal_paths: serde_json::from_str(&literals_raw)?,
             active: active != 0,
             landed_at_ms,
+        })
+    })())
+}
+
+fn parse_lease_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<CoordLeaseRecord>> {
+    let resource_key: String = r.get(0)?;
+    let holder_run_uuid: Option<String> = r.get(1)?;
+    let holder_task_id: Option<i64> = r.get(2)?;
+    let holder_attempt: Option<u32> = r.get(3)?;
+    let fence_token: i64 = r.get(4)?;
+    let state: String = r.get(5)?;
+    let expires_at_ms: Option<i64> = r.get(6)?;
+    let globs_raw: String = r.get(7)?;
+    let updated_at_ms: i64 = r.get(8)?;
+    Ok((|| {
+        Ok(CoordLeaseRecord {
+            resource_key,
+            holder_run_uuid,
+            holder_task_id,
+            holder_attempt,
+            fence_token,
+            state: CoordLeaseState::parse(&state)?,
+            expires_at_ms,
+            associated_globs: serde_json::from_str(&globs_raw)?,
+            updated_at_ms,
         })
     })())
 }

@@ -86,10 +86,10 @@ enum Action {
     Recipes(qiao::recipes::CommandLine),
     /// Project-level coordination: active board, cross-run radar, pre-merge preview and delivery queue.
     #[command(subcommand)]
-    Coord(coord::CoordCommand),
+    Coord(Box<coord::CoordCommand>),
     /// Project ticket pool: admission triage, dependency wait queues and automatic wake-up.
     #[command(subcommand)]
-    Ticket(coord::TicketCommand),
+    Ticket(Box<coord::TicketCommand>),
     #[command(flatten)]
     ServiceQuery(service_queries::Query),
     /// Diagnose worker executables, optional login status and run-library permissions.
@@ -121,7 +121,7 @@ enum Action {
         library: Option<PathBuf>,
     },
     /// Create a private run, submit its pipeline and start the background driver.
-    Run(templates::Run),
+    Run(Box<templates::Run>),
     /// List the built-in and personal pipeline templates.
     Templates {
         #[arg(long, value_enum, default_value = "json")]
@@ -734,12 +734,12 @@ fn main() -> Result<ExitCode> {
         Action::Worker(cmd) => print_json(&cmd.run()?),
         Action::Recipes(cmd) => print_json(&cmd.run()?),
         Action::Coord(cmd) => {
-            if let Some(value) = coord::run_coord_command(&db, cmd)? {
+            if let Some(value) = coord::run_coord_command(&db, *cmd)? {
                 print_json(&value)?;
             }
             Ok(())
         }
-        Action::Ticket(cmd) => print_json(&coord::run_ticket_command(cmd)?),
+        Action::Ticket(cmd) => print_json(&coord::run_ticket_command(*cmd)?),
         Action::Doctor {
             check_auth,
             library,
