@@ -4,12 +4,16 @@ mod codex;
 mod discovery;
 pub mod models;
 mod observer;
+mod probes;
 mod process;
 mod proxy;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use claude::ClaudeToolsProfile;
-pub use discovery::{Agent, desktop_app, discover, doctor, executable};
+pub use discovery::{
+    Agent, desktop_app, desktop_app_version, discover, doctor, executable, executable_with_source,
+};
+pub use probes::{ProbedAgent, agy_version_supported, parse_cli_version, probe_environment};
 pub use proxy::{ProxyDiagnostic, WorkerProxy};
 use qiao_protocol::activity::Observation;
 pub use qiao_sys::supervisor::ExecutionTimeouts;

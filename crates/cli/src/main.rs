@@ -99,6 +99,13 @@ enum Action {
         #[arg(long)]
         library: Option<PathBuf>,
     },
+    /// Show agent versions, optional login status, MCP setup and live sessions.
+    Agents {
+        #[arg(long)]
+        check_auth: bool,
+        #[arg(long)]
+        library: Option<PathBuf>,
+    },
     /// Prepare and smoke-test the MCP configuration for a host.
     Setup {
         host: setup::Host,
@@ -113,6 +120,9 @@ enum Action {
         /// Preview the configuration and smoke-test a temporary library.
         #[arg(long)]
         dry_run: bool,
+        /// Remove Qiao's server entry from this host's configuration.
+        #[arg(long, conflicts_with_all = ["write", "dry_run", "agent"])]
+        remove: bool,
     },
     /// Show installed tools and the sessions and task states visible in this run.
     Inventory {
@@ -748,21 +758,31 @@ fn main() -> Result<ExitCode> {
             "worker_proxy": config::worker_proxy_diagnostic()?,
             "runs": setup::library_diagnostic(&library_or_default(library)?),
         })),
+        Action::Agents {
+            check_auth,
+            library,
+        } => print_json(&inventory::agent_environment(
+            explicit_db.then(|| db.as_path()),
+            library.as_deref(),
+            check_auth,
+        )?),
         Action::Setup {
             host,
             library,
             agent,
             write,
             dry_run,
-        } => print_json(&setup::run(
-            host,
-            library_or_default(library)?,
-            agent,
-            write,
-            dry_run,
-        )?),
+            remove,
+        } => {
+            let library = library_or_default(library)?;
+            if remove {
+                print_json(&setup::remove(host, &library)?)
+            } else {
+                print_json(&setup::run(host, library, agent, write, dry_run)?)
+            }
+        }
         Action::Inventory { library } => {
-            let live = inventory::visible_sessions(&db, explicit_db, library.as_deref())?;
+            let live = inventory::cli_sessions(&db, explicit_db, library.as_deref())?;
             print_json(&inventory::with_sessions(
                 library.is_none().then_some(db.as_path()),
                 live,
@@ -1190,7 +1210,7 @@ fn main() -> Result<ExitCode> {
         Action::Snapshot => print_json(&Inbox::open_read_only(&db)?.snapshot()?),
         Action::ReviewVerdicts => print_json(&Inbox::open_read_only(&db)?.review_verdicts()?),
         Action::HealStatus => print_json(&Inbox::open_read_only(&db)?.heal_status()?),
-        Action::Sessions { library } => print_json(&inventory::visible_sessions(
+        Action::Sessions { library } => print_json(&inventory::cli_sessions(
             &db,
             explicit_db,
             library.as_deref(),

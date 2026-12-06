@@ -1,10 +1,12 @@
-use crate::background;
-use anyhow::Result;
+use crate::{background, setup};
+use anyhow::{Result, ensure};
+use clap::ValueEnum;
 use qiao_core::{Inbox, contracts::NATIVE_AGENT_IDS, pipeline::Project};
 use qiao_mcp::sessions::{self, Session};
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -56,31 +58,78 @@ impl Agent {
     }
 }
 
-pub(crate) fn visible_sessions(
-    db: &Path,
-    explicit_db: bool,
-    library: Option<&Path>,
-) -> Result<Vec<Session>> {
+fn visible_sessions(db: Option<&Path>, library: Option<&Path>) -> Result<Vec<Session>> {
+    let mut live = db.map(sessions::list).transpose()?.unwrap_or_default();
     if let Some(root) = library {
-        return sessions::list_library(root);
-    }
-    let mut live = sessions::list(db)?;
-    if !explicit_db {
-        let root = crate::setup::default_library()?;
-        if root.try_exists()? {
-            live.extend(sessions::list_library(&root)?);
+        live.extend(sessions::list_library(root)?);
+        if db.is_some() {
+            let mut seen = HashSet::new();
+            live.retain(|session| seen.insert(session.session_id.clone()));
             live.sort_by(|a, b| {
                 (a.connected_at_ms, &a.session_id).cmp(&(b.connected_at_ms, &b.session_id))
             });
-            live.dedup_by(|a, b| a.session_id == b.session_id);
         }
     }
     Ok(live)
 }
 
+pub(crate) fn cli_sessions(
+    db: &Path,
+    explicit_db: bool,
+    library: Option<&Path>,
+) -> Result<Vec<Session>> {
+    if let Some(root) = library {
+        return visible_sessions(None, Some(root));
+    }
+    if !explicit_db {
+        let root = setup::default_library()?;
+        if root.try_exists()? {
+            return visible_sessions(Some(db), Some(&root));
+        }
+    }
+    visible_sessions(Some(db), None)
+}
+
+pub(crate) fn agent_environment(
+    db: Option<&Path>,
+    library: Option<&Path>,
+    check_auth: bool,
+) -> Result<Value> {
+    let library = crate::library_or_default(library.map(Path::to_path_buf))?;
+    ensure!(
+        library.is_absolute(),
+        "expected an absolute --library directory"
+    );
+    let db = match db {
+        Some(db) if db.try_exists()? => Some(db),
+        _ => None,
+    };
+    let live = visible_sessions(db, library.try_exists()?.then_some(library.as_path()))?;
+    let mut agents = Vec::new();
+    for agent in qiao_agents::probe_environment(check_auth)? {
+        let mut matched = Vec::new();
+        let setup = if let Some(name) = agent.mcp_host {
+            let host = setup::Host::from_str(name, false).map_err(anyhow::Error::msg)?;
+            let status = setup::inspect(host, &library)?;
+            matched.extend(live.iter().filter(|s| {
+                s.agent == status.default_role
+                    || Some(s.agent.as_str()) == status.configured_role.as_deref()
+            }));
+            Some(status)
+        } else {
+            None
+        };
+        let mut row = serde_json::to_value(agent)?;
+        row["mcp_setup"] = serde_json::to_value(setup)?;
+        row["sessions"] = serde_json::to_value(matched)?;
+        agents.push(row);
+    }
+    Ok(json!({ "runs": setup::library_diagnostic(&library), "agents": agents }))
+}
+
 /// Agent IDs on MCP connections are routing roles, not authenticated executable identities.
 pub fn inspect(db: &Path) -> Result<Inventory> {
-    with_sessions(Some(db), visible_sessions(db, true, None)?)
+    with_sessions(Some(db), visible_sessions(Some(db), None)?)
 }
 
 pub(crate) fn with_sessions(db: Option<&Path>, live: Vec<Session>) -> Result<Inventory> {
