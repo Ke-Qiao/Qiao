@@ -326,15 +326,19 @@ pub fn submit_with_coord_opts(
     {
         let proj = pinned
             .as_mut()
+            .filter(|p| p.project.workspace_kind == qiao_core::pipeline::WorkspaceKind::Git)
+            .map(|p| &mut p.project)
             .context("--depends-on-run requires a Git project")?;
-        let (mode, oid) =
-            resolve_parent_dep_for_submit(&mut proj.project, parent_uuid, opts.dep_mode)?;
+        let (mode, oid) = resolve_parent_dep_for_submit(proj, parent_uuid, opts.dep_mode)?;
         parent_dep_record = Some((parent_uuid.to_owned(), mode, oid));
     }
 
     if !opts.disable_coord
         && flow.coordination_context.is_none()
-        && let Some(project) = pinned.as_ref().map(|p| &p.project)
+        && let Some(project) = pinned
+            .as_ref()
+            .map(|p| &p.project)
+            .filter(|p| p.workspace_kind == qiao_core::pipeline::WorkspaceKind::Git)
     {
         let preds: Vec<String> = opts
             .depends_on_run
@@ -346,15 +350,16 @@ pub fn submit_with_coord_opts(
             flow.coordination_context = Some(ctx);
         }
     }
-    let has_project = pinned.is_some();
-    let tasks =
-        crate::playbook::submit(db, flow, request, pinned.as_ref().map(|p| &p.project))?;
+    let is_git_project = pinned
+        .as_ref()
+        .is_some_and(|p| p.project.workspace_kind == qiao_core::pipeline::WorkspaceKind::Git);
+    let ids = crate::playbook::submit(db, flow, request, pinned.as_ref().map(|p| &p.project))?;
     if let Some(p) = pinned {
         p.persist();
     }
     if opts.disable_coord {
         Inbox::open(db)?.set_coord_opt_out()?;
-    } else if has_project {
+    } else if is_git_project {
         if opts.relation_mode != qiao_protocol::coordination::RunRelationMode::Independent
             || opts.alternative_group.is_some()
         {
@@ -369,7 +374,7 @@ pub fn submit_with_coord_opts(
         }
         let _ = crate::coord::register_run_from_db(db, false);
     }
-    Ok(tasks)
+    Ok(ids)
 }
 
 pub fn start(db: &Path, options: &RunOptions) -> Result<background::DriverStatus> {
