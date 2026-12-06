@@ -124,7 +124,7 @@ extension WorkbenchStore {
         resetAttachment()
         refreshExecutableLocation()
         await attachToSelectedRun()
-        if selectedRunID != nil { await refreshEnvironmentDiagnostics() }
+        await refreshEnvironmentDiagnostics()
     }
 
     /// Historical activity rows need archived results even when the inspector is closed.
