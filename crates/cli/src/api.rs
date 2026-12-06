@@ -159,6 +159,14 @@ pub(super) enum Operation {
         agent: String,
         instruction: String,
     },
+    ContinueTask {
+        task: i64,
+        message: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default = "default_true")]
+        start_driver: bool,
+    },
     Snapshot,
     Status {
         #[serde(alias = "id")]
@@ -674,6 +682,9 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         }
         Operation::Enqueue { agent, instruction } => {
             to_value(Inbox::open(db)?.enqueue(&agent, &instruction)?)?
+        }
+        Operation::ContinueTask { task, message, agent, start_driver } => {
+            to_value(backend::continue_task(db, task, &message, agent.as_deref(), start_driver)?)?
         }
         Operation::Snapshot => to_value(Inbox::open_read_only(db)?.snapshot()?)?,
         Operation::ReviewVerdicts => to_value(Inbox::open_read_only(db)?.review_verdicts()?)?,

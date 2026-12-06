@@ -251,11 +251,7 @@ struct RunContainerView: View {
                 if visibleSplit == nil {
                     Button {
                         withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                            if ui.isShowingInspector {
-                                ui.dismissInspector(in: store)
-                            } else {
-                                ui.isShowingInspector = true
-                            }
+                            ui.toggleInspector(in: store)
                         }
                     } label: {
                         Label("详情面板", systemImage: "sidebar.trailing")

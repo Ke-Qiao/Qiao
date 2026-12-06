@@ -159,7 +159,7 @@ struct TaskInspector: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(store.nodeTitle(for: task))
                     .font(.title3.weight(.semibold))
-                Text("\(RoleStyle.name(task.agent)) · \(task.isAGYCodingRole ? "编码 / MCP" : RoleStyle.kind(task.adapterKind)) · #\(task.id)")
+                Text(headerSubtitle)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
@@ -226,6 +226,13 @@ struct TaskInspector: View {
 
     // MARK: Overview
 
+    var headerSubtitle: String {
+        if store.developerMode {
+            return "\(RoleStyle.name(task.agent)) · \(task.isAGYCodingRole ? "编码 / MCP" : RoleStyle.kind(task.adapterKind)) · #\(task.id)"
+        }
+        return "\(StandardModeCopy.assistantName(for: task.agent)) · \(StandardModeCopy.stageLabel(for: task))"
+    }
+
     @ViewBuilder
     private func overview(scroll: ScrollViewProxy) -> some View {
         let contract = store.contractPresentation(for: task)
@@ -238,6 +245,7 @@ struct TaskInspector: View {
         } else {
             workProgressSection
         }
+        followUp
         if let status = store.healStatus, status.isVisible {
             AutoHealStatusView(status: status, tasks: snapshot.tasks)
         }
@@ -662,7 +670,7 @@ struct TaskInspector: View {
     }
 
     @ViewBuilder
-    private var completedWorkView: some View {
+    var completedWorkView: some View {
         let parsed = ParsedTaskResult.parse(raw: task.result, agent: task.agent, status: task.status, role: task.role)
         switch parsed {
         case .gitChange(let change):
@@ -718,22 +726,30 @@ struct TaskInspector: View {
                 .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
         case .text(let text) where task.role == "report" || task.nodeKey == "report":
-            ReportCard(report: ReportPresentation(markdown: text), ui: ui)
+            ReportCard(report: ReportPresentation(markdown: text), ui: ui, readerActions: true)
                 .id(task.id)
         case .text(let text):
             VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("完成的工作内容")
-                RichText(text)
-                    .font(.callout)
-                    .lineSpacing(3.5)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                MarkdownResultHeader(title: "完成的工作内容", markdown: text, ui: ui)
+                MarkdownDocumentView(text)
                     .padding(Space.m)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
         case .none:
             EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    var followUp: some View {
+        if snapshot.canContinueConversation == true,
+           task.id == snapshot.tasks.filter({ $0.status == "completed" }).map(\.id).max() {
+            VStack(alignment: .leading, spacing: Space.s) {
+                SectionLabel("继续追问")
+                ConversationReplyField(store: store, taskID: task.id, canSend: true)
+            }
+            .id(task.id)
         }
     }
 

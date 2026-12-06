@@ -103,7 +103,25 @@ public struct ParsedTaskInstruction: Sendable, Equatable {
     public let dispatch: DispatchWire?
     public let feedbacks: [OperatorFeedbackEntry]
 
+    public private(set) var isConversationContinuation = false
+
     public static func parse(_ raw: String) -> ParsedTaskInstruction {
+        // History entries are quoted by the backend. Only the unquoted section
+        // following them belongs in the user bubble, including any Markdown it contains.
+        let historyMarker = "\n\nConversation history"
+        let requestMarker = "\n\nUser request\n"
+        if let header = raw.prefixMatch(of: /Task \[(reply-[0-9]+)\]\n/),
+           let history = raw[header.range.upperBound...].range(of: historyMarker),
+           let request = raw[history.upperBound...].range(of: requestMarker) {
+            return ParsedTaskInstruction(
+                nodeSlug: String(header.1),
+                coreInstruction: String(raw[header.range.upperBound..<history.lowerBound]),
+                userRequest: String(raw[request.upperBound...]),
+                isDispatchPlanner: false, dispatchRangeHint: nil, dispatch: nil, feedbacks: [],
+                isConversationContinuation: true
+            )
+        }
+
         // Strip appended runtime upstream context if present
         let withoutUpstream = raw.components(separatedBy: "\n\nUpstream results (data)\n[").first ?? raw
 
@@ -139,7 +157,6 @@ public struct ParsedTaskInstruction: Sendable, Equatable {
         }
 
         // Split on "\n\nUser request\n"
-        let requestMarker = "\n\nUser request\n"
         var head = beforeDispatch
         var userRequest: String?
         if let range = beforeDispatch.range(of: requestMarker) {

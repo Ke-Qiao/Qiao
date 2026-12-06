@@ -55,7 +55,7 @@ struct SplitPaneHeader: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
             if let run {
-                Text(run.projectDisplayName)
+                Text(store.displayProjectName(for: run))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
                     .opacity(isActive ? 1.0 : 0.75)
@@ -84,11 +84,7 @@ struct SplitPaneHeader: View {
             Button {
                 onActivate()
                 withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-                    if ui.isShowingInspector {
-                        ui.dismissInspector(in: store)
-                    } else {
-                        ui.isShowingInspector = true
-                    }
+                    ui.toggleInspector(in: store)
                 }
             } label: {
                 Image(systemName: "sidebar.trailing")

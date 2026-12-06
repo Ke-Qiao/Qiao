@@ -2,11 +2,13 @@ import Foundation
 import SwiftUI
 
 struct ReportPresentation {
+    let markdown: String
     let plainSummary: String
     let technicalReport: String
     let hasSections: Bool
 
     init(markdown: String) {
+        self.markdown = markdown
         let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: .newlines)
         var plain: Int?
         var technical: Int?
@@ -53,11 +55,17 @@ struct ReportPresentation {
 struct ReportCard: View {
     let report: ReportPresentation
     let ui: UIState
+    var readerActions = false
+    var showsGeminiAction = true
     @State private var showTechnical = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
-            SectionLabel("交付报告")
+            if readerActions {
+                MarkdownResultHeader(title: "交付报告", markdown: report.markdown, ui: ui)
+            } else {
+                SectionLabel("交付报告")
+            }
             if report.hasSections {
                 Picker("报告内容", selection: $showTechnical) {
                     Text("人话总结").tag(false)
@@ -66,17 +74,15 @@ struct ReportCard: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
             }
-            RichText(showTechnical ? report.technicalReport : report.plainSummary)
-                .font(.callout)
-                .lineSpacing(3.5)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            Button {
-                ui.copy(report.geminiPrompt)
-            } label: {
-                Label("复制给 Gemini 解读", systemImage: "doc.on.doc")
+            MarkdownDocumentView(showTechnical ? report.technicalReport : report.plainSummary)
+            if !readerActions && showsGeminiAction {
+                Button {
+                    ui.copy(report.geminiPrompt)
+                } label: {
+                    Label("复制给 Gemini 解读", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Space.m)

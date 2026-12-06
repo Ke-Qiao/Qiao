@@ -230,6 +230,29 @@ public final class UIState {
     public var isShowingInspector = false
     public var inspectorWidth: CGFloat = 384
     public var mode: FlowMode = .flow
+    private var graphConversationRuns: Set<UUID> = []
+
+    func showsConversationDocument(runID: UUID, snapshot: SnapshotWire, developerMode: Bool) -> Bool {
+        !developerMode && mode == .flow && snapshot.isStandaloneConversation && !graphConversationRuns.contains(runID)
+    }
+
+    func setConversationDocument(_ showsDocument: Bool, for runID: UUID) {
+        if showsDocument { graphConversationRuns.remove(runID) }
+        else { graphConversationRuns.insert(runID) }
+    }
+
+    func toggleInspector(in store: WorkbenchStore) {
+        if isShowingInspector {
+            dismissInspector(in: store)
+            return
+        }
+        if store.selectedTaskID == nil, let snapshot = store.snapshot, let runID = store.selectedRunID,
+           showsConversationDocument(runID: runID, snapshot: snapshot, developerMode: store.developerMode) {
+            store.selectedTaskID = snapshot.tasks.map(\.id).max()
+        }
+        isShowingInspector = true
+    }
+
     var isFlowFitToWidth = true
     public var activityFilter: ActivityEventFilter = .all
     public var inspectorTab: InspectorTab = .overview

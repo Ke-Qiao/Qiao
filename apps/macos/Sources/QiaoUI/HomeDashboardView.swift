@@ -120,7 +120,7 @@ struct HomeDashboardView: View {
             if !store.isPreview && !hasCustomizedDispatch {
                 draft.dispatch.agents = AgentEnablementConfiguration.load().defaultDispatchAgents()
             }
-            if draft.projectPath == nil, let first = availableProjectPaths.first {
+            if store.developerMode, draft.projectPath == nil, let first = availableProjectPaths.first {
                 draft.selectProject(first, in: store)
             }
         }
@@ -130,7 +130,7 @@ struct HomeDashboardView: View {
             }
         }
         .onChange(of: store.externalAgentProjects) { _, updated in
-            if draft.projectPath == nil, let first = updated.first?.projectPath {
+            if store.developerMode, draft.projectPath == nil, let first = updated.first?.projectPath {
                 draft.selectProject(first, in: store)
             }
         }
@@ -321,10 +321,13 @@ struct HomeDashboardView: View {
 
     // MARK: - 2. Quick Goal Launcher Card
 
+    private var startsConversation: Bool { draft.project == nil && !store.developerMode }
+
     private var quickLaunchCard: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             TextField(
-                "描述你要完成的事情（例如：重构鉴权中间件并补齐集成测试），可直接交由程序自主设计编排…",
+                startsConversation ? StandardModeCopy.planningPlaceholder :
+                    "描述你要完成的事情（例如：重构鉴权中间件并补齐集成测试），可直接交由程序自主设计编排…",
                 text: $draft.request,
                 axis: .vertical
             )
@@ -337,6 +340,7 @@ struct HomeDashboardView: View {
 
             Divider().opacity(0.6)
 
+            planningGuidance
             if draft.project != nil {
                 AutoDispatchSettings(dispatch: Binding(
                     get: { draft.dispatch },
@@ -377,6 +381,25 @@ struct HomeDashboardView: View {
         .tileSurface(cornerRadius: Radius.panel)
     }
 
+    @ViewBuilder
+    var planningGuidance: some View {
+        if startsConversation {
+            VStack(alignment: .leading, spacing: Space.s) {
+                Text("未选择文件夹：将直接进入自由规划对话（支持多轮追问）。想修改真实文件请先选文件夹，想搭团队流程可点「自定义编排」。")
+                    .font(Typo.callout)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: Space.s) {
+                    Button("选择文件夹", action: chooseProject)
+                    Button("搭工作流") { draft.customize(in: ui) }
+                }
+                .controlSize(.small)
+            }
+            .padding(Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row))
+        }
+    }
+
     private var verificationOptions: some View {
         VStack(alignment: .leading, spacing: Space.s) {
             VerificationModePicker(selection: $draft.checkMode)
@@ -399,11 +422,7 @@ struct HomeDashboardView: View {
                     }
                 }
                 Divider()
-                Button("选择项目文件夹…") {
-                    if let url = ProjectFolderPicker.choose() {
-                        draft.selectProject(url.path(percentEncoded: false), in: store)
-                    }
-                }
+                Button("选择项目文件夹…", action: chooseProject)
             } label: {
                 Label(
                     draft.project.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ProjectFolderPicker.title,
@@ -426,14 +445,16 @@ struct HomeDashboardView: View {
         }
     }
 
-    private var launchActions: some View {
+    var launchActions: some View {
         HStack(spacing: Space.s) {
-            Button { draft.customize(in: ui) } label: {
-                Label("自定义编排…", systemImage: "point.3.connected.trianglepath.dotted")
+            if !startsConversation {
+                Button { draft.customize(in: ui) } label: {
+                    Label("自定义编排…", systemImage: "point.3.connected.trianglepath.dotted")
+                }
             }
             Button(action: launchAutonomous) {
                 Label {
-                    Text("自主编排")
+                    Text(startsConversation ? StandardModeCopy.planningAction : "自主编排")
                 } icon: {
                     if isLaunching { ProgressView().controlSize(.mini) }
                     else { Image(systemName: "wand.and.stars") }
@@ -442,9 +463,13 @@ struct HomeDashboardView: View {
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(store.isPerformingAction)
-            .help("让程序自主设计编排并立即开始 (⌘↩)")
+            .help(startsConversation ? "开始自由规划对话 (⌘↩)" : "让程序自主设计编排并立即开始 (⌘↩)")
         }
         .fixedSize()
+    }
+
+    private func chooseProject() {
+        if let url = ProjectFolderPicker.choose() { draft.selectProject(url.path(percentEncoded: false), in: store) }
     }
 
     private func launchAutonomous() {

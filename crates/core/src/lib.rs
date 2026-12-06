@@ -2,6 +2,7 @@ pub mod activity;
 pub mod capsule;
 pub mod contract_gate;
 pub mod contracts;
+mod conversation;
 pub mod coord_store;
 pub mod crypto;
 mod dispatch;

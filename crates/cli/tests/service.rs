@@ -30,6 +30,81 @@ fn wait_for(mut check: impl FnMut() -> Result<bool>) -> Result<()> {
 }
 
 #[test]
+fn continue_task_queues_a_reply_then_starts_and_resumes_a_standalone_driver() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("text.sqlite");
+    let initial = request(&db, json!({"op":"submit_auto","request":"Plan a launch"}))?["auto"]
+        .as_i64()
+        .unwrap();
+    let mut inbox = Inbox::open_existing(&db)?;
+    let claim = inbox.claim_attempt("agy-cli", initial, 1)?.unwrap();
+    inbox.finish(initial, &claim.token.unwrap(), "What size?")?;
+    assert_eq!(
+        request(&db, json!({"op":"snapshot"}))?["can_continue_conversation"],
+        true
+    );
+    let second = request(
+        &db,
+        json!({
+            "op":"continue_task","task":initial,"message":"Small","agent":"agy-cli","start_driver":false
+        }),
+    )?;
+    assert_eq!(second["status"], "queued");
+    assert_eq!(second["node_key"], "reply-2");
+    assert_eq!(second["role"], "plan");
+    assert_eq!(
+        request(&db, json!({"op":"snapshot"}))?["can_continue_conversation"],
+        false
+    );
+    assert!(
+        request(
+            &db,
+            json!({"op":"continue_task","task":initial,"message":"duplicate"})
+        )
+        .is_err()
+    );
+    assert!(request(&db, json!({"op":"run_config"}))?.is_null());
+    let second = second["id"].as_i64().unwrap();
+    let claim = inbox.claim_attempt("agy-cli", second, 1)?.unwrap();
+    inbox.finish(second, &claim.token.unwrap(), "Which schedule?")?;
+    // Manual selection keeps the driver observable until the operator picks the model.
+    inbox.set_model_policy(true)?;
+    let third = request(
+        &db,
+        json!({
+            "op":"continue_task","task":second,"message":"Add a calendar","start_driver":true
+        }),
+    )?["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(inbox.model_policy()?.awaiting[0].task_id, third);
+    assert_eq!(request(&db, json!({"op":"driver"}))?["state"], "running");
+    request(&db, json!({"op":"stop"}))?;
+    wait_for(|| Ok(request(&db, json!({"op":"driver"}))?["state"] == "stopped"))?;
+    let config = request(&db, json!({"op":"run_config"}))?;
+    assert!(config["project"].is_null());
+    assert!(
+        std::path::Path::new(config["work_dir"].as_str().unwrap())
+            .starts_with(root.path().canonicalize()?)
+    );
+    inbox.select_model(third, 1, None)?;
+    let claim = inbox.claim_attempt("agy-cli", third, 1)?.unwrap();
+    inbox.finish(third, &claim.token.unwrap(), "Which week?")?;
+    let fourth = request(
+        &db,
+        json!({"op":"continue_task","task":third,"message":"One week"}),
+    )?["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(inbox.model_policy()?.awaiting[0].task_id, fourth);
+    assert_eq!(request(&db, json!({"op":"driver"}))?["state"], "running");
+    assert_eq!(request(&db, json!({"op":"run_config"}))?, config);
+    request(&db, json!({"op":"stop"}))?;
+    wait_for(|| Ok(request(&db, json!({"op":"driver"}))?["state"] == "stopped"))?;
+    Ok(())
+}
+
+#[test]
 fn submit_auto_enforces_custom_dispatch_limits() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("run.sqlite");
@@ -113,6 +188,7 @@ case "$input" in
             *) result='{\"summary\":\"Settings only\",\"tasks\":[{\"id\":\"settings\",\"agent\":\"agy-cli\",\"instruction\":\"WRITE_SETTINGS\"}]}' ;;
         esac ;;
     *WRITE_SETTINGS*) test -f .git; echo checked > settings; result='Updated settings' ;;
+    *"Explain the release"*"Release notes"*"Add a launch date"*) test ! -e .git; result='Release on Monday' ;;
     *"Explain the release"*) test ! -e .git; result='Release notes' ;;
     *"## 人话总结"*"## 专业技术报告"*) test -d .git; result='## 人话总结\n设置已经更新。\n\n## 专业技术报告\nsettings 已通过集成检查。' ;;
     *) exit 22 ;;
@@ -138,6 +214,18 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","usage":{
     assert_eq!(
         request(&db, json!({"op":"run_config"}))?["project"],
         Value::Null
+    );
+    let follow_up = request(
+        &db,
+        json!({"op":"continue_task","task":ids["auto"],"message":"Add a launch date"}),
+    )?;
+    wait_for(|| Ok(request(&db, json!({"op":"driver"}))?["state"] == "completed"))?;
+    assert_eq!(
+        Inbox::open_read_only(&db)?
+            .get(follow_up["id"].as_i64().unwrap())?
+            .result
+            .as_deref(),
+        Some("Release on Monday")
     );
 
     let repo = project(root.path())?;

@@ -916,4 +916,23 @@ extension WorkbenchStore {
         await refreshRun(using: activeClient, full: true)
         if self.activeClient === activeClient { selectedTaskID = created.id }
     }
+
+    public func continueConversation(fromTaskID: Int64, message: String) async throws {
+        guard let client = activeClient else { throw QiaoAPIError(code: "not_connected", message: "请先连接运行。") }
+        actionsInFlight += 1
+        defer { finishAction() }
+        bannerErrorMessage = nil
+
+        let created: TaskWire
+        do {
+            created = try await client.continueTask(taskID: fromTaskID, message: message)
+        } catch {
+            // A driver launch can fail after the reply has already been queued.
+            await refreshRun(using: client, full: true)
+            throw error
+        }
+        guard activeClient === client else { return }
+        selectedTaskID = created.id
+        await refreshRun(using: client, full: true)
+    }
 }

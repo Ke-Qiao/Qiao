@@ -80,6 +80,10 @@ public struct EffectiveAgentPrompt: Sendable, Equatable {
 
     public static func build(for task: TaskWire, in snapshot: SnapshotWire) -> EffectiveAgentPrompt {
         let parsed = ParsedTaskInstruction.parse(task.instruction)
+        if snapshot.project == nil, parsed.isConversationContinuation {
+            // The continuation already contains the bounded transcript used at claim time.
+            return EffectiveAgentPrompt(parsed: parsed, upstreamInputs: [], rawPrompt: task.instruction)
+        }
         let byID = Dictionary(uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) })
         let parentIDs = snapshot.edges
             .filter { $0.to == task.id }

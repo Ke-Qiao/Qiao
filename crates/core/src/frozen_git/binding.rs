@@ -33,6 +33,7 @@ pub(crate) struct Basis {
     pub policy_id: i64,
     policy_digest: String,
     pub upstream: String,
+    conversation_reply: bool,
     guidance: Vec<(i64, String)>,
     // Raw DB results are retained until after the read tx; parsing/Git never runs in a writer.
     sources: Vec<Source>,
@@ -181,6 +182,7 @@ impl Basis {
             policy_id,
             policy_digest,
             upstream: collect_upstream_summary_json(conn, task_id)?,
+            conversation_reply: crate::conversation::is_reply(conn, task_id)?,
             guidance: active_guidance_for_attempt(conn, task_id, attempt)?,
             sources,
             first_source_is_handoff,
@@ -361,7 +363,13 @@ impl Prepared {
             prompt.push_str("\n\nActive guidance (data)\n");
             prompt.push_str(&serde_json::to_string(&guidance)?);
         }
-        let mut upstream: Vec<Value> = serde_json::from_str(&b.upstream)?;
+        // A conversation reply already includes bounded excerpts. Keep the full parent
+        // receipt in the frozen snapshot without adding it to the worker prompt again.
+        let mut upstream: Vec<Value> = if b.conversation_reply {
+            Vec::new()
+        } else {
+            serde_json::from_str(&b.upstream)?
+        };
         for item in &mut upstream {
             if let Some(raw) = item["result"].as_str() {
                 let id = item["task_id"].as_i64().context("missing upstream task")?;

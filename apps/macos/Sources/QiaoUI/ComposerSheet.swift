@@ -104,6 +104,10 @@ struct ComposerSheet: View {
     }
     private func close() { if let closeSheet { closeSheet() } else { dismiss() } }
 
+    private var startsConversation: Bool {
+        !store.developerMode && appendingTo == nil && mode == .autoDesign && projectPath.isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
@@ -245,6 +249,7 @@ struct ComposerSheet: View {
             }
             switch mode {
             case .autoDesign:
+                if startsConversation { return StandardModeCopy.planningPlaceholder }
                 return "直接描述你想完成的目标，无需手动拆分阶段……\n例如：梳理当前仓库鉴权链路，补齐刷新令牌过期测试并修复潜在并发竞态。"
             case .customPipeline:
                 return "描述你想完成的改动……\n例如：为服务添加 /ready 就绪探针，并在状态页实时展示结果。"
@@ -530,9 +535,13 @@ struct ComposerSheet: View {
         .frame(width: 320)
     }
 
-    private var autoDesignPreviewCard: some View {
+    var autoDesignPreviewCard: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-        let stages: [(symbol: String, title: String, detail: String)] = projectPath.isEmpty ? [
+        let stages: [(symbol: String, title: String, detail: String)] = startsConversation ? [
+            ("text.magnifyingglass", "读取问题", "理解你的目标和限制"),
+            ("text.document", "生成方案", "在对话中阅读完整方案"),
+            ("bubble.left.and.text.bubble.right", "继续追问或转交落地", "补充细节，或选文件夹开始实施")
+        ] : projectPath.isEmpty ? [
             ("text.magnifyingglass", "读取目标", "AGY CLI 读取需求"),
             ("wand.and.stars", "规划与执行", "AGY 自行安排步骤"),
             ("text.document", "交付结果", "在任务详情查看文本")
@@ -548,7 +557,8 @@ struct ComposerSheet: View {
                 Image(systemName: "sparkles")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                Text(projectPath.isEmpty ? "AGY CLI 将根据目标规划并交付文本结果" : "AGY CLI 将根据目标拆分并分配任务")
+                Text(startsConversation ? "自由规划对话（支持多轮追问，可随时转交文件夹落地）" :
+                        projectPath.isEmpty ? "AGY CLI 将根据目标规划并交付文本结果" : "AGY CLI 将根据目标拆分并分配任务")
                     .font(.callout.weight(.semibold))
             }
 
@@ -723,7 +733,8 @@ struct ComposerSheet: View {
                     case (true, _):
                         Text("追加给 \(RoleStyle.name(singleAgent))")
                     case (false, .autoDesign):
-                        Label(!startImmediately ? "创建运行" : "自主编排并运行", systemImage: "wand.and.stars")
+                        Label(!startImmediately ? "创建运行" : startsConversation ? StandardModeCopy.planningAction : "自主编排并运行",
+                              systemImage: "wand.and.stars")
                     case (false, .customPipeline):
                         Text("开始运行")
                     case (false, .singleTask):
@@ -953,8 +964,12 @@ struct ComposerSheet: View {
 extension View {
     func composerSheet(isPresented: Bool, isSuspended: Bool = false, onDismiss: @escaping () -> Void,
                        content: @escaping () -> ComposerSheet?) -> some View {
-        background(ComposerSheetPresenter(isPresented: isPresented, isSuspended: isSuspended, onDismiss: onDismiss, content: content)
-            .frame(width: 0, height: 0))
+        resizableSheet(isPresented: isPresented, isSuspended: isSuspended) { () -> ResizableSheetContent<ComposerSheet>? in
+            guard var composer = content() else { return nil }
+            composer.closeSheet = onDismiss
+            return ResizableSheetContent(view: composer, title: composer.appendingTo == nil ? "新建运行" : "追加任务",
+                                         minimum: composer.minimumSize, ideal: composer.initialSize)
+        }
     }
 }
 
@@ -1014,12 +1029,26 @@ struct AutoDispatchSettings: View {
     }
 }
 
-// AppKit owns the sheet's resize limits. The SwiftUI form keeps the same draft as the user drags an edge.
-private struct ComposerSheetPresenter: NSViewRepresentable {
+struct ResizableSheetContent<Content: View> {
+    let view: Content
+    let title: String
+    let minimum: CGSize
+    let ideal: CGSize
+}
+
+extension View {
+    func resizableSheet<Content: View>(isPresented: Bool, isSuspended: Bool = false,
+                                       content: @escaping () -> ResizableSheetContent<Content>?) -> some View {
+        background(ResizableSheetPresenter(isPresented: isPresented, isSuspended: isSuspended, content: content)
+            .frame(width: 0, height: 0))
+    }
+}
+
+// AppKit owns the resize limits and keeps the same SwiftUI content as the user drags an edge.
+private struct ResizableSheetPresenter<Content: View>: NSViewRepresentable {
     let isPresented: Bool
     let isSuspended: Bool
-    let onDismiss: () -> Void
-    let content: () -> ComposerSheet?
+    let content: () -> ResizableSheetContent<Content>?
 
     func makeNSView(context: Context) -> Anchor { Anchor() }
     func updateNSView(_ anchor: Anchor, context: Context) {
@@ -1032,7 +1061,7 @@ private struct ComposerSheetPresenter: NSViewRepresentable {
     }
 
     final class Anchor: NSView {
-        var presentation: ComposerSheetPresenter?
+        var presentation: ResizableSheetPresenter?
         private var sheet: NSPanel?
 
         override func viewDidMoveToWindow() {
@@ -1055,8 +1084,8 @@ private struct ComposerSheetPresenter: NSViewRepresentable {
                 if sheet.sheetParent == nil { parent.beginSheet(sheet) }
                 return
             }
-            guard var composer = presentation.content() else { return }
-            let minimum = composer.minimumSize, ideal = composer.initialSize
+            guard let content = presentation.content() else { return }
+            let minimum = content.minimum, ideal = content.ideal
             let size = parent.screen.map { screen in
                 CGSize(width: max(minimum.width, min(ideal.width, screen.visibleFrame.width - 32)),
                        height: max(minimum.height, min(ideal.height, screen.visibleFrame.height - 64)))
@@ -1064,12 +1093,11 @@ private struct ComposerSheetPresenter: NSViewRepresentable {
             let panel = NSPanel(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .resizable],
                                 backing: .buffered, defer: false)
             sheet = panel
-            panel.title = composer.appendingTo == nil ? "新建运行" : "追加任务"
+            panel.title = content.title
             panel.titleVisibility = .hidden
             panel.isReleasedWhenClosed = false
-            composer.closeSheet = presentation.onDismiss
             let container = NSView(frame: CGRect(origin: .zero, size: size))
-            let host = NSHostingView(rootView: composer.background(Color(nsColor: .windowBackgroundColor)))
+            let host = NSHostingView(rootView: content.view.background(Color(nsColor: .windowBackgroundColor)))
             host.frame = container.bounds
             host.autoresizingMask = [.width, .height]
             container.addSubview(host)

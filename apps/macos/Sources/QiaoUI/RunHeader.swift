@@ -1,6 +1,14 @@
 import QiaoKit
 import SwiftUI
 
+extension WorkbenchStore {
+    var standaloneLocationName: String { developerMode ? "独立收件箱" : "自由规划" }
+
+    func displayProjectName(for run: RunRecord) -> String {
+        (run.projectPath ?? "").isEmpty ? standaloneLocationName : run.projectDisplayName
+    }
+}
+
 extension SnapshotWire {
     func standardStatusLabel(events: [RunEventWire]) -> String {
         if approval != nil { return "已应用" }
@@ -36,7 +44,12 @@ struct RunView: View {
                         .id(run.id)
                         .padding(.horizontal, 28)
                 }
-                FlowView(store: store, ui: ui, snapshot: snapshot, onActivatePane: onActivatePane)
+                if ui.showsConversationDocument(runID: run.id, snapshot: snapshot, developerMode: store.developerMode) {
+                    StandaloneConversationView(store: store, ui: ui, run: run, snapshot: snapshot)
+                        .id(run.id)
+                } else {
+                    FlowView(store: store, ui: ui, snapshot: snapshot, onActivatePane: onActivatePane)
+                }
             case .activity:
                 ActivityView(store: store, ui: ui, snapshot: snapshot, events: store.events, onActivatePane: onActivatePane)
             case .flight:
@@ -94,6 +107,13 @@ struct RunHeader: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 breadcrumb
+                if ui.mode == .flow && !store.developerMode && snapshot.isStandaloneConversation {
+                    Spacer(minLength: Space.s)
+                    SettingsSegmentedPill(options: [(true, "文档视图"), (false, "流程图")], selection: Binding(
+                        get: { ui.showsConversationDocument(runID: run.id, snapshot: snapshot, developerMode: store.developerMode) },
+                        set: { ui.setConversationDocument($0, for: run.id) }
+                    ))
+                }
                 if !store.developerMode, let report = snapshot.tasks.last(where: {
                     $0.status == "completed" && ($0.role == "report" || $0.nodeKey == "report") && $0.result?.isEmpty == false
                 }) {
@@ -217,7 +237,7 @@ struct RunHeader: View {
                     }
                 }
             } else {
-                Label("独立收件箱", systemImage: "tray")
+                Label(store.standaloneLocationName, systemImage: store.developerMode ? "tray" : "bubble.left.and.text.bubble.right")
             }
         }
         .font(.callout)

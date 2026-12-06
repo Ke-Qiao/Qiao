@@ -1495,11 +1495,7 @@ public struct QiaoCommands: Commands {
                 .disabled(active.ui.mode != .flow || active.store.selectedRun == nil || active.store.snapshot == nil)
                 Divider()
                 Button(active.ui.isShowingInspector ? "隐藏详情面板" : "显示详情面板") {
-                    if active.ui.isShowingInspector {
-                        active.ui.dismissInspector(in: active.store)
-                    } else {
-                        active.ui.isShowingInspector = true
-                    }
+                    active.ui.toggleInspector(in: active.store)
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
 

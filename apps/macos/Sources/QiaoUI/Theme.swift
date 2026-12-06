@@ -309,13 +309,16 @@ enum NodeNaming {
     static let known: [String: String] = [
         "plan": "规划", "frontend": "前端", "backend": "后端", "test": "集成测试",
         "check": "集成校验", "report": "汇报", "code": "编码", "review": "审查",
-        "ui": "界面", "api": "接口"
+        "ui": "界面", "api": "接口", "auto": "自主规划"
     ]
 
     @MainActor
     static func title(for task: TaskWire, cached parsed: ParsedTaskInstruction? = nil) -> String {
         let resolved = parsed ?? ParsedTaskInstruction.parse(task.instruction)
-        if let slug = resolved.nodeSlug {
+        if let slug = task.nodeKey ?? resolved.nodeSlug {
+            if let followUp = slug.wholeMatch(of: /(?:reply|turn|followup)-([1-9][0-9]*)/) {
+                return "第 \(followUp.1) 轮追问"
+            }
             return known[slug] ?? slug.capitalized
         }
         return "\(RoleStyle.name(task.agent)) 子任务"

@@ -186,10 +186,10 @@ enum CodingTaskFixture {
         return try #require(claim["token"] as? String)
     }
 
-    static func call(binary: URL, db: URL, work: URL, tool: String, arguments: [String: Any]) throws -> [String: Any] {
+    static func call(binary: URL, db: URL, work: URL? = nil, tool: String, arguments: [String: Any]) throws -> [String: Any] {
         let process = Process(), input = Pipe(), output = Pipe()
         process.executableURL = binary
-        process.arguments = ["--db", db.path, "mcp", "--agent", "agy", "--coding-work-dir", work.path]
+        process.arguments = ["--db", db.path, "mcp", "--agent", "agy"] + (work.map { ["--coding-work-dir", $0.path] } ?? [])
         process.standardInput = input
         process.standardOutput = output
         try process.run()

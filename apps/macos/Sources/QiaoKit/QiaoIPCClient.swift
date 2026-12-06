@@ -137,6 +137,13 @@ private struct EnqueueOpPayload: Encodable, Sendable {
     let instruction: String
 }
 
+private struct ContinueTaskPayload: Encodable, Sendable {
+    let op = "continue_task"
+    let task: Int64
+    let message: String
+    let agent: String?
+}
+
 private struct EventsOpPayload: Encodable, Sendable {
     let op = "events"
     let after: Int64
@@ -867,6 +874,10 @@ public actor QiaoIPCClient {
 
     public func enqueue(agent: String, instruction: String) async throws -> TaskWire {
         try await call(EnqueueOpPayload(agent: agent, instruction: instruction))
+    }
+
+    public func continueTask(taskID: Int64, message: String, agent: String? = nil) async throws -> TaskWire {
+        try await call(ContinueTaskPayload(task: taskID, message: message, agent: agent))
     }
 
     public func snapshot() async throws -> SnapshotWire {

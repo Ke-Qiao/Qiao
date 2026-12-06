@@ -37,6 +37,37 @@ pub fn existing(db: &Path) -> Result<Inbox> {
     Inbox::open_existing(db)
 }
 
+pub fn continue_task(
+    db: &Path,
+    parent: i64,
+    message: &str,
+    agent: Option<&str>,
+    start_driver: bool,
+) -> Result<Task> {
+    let mut inbox = existing(db)?;
+    let task = inbox.continue_standalone_task(parent, message, agent)?;
+    if start_driver && is_local(Some(&inbox), &task.agent)? {
+        start_conversation_driver(db).with_context(|| {
+            format!("reply task {} was queued; start its driver to run it", task.id)
+        })?;
+    }
+    Ok(task)
+}
+
+fn start_conversation_driver(db: &Path) -> Result<background::DriverStatus> {
+    if let Some(driver) = background::wake_active(db)? {
+        return Ok(driver);
+    }
+    if background::saved_config(db)?.is_some() {
+        return resume(db);
+    }
+    let options = RunOptions {
+        work_dir: Some(db.with_extension("worktrees")),
+        ..RunOptions::default()
+    };
+    start(db, &options).or_else(|error| background::wake_active(db)?.ok_or(error))
+}
+
 pub fn select_model(
     db: &Path,
     task: i64,

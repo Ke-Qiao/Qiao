@@ -510,6 +510,7 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
     public var activeReviewTaskID: Int64? = nil
     public var reviewGatePassed: Bool? = nil
     public var canEnqueue: Bool? = nil
+    public var canContinueConversation: Bool? = nil
     public var nextRetryAtMs: Int64? = nil
     public var agentCooldowns: [AgentCooldownWire] = []
 
@@ -519,6 +520,7 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
         case activeReviewTaskID = "active_review_task_id"
         case reviewGatePassed = "review_gate_passed"
         case canEnqueue = "can_enqueue"
+        case canContinueConversation = "can_continue_conversation"
         case nextRetryAtMs = "next_retry_at_ms"
         case agentCooldowns = "agent_cooldowns"
     }
@@ -559,6 +561,7 @@ extension SnapshotWire {
         activeReviewTaskID = try values.decodeIfPresent(Int64.self, forKey: .activeReviewTaskID)
         reviewGatePassed = try values.decodeIfPresent(Bool.self, forKey: .reviewGatePassed)
         canEnqueue = try values.decodeIfPresent(Bool.self, forKey: .canEnqueue)
+        canContinueConversation = try values.decodeIfPresent(Bool.self, forKey: .canContinueConversation)
         nextRetryAtMs = try values.decodeIfPresent(Int64.self, forKey: .nextRetryAtMs)
         agentCooldowns = try values.decodeIfPresent([AgentCooldownWire].self, forKey: .agentCooldowns) ?? []
     }

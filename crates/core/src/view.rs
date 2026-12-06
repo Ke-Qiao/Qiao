@@ -24,6 +24,8 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_review_task_id: Option<i64>,
     pub can_enqueue: bool,
+    #[serde(default)]
+    pub can_continue_conversation: bool,
     pub review_gate_passed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_retry_at_ms: Option<i64>,
@@ -180,24 +182,7 @@ fn stored_request_summary(conn: &rusqlite::Connection) -> Result<Option<String>>
         return Ok(None);
     };
     // Prefer the template's exact prefix: a node's own instruction may contain "User request".
-    let prefix: Option<String> = if has_table(conn, "qiao_pipeline_template")? {
-        conn.query_row(
-            "SELECT json_extract(body,'$.nodes[0].id'),json_extract(body,'$.nodes[0].instruction')
-            FROM qiao_pipeline_template LIMIT 1",
-            [],
-            |r| {
-                Ok(format!(
-                    "Task [{}]\n{}\n\nUser request\n",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?
-                ))
-            },
-        )
-        .optional()?
-    } else {
-        None
-    };
-    let request = match prefix {
+    let request = match initial_request_prefix(conn)? {
         Some(prefix) => instruction.strip_prefix(&prefix),
         None => instruction
             .split_once("\n\nUser request\n")
@@ -210,6 +195,26 @@ fn stored_request_summary(conn: &rusqlite::Connection) -> Result<Option<String>>
                 .unwrap_or(text),
         )
     }))
+}
+
+pub(crate) fn initial_request_prefix(conn: &rusqlite::Connection) -> Result<Option<String>> {
+    if !crate::inbox::has_table(conn, "qiao_pipeline_template")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT json_extract(body,'$.nodes[0].id'),json_extract(body,'$.nodes[0].instruction')
+             FROM qiao_pipeline_template LIMIT 1",
+            [],
+            |r| {
+                Ok(format!(
+                    "Task [{}]\n{}\n\nUser request\n",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                ))
+            },
+        )
+        .optional()?)
 }
 
 fn run_status<'a>(
@@ -568,6 +573,9 @@ impl Inbox {
             && project.is_none()
             && edges.is_empty()
             && !self.has_pipeline()?;
+        let can_continue_conversation = status != "cancelled"
+            && project.is_none()
+            && crate::conversation::latest_text_turn(&tx)?.is_some();
         tx.commit()?;
         Ok(Snapshot {
             project,
@@ -579,6 +587,7 @@ impl Inbox {
             active_review_revision: candidate.as_ref().map(|c| c.review_revision),
             active_review_task_id: candidate.map(|c| c.integrator_task_id),
             can_enqueue,
+            can_continue_conversation,
             review_gate_passed,
             next_retry_at_ms,
             agent_cooldowns,

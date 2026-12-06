@@ -569,7 +569,7 @@ enum ChoiceMode {
     Manual,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, clap::Args, Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, clap::Args, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunOptions {
     #[command(flatten)]

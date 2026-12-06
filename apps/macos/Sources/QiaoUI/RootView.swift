@@ -174,7 +174,7 @@ struct SidebarView: View {
         let q = trimmedSearchQuery
         guard !q.isEmpty else { return true }
         if run.title.localizedStandardContains(q) { return true }
-        if run.projectDisplayName.localizedStandardContains(q) { return true }
+        if store.displayProjectName(for: run).localizedStandardContains(q) { return true }
         if let projectPath = run.projectPath, projectPath.localizedStandardContains(q) { return true }
         return false
     }
@@ -365,7 +365,7 @@ struct SidebarView: View {
     private func runRows(_ runs: [RunRecord], indented: Bool) -> some View {
         ForEach(runs) { run in
             SidebarRunItem(
-                store: store, ui: ui, run: run, subtitle: indented ? nil : run.projectDisplayName,
+                store: store, ui: ui, run: run, subtitle: indented ? nil : store.displayProjectName(for: run),
                 indented: indented, onOpenInNewWindow: { openWindow(id: "run-window", value: run) }
             )
             .id(run.id)
@@ -398,7 +398,7 @@ struct SidebarView: View {
 
         VStack(alignment: .leading, spacing: 2) {
             ProjectHeaderRow(
-                name: group.name,
+                name: group.isStandalone ? store.standaloneLocationName : group.name,
                 searchQuery: trimmedSearchQuery,
                 isStandalone: group.isStandalone,
                 isCollapsed: collapsed,
@@ -877,7 +877,7 @@ private struct ProjectHeaderRow: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("尚未导入的项目运行")
                 .font(.callout.weight(.semibold))
-            Text(isStandalone ? "这些独立收件箱位于应用运行目录中。" : "以下运行位于应用运行目录中，属于项目 \(name)。")
+            Text(isStandalone ? "这些\(name)位于应用运行目录中。" : "以下运行位于应用运行目录中，属于项目 \(name)。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

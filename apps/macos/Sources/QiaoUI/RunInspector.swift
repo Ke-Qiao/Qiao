@@ -24,7 +24,7 @@ extension RunUsageWire {
     }
 }
 
-private struct RerunDestination: Equatable {
+struct RerunDestination: Equatable {
     let store: WorkbenchStore
     let ui: UIState
     let opensMainWindow: Bool
@@ -34,7 +34,7 @@ private struct RerunDestination: Equatable {
     }
 }
 
-private extension EnvironmentValues {
+extension EnvironmentValues {
     @Entry var rerunDestination: RerunDestination?
 }
 
