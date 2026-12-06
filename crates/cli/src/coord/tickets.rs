@@ -448,6 +448,7 @@ fn materialise_claimed_ticket(
             concurrency: None,
             check_idle_timeout_secs: None,
             check_wall_timeout_secs: None,
+            check_mode: None,
             no_coord: false,
         };
         opts.apply_config(config::Config::load(Some(&pinned.root))?, &db_path);

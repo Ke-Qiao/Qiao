@@ -98,7 +98,7 @@ pub fn enqueue(req: EnqueueRequest) -> Result<CoordDeliveryEntry> {
     let mode_str = match req.mode {
         DeliveryMode::FfOnly => "ff-only",
         DeliveryMode::Squash => "squash",
-        DeliveryMode::Branch => unreachable!(),
+        DeliveryMode::Branch | DeliveryMode::Apply | DeliveryMode::Export => unreachable!(),
     };
 
     let entry = store.enqueue_delivery(&EnqueueDeliveryInput {
@@ -1192,6 +1192,7 @@ fn attempt_land_head(
             mode: delivery_mode,
             target_branch,
             message: entry.squash_message.clone(),
+            target_dir: None,
         },
     );
 
