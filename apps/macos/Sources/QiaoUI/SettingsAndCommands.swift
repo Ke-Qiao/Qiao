@@ -95,7 +95,7 @@ enum SettingsSearchTopic: CaseIterable {
         case .launch: "常规 启动时打开 默认页 主页 上次运行 launch destination last run home"
         case .motion: "常规 减弱动态效果 动画 脉冲 reduce motion animation"
         case .backend: "常规 后端引擎 qiao 可执行文件 路径 自动检测 backend executable path cargo"
-        case .adapters: "代理与服务 编码代理 运行时 后台执行器 环境诊断 重新检测 连接 安装 AGY CLI agy-cli Antigravity Claude Code Codex Aider agent doctor runtime"
+        case .adapters: "代理与服务 编码代理 运行时 后台执行器 环境诊断 重新检测 连接 安装 未设置 详情 版本 登录态 AGY CLI agy-cli Antigravity Claude Code Claude Desktop Codex Cursor Gemini OpenCode Aider DeepSeek Hermes Grok Pi DevEco agent doctor runtime setup"
         case .workerProxy: "代理与服务 Worker 代理 跟随环境 直连 忽略环境代理 自定义代理 跳过代理 网络 HTTP HTTPS SOCKS5 SOCKS5H NO_PROXY config.toml"
         case .mcp: "代理与服务 MCP 接入服务 服务器 运行库 连接命令 配置 编码 规划 汇报 复制 AGY JSON library setup server"
         case .models: "模型 模型目录 来源 可选模型 应用 还原 角色 默认 偏好 推理深度 Magpie CLI JSON Codex Claude AGY agy-cli model catalog effort"
@@ -208,7 +208,9 @@ public struct QiaoSettingsView: View {
         .task {
             if !store.isPreview {
                 await RunAttentionNotifier.shared.refreshAuthorizationStatus()
-                if store.backendVersion == nil { await store.refreshEnvironmentDiagnostics() }
+                if store.backendVersion == nil || store.agentEnvironment == nil {
+                    await store.refreshEnvironmentDiagnostics()
+                }
             }
             await refreshCatalogPreview()
         }
@@ -407,31 +409,17 @@ public struct QiaoSettingsView: View {
         let showMCP = matches(.mcp)
 
         if showAdapters {
-            SettingsSectionGroup(title: "编码代理与运行时") {
-                ForEach(agentRows, id: \.id) { row in
-                    SettingsRow(
-                        title: RoleStyle.name(row.id),
-                        subtitle: row.detail,
-                        isMonospacedSubtitle: row.isPath,
-                        leadingIcon: { RoleGlyph(agent: row.id, size: 26) }
-                    ) {
-                        SettingsStatusCapsule(
-                            ok: row.ok,
-                            text: "\(RoleStyle.kind(row.adapter)) · \(row.status)"
-                        )
-                    }
+            AgentSettingsSection(
+                store: store,
+                catalogModels: catalogModelLists,
+                catalogSources: catalogSourceNames,
+                isProbingCatalog: isProbingCatalog,
+                searchQuery: trimmedSearch,
+                onRefreshCatalog: { Task { await refreshCatalogPreview() } },
+                onBackendConfigChanged: {
+                    if !store.isPreview { applyBackendConfiguration(to: store) }
                 }
-
-                SettingsRow(
-                    title: "环境诊断",
-                    subtitle: "AGY CLI、Codex 和 Claude 由后台执行器启动。AGY 原聊天通过 MCP 接单。"
-                ) {
-                    SettingsActionPill(title: "重新检测") {
-                        store.refreshExecutableLocation()
-                        Task { await store.refreshEnvironmentDiagnostics() }
-                    }
-                }
-            }
+            )
         }
 
         if matches(.workerProxy) {
@@ -487,49 +475,24 @@ public struct QiaoSettingsView: View {
         }
     }
 
-    private struct AgentDiagRow {
-        let id: String
-        let adapter: String
-        let detail: String
-        let isPath: Bool
-        let status: String
-        let ok: Bool
-    }
-
-    private var agentRows: [AgentDiagRow] {
-        if let agents = store.inventory?.agents ?? store.environmentInventory?.agents, !agents.isEmpty {
-            return agents.filter { $0.adapter != "builtin" }.map { agent in
-                if agent.adapter == "mcp" {
-                    let online = !agent.sessions.isEmpty
-                    return AgentDiagRow(
-                        id: agent.id,
-                        adapter: agent.adapter,
-                        detail: agent.executable?.abbreviatingHome ?? "通过标准输入输出提供 MCP 工具集",
-                        isPath: agent.executable != nil,
-                        status: online ? "已连接" : "待连接",
-                        ok: online
-                    )
-                }
-                return AgentDiagRow(
-                    id: agent.id,
-                    adapter: agent.adapter,
-                    detail: agent.executable?.abbreviatingHome ?? "本机 PATH 中未检测到可执行文件",
-                    isPath: agent.executable != nil,
-                    status: agent.executable != nil ? "可用" : "未安装",
-                    ok: agent.executable != nil
-                )
+    private var catalogModelLists: [String: [String]] {
+        var result: [String: [String]] = [:]
+        for (role, entry) in catalogPreviews {
+            if case .ok(let catalog) = entry {
+                result[role] = catalog.models
             }
         }
-        return store.discoveredTools.map { tool in
-            AgentDiagRow(
-                id: tool.id,
-                adapter: TaskWire.adapterKind(for: tool.id),
-                detail: tool.executable?.abbreviatingHome ?? "未安装",
-                isPath: tool.executable != nil,
-                status: tool.executable != nil ? "可用" : "未安装",
-                ok: tool.executable != nil
-            )
+        return result
+    }
+
+    private var catalogSourceNames: [String: String] {
+        var result: [String: String] = [:]
+        for (role, entry) in catalogPreviews {
+            if case .ok(let catalog) = entry {
+                result[role] = catalog.source
+            }
         }
+        return result
     }
 
     // MARK: - 3. 模型 (Models & Catalog)
@@ -871,6 +834,11 @@ private struct RolePreferenceRow: View {
             }
         }
         .onChange(of: preference) { _, new in if !preview { new.save(for: role) } }
+        .onReceive(NotificationCenter.default.publisher(for: RoleModelPreference.didChangeNotification)) { note in
+            guard !preview, (note.object as? String) == role else { return }
+            let fresh = RoleModelPreference.load(for: role)
+            if fresh != preference { preference = fresh }
+        }
     }
 
     @ViewBuilder
@@ -1313,7 +1281,7 @@ private struct WorkerProxySettings: View {
     }
 }
 
-private struct SettingsBooleanPill: View {
+struct SettingsBooleanPill: View {
     @Binding var isOn: Bool
 
     var body: some View {
@@ -1325,7 +1293,7 @@ private struct SettingsBooleanPill: View {
     }
 }
 
-private struct SettingsActionPill: View {
+struct SettingsActionPill: View {
     let title: String
     var prominent: Bool = false
     let action: () -> Void
@@ -1355,7 +1323,7 @@ private struct SettingsActionPill: View {
     }
 }
 
-private struct SettingsStatusCapsule: View {
+struct SettingsStatusCapsule: View {
     let ok: Bool
     let text: String
 
@@ -1379,7 +1347,7 @@ private struct SettingsStatusCapsule: View {
     }
 }
 
-private struct SettingsStaticBadge: View {
+struct SettingsStaticBadge: View {
     let symbol: String
     let text: String
 
@@ -1401,7 +1369,7 @@ private struct SettingsStaticBadge: View {
     }
 }
 
-private struct SettingsCopyIconButton: View {
+struct SettingsCopyIconButton: View {
     let copied: Bool
     var disabled: Bool = false
     let action: () -> Void
