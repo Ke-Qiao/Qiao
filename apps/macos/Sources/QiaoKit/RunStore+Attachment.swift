@@ -47,6 +47,9 @@ extension WorkbenchStore {
         sessions = []
         hasSessionSample = false
         events = []
+        runQuestions = []
+        needsQuestionHistory = true
+        loadingTaskQuestions = []
         runUsage = nil
         collisionReport = nil
         nextCollisionCheck = nil
@@ -157,6 +160,8 @@ extension WorkbenchStore {
 
     func refreshRun(using client: QiaoIPCClient, full: Bool) async {
         guard activeClient === client else { return }
+        nextRefreshID += 1
+        let refreshID = nextRefreshID
         do {
             let previousDriverState = driverStatus?.state
             async let drv = client.driver()
@@ -172,7 +177,8 @@ extension WorkbenchStore {
                 let next = try await client.events(after: after, limit: 200)
                 received = next.events
                 after = next.nextCursor
-                snap = received.isEmpty ? current : try await client.snapshot()
+                // Owner liveness and lease expiry can hide a pending card without a new event.
+                snap = received.isEmpty && current.activePendingQuestions.isEmpty ? current : try await client.snapshot()
             } else {
                 snap = try await client.snapshot()
             }
@@ -186,7 +192,7 @@ extension WorkbenchStore {
             }
             let config = try await cfg
             let (driver, models, tools, sessions) = await (try? drv, try? policy, try? inv, try? hosts)
-            guard activeClient === client, snap.cursor >= (snapshot?.cursor ?? 0) else { return }
+            guard activeClient === client, refreshID >= appliedRefreshID, snap.cursor >= (snapshot?.cursor ?? 0) else { return }
 
             let readVerdicts = backendCapabilities.contains(.reviewVerdicts) && (full || reviewVerdictsCursor != snap.cursor)
             // Token reports can arrive between run events while a worker is active.
@@ -197,7 +203,7 @@ extension WorkbenchStore {
                 async let healing = readHeal ? try? client.healStatus() : nil
                 let (records, status) = await (verdicts, healing)
                 let unsupported = await client.unsupportedCapabilities
-                guard activeClient === client, snap.cursor >= (snapshot?.cursor ?? 0) else { return }
+                guard activeClient === client, refreshID >= appliedRefreshID, snap.cursor >= (snapshot?.cursor ?? 0) else { return }
                 backendCapabilities.subtract(unsupported)
                 if readVerdicts {
                     reviewVerdicts = records ?? []
@@ -218,12 +224,27 @@ extension WorkbenchStore {
                     dispatchPlans.removeValue(forKey: id)
                 }
             }
+            appliedRefreshID = refreshID
+            let questionsChanged = snap.activePendingQuestions != (snapshot?.activePendingQuestions ?? [])
+                || fresh.contains { $0.kind.hasPrefix("question_") }
+            if questionsChanged || full { needsQuestionHistory = true }
             snapshot = snap
+            if questionsChanged {
+                updateQuestionHistory()
+            }
             driverStatus = driver
             modelPolicy = models
             inventory = tools
             self.sessions = sessions ?? []
             hasSessionSample = sessions != nil
+            // Publish sidebar and snapshot together. A concurrent attachment refresh can
+            // supersede this read while the optional history and evidence calls suspend.
+            syncRunRecordMetadata(from: snap, sessions: sessions)
+
+            if needsQuestionHistory, snap.pendingQuestions != nil {
+                await refreshQuestionHistory(taskID: nil, client: client)
+                guard activeClient === client, appliedRefreshID == refreshID else { return }
+            }
 
             // Refresh run-wide evidence on attachment and when the event journal advances.
             if full || !fresh.isEmpty {
@@ -248,7 +269,7 @@ extension WorkbenchStore {
                 }
             }
 
-            guard activeClient === client, snapshot?.cursor == snap.cursor else { return }
+            guard activeClient === client, appliedRefreshID == refreshID else { return }
             if config != savedRunConfig {
                 savedRunConfig = config
                 if let config {
@@ -256,11 +277,9 @@ extension WorkbenchStore {
                                                        previewOptions: config.previewOptions)
                 }
             }
-            syncRunRecordMetadata(from: snap, sessions: sessions)
-
             await refreshCollisions(using: client, snapshot: snap, full: full, hasEvents: !fresh.isEmpty)
             await refreshProjectCoordinationIfDue(using: client, snapshot: snap, full: full, hasEvents: !fresh.isEmpty)
-            guard activeClient === client, snapshot?.cursor == snap.cursor else { return }
+            guard activeClient === client, appliedRefreshID == refreshID else { return }
 
             if !isPreview, let currentRun = selectedRun {
                 let attemptsMap = taskAttempts.compactMapValues { $0.last?.number }

@@ -499,6 +499,110 @@ public struct AgentCooldownWire: Codable, Sendable, Equatable {
     }
 }
 
+public struct QuestionOptionWire: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { label }
+    public let label: String
+    public let description: String?
+    public let recommended: Bool
+
+    public init(label: String, description: String? = nil, recommended: Bool = false) {
+        self.label = label
+        self.description = description
+        self.recommended = recommended
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        label = try values.decode(String.self, forKey: .label)
+        description = try values.decodeIfPresent(String.self, forKey: .description)
+        recommended = try values.decodeIfPresent(Bool.self, forKey: .recommended) ?? false
+    }
+}
+
+public struct QuestionItemWire: Codable, Sendable, Hashable, Identifiable {
+    public let id: String
+    public let question: String
+    public let multiSelect: Bool
+    public let options: [QuestionOptionWire]
+
+    public init(id: String, question: String, multiSelect: Bool = false, options: [QuestionOptionWire]) {
+        self.id = id
+        self.question = question
+        self.multiSelect = multiSelect
+        self.options = options
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, question, options
+        case multiSelect = "multi_select"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        question = try values.decode(String.self, forKey: .question)
+        multiSelect = try values.decodeIfPresent(Bool.self, forKey: .multiSelect) ?? false
+        options = try values.decode([QuestionOptionWire].self, forKey: .options)
+    }
+}
+
+public struct QuestionAnswerWire: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { questionID }
+    public let questionID: String
+    public let selectedLabels: [String]
+    public let customText: String?
+
+    public init(questionID: String, selectedLabels: [String] = [], customText: String? = nil) {
+        self.questionID = questionID
+        self.selectedLabels = selectedLabels
+        self.customText = customText
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case questionID = "question_id", selectedLabels = "selected_labels", customText = "custom_text"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        questionID = try values.decode(String.self, forKey: .questionID)
+        selectedLabels = try values.decodeIfPresent([String].self, forKey: .selectedLabels) ?? []
+        customText = try values.decodeIfPresent(String.self, forKey: .customText)
+    }
+}
+
+public struct TaskQuestionCardWire: Codable, Sendable, Hashable, Identifiable {
+    public let id: Int64
+    public let taskID: Int64
+    public let attempt: UInt32
+    public let status: String
+    public let title: String
+    public let allowSkip: Bool
+    public let questions: [QuestionItemWire]
+    public let answers: [QuestionAnswerWire]?
+    public let askedAtMs: Int64
+    public let answeredAtMs: Int64?
+
+    public init(id: Int64, taskID: Int64, attempt: UInt32, status: String, title: String,
+                allowSkip: Bool, questions: [QuestionItemWire], answers: [QuestionAnswerWire]? = nil,
+                askedAtMs: Int64, answeredAtMs: Int64? = nil) {
+        self.id = id
+        self.taskID = taskID
+        self.attempt = attempt
+        self.status = status
+        self.title = title
+        self.allowSkip = allowSkip
+        self.questions = questions
+        self.answers = answers
+        self.askedAtMs = askedAtMs
+        self.answeredAtMs = answeredAtMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, attempt, status, title, questions, answers
+        case taskID = "task_id", allowSkip = "allow_skip", askedAtMs = "asked_at_ms", answeredAtMs = "answered_at_ms"
+    }
+}
+
 public struct SnapshotWire: Codable, Sendable, Equatable {
     public let project: ProjectWire?
     public let tasks: [TaskWire]
@@ -513,6 +617,11 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
     public var canContinueConversation: Bool? = nil
     public var nextRetryAtMs: Int64? = nil
     public var agentCooldowns: [AgentCooldownWire] = []
+    public var pendingQuestions: [TaskQuestionCardWire]? = nil
+
+    public var activePendingQuestions: [TaskQuestionCardWire] {
+        pendingQuestions ?? []
+    }
 
     enum CodingKeys: String, CodingKey {
         case project, tasks, edges, status, cursor, approval
@@ -523,6 +632,7 @@ public struct SnapshotWire: Codable, Sendable, Equatable {
         case canContinueConversation = "can_continue_conversation"
         case nextRetryAtMs = "next_retry_at_ms"
         case agentCooldowns = "agent_cooldowns"
+        case pendingQuestions = "pending_questions"
     }
 
     public func approvalTask(events: [RunEventWire]) -> TaskWire? {
@@ -564,6 +674,7 @@ extension SnapshotWire {
         canContinueConversation = try values.decodeIfPresent(Bool.self, forKey: .canContinueConversation)
         nextRetryAtMs = try values.decodeIfPresent(Int64.self, forKey: .nextRetryAtMs)
         agentCooldowns = try values.decodeIfPresent([AgentCooldownWire].self, forKey: .agentCooldowns) ?? []
+        pendingQuestions = try values.decodeIfPresent([TaskQuestionCardWire].self, forKey: .pendingQuestions)
     }
 }
 

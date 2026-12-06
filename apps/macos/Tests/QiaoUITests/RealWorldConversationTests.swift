@@ -137,6 +137,89 @@ struct RealWorldConversationTests {
         }
     }
 
+    private func question(_ id: Int64, taskID: Int64, status: String = "pending") -> TaskQuestionCardWire {
+        .init(id: id, taskID: taskID, attempt: 1, status: status, title: "确认范围 \(id)", allowSkip: true,
+              questions: [.init(id: "scope", question: "选择哪个范围？", options: [.init(label: "本地"), .init(label: "全部")])],
+              askedAtMs: 1)
+    }
+
+    @Test func documentAndFloatingBarHandOffPendingQuestionsAndShortcut() {
+        let task = turn(1, "选择范围", result: nil, status: "claimed")
+        let other = turn(2, "选择平台", result: nil, status: "claimed")
+        let (store, original) = fixture([task, other], canContinue: false)
+        var snap = original
+        let first = question(10, taskID: task.id), second = question(11, taskID: other.id)
+        snap.pendingQuestions = [first, second]
+        store.snapshot = snap
+        let ui = UIState()
+        let surface = RunView(store: store, ui: ui, run: run, snapshot: snap)
+        #expect(surface.floatingQuestions.isEmpty)
+        #expect(ui.documentShortcutQuestion(in: snap, runID: run.id) == first.id)
+        ui.questionPresentation.focus(questionID: second.id, runID: run.id)
+        #expect(ui.documentShortcutQuestion(in: snap, runID: run.id) == second.id)
+        ui.selectAgent(other.id, in: store)
+        #expect(ui.inspectorHandlesQuestionShortcut(second, in: store))
+        #expect(!ui.inspectorHandlesQuestionShortcut(first, in: store))
+
+        ui.setConversationDocument(false, for: run.id)
+        #expect(surface.floatingQuestions == [first, second])
+        #expect(!ui.inspectorHandlesQuestionShortcut(second, in: store))
+        ui.questionPresentation.toggleExpanded(in: run.id)
+        #expect(ui.inspectorHandlesQuestionShortcut(second, in: store))
+        ui.inspectorTab = .history
+        #expect(!ui.inspectorHandlesQuestionShortcut(second, in: store))
+    }
+
+    @Test func questionAlertsOpenTheChosenCardInTheCurrentViewAndRun() throws {
+        let live = turn(1, "澄清", result: nil, status: "claimed")
+        let parallel = turn(2, "范围", result: nil, status: "claimed")
+        let (store, original) = fixture([live, parallel])
+        var snap = original
+        snap.pendingQuestions = [question(10, taskID: live.id), question(11, taskID: parallel.id)]
+        store.snapshot = snap
+        let ui = UIState()
+        ui.setConversationDocument(false, for: run.id)
+        let header = RunHeader(store: store, ui: ui, run: run, snapshot: snap)
+        let surface = RunView(store: store, ui: ui, run: run, snapshot: snap)
+        #expect(header.attentions.allSatisfy { !$0.id.hasPrefix("question-") })
+        for mode in [FlowMode.flow, .activity, .flight] {
+            ui.mode = mode
+            ui.questionPresentation.toggleExpanded(in: run.id)
+            #expect(!ui.questionPresentation.isExpanded(in: run.id))
+            let action = try #require(header.attentions.first { $0.id == "question-11" && $0.actionTitle == "去回答" })
+            action.action?()
+            #expect(ui.mode == mode && ui.questionPresentation.isExpanded(in: run.id))
+            #expect(ui.questionPresentation.selectedID(in: run.id) == 11 && surface.floatingQuestions.count == 2)
+        }
+        let stale = try #require(header.attentions.first { $0.id == "question-10" })
+        let differentRun = UUID()
+        store.selectedRunID = differentRun
+        stale.action?()
+        #expect(ui.questionPresentation.selectedID(in: differentRun) == nil)
+        #expect(ui.questionPresentation.selectedID(in: run.id) == 11)
+    }
+
+    @Test func pendingCardTakesPriorityOverApprovalAndHistoryOmitsCancelledQuestions() {
+        let live = turn(1, "澄清", result: nil, status: "claimed")
+        let integrator = turn(2, "合入", role: nil, agent: "integrator")
+        let (store, original) = fixture([live, integrator])
+        var snap = original
+        snap.activeReviewRevision = 1
+        snap.activeReviewTaskID = integrator.id
+        let card = question(10, taskID: live.id)
+        snap.pendingQuestions = [card]
+        store.snapshot = snap
+        let ui = UIState()
+        let surface = RunView(store: store, ui: ui, run: run, snapshot: snap)
+        #expect(surface.floatingQuestions == [card] && surface.readyIntegrator == nil)
+        snap.pendingQuestions = []
+        store.runQuestions = [question(7, taskID: live.id, status: "answered"), question(8, taskID: live.id, status: "skipped"),
+                              question(9, taskID: live.id, status: "cancelled"), question(10, taskID: integrator.id, status: "answered")]
+        #expect(store.answeredQuestions(for: live.id).map(\.id) == [7, 8])
+        let resumed = RunView(store: store, ui: ui, run: run, snapshot: snap)
+        #expect(resumed.floatingQuestions.isEmpty && resumed.readyIntegrator?.id == integrator.id)
+    }
+
     @Test func breadcrumbAndGraphSwitchUseTheWindowMode() {
         let (store, snapshot) = fixture([turn(1, "设计一个协作流程")])
         let ui = UIState()

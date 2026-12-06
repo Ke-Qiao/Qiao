@@ -231,9 +231,25 @@ public final class UIState {
     public var inspectorWidth: CGFloat = 384
     public var mode: FlowMode = .flow
     private var graphConversationRuns: Set<UUID> = []
+    let questionPresentation = QuestionPresentationState()
 
     func showsConversationDocument(runID: UUID, snapshot: SnapshotWire, developerMode: Bool) -> Bool {
         !developerMode && mode == .flow && snapshot.isStandaloneConversation && !graphConversationRuns.contains(runID)
+    }
+
+    func documentShortcutQuestion(in snapshot: SnapshotWire, runID: UUID?) -> Int64? {
+        let pending = snapshot.activePendingQuestions
+        let selected = questionPresentation.selectedID(in: runID)
+        return pending.first { $0.id == selected }?.id ?? pending.first?.id
+    }
+
+    func inspectorHandlesQuestionShortcut(_ card: TaskQuestionCardWire, in store: WorkbenchStore) -> Bool {
+        guard isShowingInspector, inspectorTab == .overview, store.selectedTaskID == card.taskID,
+              let runID = store.selectedRunID, let snapshot = store.snapshot else { return false }
+        if showsConversationDocument(runID: runID, snapshot: snapshot, developerMode: store.developerMode) {
+            return documentShortcutQuestion(in: snapshot, runID: runID) == card.id
+        }
+        return !questionPresentation.isExpanded(in: runID)
     }
 
     func setConversationDocument(_ showsDocument: Bool, for runID: UUID) {

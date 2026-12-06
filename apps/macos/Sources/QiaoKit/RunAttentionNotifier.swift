@@ -58,10 +58,15 @@ public struct RunAttentionTracker: Sendable {
             attemptNumbers: attemptNumbers
         )
 
+        return record(activeEvents, focused: isFocusedByOperator)
+    }
+
+    /// The background monitor and the active window can observe the same card as focus moves.
+    mutating func record(_ activeEvents: [RunAttentionEvent], focused: Bool) -> [RunAttentionEvent] {
         var newlyTriggered: [RunAttentionEvent] = []
         for item in activeEvents {
             let isNew = seenKeys.insert(item.dedupKey).inserted
-            if isNew && !isFocusedByOperator {
+            if isNew && !focused {
                 newlyTriggered.append(item)
             }
         }
@@ -84,7 +89,13 @@ public struct RunAttentionTracker: Sendable {
             return []
         }
 
-        var result: [RunAttentionEvent] = []
+        var result = snapshot.activePendingQuestions.map { card in
+            RunAttentionEvent(
+                dedupKey: "awaiting_question:\(run.id.uuidString):\(card.id)",
+                runID: run.id, taskID: card.taskID, title: "AI 助手正在等你确认",
+                body: "「\(run.title)」：\(card.title)"
+            )
+        }
 
         // 1. Awaiting manual model selection
         if let awaitingList = modelPolicy?.awaiting {
@@ -294,10 +305,15 @@ public final class RunAttentionNotifier: NSObject {
         )
 
         guard Self.notificationsEnabled, Self.isAppBundleEnvironment, !triggered.isEmpty else { return }
-        deliverPreEvaluatedEvents(triggered)
+        postAuthorizedEvents(triggered)
     }
 
     public func deliverPreEvaluatedEvents(_ events: [RunAttentionEvent]) {
+        let newEvents = tracker.record(events, focused: false)
+        postAuthorizedEvents(newEvents)
+    }
+
+    private func postAuthorizedEvents(_ events: [RunAttentionEvent]) {
         guard Self.notificationsEnabled, Self.isAppBundleEnvironment, !events.isEmpty else { return }
         Task {
             await refreshAuthorizationStatus()

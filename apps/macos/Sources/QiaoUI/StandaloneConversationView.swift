@@ -109,6 +109,11 @@ struct ConversationTurn: View {
     let number: Int
     @Environment(\.openSettings) private var openSettings
     @Environment(\.rerunDestination) private var destination
+    @Environment(\.questionPaneIsActive) private var questionPaneIsActive
+
+    private var pendingCards: [TaskQuestionCardWire] {
+        store.snapshot?.activePendingQuestions.filter { $0.taskID == task.id } ?? []
+    }
 
     var body: some View {
         let response = task.result ?? ""
@@ -127,6 +132,9 @@ struct ConversationTurn: View {
                     identity
                     copyActions(response, report: report)
                 }
+                ForEach(store.answeredQuestions(for: task.id)) { card in
+                    AnsweredQuestionSummaryCard(card: card)
+                }
                 switch task.status {
                 case "completed":
                     if response.isEmpty {
@@ -139,8 +147,18 @@ struct ConversationTurn: View {
                 case "failed":
                     failure
                 case "queued", "claimed":
-                    Text(store.snapshot?.status == "cancelled" ? "这次对话已取消。" : progressText)
-                        .font(Typo.callout).foregroundStyle(.secondary)
+                    if pendingCards.isEmpty {
+                        Text(store.snapshot?.status == "cancelled" ? "这次对话已取消。" : progressText)
+                            .font(Typo.callout).foregroundStyle(.secondary)
+                    } else {
+                        Label(latestActivityText ?? "收到确认后继续本轮", systemImage: "waveform")
+                            .font(Typo.caption).foregroundStyle(.secondary)
+                        ForEach(pendingCards) { card in
+                            AgentQuestionCard(store: store, card: card, agent: task.agent,
+                                              presentation: ui.questionPresentation,
+                                              enablesSubmitShortcut: handlesShortcut(for: card))
+                        }
+                    }
                 default:
                     Text(StatusStyle.of(task.status).label).foregroundStyle(.secondary)
                 }
@@ -157,8 +175,18 @@ struct ConversationTurn: View {
             Text("\(StandardModeCopy.assistantName(for: task.agent)) · 第 \(number) 轮")
                 .font(Typo.bodyEmphasis)
                 .accessibilityAddTraits(.isHeader)
-            StatusPill(status: task.status)
+            if pendingCards.isEmpty {
+                StatusPill(status: task.status)
+            } else {
+                EvidenceCapsule(title: "等你回答", symbol: "questionmark.bubble.fill", tint: .orange)
+            }
         }
+    }
+
+    private func handlesShortcut(for card: TaskQuestionCardWire) -> Bool {
+        guard questionPaneIsActive, let snapshot = store.snapshot else { return false }
+        return ui.documentShortcutQuestion(in: snapshot, runID: store.selectedRunID) == card.id
+            && !ui.inspectorHandlesQuestionShortcut(card, in: store)
     }
 
     @ViewBuilder
@@ -173,13 +201,17 @@ struct ConversationTurn: View {
     }
 
     private var progressText: String {
+        latestActivityText ?? (task.status == "queued" ? "等待助手开始这一轮…" : "助手正在准备回复…")
+    }
+
+    private var latestActivityText: String? {
         if task.status == "claimed", let event = store.taskActivityStreams[task.id]?.events.last {
             return FriendlyActivityCopy.summary(for: event)
         }
         if let event = store.events.last(where: { $0.taskID == task.id && $0.status == task.status }) {
             return FriendlyActivityCopy.summary(for: event)
         }
-        return task.status == "queued" ? "等待助手开始这一轮…" : "助手正在准备回复…"
+        return nil
     }
 
     @ViewBuilder
@@ -215,7 +247,8 @@ struct ConversationReplyField: View {
     @FocusState private var focused: Bool
 
     private var message: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var canSubmit: Bool { canSend && taskID != nil && !message.isEmpty && !sending && !store.isPerformingAction }
+    private var awaitingQuestion: Bool { store.snapshot?.activePendingQuestions.isEmpty == false }
+    private var canSubmit: Bool { canSend && !awaitingQuestion && taskID != nil && !message.isEmpty && !sending && !store.isPerformingAction }
     private var assistantWorking: Bool {
         guard let snapshot = store.snapshot, snapshot.status != "cancelled", !store.isDriverHalted else { return false }
         let driverRunning = ["starting", "running"].contains(store.driverStatus?.state ?? "")
@@ -224,20 +257,22 @@ struct ConversationReplyField: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: Space.s) {
-            TextField("补充细节、回答上面的问题，或继续追问…", text: $draft, axis: .vertical)
+            TextField(awaitingQuestion ? "请先回答上方确认卡，助手将继续当前轮次…" : "补充细节、回答上面的问题，或继续追问…",
+                      text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...6)
                 .focused($focused)
+                .disabled(awaitingQuestion)
             Button(action: submit) {
                 HStack(spacing: Space.xs) {
-                    if sending || assistantWorking {
+                    if sending || (!awaitingQuestion && assistantWorking) {
                         ProgressView().controlSize(.small)
                     }
                     Text("发送继续")
                 }
             }
             .buttonStyle(.borderedProminent)
-            .keyboardShortcut(focused ? KeyboardShortcut(.return, modifiers: .command) : nil)
+            .keyboardShortcut(focused && !awaitingQuestion ? KeyboardShortcut(.return, modifiers: .command) : nil)
             .disabled(!canSubmit)
             .help("发送继续（⌘↩）")
         }

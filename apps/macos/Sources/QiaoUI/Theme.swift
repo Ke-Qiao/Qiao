@@ -229,7 +229,7 @@ struct RunIndicator: Equatable {
     }
 
     /// Most urgent first, so the capsule always names the thing that blocks progress.
-    private static let severity: [RunAttentionReason] = [.failed, .interrupted, .awaitingModel, .waitingMCP, .approval]
+    private static let severity: [RunAttentionReason] = [.awaitingQuestion, .failed, .interrupted, .awaitingModel, .waitingMCP, .approval]
 
     static func of(_ run: RunRecord, extra: [RunAttentionReason] = []) -> RunIndicator {
         let present = Set(run.attentionReasons + extra)

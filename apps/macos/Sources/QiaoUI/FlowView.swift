@@ -163,7 +163,10 @@ struct FlowView: View {
                 .onKeyPress(.downArrow) { moveSelection(.down, in: layout, scrollProxy: scrollProxy) }
                 .onKeyPress(.leftArrow) { moveSelection(.left, in: layout, scrollProxy: scrollProxy) }
                 .onKeyPress(.rightArrow) { moveSelection(.right, in: layout, scrollProxy: scrollProxy) }
-                .onKeyPress(.return) { toggleInspectorForSelection(in: layout) }
+                .onKeyPress(keys: [.return]) { key in
+                    guard !key.modifiers.contains(.command) else { return .ignored }
+                    return toggleInspectorForSelection(in: layout)
+                }
                 .onKeyPress(.space) { toggleInspectorForSelection(in: layout) }
                 .onKeyPress(.escape) {
                     guard ui.isShowingInspector,
@@ -338,6 +341,7 @@ struct FlowView: View {
                 referenceNow: store.isPreview ? (store.events.last.flatMap { TimeFormat.date($0.timestamp) } ?? Date()) : Date(),
                 mcpOnline: store.sessions.contains { $0.agent == task.agent },
                 stalledByDriver: store.isStalledByDriver(task),
+                awaitingQuestion: snapshot.activePendingQuestions.contains { $0.taskID == task.id },
                 queuedState: QueuedLocalState(task: task, waitingOnDependencies: waiting, driverHalted: store.isDriverHalted),
                 width: metrics.tileWidth, compact: metrics.isCompact, animation: flowAnimation
             )
@@ -544,6 +548,7 @@ private struct TaskTile: View {
     var referenceNow: Date = Date()
     let mcpOnline: Bool
     var stalledByDriver = false
+    let awaitingQuestion: Bool
     let queuedState: QueuedLocalState?
     let width: CGFloat
     let compact: Bool
@@ -589,7 +594,9 @@ private struct TaskTile: View {
                 }
             }
             Group {
-                if let verdict {
+                if awaitingQuestion {
+                    EvidenceCapsule(title: "等你回答", symbol: "questionmark.bubble.fill", tint: .orange)
+                } else if let verdict {
                     ReviewVerdictPill(record: verdict)
                 } else if !developerMode && task.status == "completed" {
                     Text("已完成")

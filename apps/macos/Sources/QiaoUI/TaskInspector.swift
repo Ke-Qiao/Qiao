@@ -13,6 +13,7 @@ struct TaskInspector: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.questionPaneIsActive) private var questionPaneIsActive
     @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
     @State private var retryFeedback = ""
     @State private var persistentGuidance = ""
@@ -131,6 +132,7 @@ struct TaskInspector: View {
     @ViewBuilder
     private var history: some View {
         let attempts = store.taskAttempts[task.id] ?? []
+        answeredQuestions
         if !store.developerMode, attempts.contains(where: { $0.status == "failed" }) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(attempts.reversed())) { attempt in
@@ -226,6 +228,12 @@ struct TaskInspector: View {
 
     // MARK: Overview
 
+    private var answeredQuestions: some View {
+        ForEach(store.answeredQuestions(for: task.id)) { card in
+            AnsweredQuestionSummaryCard(card: card)
+        }
+    }
+
     var headerSubtitle: String {
         if store.developerMode {
             return "\(RoleStyle.name(task.agent)) · \(task.isAGYCodingRole ? "编码 / MCP" : RoleStyle.kind(task.adapterKind)) · #\(task.id)"
@@ -237,6 +245,11 @@ struct TaskInspector: View {
     private func overview(scroll: ScrollViewProxy) -> some View {
         let contract = store.contractPresentation(for: task)
         let contractWarning = contract.hasPathViolation || contract.redUnexpectedlyPassed
+        ForEach(snapshot.activePendingQuestions.filter { $0.taskID == task.id }) { card in
+            AgentQuestionCard(store: store, card: card, agent: task.agent, presentation: ui.questionPresentation,
+                              enablesSubmitShortcut: questionPaneIsActive && ui.inspectorHandlesQuestionShortcut(card, in: store))
+        }
+        answeredQuestions
         if hasRadarWarning { collisionRadar }
         if contractWarning { ContractLockView(evidence: contract) }
         decisionBanner

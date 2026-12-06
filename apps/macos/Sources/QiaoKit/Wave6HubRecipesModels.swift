@@ -125,7 +125,7 @@ public struct RecipeWire: Codable, Hashable, Identifiable, Sendable {
 
 /// Each action points at the task that needs an operator, including in runs without an open window.
 public struct MenuBarAttentionItem: Codable, Hashable, Identifiable, Sendable {
-    public enum Kind: String, Codable, Sendable { case model, review, retry }
+    public enum Kind: String, Codable, Sendable { case question, model, review, retry }
     public let kind: Kind
     public let taskID: Int64
     public var id: Self { self }
@@ -144,6 +144,6 @@ public struct MenuBarAttentionItem: Codable, Hashable, Identifiable, Sendable {
         if let task = snapshot.approvalTask(events: events) {
             items.append(Self(kind: .review, taskID: task.id))
         }
-        return items
+        return snapshot.activePendingQuestions.map { Self(kind: .question, taskID: $0.taskID) } + items
     }
 }

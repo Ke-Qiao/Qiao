@@ -11,6 +11,7 @@ struct MenuBarRunSummary {
 
         var label: String {
             switch item.kind {
+            case .question: "回答提问"
             case .model: "选择模型"
             case .review: "审批合入"
             case .retry: "重试失败任务"
@@ -19,6 +20,7 @@ struct MenuBarRunSummary {
 
         var symbol: String {
             switch item.kind {
+            case .question: "questionmark.bubble"
             case .model: "cpu"
             case .review: "checkmark.seal"
             case .retry: "arrow.clockwise"

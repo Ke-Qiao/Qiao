@@ -30,6 +30,7 @@ struct SecondarySplitPaneHost: View {
                 isInSplit: true,
                 onActivatePane: onActivate
             )
+            .environment(\.questionPaneIsActive, isActive)
         }
         .modifier(RunPaneActions(store: splitStore, ui: splitUI))
     }

@@ -1,6 +1,12 @@
 import QiaoKit
 import SwiftUI
 
+extension WorkbenchStore {
+    func answeredQuestions(for taskID: Int64) -> [TaskQuestionCardWire] {
+        runQuestions.filter { $0.taskID == taskID && ($0.status == "answered" || $0.status == "skipped") }
+    }
+}
+
 struct InspectorHistorySection: View {
     let store: WorkbenchStore
     let task: TaskWire

@@ -175,6 +175,23 @@ private struct TaskOpPayload: Encodable, Sendable {
     let task: Int64
 }
 
+private struct QuestionsPayload: Encodable, Sendable {
+    let op = "questions"
+    let task: Int64?
+}
+
+private struct AnswerQuestionPayload: Encodable, Sendable {
+    let op = "answer_question"
+    let questionID: Int64
+    let answers: [QuestionAnswerWire]
+    let skipped: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case op, answers, skipped
+        case questionID = "question_id"
+    }
+}
+
 private struct IntegrationRecoveryPayload: Encodable, Sendable {
     let op: String
     let task: Int64
@@ -882,6 +899,14 @@ public actor QiaoIPCClient {
 
     public func snapshot() async throws -> SnapshotWire {
         try await call(SimpleOpPayload(op: "snapshot"))
+    }
+
+    public func questions(taskID: Int64? = nil) async throws -> [TaskQuestionCardWire] {
+        try await call(QuestionsPayload(task: taskID))
+    }
+
+    public func answerQuestion(questionID: Int64, answers: [QuestionAnswerWire], skipped: Bool = false) async throws -> TaskQuestionCardWire {
+        try await call(AnswerQuestionPayload(questionID: questionID, answers: answers, skipped: skipped))
     }
 
     public func pipelineTemplate() async throws -> PipelineWire? {

@@ -102,6 +102,7 @@ struct RunContainerView: View {
                     isInSplit: isInSplit,
                     onActivatePane: { ui.activePane = .primary }
                 )
+                .environment(\.questionPaneIsActive, !isInSplit || ui.activePane == .primary)
             }
         }
         .modifier(RunPaneActions(store: store, ui: ui))

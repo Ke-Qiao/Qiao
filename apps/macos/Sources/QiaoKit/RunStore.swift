@@ -9,6 +9,7 @@ public struct RunSidebarStatus: Codable, Sendable, Equatable, Hashable {
     public var total: UInt64?
     public var driverState: String?
     public var awaitingModel: Bool?
+    public var awaitingQuestion: Bool?
     public var waitingMCP: Bool?
     public var awaitingApproval: Bool?
     public var attentionTasks: [MenuBarAttentionItem]?
@@ -19,6 +20,7 @@ public struct RunSidebarStatus: Codable, Sendable, Equatable, Hashable {
 public enum RunAttentionReason: String, Sendable {
     case failed = "执行失败"
     case interrupted = "已中断"
+    case awaitingQuestion = "待回答"
     case awaitingModel = "待选模型"
     case waitingMCP = "待连接 MCP"
     case approval = "待合入"
@@ -113,6 +115,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var attentionReasons: [RunAttentionReason] {
         guard !isApproved, lastKnownStatus != "cancelled" else { return [] }
         var reasons: [RunAttentionReason] = []
+        if sidebarStatus.awaitingQuestion == true { reasons.append(.awaitingQuestion) }
         if lastKnownStatus == "failed" || sidebarStatus.driverState == "failed" { reasons.append(.failed) }
         if sidebarStatus.driverState == "interrupted" || lastKnownStatus == "interrupted" { reasons.append(.interrupted) }
         if sidebarStatus.awaitingModel == true || lastKnownStatus == "awaiting_model" { reasons.append(.awaitingModel) }
@@ -128,6 +131,7 @@ public struct RunRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
         isApproved = snapshot.approval != nil
         projectPath = projectPath ?? snapshot.project?.root
         sidebarStatus.total = UInt64(snapshot.tasks.count)
+        sidebarStatus.awaitingQuestion = !snapshot.activePendingQuestions.isEmpty
         sidebarStatus.attentionTasks = MenuBarAttentionItem.items(snapshot: snapshot, policy: models, events: events,
                                                                  previous: sidebarStatus.attentionTasks ?? [])
         sidebarStatus.completed = UInt64(snapshot.tasks.filter { $0.status == "completed" }.count)
@@ -481,6 +485,11 @@ public final class WorkbenchStore {
     public var sessions: [MCPSessionWire] = []
     public internal(set) var hasSessionSample = false
     public var events: [RunEventWire] = []
+    public internal(set) var runQuestions: [TaskQuestionCardWire] = []
+    @ObservationIgnored var needsQuestionHistory = true
+    @ObservationIgnored var loadingTaskQuestions: Set<Int64> = []
+    @ObservationIgnored var nextRefreshID: UInt64 = 0
+    @ObservationIgnored var appliedRefreshID: UInt64 = 0
     public var discoveredTools: [DiscoveredAgentWire] = []
 
     // v2 Capabilities, Usage, Activity & Streaming Check Logs
@@ -611,6 +620,10 @@ public final class WorkbenchStore {
     }
 
     public func detach() async {
+        runQuestions = []
+        snapshot?.pendingQuestions = nil
+        needsQuestionHistory = true
+        loadingTaskQuestions = []
         resetHubClient()
         pollTask?.cancel()
         pollTask = nil

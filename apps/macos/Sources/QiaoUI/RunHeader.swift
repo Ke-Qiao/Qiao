@@ -1,6 +1,10 @@
 import QiaoKit
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var questionPaneIsActive = true
+}
+
 extension WorkbenchStore {
     var standaloneLocationName: String { developerMode ? "独立收件箱" : "自由规划" }
 
@@ -26,6 +30,7 @@ struct RunView: View {
     let run: RunRecord
     let snapshot: SnapshotWire
     var onActivatePane: (() -> Void)? = nil
+    @Environment(\.questionPaneIsActive) private var questionPaneIsActive
 
     var body: some View {
         VStack(spacing: 0) {
@@ -61,7 +66,14 @@ struct RunView: View {
             if !available && ui.mode == .flight { ui.mode = .flow }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let integrator = readyIntegrator {
+            let cards = floatingQuestions
+            if !cards.isEmpty {
+                FloatingQuestionBar(store: store, cards: cards, presentation: ui.questionPresentation,
+                                    enablesSubmitShortcut: questionPaneIsActive)
+                    .id(run.id)
+                    .padding(.horizontal, Space.l)
+                    .padding(.bottom, Space.m)
+            } else if let integrator = readyIntegrator {
                 ApprovalBar(store: store, ui: ui, integrator: integrator, project: snapshot.project)
                     .id(run.id)
                     .padding(.bottom, 20)
@@ -73,8 +85,13 @@ struct RunView: View {
         .simultaneousGesture(TapGesture().onEnded { onActivatePane?() })
     }
 
-    private var readyIntegrator: TaskWire? {
-        snapshot.approvalTask(events: store.events)
+    var floatingQuestions: [TaskQuestionCardWire] {
+        ui.showsConversationDocument(runID: run.id, snapshot: snapshot, developerMode: store.developerMode)
+            ? [] : snapshot.activePendingQuestions
+    }
+
+    var readyIntegrator: TaskWire? {
+        snapshot.activePendingQuestions.isEmpty ? snapshot.approvalTask(events: store.events) : nil
     }
 
     var onboardingTask: TaskWire? {
@@ -279,6 +296,17 @@ struct RunHeader: View {
     var attentions: [Attention] {
         guard snapshot.status != "cancelled", snapshot.approval == nil else { return [] }
         var alerts: [Attention] = []
+        let showsDocument = ui.showsConversationDocument(runID: run.id, snapshot: snapshot, developerMode: store.developerMode)
+        if ui.mode != .flow || (!showsDocument && !ui.questionPresentation.isExpanded(in: run.id)) {
+            for question in snapshot.activePendingQuestions {
+                alerts.append(Attention(id: "question-\(question.id)", symbol: "questionmark.bubble.fill", tint: .orange,
+                                        text: question.title, actionTitle: "去回答") {
+                    guard store.selectedRunID == run.id,
+                          store.snapshot?.activePendingQuestions.contains(where: { $0.id == question.id }) == true else { return }
+                    ui.questionPresentation.focus(questionID: question.id, runID: run.id)
+                })
+            }
+        }
         if let waiting = store.modelPolicy?.awaiting, waiting.count == 1, let item = waiting.first {
             alerts.append(Attention(id: "model-\(item.taskID)", symbol: "cpu", tint: .orange,
                                     text: "任务 #\(item.taskID) 等待选择模型。", actionTitle: "去选择") {

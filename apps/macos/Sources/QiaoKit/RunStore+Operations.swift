@@ -814,6 +814,56 @@ extension WorkbenchStore {
         case after(String)
     }
 
+    public func loadTaskQuestions(taskID: Int64) async {
+        guard let client = activeClient, snapshot?.pendingQuestions != nil,
+              loadingTaskQuestions.insert(taskID).inserted else { return }
+        defer { if activeClient === client { loadingTaskQuestions.remove(taskID) } }
+        await refreshQuestionHistory(taskID: taskID, client: client)
+    }
+
+    func refreshQuestionHistory(taskID: Int64?, client: QiaoIPCClient) async {
+        guard activeClient === client else { return }
+        let refreshID = appliedRefreshID
+        guard let cards = try? await client.questions(taskID: taskID),
+              activeClient === client, refreshID == appliedRefreshID else { return }
+        updateQuestionHistory(with: cards)
+        if taskID == nil { needsQuestionHistory = false }
+    }
+
+    func updateQuestionHistory(with cards: [TaskQuestionCardWire] = []) {
+        // Closed cards are immutable. A late per-task read must preserve replies
+        // already loaded for other tasks. Only the snapshot advertises live prompts.
+        var byID = Dictionary(uniqueKeysWithValues: (snapshot?.activePendingQuestions ?? []).map { ($0.id, $0) })
+        for card in runQuestions where card.status != "pending" { byID[card.id] = card }
+        for card in cards where card.status != "pending" { byID[card.id] = card }
+        runQuestions = byID.values.sorted { $0.id < $1.id }
+    }
+
+    public func answerQuestion(questionID: Int64, answers: [QuestionAnswerWire], skipped: Bool = false) async throws {
+        guard let client = activeClient else { throw QiaoAPIError(code: "not_connected", message: "请先连接运行。") }
+        actionsInFlight += 1
+        defer { finishAction() }
+        let card: TaskQuestionCardWire
+        do {
+            card = try await client.answerQuestion(questionID: questionID, answers: answers, skipped: skipped)
+        } catch {
+            // Another window may already have answered or cancelled this card.
+            await refreshRun(using: client, full: true)
+            throw error
+        }
+        guard activeClient === client else { return }
+        // Invalidate polls that read the card before the backend accepted the answer.
+        nextRefreshID += 1
+        appliedRefreshID = nextRefreshID
+        if var snap = snapshot {
+            snap.pendingQuestions?.removeAll { $0.id == card.id }
+            snapshot = snap
+            syncRunRecordMetadata(from: snap, sessions: hasSessionSample ? sessions : nil)
+        }
+        updateQuestionHistory(with: [card])
+        await refreshRun(using: client, full: true)
+    }
+
     private func performTaskAction<T: Sendable>(resume: DriverResume? = nil, capability: BackendCapability? = nil,
                                                 _ operation: (QiaoIPCClient) async throws -> T?) async -> T? {
         guard let activeClient, capability.map(backendCapabilities.contains) != false else { return nil }

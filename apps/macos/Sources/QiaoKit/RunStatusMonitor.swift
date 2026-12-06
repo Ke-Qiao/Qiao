@@ -287,7 +287,8 @@ public final class RunStatusMonitor {
                 liveSessions: sampled.liveSessions ?? prevSig?.liveSessions
             )
             let hasQueuedTasks = (sampled.taskCounts["queued"] ?? 0) > 0
-            if hasQueuedTasks { mergedSig.latestActivity = sampled.latestActivity ?? prevSig?.latestActivity }
+            let hasClaimedTasks = (sampled.taskCounts["claimed"] ?? 0) > 0
+            if hasQueuedTasks || hasClaimedTasks { mergedSig.latestActivity = sampled.latestActivity ?? prevSig?.latestActivity }
             mergedSig.approved = sampled.approved ?? prevSig?.approved
             if let usage = sampled.usage {
                 cachedUsagesByRunID[run.id] = usage
@@ -307,10 +308,10 @@ public final class RunStatusMonitor {
                 }
             }
 
-            // Without model or per-role session facts in the overview, revisit queued
-            // tasks periodically. This also advances the notification grace timer.
-            let recheckQueued = hasQueuedTasks && runFallbackThisTick
-            if prevSig != mergedSig || recheckQueued {
+            // A model choice or a question can change without a change in task counts.
+            // A question owner can also disappear without a journal event.
+            let recheckActive = (hasQueuedTasks || hasClaimedTasks || run.sidebarStatus.awaitingQuestion == true) && runFallbackThisTick
+            if prevSig != mergedSig || recheckActive {
                 pendingSignatures[run.id] = (cdb, mergedSig)
                 fineInspectionTargets.append(run)
             }
