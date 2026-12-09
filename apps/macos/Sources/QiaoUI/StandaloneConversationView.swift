@@ -23,9 +23,12 @@ struct StandaloneConversationView: View {
 
     var body: some View {
         let turns = snapshot.tasks.sorted { $0.id < $1.id }
+        let pendingCardKeys = snapshot.activePendingQuestions.map { "\($0.taskID):\($0.id)" }
         ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: Space.xl) {
+                // Keep turns eager: LazyVStack can drop a single tall turn from the viewport on macOS
+                // when an inline AgentQuestionCard collapses below the current scroll offset.
+                VStack(alignment: .leading, spacing: Space.xl) {
                     ForEach(Array(turns.enumerated()), id: \.element.id) { index, task in
                         ConversationTurn(store: store, ui: ui, task: task, number: index + 1)
                             .id(task.id)
@@ -41,6 +44,21 @@ struct StandaloneConversationView: View {
                 // Poll this turn without opening or replacing an explicit inspector selection.
                 if !ui.isShowingInspector { store.selectedTaskID = newID }
                 if oldID != newID { scroll.scrollTo(newID, anchor: .top) }
+            }
+            .onChange(of: pendingCardKeys) { oldKeys, newKeys in
+                let targetID: Int64?
+                if let firstPending = snapshot.activePendingQuestions.first?.taskID {
+                    targetID = firstPending
+                } else if !oldKeys.isEmpty,
+                          let previousTaskID = oldKeys.first?.split(separator: ":").first.flatMap({ Int64($0) }) {
+                    targetID = turns.contains(where: { $0.id == previousTaskID }) ? previousTaskID : turns.last?.id
+                } else {
+                    targetID = nil
+                }
+                guard let targetID else { return }
+                DispatchQueue.main.async {
+                    scroll.scrollTo(targetID, anchor: .top)
+                }
             }
             .onChange(of: ui.isShowingInspector) { _, isShowing in
                 if !isShowing { store.selectedTaskID = turns.last?.id }

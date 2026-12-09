@@ -232,4 +232,113 @@ struct RealWorldConversationTests {
         #expect(developer.contains("独立收件箱") && !developer.contains("文档视图"))
         #expect(store.displayProjectName(for: run) == "独立收件箱")
     }
+
+    private func firstScrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        for subview in view.subviews {
+            if let found = firstScrollView(in: subview) { return found }
+        }
+        return nil
+    }
+
+    @Test func answeringTallQuestionAfterScrollingKeepsTurnVisibleWithoutBlankViewport() async throws {
+        let live = turn(1, "给我设计一套工作流", result: nil, status: "claimed")
+        let (store, _) = fixture([live], canContinue: false)
+        let questions = (1...4).map { idx in
+            QuestionItemWire(
+                id: "q\(idx)",
+                question: "第 \(idx) 个确认问题？",
+                options: [
+                    .init(label: "推荐方案 \(idx)", description: "补充描述 \(idx)", recommended: true),
+                    .init(label: "备选方案 \(idx)", description: "另一套思路 \(idx)"),
+                    .init(label: "自定义方案 \(idx)", description: "按需调整 \(idx)"),
+                ]
+            )
+        }
+        let pending = TaskQuestionCardWire(
+            id: 42, taskID: live.id, attempt: 1, status: "pending", title: "明确工作流设计方向",
+            allowSkip: true, questions: questions, askedAtMs: 1
+        )
+        let answered = TaskQuestionCardWire(
+            id: 42, taskID: live.id, attempt: 1, status: "answered", title: "明确工作流设计方向",
+            allowSkip: true, questions: questions,
+            answers: questions.map { .init(questionID: $0.id, selectedLabels: ["推荐方案 \($0.id.dropFirst())"]) },
+            askedAtMs: 1, answeredAtMs: 2
+        )
+        var pendingSnap = SnapshotWire(project: nil, tasks: [live], edges: [], status: "running", cursor: 3, approval: nil)
+        pendingSnap.canContinueConversation = false
+        pendingSnap.pendingQuestions = [pending]
+        store.snapshot = pendingSnap
+        store.taskActivityStreams[live.id] = .init(
+            taskID: live.id, attempt: 1,
+            events: [AgentActivityEventWire(seq: 1, kind: "message", timestamp: "")]
+        )
+
+        struct Harness: View {
+            let store: WorkbenchStore
+            let ui: UIState
+            let run: RunRecord
+            var body: some View {
+                if let snap = store.snapshot {
+                    StandaloneConversationView(store: store, ui: ui, run: run, snapshot: snap)
+                }
+            }
+        }
+
+        let ui = UIState()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let hosted = NSHostingView(rootView: Harness(store: store, ui: ui, run: run)
+            .environment(\.accessibilityEnabled, true)
+            .frame(width: 900, height: 520))
+        hosted.frame = NSRect(x: 0, y: 0, width: 900, height: 520)
+        window.contentView = hosted
+        hosted.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        hosted.layoutSubtreeIfNeeded()
+
+        let scrollView = try #require(firstScrollView(in: hosted))
+        if let doc = scrollView.documentView {
+            let maxY = max(0, doc.bounds.height - scrollView.contentView.bounds.height)
+            #expect(maxY > 100, "Tall 4-question card should overflow a 520pt viewport")
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
+        // Simulate submitting the card: pending card collapses into compact answered summary.
+        var afterSnap = pendingSnap
+        afterSnap.pendingQuestions = []
+        store.snapshot = afterSnap
+        store.runQuestions = [answered]
+        try await Task.sleep(for: .milliseconds(50))
+        hosted.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        hosted.layoutSubtreeIfNeeded()
+
+        #expect(scrollView.documentVisibleRect.minY <= 1)
+        let afterHeight = try #require(scrollView.documentView?.bounds.height)
+        #expect(afterHeight >= 150 && afterHeight < 520)
+
+        // Verify the rendered viewport actually paints the collapsed turn rather than a blank canvas.
+        let rep = try #require(hosted.bitmapImageRepForCachingDisplay(in: hosted.bounds))
+        hosted.cacheDisplay(in: hosted.bounds, to: rep)
+        let bg = rep.colorAt(x: 4, y: 4)?.usingColorSpace(.sRGB)
+        var paintedSamples = 0
+        for y in stride(from: 30, to: 260, by: 8) {
+            for x in stride(from: 80, to: 820, by: 16) {
+                if let sample = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), let bg,
+                   abs(sample.redComponent - bg.redComponent)
+                    + abs(sample.greenComponent - bg.greenComponent)
+                    + abs(sample.blueComponent - bg.blueComponent) > 0.04 {
+                    paintedSamples += 1
+                }
+            }
+        }
+        #expect(paintedSamples > 50, "Viewport should paint the answered turn instead of a blank canvas")
+
+        let turnText = presentedLabels(ConversationTurn(store: store, ui: ui, task: live, number: 1))
+        for expected in ["给我设计一套工作流", "已确认：明确工作流设计方向", "整理阶段说明"] {
+            #expect(turnText.contains(expected), "Missing \(expected) after collapsing question card")
+        }
+    }
 }

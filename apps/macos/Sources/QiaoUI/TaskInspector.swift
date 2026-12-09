@@ -88,6 +88,9 @@ struct TaskInspector: View {
             Divider()
 
             ScrollViewReader { scroll in
+                let pendingQuestionIDs = snapshot.activePendingQuestions
+                    .filter { $0.taskID == task.id }
+                    .map(\.id)
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.l) {
                         switch tab {
@@ -102,6 +105,13 @@ struct TaskInspector: View {
                     }
                     .padding(Space.l)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .id("task-inspector-top")
+                }
+                .onChange(of: pendingQuestionIDs) { oldIDs, newIDs in
+                    guard !oldIDs.isEmpty || !newIDs.isEmpty else { return }
+                    DispatchQueue.main.async {
+                        scroll.scrollTo("task-inspector-top", anchor: .top)
+                    }
                 }
             }
         }
