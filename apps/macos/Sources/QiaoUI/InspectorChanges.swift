@@ -110,11 +110,16 @@ struct InspectorChangesSection: View {
 
     private func diffPreview(_ source: DiffPresentationSource) -> some View {
         ParsedDiffContent(diff: source.rawDiff) { document in
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: Space.m) {
+                HStack(spacing: Space.s) {
                     Text(source.subtitle(fileCount: document.files.count))
-                        .font(.callout.weight(.medium))
-                    Spacer()
+                        .font(Typo.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(source.subtitle(fileCount: document.files.count))
+                    Spacer(minLength: 0)
+                    DiffStatLabel(insertions: document.additions, deletions: document.deletions)
+                        .fixedSize(horizontal: true, vertical: false)
                     if source.isLive {
                         Button { Task { await store.refreshSelectedTaskDetails() } } label: {
                             Label("刷新实时差异", systemImage: "arrow.clockwise")
@@ -128,7 +133,6 @@ struct InspectorChangesSection: View {
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
-                DiffStatLabel(insertions: document.additions, deletions: document.deletions)
                 DiffFileList(document: document)
                 if source.isTruncated {
                     Text("差异超过 256 KiB，仅显示已读取的部分。").font(.caption).foregroundStyle(.secondary)

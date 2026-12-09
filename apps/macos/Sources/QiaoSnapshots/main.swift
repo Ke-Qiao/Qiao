@@ -177,9 +177,16 @@ func render<Content: View>(_ name: String, size: CGSize, dark: Bool, window chro
     window.toolbarStyle = .unified
     window.titleVisibility = .hidden
     window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    if chrome {
+        // Offscreen windows can shrink to the split view's empty fitting size.
+        controller.sizingOptions = []
+        window.contentMinSize = size
+        window.contentMaxSize = size
+    }
     window.setContentSize(size)
     window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
     window.makeKeyAndOrderFront(nil)
+    defer { window.orderOut(nil) }
     NSApp.activate(ignoringOtherApps: true)
 
     for _ in 0..<12 {
@@ -187,28 +194,45 @@ func render<Content: View>(_ name: String, size: CGSize, dark: Bool, window chro
     }
 
     let view: NSView = window.contentView?.superview ?? controller.view
-    guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+    view.layoutSubtreeIfNeeded()
+    // Render directly at the reference images' 2× resolution on all displays.
+    let bounds = view.bounds
+    guard !chrome || bounds.size == size else {
+        SnapshotTracker.failures.append(ComparisonFailure(name: name, reason: "unexpected window size \(bounds.size)"))
+        return
+    }
+    guard !bounds.isEmpty, let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: Int(bounds.width * 2), pixelsHigh: Int(bounds.height * 2),
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ) else {
         print("✗ \(name): no bitmap")
         SnapshotTracker.failures.append(ComparisonFailure(name: name, reason: "failed to allocate bitmap"))
         return
     }
-    view.cacheDisplay(in: view.bounds, to: bitmap)
+    bitmap.size = bounds.size
+    view.cacheDisplay(in: bounds, to: bitmap)
     let url = outputDirectory.appendingPathComponent("\(name).png")
-    if let data = bitmap.representation(using: .png, properties: [:]) {
-        try? data.write(to: url)
-        SnapshotTracker.renderedCount += 1
-        if let baselineDirectory {
-            if let failure = compareAgainstBaseline(name: name, renderedRep: bitmap, baselineDir: baselineDirectory) {
-                SnapshotTracker.failures.append(failure)
-                print("✗ \(name): \(failure.reason)")
-            } else {
-                print("✓ \(name) matches baseline")
-            }
-        } else {
-            print("✓ \(url.path)")
-        }
+    guard let data = bitmap.representation(using: .png, properties: [:]) else {
+        SnapshotTracker.failures.append(ComparisonFailure(name: name, reason: "PNG encoding failed"))
+        return
     }
-    window.orderOut(nil)
+    do {
+        try data.write(to: url, options: .atomic)
+    } catch {
+        SnapshotTracker.failures.append(ComparisonFailure(name: name, reason: error.localizedDescription))
+        return
+    }
+    SnapshotTracker.renderedCount += 1
+    if let baselineDirectory {
+        if let failure = compareAgainstBaseline(name: name, renderedRep: bitmap, baselineDir: baselineDirectory) {
+            SnapshotTracker.failures.append(failure)
+        } else {
+            print("✓ \(name) matches baseline")
+        }
+    } else {
+        print("✓ \(url.path)")
+    }
 }
 
 MainActor.assumeIsolated {
@@ -364,15 +388,15 @@ MainActor.assumeIsolated {
                 QiaoSettingsView(store: store, initialCategory: .agents)
             }
         }
+        // 19. Replay tab with parallel frontend/backend work and a second backend attempt
+        render("19-replay-\(suffix)", size: size, dark: dark) { DemoData.replay() }
     }
 
+    if !SnapshotTracker.failures.isEmpty {
+        for failure in SnapshotTracker.failures { print("✗ \(failure.name): \(failure.reason)") }
+        exit(1)
+    }
     if baselineDirectory != nil {
-        if SnapshotTracker.failures.isEmpty {
-            print("✓ All \(SnapshotTracker.renderedCount) snapshots matched baseline within 0.5% tolerance.")
-            exit(0)
-        } else {
-            print("✗ \(SnapshotTracker.failures.count) of \(SnapshotTracker.renderedCount) snapshots failed baseline comparison.")
-            exit(1)
-        }
+        print("✓ All \(SnapshotTracker.renderedCount) snapshots matched baseline within 0.5% tolerance.")
     }
 }

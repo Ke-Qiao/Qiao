@@ -982,6 +982,8 @@ extension DispatchWire {
 struct AutoDispatchSettings: View {
     @Binding var dispatch: DispatchWire
     @State private var isExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
@@ -1016,16 +1018,25 @@ struct AutoDispatchSettings: View {
                     Label("请至少选择一个编码助手", systemImage: "exclamationmark.circle")
                         .font(Typo.caption)
                         .foregroundStyle(.orange)
-                } else if !isExpanded && dispatch != .autoDefaults {
+                } else if !isExpanded {
                     Text("\(dispatch.agents.map(RoleStyle.name).joined(separator: "、")) · 最多 \(dispatch.maxTasks) 项")
                         .font(Typo.caption)
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, Space.s)
+                        .background(Palette.well, in: Capsule())
                 }
             }
         }
         .font(Typo.callout)
-        .padding(Space.m)
+        .padding(.horizontal, Space.m)
+        .padding(.vertical, Space.s)
         .tileSurface(cornerRadius: Radius.card)
+        .transaction { transaction in
+            if reduceMotion || appReduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
     }
 }
 

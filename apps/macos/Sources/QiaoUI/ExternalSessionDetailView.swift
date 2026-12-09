@@ -64,6 +64,7 @@ struct ExternalSessionDetailView: View {
     @State private var openingMessageID = UUID()
     @FocusState private var isComposerFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     private var canDeliver: Bool { channel.canDeliver(to: session) }
     var showsReadOnlyFooter: Bool { !store.developerMode && !canDeliver }
@@ -87,7 +88,7 @@ struct ExternalSessionDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-                .padding(.horizontal, 28)
+                .sessionColumn()
                 .padding(.top, 20)
                 .padding(.bottom, Space.m)
 
@@ -112,14 +113,14 @@ struct ExternalSessionDetailView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 28)
                     .padding(.vertical, Space.l)
-                    .frame(maxWidth: 760, alignment: .leading)
-                    .frame(maxWidth: .infinity)
+                    .sessionColumn()
                 }
                 .onChange(of: messages.last?.id) { _, last in
                     guard let last else { return }
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
+                    withAnimation(reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.2)) {
+                        proxy.scrollTo(last, anchor: .bottom)
+                    }
                 }
             }
         }
@@ -132,10 +133,8 @@ struct ExternalSessionDetailView: View {
                     composer
                 }
             }
-            .padding(.horizontal, 28)
             .padding(.bottom, 20)
-            .frame(maxWidth: 816)
-            .frame(maxWidth: .infinity)
+            .sessionColumn()
         }
         .onExitCommand { ui.closeExternalSession() }
     }
@@ -173,21 +172,35 @@ struct ExternalSessionDetailView: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: Space.s) {
-                RoleGlyph(agent: session.agent, size: 20)
-                Text(metaLine)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if session.isRunning {
-                    HStack(spacing: 4) {
-                        Circle().fill(.green).frame(width: 6, height: 6)
-                        Text("活跃中")
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.green)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s) {
+                    metadata
+                    Spacer(minLength: Space.m)
+                    actions
                 }
-                Spacer(minLength: Space.m)
-                actions
+                VStack(alignment: .leading, spacing: Space.s) {
+                    metadata
+                    FlowLayout(spacing: Space.s) { actions }
+                }
+            }
+            .controlSize(.regular)
+        }
+    }
+
+    private var metadata: some View {
+        HStack(spacing: Space.s) {
+            RoleGlyph(agent: session.agent, size: 20)
+            Text(metaLine)
+                .font(Typo.callout)
+                .foregroundStyle(.secondary)
+            if session.isRunning {
+                HStack(spacing: Space.xs) {
+                    Circle().fill(.green).frame(width: 6, height: 6)
+                    Text("活跃中")
+                }
+                .font(Typo.caption.weight(.medium))
+                .foregroundStyle(.green)
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -199,31 +212,28 @@ struct ExternalSessionDetailView: View {
         return parts.joined(separator: " · ")
     }
 
-    private var actions: some View {
-        HStack(spacing: Space.s) {
-            if !showsReadOnlyFooter {
-                handoffButton
-                openOriginalButton
-            }
-
-            Menu {
-                Button("以标题新建 Qiao 运行…") {
-                    ui.openComposer(forProjectPath: session.projectPath, initialRequest: session.title, initialMode: "auto")
-                }
-                Divider()
-                Button("复制会话标题") { ui.copy(session.title, feedback: "已复制会话标题") }
-                Button("复制项目路径") { ui.copy(session.projectPath, feedback: "已复制项目路径") }
-                Divider()
-                Button("在访达中打开项目") { Platform.reveal(session.projectPath) }
-                Button("在终端中打开项目") { Platform.openTerminal(at: session.projectPath) }
-            } label: {
-                Image(systemName: "ellipsis")
-            }
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("更多操作")
+    @ViewBuilder private var actions: some View {
+        if !showsReadOnlyFooter {
+            handoffButton
+            openOriginalButton
         }
-        .controlSize(.regular)
+
+        Menu {
+            Button("以标题新建 Qiao 运行…") {
+                ui.openComposer(forProjectPath: session.projectPath, initialRequest: session.title, initialMode: "auto")
+            }
+            Divider()
+            Button("复制会话标题") { ui.copy(session.title, feedback: "已复制会话标题") }
+            Button("复制项目路径") { ui.copy(session.projectPath, feedback: "已复制项目路径") }
+            Divider()
+            Button("在访达中打开项目") { Platform.reveal(session.projectPath) }
+            Button("在终端中打开项目") { Platform.openTerminal(at: session.projectPath) }
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("更多操作")
     }
 
     private var handoffButton: some View {
@@ -232,6 +242,7 @@ struct ExternalSessionDetailView: View {
         } label: {
             Label(showsReadOnlyFooter ? "交给团队开工" : "交给团队开工…", systemImage: "shippingbox")
         }
+        .fixedSize(horizontal: true, vertical: false)
         .help("提炼这段会话的上下文，在 Qiao 新建一次多角色运行")
     }
 
@@ -241,6 +252,7 @@ struct ExternalSessionDetailView: View {
         } label: {
             Label(showsReadOnlyFooter ? "在原软件继续聊" : session.openActionTitle, systemImage: "arrow.up.forward.app")
         }
+        .fixedSize(horizontal: true, vertical: false)
         .help(session.openActionHelp)
     }
 
@@ -397,6 +409,14 @@ struct ExternalSessionDetailView: View {
 
     private func deleteDraft(_ id: UUID) {
         ui.externalSessionDrafts[session.listID]?.removeAll { $0.id == id }
+    }
+}
+
+private extension View {
+    func sessionColumn() -> some View {
+        frame(maxWidth: 760, alignment: .leading)
+            .padding(.horizontal, Space.xl)
+            .frame(maxWidth: .infinity)
     }
 }
 

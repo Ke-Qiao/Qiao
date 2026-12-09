@@ -133,7 +133,7 @@ struct PromptInspectorCard: View {
                                         .foregroundStyle(.secondary)
                                     ForEach(prompt.parsed.feedbacks) { entry in
                                         HStack(alignment: .top, spacing: 8) {
-                                            RoundedRectangle(cornerRadius: 1)
+                                            Capsule()
                                                 .fill(Color.orange)
                                                 .frame(width: 2)
                                             VStack(alignment: .leading, spacing: 2) {

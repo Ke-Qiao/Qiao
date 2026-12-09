@@ -16,6 +16,7 @@ struct ApprovalBar: View {
     @State private var approval: ApprovalTarget?
     @State private var webPreview: WebPreviewSource?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     private var standardGit: Bool { !store.developerMode && project?.workspaceKind != .folder }
 
@@ -70,7 +71,7 @@ struct ApprovalBar: View {
         .padding(.leading, 14)
         .padding(.trailing, 12)
         .padding(.vertical, 12)
-        .floatingSurface(cornerRadius: 22)
+        .floatingSurface(cornerRadius: Radius.floating)
         .frame(maxWidth: 640)
         .findWebPreview(target.flatMap { _ in WebPreviewSource(store: store, task: integrator) }, available: $webPreview)
         .task(id: ReviewRequest(taskID: integrator.id, revision: store.snapshot?.activeReviewRevision)) {
@@ -87,7 +88,7 @@ struct ApprovalBar: View {
                 .controlSize(.large)
         }
         Button("查看变更") {
-            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0)) {
+            withAnimation(reduceMotion || appReduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0)) {
                 store.selectedTaskID = integrator.id
                 ui.inspectorTab = .changes
                 ui.isShowingInspector = true

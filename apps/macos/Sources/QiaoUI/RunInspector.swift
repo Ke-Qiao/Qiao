@@ -76,23 +76,23 @@ struct RunInspector: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: Space.m) {
                 HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: Space.xs) {
                         Text("运行概览")
-                            .font(.title3.weight(.semibold))
+                            .font(Typo.title)
                         Text("点击流程图中的任一节点可查看它的实时工作与提示词。")
-                            .font(.callout)
+                            .font(Typo.callout)
                             .foregroundStyle(.secondary)
                     }
-                    Spacer(minLength: 8)
+                    Spacer(minLength: Space.s)
                     Button {
                         withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
                             ui.dismissInspector(in: store)
                         }
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(Typo.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 24, height: 24)
                             .background(Palette.well, in: Circle())
@@ -149,45 +149,7 @@ struct RunInspector: View {
                     }
                 }
 
-                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 9) {
-                    if let project = store.snapshot?.project {
-                        row(project.workspaceKind == .folder ? "普通文件夹" : "仓库", project.repoName, help: project.root)
-                        if project.workspaceKind == .git && store.developerMode {
-                            row("分支", project.displayBranch)
-                            row("基线", project.shortBase, mono: true, help: project.base)
-                        }
-                    }
-                    if let snapshot = store.snapshot {
-                        let status = store.developerMode
-                            ? RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label
-                            : snapshot.standardStatusLabel(events: store.events)
-                        row("状态", store.isDriverHalted ? "已中断（执行器停止）" : status)
-                    }
-                    if let driver = store.driverStatus {
-                        row("执行器", driverLabel(driver))
-                    }
-                    if store.developerMode {
-                        if !run.checkCommand.isEmpty {
-                            row("测试命令", PipelinePresets.displayCommand(run.checkCommand), mono: true)
-                        }
-                        row("工作目录", run.workDirPath.abbreviatingHome, mono: true, help: run.workDirPath)
-                    }
-                }
-                .font(.callout)
-
-                HStack(spacing: 8) {
-                    if store.developerMode {
-                        Button("显示数据库") { Platform.reveal(run.databasePath) }
-                        Button("显示工作目录") { Platform.reveal(run.workDirPath) }
-                    } else if let path = run.projectPath {
-                        Button("查看项目文件夹") { Platform.reveal(path) }
-                    }
-                    if let url = run.pullRequestURL { Link("查看草稿 PR", destination: url) }
-                    if store.developerMode, let candidate = ReviewCandidate(approvedBranchIn: store), store.backendCapabilities.contains(.prDraft) {
-                        Button("证据链 PR 预览…") { evidence = candidate }
-                    }
-                }
-                .controlSize(.small)
+                metadataSection
 
                 CollisionRadarView(store: store, ui: ui)
 
@@ -203,25 +165,25 @@ struct RunInspector: View {
 
                 if store.developerMode,
                    let role = store.snapshot?.tasks.first(where: { $0.adapterKind == "mcp" })?.agent ?? store.sessions.first?.agent {
-                    VStack(alignment: .leading, spacing: 10) {
+                    inspectorCard {
                         SectionLabel("外部代理")
                         if store.sessions.isEmpty {
                             Text("没有代理连接。把 MCP 宿主指向这次运行，然后运行 qiao-work 技能。")
-                                .font(.callout)
+                                .font(Typo.callout)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else {
                             ForEach(store.sessions) { session in
-                                HStack(spacing: 10) {
+                                HStack(spacing: Space.s) {
                                     RoleGlyph(agent: session.agent, size: 22)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(session.clientName)
-                                            .font(.callout.weight(.medium))
+                                            .font(Typo.callout.weight(.medium))
                                         let referenceNow = store.isPreview
                                             ? Date(timeIntervalSince1970: Double(session.lastSeenMs) / 1000)
                                             : Date()
                                         Text("\(session.agent) · 已连接 \(TimeFormat.relative(Date(timeIntervalSince1970: Double(session.connectedAtMs) / 1000), now: referenceNow))")
-                                            .font(.caption)
+                                            .font(Typo.caption)
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
@@ -229,7 +191,7 @@ struct RunInspector: View {
                                 }
                             }
                         }
-                        HStack(spacing: 8) {
+                        HStack(spacing: Space.s) {
                             Button(copied == "cmd" ? "已复制" : "复制命令") {
                                 if let command = store.mcpCommandString(forRole: role) {
                                     Platform.copy(command)
@@ -248,18 +210,20 @@ struct RunInspector: View {
                 }
 
                 if let policy = store.modelPolicy, store.snapshot?.status != "cancelled" {
-                    VStack(alignment: .leading, spacing: 8) {
+                    inspectorCard {
                         SectionLabel("模型")
                         Toggle(isOn: Binding(
                             get: { policy.requireChoice },
                             set: { value in Task { await store.setRunModelPolicy(requireChoice: value) } }
                         )) {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: Space.xs) {
                                 Text("执行前由我选择模型")
+                                    .font(Typo.body)
                                 Text("关闭时使用各 CLI 的默认模型。")
-                                    .font(.caption)
+                                    .font(Typo.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .toggleStyle(.switch)
                         .controlSize(.small)
@@ -267,35 +231,25 @@ struct RunInspector: View {
                 }
 
                 if let snapshot = store.snapshot, !snapshot.tasks.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
+                    inspectorCard {
                         SectionLabel(store.developerMode ? "管线复用" : "复用此工作流")
-                        Button {
-                            if rerunDestination?.opensMainWindow == true { openWindow(id: "main") }
-                            (rerunDestination?.ui ?? ui).openRerun(run, in: rerunDestination?.store ?? store)
-                        } label: {
-                            Label("以此运行为起点新建…", systemImage: "plus.square.on.square")
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: Space.s) { workflowActions }
+                            VStack(alignment: .leading, spacing: Space.s) { workflowActions }
                         }
                         .controlSize(.small)
-                        HStack {
-                            Text(store.developerMode
-                                 ? "将本次运行的任务图拓扑与通用指令提取为可编辑模板。"
-                                 : "保存这次运行的步骤和指令，下次可以直接使用。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 8)
-                            Button {
-                                ui.openTemplateExtractor(for: run, in: store)
-                            } label: {
-                                Label(store.developerMode ? "存为管线模板…" : "存为\(StandardModeCopy.workflowTemplate)…",
-                                      systemImage: "point.3.connected.trianglepath.dotted")
-                            }
-                            .controlSize(.small)
-                        }
+                        Text(store.developerMode
+                             ? "将本次运行的任务图拓扑与通用指令提取为可编辑模板。"
+                             : "保存这次运行的步骤和指令，下次可以直接使用。")
+                            .font(Typo.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
-            .padding(18)
+            .padding(.horizontal, Space.l)
+            .padding(.top, Space.l)
+            .padding(.bottom, Space.xxl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .sheet(item: $evidence) {
@@ -323,6 +277,74 @@ struct RunInspector: View {
             if isDriverLogExpanded {
                 await store.refreshDriverLogTail(force: true)
             }
+        }
+    }
+
+    private func inspectorCard(@ViewBuilder _ content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: Space.s, content: content)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
+            .tileSurface(cornerRadius: Radius.card)
+    }
+
+    private var metadataSection: some View {
+        inspectorCard {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Space.m, verticalSpacing: Space.s) {
+                if let project = store.snapshot?.project {
+                    row(project.workspaceKind == .folder ? "普通文件夹" : "仓库", project.repoName, help: project.root)
+                    if project.workspaceKind == .git && store.developerMode {
+                        row("分支", project.displayBranch)
+                        row("基线", project.shortBase, mono: true, help: project.base)
+                    }
+                }
+                if let snapshot = store.snapshot {
+                    let status = store.developerMode
+                        ? RunStatusStyle.of(status: snapshot.status, approved: snapshot.approval != nil).label
+                        : snapshot.standardStatusLabel(events: store.events)
+                    row("状态", store.isDriverHalted ? "已中断（执行器停止）" : status)
+                }
+                if let driver = store.driverStatus {
+                    row("执行器", driverLabel(driver))
+                }
+                if store.developerMode {
+                    if !run.checkCommand.isEmpty {
+                        row("测试命令", PipelinePresets.displayCommand(run.checkCommand), mono: true)
+                    }
+                    row("工作目录", run.workDirPath.abbreviatingHome, mono: true, help: run.workDirPath)
+                }
+            }
+            .font(Typo.callout)
+
+            FlowLayout(spacing: Space.s) {
+                if store.developerMode {
+                    Button("显示数据库") { Platform.reveal(run.databasePath) }
+                    Button("显示工作目录") { Platform.reveal(run.workDirPath) }
+                } else if let path = run.projectPath {
+                    Button("查看项目文件夹") { Platform.reveal(path) }
+                }
+                if let url = run.pullRequestURL { Link("查看草稿 PR", destination: url) }
+                if store.developerMode, let candidate = ReviewCandidate(approvedBranchIn: store), store.backendCapabilities.contains(.prDraft) {
+                    Button("证据链 PR 预览…") { evidence = candidate }
+                }
+            }
+            .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private var workflowActions: some View {
+        Button {
+            if rerunDestination?.opensMainWindow == true { openWindow(id: "main") }
+            (rerunDestination?.ui ?? ui).openRerun(run, in: rerunDestination?.store ?? store)
+        } label: {
+            Label("以此运行为起点新建…", systemImage: "plus.square.on.square")
+        }
+        Button {
+            ui.openTemplateExtractor(for: run, in: store)
+        } label: {
+            Label(store.developerMode ? "存为管线模板…" : "存为\(StandardModeCopy.workflowTemplate)…",
+                  systemImage: "point.3.connected.trianglepath.dotted")
         }
     }
 
@@ -489,7 +511,7 @@ struct RunInspector: View {
                 .foregroundStyle(.secondary)
                 .gridColumnAlignment(.trailing)
             Text(value)
-                .font(mono ? .system(size: 12, design: .monospaced) : .callout)
+                .font(mono ? .system(size: Typo.Size.callout, design: .monospaced) : Typo.callout)
                 .lineLimit(2)
                 .truncationMode(.middle)
                 .textSelection(.enabled)

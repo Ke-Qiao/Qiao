@@ -415,7 +415,7 @@ private struct DiffReviewContent: View {
                         DiffFileJumpSidebar(files: document.files, selectedFileID: selectedFileID ?? document.files.first?.id) { file in
                             reveal(.file(file.id), file: file.id)
                         }
-                        .frame(width: 190)
+                        .frame(width: 228)
                         Divider()
                     }
                     if document.files.isEmpty {
@@ -648,9 +648,9 @@ private struct DiffReviewContent: View {
         let canSend = !source.isLive && (!task.isIntegrator || approvalTarget != nil)
             && target.map { store.snapshot?.canRevise($0) == true } == true
         let expected = target.flatMap { store.taskReviews[$0.id]?.attempt }
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("返工反馈").font(.callout.weight(.semibold))
+        return VStack(alignment: .leading, spacing: Space.s) {
+            HStack(spacing: Space.s) {
+                Text("返工反馈").font(Typo.bodyEmphasis)
                 if targets.count > 1, let target {
                     Picker("交给", selection: Binding(get: { target.id }, set: { recipientID = $0 })) {
                         ForEach(targets) { Text("#\($0.id) \(store.nodeTitle(for: $0))").tag($0.id) }
@@ -696,15 +696,23 @@ private struct DiffReviewContent: View {
                     }
                     .disabled(expected == nil || draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                               || store.isPerformingAction)
+                } else if approvalTarget == nil {
+                    Text(currentIndex == nil ? "点文件名或行号引用" : "点文件名加入引用")
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
-            TextField(currentIndex == nil ? "点击文件名或行号引用到反馈" : "填写返工反馈，可引用文件名或上下文行",
-                      text: draft, selection: $feedbackSelection, axis: .vertical)
+            TextField("填写返工反馈", text: draft, selection: $feedbackSelection, axis: .vertical)
                 .lineLimit(1...5).textFieldStyle(.roundedBorder)
                 .focused($focus, equals: .feedback)
+                .accessibilityLabel("返工反馈")
+                .help(currentIndex == nil ? "点击文件名或行号引用到反馈" : "可引用文件名或上下文行")
             if let error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
         }
-        .padding(12)
+        .padding(.horizontal, Space.l)
+        .padding(.vertical, Space.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.tile)
         .task(id: canSend && expected == nil ? target?.id : nil) {
             if canSend, expected == nil, let target { await store.loadReview(taskID: target.id) }
         }
@@ -759,33 +767,34 @@ private struct DiffFileJumpRow: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
         Button(action: action) {
-            HStack(spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                 Text(statusBadge.text)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .font(Typo.mono.bold())
                     .foregroundStyle(statusBadge.tint)
                     .frame(width: 12)
 
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: Space.xs) {
                     Text(file.fileName)
-                        .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                        .font(Typo.callout.weight(isSelected ? .semibold : .regular))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if !file.directory.isEmpty {
-                        Text(file.directory)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        .truncationMode(.middle)
+                    HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
+                        if !file.directory.isEmpty {
+                            Text(file.directory)
+                                .font(Typo.mono)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 0)
+                        DiffStatLabel(insertions: file.added, deletions: file.removed)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
-
-                Spacer(minLength: 4)
-
-                DiffStatLabel(insertions: file.added, deletions: file.removed)
-                    .scaleEffect(0.92, anchor: .trailing)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, Space.s)
+            .padding(.vertical, Space.s)
             .background(
                 isSelected ? Palette.sidebarSelection : (hovering ? Palette.sidebarHover : Color.clear),
                 in: shape
@@ -793,6 +802,7 @@ private struct DiffFileJumpRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(file.path)
         .onHover { hovering = $0 }
     }
 }

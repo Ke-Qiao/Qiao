@@ -439,8 +439,8 @@ struct HomeDashboardView: View {
             if draft.project != nil, store.backendCapabilities.contains(.analytics) {
                 Button { showROI = true } label: { Image(systemName: "chart.bar.xaxis") }
                     .buttonStyle(.borderless)
-                    .help("查看此项目的投入产出（ROI）")
-                    .accessibilityLabel("项目 ROI")
+                    .help("查看此项目的耗时、返工与用量统计")
+                    .accessibilityLabel("效率统计")
             }
         }
     }

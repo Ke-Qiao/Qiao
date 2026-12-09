@@ -8,6 +8,7 @@ import SwiftUI
 public enum DemoData {
     public enum Scenario: String, CaseIterable, Sendable {
         case review
+        case delivered
         case running
         case dispatch
         case welcome
@@ -15,6 +16,7 @@ public enum DemoData {
 
     static let root = "/Users/ke-qiao/Developer/qiao-service"
     static let base = "6328d4ca0b4c5610c98119597af97661ee4afdc6"
+    static let integrationCommit = "39c05770fdfbff310c20bc5fc51e369e692476ce"
     static let request = "为服务添加 /ready 就绪探针，并在状态页实时展示服务是否就绪"
     static let runDir = "/Users/ke-qiao/Library/Application Support/Qiao/Runs/2026-11-21T23-02-11-a3f9c1"
     static let fixedNow = Date(timeIntervalSince1970: 1_795_336_800)
@@ -33,7 +35,7 @@ public enum DemoData {
         let mainTitle = scenario == .dispatch ? "修复探针冷启动时返回 500" : "为服务添加 /ready 就绪探针"
         let mainStatus: String
         switch scenario {
-        case .review: mainStatus = "completed"
+        case .review, .delivered: mainStatus = "completed"
         case .running: mainStatus = "running"
         default: mainStatus = "pending"
         }
@@ -42,7 +44,8 @@ public enum DemoData {
             RunRecord(id: mainID, title: mainTitle, databasePath: "\(runDir)/run.sqlite",
                       workDirPath: "\(runDir)/worktrees", projectPath: root,
                       checkCommand: ["cargo", "test", "--offline"],
-                      createdAt: now.addingTimeInterval(-1_900), lastKnownStatus: mainStatus),
+                      createdAt: now.addingTimeInterval(-1_900), lastKnownStatus: mainStatus,
+                      isApproved: scenario == .delivered),
             RunRecord(title: "整理健康检查的错误码", databasePath: "/tmp/c.sqlite", workDirPath: "/tmp/c",
                       projectPath: root, checkCommand: ["cargo", "test"],
                       createdAt: now.addingTimeInterval(-86_400), lastKnownStatus: "completed", isApproved: true),
@@ -90,7 +93,7 @@ public enum DemoData {
         ]
 
         switch scenario {
-        case .review: fillReview(store, now: now)
+        case .review, .delivered: fillReview(store, now: now, delivered: scenario == .delivered)
         case .running: fillRunning(store, now: now)
         case .dispatch: fillDispatch(store, now: now)
         case .welcome: break
@@ -109,6 +112,44 @@ public enum DemoData {
         var view = QiaoSettingsView(store: store, initialCategory: .general)
         view.includesDeveloperMode = false
         return view
+    }
+
+    /// Uses the completed review run's event clock, including its two backend attempts.
+    public static func replay() -> some View {
+        let store = makeStore(.delivered)
+        let ui = UIState()
+        ui.mode = .flight
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func stamp(_ secondsAgo: Int) -> String {
+            formatter.string(from: fixedNow.addingTimeInterval(-Double(secondsAgo)))
+        }
+        func span(_ id: Int, _ node: String, _ agent: String, attempt: Int = 1,
+                  queued: Int, started: Int, ended: Int, input: Int? = nil, output: Int? = nil) -> [String: Any] {
+            var row: [String: Any] = [
+                "task_id": id, "node_slug": node, "agent": agent, "attempt": attempt, "status": "completed",
+                "queued_at": stamp(queued), "started_at": stamp(started), "ended_at": stamp(ended),
+                "wait_ms": (queued - started) * 1000, "active_ms": (started - ended) * 1000, "activity_count": 0
+            ]
+            row["input_tokens"] = input
+            row["output_tokens"] = output
+            return row
+        }
+        let start = 1880
+        let end = 400
+        let timeline: TimelineWire = decode([
+            "run_started_at": stamp(start), "run_ended_at": stamp(end), "total_duration_ms": (start - end) * 1000,
+            "critical_path_task_ids": [1, 3, 4, 5], "bottleneck_task_id": 3,
+            "spans": [
+                span(1, "plan", "agy", queued: start, started: 1850, ended: 1760),
+                span(2, "frontend", "claude", queued: start, started: 1755, ended: 1540, input: 24_600, output: 2180),
+                span(3, "backend", "codex", queued: start, started: 1755, ended: 1480, input: 11_400, output: 1320),
+                span(3, "backend", "codex", attempt: 2, queued: 1200, started: 1180, ended: 900, output: 2170),
+                span(4, "test", "integrator", queued: start, started: 880, ended: 640),
+                span(5, "report", "agy", queued: start, started: 635, ended: 410)
+            ]
+        ])!
+        return QiaoRootView(store: store, ui: ui).environment(\.previewFlightTimeline, timeline)
     }
 
     /// Home store with the first discovered AGY session open in the detail column and one local draft.
@@ -287,7 +328,7 @@ public enum DemoData {
 
     // MARK: Scenarios
 
-    private static func fillReview(_ store: WorkbenchStore, now: Date) {
+    private static func fillReview(_ store: WorkbenchStore, now: Date, delivered: Bool) {
         let revisedBackendResult = backendChange
         let tasks: [[String: Any]] = [
             task(1, "agy", slug: "plan", "针对用户需求给出简明实现方案：共享接口、前端任务、后端任务与验收条件。", "completed", planText),
@@ -297,9 +338,7 @@ public enum DemoData {
             task(4, "integrator", slug: "test", "合并两个编码分支的候选提交，并运行操作者指定的集成校验命令。", "completed", integrationChange),
             task(5, "agy", slug: "report", "总结本次集成的改动、测试命令与结果，以及合入前需要核对的要点。", "completed", reportText)
         ]
-        store.snapshot = snapshot(tasks, edges: [(1, 2), (1, 3), (2, 4), (3, 4), (4, 5)], status: "completed", cursor: 16)
-        store.snapshot?.activeReviewRevision = 1
-        store.events = events(now: now, steps: [
+        var steps: [(Int, String, String, TimeInterval)] = [
             (1, "task_created", "queued", 1_880), (2, "task_created", "queued", 1_880), (3, "task_created", "queued", 1_880),
             (4, "task_created", "queued", 1_880), (5, "task_created", "queued", 1_880),
             (1, "task_status", "claimed", 1_850), (1, "task_status", "completed", 1_760),
@@ -308,14 +347,23 @@ public enum DemoData {
             (3, "review_requested", "queued", 1_200), (3, "task_status", "completed", 900),
             (4, "task_status", "claimed", 880), (4, "task_status", "completed", 640),
             (5, "task_status", "completed", 410)
-        ])
+        ]
+        let receipt: [String: Any]? = delivered ? [
+            "task_id": 4, "review_revision": 1, "commit": integrationCommit, "delivered_commit": integrationCommit,
+            "mode": "ff-only", "target_branch": "main"
+        ] : nil
+        if delivered { steps.append((4, "review_approved", "approved", 400)) }
+        store.events = events(now: now, steps: steps)
+        store.snapshot = snapshot(tasks, edges: [(1, 2), (1, 3), (2, 4), (3, 4), (4, 5)],
+                                  status: "completed", cursor: steps.count, approval: receipt)
+        store.snapshot?.activeReviewRevision = 1
         store.driverStatus = decode(["state": "completed", "mode": "background", "pid": 48291, "log": "\(runDir)/run.sqlite.driver/driver.log"])
         store.savedRunConfig = decode(["project": root, "work_dir": "\(runDir)/worktrees", "check": ["cargo", "test", "--offline"]])
         store.sessions = [session(now: now)]
         store.inventory = inventory(now: now, online: true)
         store.modelPolicy = decode(["require_choice": false, "awaiting": [Any]()])
         store.taskReviews[4] = decode([
-            "task_id": 4, "attempt": 1, "commit": "39c05770fdfbff310c20bc5fc51e369e692476ce", "review_revision": 1,
+            "task_id": 4, "attempt": 1, "commit": integrationCommit, "review_revision": 1,
             "diff": integrationDiff, "diff_truncated": false, "check_log": checkLog, "log_truncated": false
         ])
         store.taskReviews[3] = decode([
@@ -612,15 +660,17 @@ public enum DemoData {
         return ["id": id, "agent": agent, "instruction": instruction, "status": status, "result": result ?? NSNull()]
     }
 
-    private static func snapshot(_ tasks: [[String: Any]], edges: [(Int, Int)], status: String, cursor: Int) -> SnapshotWire? {
-        decode([
+    private static func snapshot(_ tasks: [[String: Any]], edges: [(Int, Int)], status: String, cursor: Int,
+                                 approval: [String: Any]? = nil) -> SnapshotWire? {
+        var document: [String: Any] = [
             "project": ["root": root, "base": base, "branch": "refs/heads/main"],
             "tasks": tasks,
             "edges": edges.map { ["from": $0.0, "to": $0.1] },
             "status": status,
-            "cursor": cursor,
-            "approval": NSNull()
-        ])
+            "cursor": cursor
+        ]
+        document["approval"] = approval
+        return decode(document)
     }
 
     private static func events(now: Date, steps: [(Int, String, String, TimeInterval)]) -> [RunEventWire] {
@@ -711,7 +761,7 @@ public enum DemoData {
     }
 
     static var integrationChange: String {
-        change("4-integration-1", "39c05770fdfbff310c20bc5fc51e369e692476ce",
+        change("4-integration-1", integrationCommit,
                "Combined worker changes passed the operator check",
                " src/main.rs            |  4 +\n src/ready.rs           | 18 +-\n web/src/ReadyBadge.tsx | 31 +\n web/src/StatusPage.tsx |  6 +-\n 4 files changed, 52 insertions(+), 7 deletions(-)",
                log: "\(runDir)/worktrees/.git/worktrees/4-integration-1/qiao-check.log")

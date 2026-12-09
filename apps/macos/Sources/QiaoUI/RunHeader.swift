@@ -31,6 +31,8 @@ struct RunView: View {
     let snapshot: SnapshotWire
     var onActivatePane: (() -> Void)? = nil
     @Environment(\.questionPaneIsActive) private var questionPaneIsActive
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("io.qiao.reduceFlowMotion") private var appReduceMotion = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -60,29 +62,36 @@ struct RunView: View {
             case .flight:
                 FlightRecorderView(store: store, run: run).id(run.id)
             }
+            // Keep the scrolling timelines above the full height of the active bar,
+            // including an expanded question form.
+            if ui.mode != .flow { bottomBar }
         }
         .background(Palette.canvas)
         .onChange(of: store.backendCapabilities.contains(.timeline)) { _, available in
             if !available && ui.mode == .flight { ui.mode = .flow }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            let cards = floatingQuestions
-            if !cards.isEmpty {
-                FloatingQuestionBar(store: store, cards: cards, presentation: ui.questionPresentation,
-                                    enablesSubmitShortcut: questionPaneIsActive)
-                    .id(run.id)
-                    .padding(.horizontal, Space.l)
-                    .padding(.bottom, Space.m)
-            } else if let integrator = readyIntegrator {
-                ApprovalBar(store: store, ui: ui, integrator: integrator, project: snapshot.project)
-                    .id(run.id)
-                    .padding(.bottom, 20)
-                    .padding(.horizontal, 24)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            if ui.mode == .flow { bottomBar }
         }
-        .animation(.smooth(duration: 0.3), value: readyIntegrator?.id)
+        .animation(reduceMotion || appReduceMotion ? nil : .smooth(duration: 0.3), value: readyIntegrator?.id)
         .simultaneousGesture(TapGesture().onEnded { onActivatePane?() })
+    }
+
+    @ViewBuilder private var bottomBar: some View {
+        let cards = floatingQuestions
+        if !cards.isEmpty {
+            FloatingQuestionBar(store: store, cards: cards, presentation: ui.questionPresentation,
+                                enablesSubmitShortcut: questionPaneIsActive)
+                .id(run.id)
+                .padding(.horizontal, Space.l)
+                .padding(.bottom, Space.m)
+        } else if let integrator = readyIntegrator {
+            ApprovalBar(store: store, ui: ui, integrator: integrator, project: snapshot.project)
+                .id(run.id)
+                .padding(.bottom, 20)
+                .padding(.horizontal, Space.xl)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
     }
 
     var floatingQuestions: [TaskQuestionCardWire] {

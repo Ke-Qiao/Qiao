@@ -385,13 +385,13 @@ private struct ActivityRow<Content: View>: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering = $0 }
-                .padding(.bottom, Space.m)
+                .padding(.bottom, Space.s)
             } else {
                 content
                     .font(Typo.body)
                     .padding(.horizontal, Space.s)
                     .padding(.vertical, Space.xs)
-                    .padding(.bottom, Space.m)
+                    .padding(.bottom, Space.s)
 
                 Spacer(minLength: 0)
             }

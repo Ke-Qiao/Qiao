@@ -40,7 +40,7 @@ struct ROIDashboardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("项目 ROI", systemImage: "chart.bar.xaxis").font(.title2.bold())
+                Label("效率统计", systemImage: "chart.bar.xaxis").font(.title2.bold())
                 Spacer()
                 Button("刷新") { refresh += 1 }
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)

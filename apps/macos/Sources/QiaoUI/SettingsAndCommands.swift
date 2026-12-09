@@ -351,7 +351,7 @@ public struct QiaoSettingsView: View {
                     }
                 }
                 if matches(.menuBar) {
-                    SettingsRow(title: "菜单栏微控", subtitle: "从菜单栏查看运行、处理待办和打开配方") {
+                    SettingsRow(title: "菜单栏微控", subtitle: "从菜单栏查看运行、处理待办和打开模板") {
                         SettingsBooleanPill(isOn: $showMenuBarCompanion)
                     }
                 }

@@ -3,6 +3,17 @@ import QiaoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension TimelineSpanWire {
+    var attemptLabel: String {
+        let node = NodeNaming.known[nodeSlug] ?? nodeSlug
+        return "\(node) · 第 \(attempt) 次"
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var previewFlightTimeline: TimelineWire?
+}
+
 /// Horizontal positions come from the recorded UTC clock, including its gaps.
 struct FlightPlot {
     struct Marker: Identifiable {
@@ -37,8 +48,8 @@ struct FlightPlot {
             // Replay keeps the start marker so scrubbing between start and finish shows the in-flight action.
             (activity[span.id]?.events ?? []).compactMap { event in
                 let label = developerMode
-                    ? "\(span.nodeSlug) · \(span.attempt) · \(AgentActivityTimeline.summary(for: event))"
-                    : "任务 \(span.taskID) · 第 \(span.attempt) 次尝试 · \(FriendlyActivityCopy.summary(for: event))"
+                    ? "\(span.attemptLabel) · \(AgentActivityTimeline.summary(for: event))"
+                    : "任务 \(span.taskID) · \(span.attemptLabel) · \(FriendlyActivityCopy.summary(for: event))"
                 return marker(event.timestamp, "activity-\(span.taskID)-\(span.attempt)-\(event.seq)", label, attempt: span.id)
             }
         }
@@ -82,6 +93,7 @@ struct FlightPlot {
 struct FlightRecorderView: View {
     let store: WorkbenchStore
     let run: RunRecord
+    @Environment(\.previewFlightTimeline) private var previewFlightTimeline
     @State private var timeline: TimelineWire?
     @State private var capsule: ContextCapsuleWire?
     @State private var selected: TimelineSpanWire.ID?
@@ -92,14 +104,17 @@ struct FlightRecorderView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if let timeline {
+            VStack(alignment: .leading, spacing: Space.m) {
+                if let timeline = previewFlightTimeline ?? timeline {
                     FlightChart(timeline: timeline, events: store.events, activity: activity, selected: $selected,
                                 developerMode: store.developerMode)
                     if let capsule {
                         DisclosureGroup("会话胶囊 · \(capsule.sourceTitle)") {
                             Text(capsule.distilledSummary).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                         }
+                        .font(Typo.body)
+                        .padding(Space.l)
+                        .tileSurface(cornerRadius: Radius.card)
                     }
                 } else if error == nil {
                     if store.isPreview || !store.backendCapabilities.contains(.timeline) {
@@ -111,7 +126,7 @@ struct FlightRecorderView: View {
                     Button("重新读取") { reload += 1 }
                 }
             }
-            .padding(.horizontal, 24).padding(.vertical, 12)
+            .padding(.horizontal, Space.xl).padding(.vertical, Space.m)
         }
         .task(id: reload) {
             do {
@@ -121,7 +136,9 @@ struct FlightRecorderView: View {
                 capsuleError = nil
             } catch { if !Task.isCancelled { capsuleError = error.localizedDescription } }
         }
-        .task(id: reload) { await followRecording() }
+        .task(id: reload) {
+            if previewFlightTimeline == nil { await followRecording() }
+        }
     }
 
     private func followRecording() async {
@@ -158,7 +175,7 @@ private struct FlightChart: View {
     let activity: [TimelineSpanWire.ID: TaskActivityStreamState]
     @Binding var selected: TimelineSpanWire.ID?
     @State private var cursor: Double = 0
-    private let labelWidth: CGFloat = 136
+    private let labelWidth: CGFloat = 170
 
     init(timeline: TimelineWire, events: [RunEventWire], activity: [TimelineSpanWire.ID: TaskActivityStreamState],
          selected: Binding<TimelineSpanWire.ID?>, developerMode: Bool) {
@@ -169,63 +186,64 @@ private struct FlightChart: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("尝试时间线", systemImage: "chart.bar.xaxis").font(.headline)
+        VStack(alignment: .leading, spacing: Space.m) {
+            HStack(spacing: Space.s) {
+                Label("尝试时间线", systemImage: "chart.bar.xaxis").font(Typo.title)
                 Spacer()
-                Text(FlightPlot.time(plot.duration)).monospacedDigit()
+                Text(FlightPlot.time(plot.duration)).font(Typo.mono).foregroundStyle(.secondary)
             }
-            HStack(spacing: 12) {
+            HStack(spacing: Space.m) {
                 Label("等待", systemImage: "minus").foregroundStyle(.secondary)
                 Label("工作", systemImage: "rectangle.fill").foregroundStyle(.tint)
                 Label("关键路径", systemImage: "link").foregroundStyle(.indigo)
                 if let id = timeline.bottleneckTaskID {
                     Label("瓶颈 #\(id)", systemImage: "hourglass").foregroundStyle(.orange)
                 }
-            }.font(.caption)
+            }.font(Typo.caption)
             if timeline.spans.isEmpty {
                 ContentUnavailableView("尚未记录任务尝试", systemImage: "clock")
             } else {
                 if let start = plot.origin {
-                    HStack(spacing: 6) {
+                    HStack(spacing: Space.s) {
                         Text("记录时间").frame(width: labelWidth, alignment: .leading)
-                        Text(TimeFormat.clock(start))
+                        Text(TimeFormat.clock(start)).font(Typo.mono)
                         Spacer()
-                        Text(TimeFormat.clock(start.addingTimeInterval(plot.duration / 1000)))
+                        Text(TimeFormat.clock(start.addingTimeInterval(plot.duration / 1000))).font(Typo.mono)
                     }
-                    .padding(.horizontal, 4).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .padding(.horizontal, Space.s).font(Typo.sectionHeader).foregroundStyle(.secondary)
                 }
-                LazyVStack(spacing: 4) {
+                LazyVStack(spacing: Space.xs) {
                     ForEach(timeline.spans) { row($0) }
                 }
             }
-            HStack(spacing: 6) {
-                Text("事件标记").font(.caption).frame(width: labelWidth, alignment: .leading)
+            HStack(spacing: Space.s) {
+                Text("事件标记").font(Typo.sectionHeader).foregroundStyle(.secondary)
+                    .frame(width: labelWidth, alignment: .leading)
                 markerTrack
-            }.padding(.horizontal, 4)
+            }.padding(.horizontal, Space.s)
             Divider()
-            HStack {
-                Text("回放位置").font(.caption)
+            HStack(spacing: Space.s) {
+                Text("回放位置").font(Typo.sectionHeader)
                 markerStep(forward: false)
                 Slider(value: $cursor, in: 0...max(1, plot.duration)).labelsHidden()
                     .disabled(plot.duration == 0).accessibilityLabel("回放位置")
                 markerStep(forward: true)
-                Text(FlightPlot.time(cursor)).font(.caption.monospacedDigit())
+                Text(FlightPlot.time(cursor)).font(Typo.mono)
             }
             let current = plot.markers(at: cursor)
             if current.isEmpty {
-                Text("此位置尚无已记录的事件").foregroundStyle(.secondary).font(.caption)
+                Text("此位置尚无已记录的事件").foregroundStyle(.secondary).font(Typo.caption)
             } else {
                 ForEach(current) { marker in
                     Label("\(FlightPlot.time(marker.ms)) · \(marker.label)",
                           systemImage: marker.attempt != nil ? "waveform" : "circle.fill")
-                        .font(.caption).textSelection(.enabled)
+                        .font(Typo.caption).textSelection(.enabled)
                 }
             }
             if let span = timeline.spans.first(where: { $0.id == selected }) { detail(span) }
         }
-        .padding(14)
-        .background(Palette.tile, in: RoundedRectangle(cornerRadius: Radius.card))
+        .padding(Space.l)
+        .tileSurface(cornerRadius: Radius.card)
         .onChange(of: timeline.spans.map(\.id), initial: true) { _, ids in
             if !ids.contains(where: { $0 == selected }) { selected = ids.first }
         }
@@ -234,18 +252,22 @@ private struct FlightChart: View {
     private func row(_ span: TimelineSpanWire) -> some View {
         let critical = timeline.criticalPathTaskIDs.contains(span.taskID)
         let bottleneck = timeline.bottleneckTaskID == span.taskID
-        return HStack(spacing: 6) {
+        return HStack(spacing: Space.s) {
             Button {
                 selected = span.id
             } label: {
-                HStack(spacing: 4) {
-                    if bottleneck { Image(systemName: "hourglass").foregroundStyle(.orange) }
-                    if critical { Image(systemName: "link").foregroundStyle(.indigo) }
-                    Text("\(span.nodeSlug) · \(span.attempt)").lineLimit(1)
+                HStack(spacing: Space.xs) {
+                    RoleGlyph(agent: span.agent, size: 16)
+                    Text(span.attemptLabel).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if critical { Image(systemName: "link").foregroundStyle(.indigo).help("关键路径") }
+                    if bottleneck { Image(systemName: "hourglass").foregroundStyle(.orange).help("瓶颈") }
                 }
                 .frame(width: labelWidth, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(span.attemptLabel)
             GeometryReader { geometry in
                 let width = geometry.size.width
                 ZStack(alignment: .leading) {
@@ -256,7 +278,7 @@ private struct FlightChart: View {
                     if let active = plot.segment(start: span.startedAt, length: span.activeMs) {
                         bar(active, width: width, color: critical ? .indigo : RoleStyle.tint(span.agent))
                     } else if span.queuedAt == nil {
-                        Text("无时间记录").font(.caption2).foregroundStyle(.secondary)
+                        Text("无时间记录").font(Typo.caption).foregroundStyle(.secondary)
                     }
                     Rectangle().fill(.primary.opacity(0.7)).frame(width: 1).offset(x: plot.fraction(cursor) * width)
                 }
@@ -264,9 +286,10 @@ private struct FlightChart: View {
                 .gesture(scrub(width: width) { _ in selected = span.id })
             }
         }
-        .font(.callout).frame(height: 24).padding(.horizontal, 4)
-        .background(selected == span.id ? Palette.sidebarSelection : .clear, in: RoundedRectangle(cornerRadius: Radius.control))
-        .accessibilityLabel("\(span.nodeSlug)，第 \(span.attempt) 次尝试\(critical ? "，关键路径" : "")\(bottleneck ? "，瓶颈" : "")")
+        .font(Typo.callout).frame(height: Space.xxl).padding(.horizontal, Space.s)
+        .background(selected == span.id ? Palette.sidebarSelection : .clear,
+                    in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+        .accessibilityLabel("\(span.attemptLabel)，\(RoleStyle.name(span.agent))\(critical ? "，关键路径" : "")\(bottleneck ? "，瓶颈" : "")")
     }
 
     private func markerStep(forward: Bool) -> some View {
@@ -317,16 +340,22 @@ private struct FlightChart: View {
     }
 
     private func detail(_ span: TimelineSpanWire) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Divider()
-            Text("#\(span.taskID) · \(span.nodeSlug) · 第 \(span.attempt) 次尝试").font(.callout.bold())
+        VStack(alignment: .leading, spacing: Space.xs) {
+            HStack(spacing: Space.s) {
+                RoleGlyph(agent: span.agent, size: 16)
+                Text(span.attemptLabel).font(Typo.bodyEmphasis)
+                Text("#\(span.taskID)").font(Typo.mono).foregroundStyle(.secondary)
+            }
             Text([RoleStyle.name(span.agent), span.model, span.reasoningEffort, StatusStyle.of(span.status).label]
                 .compactMap { $0 }.joined(separator: " · "))
             Text("等待 \(FlightPlot.time(Double(span.waitMs))) · 工作 \(FlightPlot.time(Double(span.activeMs))) · \(span.activityCount) 条活动")
             Text("输入 \(span.inputTokens.map { $0.formatted() } ?? "未上报") · 输出 \(span.outputTokens.map { $0.formatted() } ?? "未上报") tokens")
             if activity[span.id]?.truncated == true { Text("仅保留了开头和最近的活动记录。").foregroundStyle(.secondary) }
         }
-        .font(.caption).textSelection(.enabled)
+        .font(Typo.caption).textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Space.m)
+        .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
     }
 }
 
@@ -337,20 +366,20 @@ struct ArchiveReplaySheet: View {
     @State private var selected: TimelineSpanWire.ID?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("运行记录 · 只读回放", systemImage: "archivebox").font(.title2.bold())
+        VStack(alignment: .leading, spacing: Space.m) {
+            HStack(spacing: Space.s) {
+                Label("运行记录 · 只读回放", systemImage: "archivebox").font(Typo.display)
                 Spacer()
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             let payload = bundle.payload
-            Text(payload.metadata.requestSummary ?? payload.metadata.runUUID ?? bundle.format).font(.headline)
+            Text(payload.metadata.requestSummary ?? payload.metadata.runUUID ?? bundle.format).font(Typo.title)
             let status = payload.snapshot.status == "completed" && payload.approval == nil
                 ? "已完成" : RunStatusStyle.of(status: payload.snapshot.status, approved: payload.approval != nil).label
             Text([payload.metadata.project, payload.metadata.branch, status].compactMap { $0 }.joined(separator: " · "))
-                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                .font(Typo.caption).foregroundStyle(.secondary).textSelection(.enabled)
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: Space.m) {
                     FlightChart(timeline: payload.timeline, events: payload.events, activity: [:], selected: $selected,
                                 developerMode: developerMode)
                     if let selected {
@@ -375,27 +404,27 @@ struct ArchiveReplaySheet: View {
                             }
                         }
                     }
-                    Text("SHA-256  \(bundle.sha256)").font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text("SHA-256  \(bundle.sha256)").font(Typo.mono).foregroundStyle(.secondary).textSelection(.enabled)
                 }
             }
         }
-        .padding(20).frame(minWidth: 600, idealWidth: 740, minHeight: 440, idealHeight: 600)
+        .padding(Space.xl).frame(minWidth: 600, idealWidth: 740, minHeight: 440, idealHeight: 600)
         .background(Palette.canvas)
         .readOnlyReplayCommands()
     }
 
     @ViewBuilder private func reviewEvidence(_ review: QiaoRunBundleWire.Review) -> some View {
-        if let commit = review.commit { Text("审查提交 · \(commit)").font(.caption.monospaced()).textSelection(.enabled) }
+        if let commit = review.commit { Text("审查提交 · \(commit)").font(Typo.mono).textSelection(.enabled) }
         if let diff = review.diff { evidence("代码差异", text: diff) }
         if let log = review.checkLog { evidence(review.logTruncated ? "检查日志（节选）" : "检查日志", text: log) }
-        if review.omittedFiles > 0 { Text("差异省略了 \(review.omittedFiles) 个文件").font(.caption) }
-        ForEach(review.unavailable, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
+        if review.omittedFiles > 0 { Text("差异省略了 \(review.omittedFiles) 个文件").font(Typo.caption) }
+        ForEach(review.unavailable, id: \.self) { Text($0).font(Typo.caption).foregroundStyle(.secondary) }
     }
 
     private func evidence(_ title: String, text: String) -> some View {
         DisclosureGroup(title) {
             ScrollView([.horizontal, .vertical]) {
-                Text(verbatim: text).font(.caption.monospaced()).textSelection(.enabled)
+                Text(verbatim: text).font(Typo.mono).textSelection(.enabled)
             }.frame(maxWidth: .infinity, maxHeight: 260, alignment: .leading)
         }
     }
