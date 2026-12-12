@@ -844,7 +844,12 @@ qiao hub stop
 ```
 
 - **`qiao worker up`**：跨平台（macOS / Linux / Windows）零命令入口。首次启动时自动监听 UDP `7444`（IPv4 组播 `239.255.74.43` + 广播，可用 `--discovery-port` 修改）和临时 TCP Offer 端口，同时生成无中继直连协助码 `QIAO-D1-...`；配置 `--relay` 或 `QIAO_RELAY_ADDR` 时向盲中继注册 9 位协助码（仅上传零知识 `passcode_verifier`，明文安全码永不发给中继）。收到局域网 Offer 后核对 6 位 SAS（`--auto-approve` 可跳过终端确认），收到协助码 Offer 后使用本地安全码做端到端 HMAC 验签，再通过 SPKI 公钥固定 TLS 完成配对并进入心跳/作业循环。已配对工作机重跑 `worker up` 会直接上线（`--re-pair` 可重新配对到新 Hub，`--once` 配对并完成一次心跳后退出）。
-- **`qiao worker up --json-events`**：面向 Windows/Linux 桌面客户端的无终端模式。向 stdout 输出逐行 NDJSON 事件（`ready`、`offer_pending`、`paired`、`connected`、`error`）；未设置 `--auto-approve` 时，在收到局域网 Offer 后输出 `offer_pending`，并从 stdin 读取一行 `{"offer_id":"...","approve":true|false,"reason"?:"..."}` 决定放行或拒绝（EOF 或无效 JSON 严格拒接）。
+- **`qiao worker up --json-events`** 通过 stdout 逐行输出 NDJSON 事件。未设置 `--auto-approve` 时，收到局域网邀请后会发出 `offer_pending`，并从 stdin 读取一行决定。如 `{"offer_id":"off_…","approve":false,"reason":"declined"}`。EOF、无效 JSON 或不匹配的编号会拒绝邀请。
+  - `ready` 中的 `lan_discovery` 表示是否成功启动局域网发现。即使它为 false，仍可能有可用的直连协助码。
+  - `paired` 表示配对成功，界面应清除协助码。`connected` 携带在线状态、往返延迟和是否使用中继。
+  - `jobs` 在任务开始与结束时报告当前执行数量 `active`。开始时 `finished_ok` 为 null，结束时为本次执行结果的布尔值。事件不包含任务指令、凭据或执行日志。
+  - `error` 中的 `relay_unavailable: true` 表示本次中继协助码已失效，需移除协助码和安全码，可保留直连码。该事件可能先于 `ready` 到达。
+- **`qiao worker up --local-offers-only`** 将配对监听限制到 `127.0.0.1`，跳过局域网发现和中继注册，忽略 `QIAO_RELAY_ADDR`。该选项仅限制配对入口。已配对节点仍会连接其控制端，测试时应指定独立的临时 `--state-dir`。
 - **`qiao relay start|status|stop`**：零信任盲 TCP/TLS 中继服务（Unix），默认监听 `127.0.0.1:7445`。中继永不终结 TLS、不窥视隧道字节、不接收明文协助安全码；仅凭 `sha256(hub_secret)` 保护 `hub_id` 防劫持、凭 `sha256(tunnel_token)` 放行隧道、并对协助码实行 5 次输错自动锁定与一次性消费。Hub 在 `relay_identity.json`（`0600`）持久化稳定 `hub_id`/`hub_secret`/`tunnel_token`，重启后已通过中继配对的 Worker 无需重配；Worker 的 `worker.json` 持久化可选 `endpoint.relay`，直连不可达时自动经由本地回环 `LocalRelayProxy` 透明穿透中继并保持端到端 SPKI 校验。
 
 各子命令支持 `--state-dir <DIR>`（也可通过 `QIAO_HUB_STATE_DIR` 覆盖默认 Hub 状态目录）。macOS 默认使用 `~/Library/Application Support/Qiao/{Hub,Worker}`，Linux 使用 `$XDG_STATE_HOME/qiao/{Hub,Worker}`（缺省 `~/.local/state/qiao`），Windows 客户端使用 `%LOCALAPPDATA%\Qiao\Worker`。默认监听 `127.0.0.1:7443`。`--bind 127.0.0.1:0` 选择空闲端口。前台启动时输出一行含实际 `addr` 的 JSON；`--background` 在后台拉起 Hub 并写入 `hub.pid`，随后可通过 `hub status` 查看状态或 `hub stop` 停止。签发邀请可省略端口。mDNS 通过系统 Bonjour 或 Avahi 发布 `_qiao-hub._tcp`，只发布服务地址。

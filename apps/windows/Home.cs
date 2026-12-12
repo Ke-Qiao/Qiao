@@ -72,10 +72,11 @@ internal sealed partial class Desktop
             else if (v=="复用配置") Reuse(r);
             else
             {
-                if (v.Contains("归档")) r.Archived=!r.Archived;
+                if (v.Contains("归档")) { r.Archived=!r.Archived; RefreshRecent(); }
                 else r.Pinned=!r.Pinned;
                 if(!preview) store.Save(r);
                 GroupList();
+                if (Page=="主页") RenderBody();
             }
         });
     }
@@ -118,18 +119,17 @@ internal sealed partial class Desktop
     FrameworkElement Home()
     {
         var list=V();
-        var missing=Text.Agents.Append("git").Where(id=>!Tools.ContainsKey(id)).ToArray();
-        if (!preview && initialized && (missing.Length>0 || backend.Error!=""))
+        if (!preview && initialized && (!Tools.ContainsKey("git") || !Text.Agents.Any(Tools.ContainsKey) || backend.Error!=""))
         {
-            var tips=H(Glyph("\uE7BA",14,Amber).Gap(r:8),T(backend.Error!=""?"后端暂不可用":$"{missing.Length} 项需要配置",12,Amber,true));
-            foreach (var id in missing)
-                tips.Children.Add(ButtonOf(H(Dot(Amber,6),T(Text.Name(id),11.5,Ink,true).Gap(l:6),T("未找到",11.5,Sub).Gap(l:5)),
-                    ()=>Settings("助手"),Tile,9,4,14).Gap(l:8));
+            string tip=backend.Error!=""?"后端暂不可用，请检查同目录的 qiao.exe":
+                !Tools.ContainsKey("git")?"未找到 Git，请指定 git.exe 的路径。":"需要配置至少一个助手才能运行任务。";
+            var tips=H(Glyph("\uE7BA",14,Amber).Gap(r:8),T(tip,12,Amber,true).Tip(backend.Error),
+                Btn("检查设置",()=>Settings(backend.Error!=""?"常规":"助手")).Gap(l:10));
             list.Children.Add(Box(Split(tips,IconBtn("\uE72C","重新检测",()=>_=Refresh(),13)),Wash(Amber,16),12)
                 .WithPad(12,6).Gap(b:24));
         }
         var hero=V(T("把一次改动交给一个团队",22,Ink,true),
-            T("直接描述目标，由 Qiao 规划任务。也可以从下方选择已有的 Codex、Claude 或 AGY 项目。",12.5,Sub,false,true).Gap(t:5));
+            T("直接描述目标，由 Qiao 规划任务。也可以从下方选择最近使用的项目。",12.5,Sub,false,true).Gap(t:5));
         list.Children.Add(hero.Gap(b:26));
         var goal=Field(Draft.Goal,"描述你要完成的事情，例如重构登录流程并补齐集成测试…",GoalChanged,3,true,14.5);
         var actions=H(Btn("自定义编排…",()=>Compose("自定义编排"),"\uE8D3").Gap(r:8),
@@ -151,7 +151,7 @@ internal sealed partial class Desktop
         var sessions=Sessions.Where(s=>Pref.Discover&&(agentFilter=="全部"||Text.Name(s.Agent).StartsWith(agentFilter))).ToList();
         var items=sessions.Select(s=>s.Project).Concat(agentFilter=="全部"?Pref.Projects:[])
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var heading=H(T("本机已有 Agent 项目与会话",15,Ink,true),Pill($"{items.Length} 个项目 · {sessions.Count} 条会话").Gap(l:8));
+        var heading=H(T("最近的项目与会话",15,Ink,true),Pill($"{items.Length} 个项目 · {sessions.Count} 条会话").Gap(l:8));
         var tabs=H(Segments(["全部","AGY","Claude","Codex"],agentFilter,v=>{agentFilter=v; RenderBody();}),
             IconBtn("\uE72C","刷新会话  F5",()=>{
                 if(preview){agentFilter="全部";expanded.Clear();RenderBody();}

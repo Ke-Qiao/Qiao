@@ -8,7 +8,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Qiao;
 
-internal static class Program
+internal static partial class Program
 {
     static IEnumerable<T> Find<T>(DependencyObject parent)
     {
@@ -23,7 +23,38 @@ internal static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Length>0 && args[0] is "exec" or "mcp" or "fixture-check")
+        {
+            Environment.ExitCode=FakeAgent(args);
+            return;
+        }
+        if (args is ["--inventory"])
+        {
+            var backend=new Backend(new Preferences(),Path.Combine(AppContext.BaseDirectory,"qiao.exe"));
+            backend.Refresh().GetAwaiter().GetResult();
+            Console.WriteLine("qiao "+backend.Version+" "+backend.Error);
+            Console.WriteLine("Available tools: "+string.Join(", ",backend.Tools.Keys));
+            if (backend.Version=="") Environment.ExitCode=1;
+            return;
+        }
+        if (args is ["--headless"])
+        {
+            // No Application, windows, UI events, or native control probes.
+            RunIntegration(headless:true);
+            return;
+        }
+        // A worker may probe the CLI for model names. Never treat a CLI option as a screenshot path.
+        if(args is not ["--integration"] && (args.Length!=1 || !Path.IsPathFullyQualified(args[0])))
+        {
+            Environment.ExitCode=64;
+            return;
+        }
         _=new Application {ShutdownMode=ShutdownMode.OnExplicitShutdown};
+        if (args is ["--integration"])
+        {
+            RunIntegration();
+            return;
+        }
         var output=Path.GetFullPath(args[0]);
         Directory.CreateDirectory(output);
         var store=new Store(Path.Combine(output,"empty-"+Guid.NewGuid().ToString("N")));
@@ -111,6 +142,13 @@ internal static class Program
             connEv is {Kind:"connected",Online:true,RttMs:14,Relayed:true} &&
             errEv is {Kind:"error",Message:"temporary warning"},
             "worker json-events parser");
+        Require(offerEv!=null && Backend.CanConfirmOffer(offerEv) &&
+            !Backend.CanConfirmOffer(offerEv with {SasCode=""}) &&
+            !Backend.CanConfirmOffer(offerEv with {SasCode="482-917"}) &&
+            !Backend.CanConfirmOffer(offerEv with {SasCode="４８２ ９１７"}) &&
+            !Backend.CanConfirmOffer(offerEv with {Mode=""}) &&
+            !Backend.CanConfirmOffer(offerEv with {OfferId=""}) &&
+            !Backend.CanConfirmOffer(offerEv with {HubAddr=" "}),"malformed offers never request approval");
         Click("主页");Snapshot("home-dark");
         Click("在此项目新建运行");
         Require(window.Page=="新建运行" && window.Draft.Project.EndsWith("qiao-service"),"project shortcut");

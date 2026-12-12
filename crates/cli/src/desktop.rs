@@ -49,6 +49,8 @@ fn execute(request: Request, cancelled: &AtomicBool) -> Result<Value> {
     match request {
         Request::Inventory => Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "worker_paired": qiao::network::state_dir(None, "Worker")
+                .is_ok_and(|dir| dir.join("worker.json").is_file()),
             "agents": qiao_agents::doctor(false)?,
         })),
         Request::Agent { agent, cwd, instruction, edit, model } => {

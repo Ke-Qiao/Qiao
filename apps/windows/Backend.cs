@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Encodings.Web;
+using Microsoft.Win32;
 
 namespace Qiao;
 
@@ -12,6 +13,7 @@ internal sealed record WorkerStandbyEvent(
     string Arch = "",
     int OfferPort = 0,
     string LanIp = "",
+    bool LanDiscovery = true,
     string DirectAssistCode = "",
     string? AssistCode = null,
     string? Passcode = null,
@@ -26,6 +28,9 @@ internal sealed record WorkerStandbyEvent(
     bool Online = false,
     int? RttMs = null,
     bool Relayed = false,
+    int ActiveJobs = 0,
+    bool? FinishedOk = null,
+    bool RelayUnavailable = false,
     string Message = "");
 
 internal sealed class Backend(Preferences settings, string executable)
@@ -34,6 +39,7 @@ internal sealed class Backend(Preferences settings, string executable)
     public Dictionary<string, string> Tools { get; private set; } = [];
     public string Version { get; private set; } = "";
     public string Error { get; private set; } = "";
+    public bool WorkerPaired { get; private set; }
     public string Preferred => Tools.ContainsKey(settings.Planner) ? settings.Planner :
         Text.Agents.FirstOrDefault(Tools.ContainsKey) ?? "codex";
     static readonly UTF8Encoding Utf8 = new(false);
@@ -67,6 +73,39 @@ internal sealed class Backend(Preferences settings, string executable)
         return null;
     }
 
+    // Codex runtime versions are separate MSIX families. Resolve the package with
+    // Windows rather than trusting an install path stored in a user-writable key.
+    static string? FindGit()
+    {
+        foreach (var dir in new[] {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Git"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","Git")
+        })
+        {
+            var candidate=Path.Combine(dir,"cmd","git.exe");
+            if (File.Exists(candidate)) return candidate;
+        }
+        const string publisher = "3k8sg7r9htsxt";
+        const string relative = @"dependencies\native\git\cmd\git.exe";
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(
+                @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages");
+            var versions=(key?.GetSubKeyNames() ?? [])
+                .Where(p=>p.StartsWith("OpenAI.CodexPrimaryRuntime.",StringComparison.OrdinalIgnoreCase)
+                    && p.EndsWith("_"+publisher,StringComparison.OrdinalIgnoreCase))
+                .Select(p=>p.Split('_'))
+                .Where(parts=>parts.Length==5 && VersionNumber(parts[1])!=null)
+                .OrderByDescending(parts=>VersionNumber(parts[1]));
+            foreach(var parts in versions)
+                if(BundledTool(parts[0]+"_"+publisher,relative) is string exe) return exe;
+        }
+        catch(Exception e) when(e is UnauthorizedAccessException or System.Security.SecurityException or IOException) { }
+        return BundledTool("OpenAI.CodexPrimaryRuntime_"+publisher,relative);
+
+        static System.Version? VersionNumber(string raw) => System.Version.TryParse(raw,out var version) ? version : null;
+    }
+
     public async Task Refresh()
     {
         try
@@ -76,9 +115,10 @@ internal sealed class Backend(Preferences settings, string executable)
             Tools = inventory.GetProperty("agents").EnumerateArray()
                 .Where(a => a.Prop("executable") != "").ToDictionary(a => a.Prop("id"), a => a.Prop("executable"));
             Version = inventory.Prop("version");
+            WorkerPaired = OptBool(inventory,"worker_paired");
             Error = "";
         }
-        catch (Exception ex) { Tools.Clear(); Version = ""; Error = ex.Message; }
+        catch (Exception ex) { Tools.Clear(); Version = ""; WorkerPaired=false; Error = ex.Message; }
     }
 
     ProcessStartInfo Start(params string[] args)
@@ -91,7 +131,7 @@ internal sealed class Backend(Preferences settings, string executable)
         foreach (var item in args) info.ArgumentList.Add(item);
         var git = settings.Binaries.GetValueOrDefault("git");
         if (string.IsNullOrEmpty(git) && !PathDirs().Any(d => File.Exists(Path.Combine(d, "git.exe"))))
-            git = BundledTool("OpenAI.CodexPrimaryRuntime_3k8sg7r9htsxt", @"dependencies\native\git\cmd\git.exe");
+            git = FindGit();
         if (!string.IsNullOrEmpty(git) && File.Exists(git))
             info.Environment["PATH"] = Path.GetDirectoryName(git) + ";" + info.Environment["PATH"];
         foreach (var agent in Text.Agents)
@@ -143,29 +183,6 @@ internal sealed class Backend(Preferences settings, string executable)
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
 
-    public async Task Serve(CancellationToken token, Action<string> status)
-    {
-        // Use the actual Worker transport and only display connection status, never job payloads.
-        using var probe = Process.Start(Start("worker", "connect", "--once"))!;
-        using var stop = token.Register(() => Stop(probe));
-        var read = probe.StandardOutput.ReadToEndAsync();
-        var error = probe.StandardError.ReadToEndAsync();
-        await probe.WaitForExitAsync();
-        token.ThrowIfCancellationRequested();
-        await read;
-        if (probe.ExitCode != 0) throw new IOException(Text.Short(await error, 300));
-        using var worker = Process.Start(Start("worker", "connect"))!;
-        using var end = token.Register(() => Stop(worker));
-        status("已连接，等待任务");
-        worker.OutputDataReceived += (_,_) => { };
-        worker.ErrorDataReceived += (_,_) => { };
-        worker.BeginOutputReadLine();
-        worker.BeginErrorReadLine();
-        await worker.WaitForExitAsync();
-        token.ThrowIfCancellationRequested();
-        throw new IOException("Worker 已退出，请检查配对和网络。");
-    }
-
     static string? OptString(JsonElement row, string key) =>
         row.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
@@ -192,6 +209,11 @@ internal sealed class Backend(Preferences settings, string executable)
             reason = approve ? null : (string.IsNullOrWhiteSpace(reason) ? "declined by operator" : reason),
         }, Json);
 
+    internal static bool CanConfirmOffer(WorkerStandbyEvent ev) =>
+        ev.Kind=="offer_pending" && ev.Mode=="lan" &&
+        !string.IsNullOrWhiteSpace(ev.OfferId) && !string.IsNullOrWhiteSpace(ev.HubAddr) &&
+        ev.SasCode.Length==7 && ev.SasCode[3]==' ' && ev.SasCode.Count(char.IsAsciiDigit)==6;
+
     internal static WorkerStandbyEvent? ParseWorkerEvent(string line)
     {
         if (string.IsNullOrWhiteSpace(line)) return null;
@@ -212,6 +234,7 @@ internal sealed class Backend(Preferences settings, string executable)
                     Arch: OptString(row, "arch") ?? "",
                     OfferPort: OptInt(row, "offer_port") ?? 0,
                     LanIp: OptString(row, "lan_ip") ?? "",
+                    LanDiscovery: !row.TryGetProperty("lan_discovery",out _) || OptBool(row,"lan_discovery"),
                     DirectAssistCode: OptString(row, "direct_assist_code") ?? "",
                     AssistCode: NonEmpty(OptString(row, "assist_code")),
                     Passcode: NonEmpty(OptString(row, "passcode")),
@@ -220,7 +243,7 @@ internal sealed class Backend(Preferences settings, string executable)
                 "offer_pending" => new WorkerStandbyEvent(
                     Kind: "offer_pending",
                     OfferId: OptString(row, "offer_id") ?? "",
-                    Mode: OptString(row, "mode") ?? "lan",
+                    Mode: OptString(row, "mode") ?? "",
                     HubName: OptString(row, "hub_name") ?? "",
                     HubAddr: OptString(row, "hub_addr") ?? "",
                     SasCode: OptString(row, "sas_code") ?? ""),
@@ -236,8 +259,14 @@ internal sealed class Backend(Preferences settings, string executable)
                     Online: OptBool(row, "online"),
                     RttMs: OptInt(row, "rtt_ms"),
                     Relayed: OptBool(row, "relayed")),
+                "jobs" when OptInt(row,"active") is int active && active >= 0 => new WorkerStandbyEvent(
+                    Kind: "jobs",
+                    ActiveJobs: active,
+                    FinishedOk: row.TryGetProperty("finished_ok",out var ok) && ok.ValueKind is JsonValueKind.True or JsonValueKind.False
+                        ? ok.GetBoolean() : null),
                 "error" => new WorkerStandbyEvent(
                     Kind: "error",
+                    RelayUnavailable: OptBool(row, "relay_unavailable"),
                     Message: OptString(row, "message") ?? ""),
                 _ => null,
             };
@@ -251,10 +280,15 @@ internal sealed class Backend(Preferences settings, string executable)
         bool rePair,
         Action<WorkerStandbyEvent> onEvent,
         Func<string, string, string, string, string, Task<(bool approve, string? reason)>> approveOffer,
-        CancellationToken token)
+        CancellationToken token,
+        string? localStandbyDirectory = null)
     {
         token.ThrowIfCancellationRequested();
         var args = new List<string> { "worker", "up", "--json-events" };
+        if (localStandbyDirectory != null)
+        {
+            args.AddRange(["--local-offers-only","--state-dir",Path.GetFullPath(localStandbyDirectory)]);
+        }
         if (!string.IsNullOrWhiteSpace(name))
         {
             args.Add("--name");
@@ -281,14 +315,19 @@ internal sealed class Backend(Preferences settings, string executable)
             {
                 var ev = ParseWorkerEvent(line);
                 if (ev is null) continue;
-                onEvent(ev);
-                if (ev.Kind == "offer_pending")
+                if (ev.Kind != "offer_pending") onEvent(ev);
+                else
                 {
                     bool approved = false;
                     string? reason = "declined by operator";
                     try
                     {
-                        (approved, reason) = await approveOffer(ev.OfferId, ev.Mode, ev.HubName, ev.HubAddr, ev.SasCode);
+                        if (CanConfirmOffer(ev))
+                        {
+                            onEvent(ev);
+                            (approved, reason) = await approveOffer(ev.OfferId, ev.Mode, ev.HubName, ev.HubAddr, ev.SasCode);
+                        }
+                        else reason="invalid approval request";
                         if (token.IsCancellationRequested)
                         {
                             approved = false;
@@ -300,10 +339,10 @@ internal sealed class Backend(Preferences settings, string executable)
                         approved = false;
                         reason = "cancelled by operator";
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
                         approved = false;
-                        reason = Text.Short(ex.Message, 200);
+                        reason = "confirmation unavailable";
                     }
                     var reply = SerializeOfferDecision(ev.OfferId, approved, reason);
                     try
@@ -320,6 +359,10 @@ internal sealed class Backend(Preferences settings, string executable)
             token.ThrowIfCancellationRequested();
             throw new IOException(error == "" ? "Worker 协作进程已退出，请检查配对和网络。" : Text.Short(error, 400));
         }
-        finally { Stop(process); }
+        finally
+        {
+            Stop(process);
+            await process.WaitForExitAsync();
+        }
     }
 }

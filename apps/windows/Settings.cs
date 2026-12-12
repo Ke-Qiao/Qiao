@@ -10,7 +10,11 @@ internal sealed partial class Desktop
     Task? workerTask;
     string workerWarning="", workerMode="", workerNodeId="", workerHubAddr="", workerCopyNotice="";
     int? workerRttMs;
-    bool workerRelayed, workerOnline, workerAlreadyPaired, legacyPairOpen;
+    bool workerRelayed, workerOnline, workerAlreadyPaired, legacyPairOpen, workerRelayUnavailable;
+    string StandbyStatus => workerReady?.LanDiscovery == true ? "待机可发现" : "协助码待机";
+    int workerActiveJobs, workerSucceeded, workerFailed;
+    string OnlineStatus => (workerActiveJobs==0 ? "已连接，等待任务" : $"正在执行 {workerActiveJobs} 项任务")
+        + (workerRttMs is int rtt ? $" · {rtt} ms" : "");
     void Persist()
     {
         if (!preview) store.Save();
@@ -148,7 +152,7 @@ internal sealed partial class Desktop
         var info = T(
             preview
                 ? "预览展示局域网发现与跨网协助码界面，不会启动后台进程或连接任何设备。"
-                : "无需命令行：开启待机后，同一 Wi-Fi 下可被 macOS 控制端自动发现，也可通过协助码跨网安全配对。",
+                : "开启待机后，macOS 控制端可以在同一 Wi-Fi 下发现本机，也可通过协助码配对。",
             12, Sub, false, true);
 
         var topBadge = preview
@@ -190,10 +194,12 @@ internal sealed partial class Desktop
         else if (worker != null && workerOnline)
         {
             lanDot = Green;
-            lanTitle = "已连接，等待任务" + (workerRttMs is int rtt ? $" · 延迟 {rtt} ms" : "");
+            lanTitle = OnlineStatus;
             lanSub = $"节点 {workerNodeId}" +
                      (workerHubAddr != "" ? $" · 控制端 {workerHubAddr}" : "") +
                      (workerRelayed ? " · 已自动启用中继加密隧道" : " · 端到端 TLS 直连");
+            if (workerSucceeded+workerFailed>0)
+                lanSub += $"\n本次连接已完成 {workerSucceeded} 项，失败 {workerFailed} 项";
         }
         else if (worker != null && workerMode != "")
         {
@@ -208,6 +214,12 @@ internal sealed partial class Desktop
                 lanDot = Accent;
                 lanTitle = "已读取本机配对凭证，正在连接控制端…";
                 lanSub = "如需切换到新的 macOS 控制端，请点击上方「重新配对」。";
+            }
+            else if (!workerReady.LanDiscovery)
+            {
+                lanDot = Amber;
+                lanTitle = "局域网自动发现不可用";
+                lanSub = "可以使用下方协助码配对。";
             }
             else
             {
@@ -245,7 +257,7 @@ internal sealed partial class Desktop
             name.Shell,
             Caption("中继服务器地址（host:port，可选）"),
             relay.Shell,
-            T("留空仅局域网与直连协助码；填入 qiao relay 地址可跨 NAT 生成 9 位协助码。", 11.5, Sub, false, true).Gap(t: 5),
+            T("填写 qiao relay 地址可生成 9 位跨网协助码。留空时沿用本机的中继环境变量。", 11.5, Sub, false, true).Gap(t: 5),
             controls.Gap(t: 14),
             Rule().Gap(t: 16, b: 14),
             lanRow);
@@ -300,7 +312,7 @@ internal sealed partial class Desktop
         {
             var directCode = workerReady!.DirectAssistCode;
             var copyBtn = Btn("复制直连协助码", () => CopyAssist(directCode, "直连协助码"), "\uE8C8");
-            var caption = "未配置中继服务器时，可将此直连协助码用于同一局域网、VPN 或 Tailscale 直连配对。";
+            var caption = "可在同一局域网、VPN 或 Tailscale 内直连配对。请仅将协助码交给信任的控制端。";
             if (workerCopyNotice != "") caption += $"  ·  {workerCopyNotice}";
 
             var directCard = Box(
@@ -382,21 +394,21 @@ internal sealed partial class Desktop
             MessageBoxResult.No) == MessageBoxResult.Yes;
         if (worker != null && !workerOnline)
         {
-            workerState = approved ? "正在完成配对" : "待机可发现";
+            workerState = approved ? "正在完成配对" : StandbyStatus;
             if (Page == "设置") RenderBody();
         }
         return (approved, approved ? null : "declined by Windows user");
     }
 
-    void HandleWorkerEvent(WorkerStandbyEvent ev)
+    internal void HandleWorkerEvent(WorkerStandbyEvent ev)
     {
         switch (ev.Kind)
         {
             case "ready":
                 workerReady = ev;
                 workerCopyNotice = "";
-                workerAlreadyPaired = ev.AlreadyPaired;
-                workerState = ev.AlreadyPaired ? "已配对 · 正在连接" : "待机可发现";
+                workerAlreadyPaired |= ev.AlreadyPaired;
+                workerState = ev.AlreadyPaired ? "已配对 · 正在连接" : StandbyStatus;
                 break;
             case "offer_pending":
                 workerState = "收到配对请求";
@@ -408,16 +420,8 @@ internal sealed partial class Desktop
                 workerHubAddr = ev.HubAddr;
                 workerWarning = "";
                 workerState = $"已配对 · {ModeLabel(ev.Mode)}";
-                if (workerReady != null)
-                {
-                    workerReady = workerReady with
-                    {
-                        AlreadyPaired = true,
-                        AssistCode = null,
-                        Passcode = null,
-                        DirectAssistCode = "",
-                    };
-                }
+                workerReady = null;
+                workerCopyNotice = "";
                 break;
             case "connected":
                 workerAlreadyPaired = true;
@@ -428,21 +432,33 @@ internal sealed partial class Desktop
                 if (ev.Online)
                 {
                     workerWarning = "";
-                    var status = "已连接，等待任务";
-                    if (ev.RttMs is int rtt) status += $" · {rtt}ms";
-                    if (ev.Relayed) status += " · 中继加密隧道";
-                    workerState = status;
+                    workerState = OnlineStatus;
                 }
                 else
                 {
                     workerState = "连接中断，正在重连";
                 }
                 break;
+            case "jobs":
+                workerActiveJobs = ev.ActiveJobs;
+                if (ev.FinishedOk == true) workerSucceeded++;
+                if (ev.FinishedOk == false) workerFailed++;
+                if (workerOnline) workerState = OnlineStatus;
+                break;
             case "error":
-                workerWarning = ev.Message;
+                workerRelayUnavailable |= ev.RelayUnavailable;
+                workerWarning = ev.RelayUnavailable
+                    ? "跨网协助码已失效。可改用直连协助码，或停止协作后重新开启待机获取新码。"
+                    : ev.Message;
                 break;
         }
-        if (Page == "设置") RenderBody();
+        // A relay can disconnect just before the CLI finishes emitting its ready event.
+        if (workerRelayUnavailable && workerReady?.AssistCode != null)
+        {
+            workerReady = workerReady with { AssistCode = null, Passcode = null, RelayAddr = null };
+            workerCopyNotice = "";
+        }
+        if (Page == "设置" && (Category == "算力节点" || settingsQuery != "")) RenderBody();
     }
 
     async Task ToggleWorker(bool rePair = false)
@@ -475,7 +491,10 @@ internal sealed partial class Desktop
         workerReady = null;
         workerWarning = "";
         workerMode = "";
+        workerHubAddr = workerNodeId = "";
         workerOnline = false;
+        workerActiveJobs = workerSucceeded = workerFailed = 0;
+        workerRelayUnavailable = false;
         workerRttMs = null;
         workerRelayed = false;
         workerCopyNotice = "";

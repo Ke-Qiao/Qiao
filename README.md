@@ -26,6 +26,17 @@ macOS 原生客户端单独构建，见[macOS 客户端说明](apps/macos/README
 
 **在 AGY 原聊天里做前端或后端。** 将实现节点的 Agent 设为 `agy`（原聊天），角色设为编码（`"role":"code"`），给节点起一个好认的名字，例如 `backend`。在官方 AGY 聊天里点名这次运行和节点后，AGY 通过 MCP 拿到独立 Git 工作目录，改代码、测试并交回实际变更。原聊天可用同一张领取凭据调用 `code_status`，确认交付是否入库，并查看 Qiao 独立复测的状态和提交号。[编码模板](examples/agy-code.json) · [连接与点名示例](docs/plugin.md#在原聊天中完成编码任务)
 
+### Windows 桌面客户端
+
+在 Windows x64 上安装 .NET 8 SDK、Rust 和 Git 后，从仓库根目录运行以下 PowerShell 命令。
+
+~~~powershell
+.\apps\windows\build.ps1 -Test
+.\apps\windows\dist\Desktop\Qiao.Desktop.exe
+~~~
+
+桌面版可在本机运行助手、审阅差异并保存到项目。需要接受其他机器的任务时，打开「设置 → 算力节点 → 开启协作待机」。[Windows 客户端说明](apps/windows/README.md)介绍了发布包、命令行工具配置、配对和离线构建。
+
 ### 交叉编译 Linux 和 Windows 后端
 
 在 macOS 上可构建两个 Linux 完整后端（CLI、Hub、Worker）和一个 Windows x86-64 Worker。已验证的工具组合是 Rust 1.94.1、Zig 0.17.1 和 cargo-zigbuild 0.24.1。离线构建需要预先缓存 `Cargo.lock` 中的依赖。

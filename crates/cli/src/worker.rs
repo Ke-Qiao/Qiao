@@ -120,6 +120,9 @@ pub enum CommandLine {
         /// UDP port used for LAN discovery beacons and probes (default 7444).
         #[arg(long, default_value_t = LAN_DISCOVERY_PORT)]
         discovery_port: u16,
+        /// Bind the pairing listener to localhost and skip LAN broadcasts and relay registration.
+        #[arg(long, conflicts_with_all = ["relay", "advertise_addr"])]
+        local_offers_only: bool,
         /// Emit newline-delimited JSON lifecycle events on stdout and read offer approvals from stdin.
         #[arg(long)]
         json_events: bool,
@@ -177,6 +180,7 @@ pub struct UpOptions {
     pub re_pair: bool,
     pub once: bool,
     pub discovery_port: u16,
+    pub local_offers_only: bool,
     pub json_events: bool,
     pub state_dir: Option<PathBuf>,
 }
@@ -285,6 +289,28 @@ impl EventEmitter {
             eprintln!("{}", message.as_ref());
         }
     }
+
+    fn emit_relay_unavailable(&self, message: impl AsRef<str>) {
+        if self.json_events {
+            self.emit(&json!({
+                "event": "error",
+                "message": message.as_ref(),
+                "relay_unavailable": true,
+            }));
+        } else {
+            self.emit_error(message);
+        }
+    }
+
+    fn emit_jobs(&self, active: usize, finished_ok: Option<bool>) {
+        if self.json_events {
+            self.emit(&json!({
+                "event": "jobs",
+                "active": active,
+                "finished_ok": finished_ok,
+            }));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -376,6 +402,7 @@ impl CommandLine {
                 re_pair,
                 once,
                 discovery_port,
+                local_offers_only,
                 json_events,
                 state_dir,
             } => up(UpOptions {
@@ -388,6 +415,7 @@ impl CommandLine {
                 re_pair,
                 once,
                 discovery_port,
+                local_offers_only,
                 json_events,
                 state_dir,
             }),
@@ -474,6 +502,24 @@ fn format_direct_addr(explicit: Option<&str>, offer_port: u16) -> (String, Strin
     (lan_ip, formatted)
 }
 
+fn start_discovery(
+    local_only: bool,
+    port: u16,
+    beacon: Arc<Mutex<LanBeacon>>,
+    emitter: &EventEmitter,
+) -> Option<LanResponder> {
+    if local_only {
+        return None;
+    }
+    match LanResponder::start_shared(port, beacon) {
+        Ok(responder) => Some(responder),
+        Err(err) => {
+            emitter.emit_error(format!("LAN discovery UDP port {port} unavailable: {err}"));
+            None
+        }
+    }
+}
+
 pub fn up(opts: UpOptions) -> Result<Value> {
     let dir = network::state_dir(opts.state_dir.as_deref(), "Worker")?;
     network::private_directory(&dir)?;
@@ -490,6 +536,7 @@ pub fn up(opts: UpOptions) -> Result<Value> {
     let relay_addr = opts
         .relay
         .or_else(|| std::env::var("QIAO_RELAY_ADDR").ok())
+        .filter(|_| !opts.local_offers_only)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
@@ -512,17 +559,17 @@ pub fn up(opts: UpOptions) -> Result<Value> {
             paired_hub_pin: first_pin,
             timestamp_ms: network::now_ms(),
         };
-        let _responder = match LanResponder::start(opts.discovery_port, beacon) {
-            Ok(r) => Some(r),
-            Err(err) => {
-                emitter.emit_error(format!(
-                    "LAN discovery UDP port {} unavailable: {err}",
-                    opts.discovery_port
-                ));
-                None
-            }
+        let responder = start_discovery(
+            opts.local_offers_only,
+            opts.discovery_port,
+            Arc::new(Mutex::new(beacon)),
+            &emitter,
+        );
+        let lan_ip = if opts.local_offers_only {
+            Ipv4Addr::LOCALHOST.to_string()
+        } else {
+            lan::detect_lan_ip_for("").unwrap_or_else(|| "127.0.0.1".to_owned())
         };
-        let lan_ip = lan::detect_lan_ip_for("").unwrap_or_else(|| "127.0.0.1".to_owned());
         emitter.emit(&json!({
             "event": "ready",
             "device_id": device_id,
@@ -531,6 +578,7 @@ pub fn up(opts: UpOptions) -> Result<Value> {
             "arch": caps.arch,
             "offer_port": 0,
             "lan_ip": lan_ip,
+            "lan_discovery": responder.is_some(),
             "direct_assist_code": "",
             "assist_code": Value::Null,
             "passcode": Value::Null,
@@ -719,8 +767,13 @@ pub fn up(opts: UpOptions) -> Result<Value> {
         })
     };
 
+    let bind_ip = if opts.local_offers_only {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
     let offer_listener = OfferListener::start(
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::from((bind_ip, 0)),
         Arc::clone(&shared_beacon),
         on_lan_offer,
         on_direct_assist,
@@ -730,19 +783,19 @@ pub fn up(opts: UpOptions) -> Result<Value> {
         b.offer_port = offer_port;
     }
 
-    let lan_responder = match LanResponder::start_shared(opts.discovery_port, Arc::clone(&shared_beacon))
-    {
-        Ok(r) => Some(r),
-        Err(err) => {
-            emitter.emit_error(format!(
-                "LAN discovery UDP port {} unavailable: {err}",
-                opts.discovery_port
-            ));
-            None
-        }
-    };
+    let lan_responder = start_discovery(
+        opts.local_offers_only,
+        opts.discovery_port,
+        Arc::clone(&shared_beacon),
+        &emitter,
+    );
 
-    let (lan_ip, direct_addr) = format_direct_addr(opts.advertise_addr.as_deref(), offer_port);
+    let advertise = if opts.local_offers_only {
+        Some("127.0.0.1")
+    } else {
+        opts.advertise_addr.as_deref()
+    };
+    let (lan_ip, direct_addr) = format_direct_addr(advertise, offer_port);
     let direct_assist_code = encode_direct_assist_code(&DirectAssistPayload {
         addr: direct_addr,
         device_id: device_id.clone(),
@@ -819,28 +872,32 @@ pub fn up(opts: UpOptions) -> Result<Value> {
                 Ok(Some(reply)) => {
                     if !reply.accepted && !relay_stop_bg.load(Ordering::SeqCst) {
                         let reason = reply.reason.as_deref().unwrap_or("rejected by worker");
-                        emitter_bg.emit_error(format!(
+                        emitter_bg.emit_relay_unavailable(format!(
                             "Relay assist offer rejected ({reason}); assist code consumed — restart `qiao worker up` to obtain a new code"
                         ));
                     }
                 }
                 Ok(None) => {
                     if !relay_stop_bg.load(Ordering::SeqCst) {
-                        emitter_bg.emit_error(
+                        emitter_bg.emit_relay_unavailable(
                             "Relay assist code expired or invalidated; restart `qiao worker up` to obtain a new code",
                         );
                     }
                 }
                 Err(err) => {
-                    let msg = if registered_bg.load(Ordering::SeqCst) {
-                        format!("Relay assist session lost ({r_addr_bg}): {err}")
+                    if relay_stop_bg.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if registered_bg.load(Ordering::SeqCst) {
+                        // The main thread only consumes the first registration result.
+                        emitter_bg.emit_relay_unavailable(format!(
+                            "Relay assist session lost ({r_addr_bg}): {err}"
+                        ));
                     } else {
-                        format!("Relay assist registration failed ({r_addr_bg}): {err}")
-                    };
-                    if reg_tx.try_send(Err(msg.clone())).is_err()
-                        && !relay_stop_bg.load(Ordering::SeqCst)
-                    {
-                        emitter_bg.emit_error(msg);
+                        let msg = format!("Relay assist registration failed ({r_addr_bg}): {err}");
+                        if reg_tx.try_send(Err(msg.clone())).is_err() {
+                            emitter_bg.emit_error(msg);
+                        }
                     }
                 }
             }
@@ -875,6 +932,7 @@ pub fn up(opts: UpOptions) -> Result<Value> {
         "arch": caps.arch,
         "offer_port": offer_port,
         "lan_ip": lan_ip,
+        "lan_discovery": lan_responder.is_some(),
         "direct_assist_code": direct_assist_code,
         "assist_code": registered_assist_code,
         "passcode": reported_passcode,
@@ -888,10 +946,14 @@ pub fn up(opts: UpOptions) -> Result<Value> {
             "Qiao Worker 已启动: {worker_name} ({:?}/{:?}, device={device_id})",
             caps.os, caps.arch
         );
-        eprintln!(
-            "  [同 Wi-Fi 局域网] UDP :{} / Offer TCP :{} — 在控制端「工作机 → 扫描附近机器」选择本机即可连接",
-            opts.discovery_port, offer_port
-        );
+        if lan_responder.is_some() {
+            eprintln!(
+                "  [同 Wi-Fi 局域网] UDP :{} / Offer TCP :{} — 在控制端「工作机 → 扫描附近机器」选择本机即可连接",
+                opts.discovery_port, offer_port
+            );
+        } else {
+            eprintln!("  [配对监听] {bind_ip}:{offer_port}，局域网发现未开启");
+        }
         if let (Some(code), Some(r_addr)) = (&registered_assist_code, &relay_addr) {
             let digits_only: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
             eprintln!("  [跨网协助码 (Relay: {r_addr})]");
@@ -1557,6 +1619,7 @@ impl Session {
                         let res_id = assignment.reservation_id.clone();
                         if let Ok(mut g) = active.lock() {
                             g.insert(res_id.clone());
+                            emitter.emit_jobs(g.len(), None);
                         }
                         let c = Arc::clone(&client);
                         let nid = self.credential.node_id.clone();
@@ -1564,12 +1627,13 @@ impl Session {
                         let active_clone = Arc::clone(&active);
                         let emitter_job = emitter.clone();
                         thread::spawn(move || {
-                            if let Err(e) = exec::execute_assignment(c, ep, nid, bearer, assignment)
-                            {
+                            let result = exec::execute_assignment(c, ep, nid, bearer, assignment);
+                            if let Err(e) = &result {
                                 emitter_job.emit_error(format!("worker job execution error: {e:#}"));
                             }
                             if let Ok(mut g) = active_clone.lock() {
                                 g.remove(&res_id);
+                                emitter_job.emit_jobs(g.len(), Some(result.is_ok_and(|r| r.ok)));
                             }
                         });
                         continue;

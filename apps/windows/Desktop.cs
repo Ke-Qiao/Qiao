@@ -108,16 +108,28 @@ internal sealed partial class Desktop : Window
     async Task Refresh()
     {
         if (preview) return;
+        bool firstTools = !initialized || (Draft.Agents.Count==0 && !Text.Agents.Any(Tools.ContainsKey));
         await backend.Refresh();
-        Sessions.Clear();
-        if (Pref.Discover) Sessions.AddRange(Session.Recent(store.Runs));
-        if (!initialized)
+        if (worker==null)
         {
-            initialized=true;
+            workerAlreadyPaired=backend.WorkerPaired;
+            workerState=workerAlreadyPaired?"已配对（未运行）":"未连接";
+        }
+        RefreshRecent();
+        initialized=true;
+        if (firstTools && Draft.Agents.Count==0)
+        {
             Draft.Agents.AddRange(Text.Agents.Where(Tools.ContainsKey));
             Draft.Planner=Preferred;
         }
         Render();
+    }
+
+    void RefreshRecent()
+    {
+        if (preview) return;
+        Sessions.Clear();
+        if (Pref.Discover) Sessions.AddRange(Session.Recent(store.Runs));
     }
 
     void Keys(object sender, KeyEventArgs e)

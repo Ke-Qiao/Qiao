@@ -79,7 +79,13 @@ internal sealed partial class Desktop
         timer.Tick+=(_,_)=>Update();
         try {await new Engine(store,backend).Execute(run,()=>timer.Start(),cts.Token);}
         catch(Exception ex){run.Status="失败";run.Error=ex.Message;}
-        finally {active.Remove(run.Id); Update();if(Current==run&&Page=="运行")RenderBody();}
+        finally
+        {
+            active.Remove(run.Id);
+            RefreshRecent();
+            Update();
+            if(Current==run && Page=="运行") RenderBody();
+        }
     }
 
     async Task SaveToProject(Run run)

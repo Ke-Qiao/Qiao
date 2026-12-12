@@ -320,7 +320,13 @@ fn tool_name(name: &str) -> Option<String> {
 }
 
 fn relative_path(value: &Value, worktree: &Path) -> Option<String> {
-    let path = Path::new(value.as_str()?);
+    let raw = value.as_str()?;
+    // Reject ambiguous mixed separators before Windows normalizes them into
+    // ordinary components. Native Windows paths are displayed with forward slashes.
+    if raw.contains('/') && raw.contains('\\') {
+        return None;
+    }
+    let path = Path::new(raw);
     let path = if path.has_root() {
         path.strip_prefix(worktree).ok()?
     } else {
@@ -417,6 +423,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::RefCell;
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_activity_paths_stay_relative_and_unambiguous() {
+        let root = Path::new(r"C:\project");
+        assert_eq!(
+            relative_path(&json!(r"C:\project\src\app.rs"), root).as_deref(),
+            Some("src/app.rs")
+        );
+        for raw in [r"..\private", r"C:\other\file", r"src\sub/a", "src/line\nbreak"] {
+            assert!(relative_path(&json!(raw), root).is_none());
+        }
+    }
 
     #[test]
     fn only_relative_paths_and_command_verbs_reach_the_timeline() -> Result<()> {
