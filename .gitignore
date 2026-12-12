@@ -4,3 +4,6 @@
 /apps/macos/.build/
 /apps/macos/.swiftpm/
 /apps/macos/dist/
+/apps/windows/**/bin/
+/apps/windows/**/obj/
+/apps/windows/dist/

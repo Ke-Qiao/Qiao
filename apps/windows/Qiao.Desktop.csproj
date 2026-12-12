@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Qiao.Desktop</AssemblyName>
+    <RootNamespace>Qiao</RootNamespace>
+    <ApplicationIcon>Qiao.ico</ApplicationIcon>
+    <Version>0.1.0</Version>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Tests/**;dist/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Qiao.ico"/>
+    <InternalsVisibleTo Include="Qiao.Tests" />
+    <None Include="../../target/release/qiao.exe" Link="qiao.exe" CopyToOutputDirectory="PreserveNewest" Condition="'$(PreviewOnly)' != 'true' And Exists('../../target/release/qiao.exe')" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(PreviewOnly)' == 'true'">
+    <AssemblyName>Qiao.Preview</AssemblyName>
+    <DefineConstants>$(DefineConstants);PREVIEW_ONLY</DefineConstants>
+  </PropertyGroup>
+</Project>
