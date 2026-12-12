@@ -23,12 +23,71 @@ extension WorkerOS {
 
 struct WorkerNodesView: View {
     let store: WorkbenchStore
+    @AppStorage("qiao.hub.relayAddr") private var relayAddr = ""
     @State private var pairing = false
     @State private var localToolchains: [String] = []
     @State private var togglingHub = false
     @State private var hubActionError: String?
 
+    @State private var connectingPeerID: String?
+    @State private var lanConnectFeedback: ConnectionFeedback?
+
+    @State private var assistCode = ""
+    @State private var assistPasscode = ""
+    @State private var connectingAssist = false
+    @State private var assistConnectFeedback: ConnectionFeedback?
+
+    private enum ConnectionFeedback: Equatable {
+        case connected(name: String, sasCode: String?, modeLabel: String?, isRelayed: Bool)
+        case failed(String)
+    }
+
+    private var normalizedRelayAddr: String {
+        relayAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var showsLanDiscoverySection: Bool {
+        !store.isPreview && store.backendCapabilities.contains(.hubScan)
+    }
+
+    var showsAssistCodeSection: Bool {
+        !store.isPreview && store.backendCapabilities.contains(.hubConnectAssist)
+    }
+
     var body: some View {
+        VStack(alignment: .leading, spacing: Space.l) {
+            workersSection
+            if showsLanDiscoverySection {
+                lanDiscoverySection
+            }
+            if showsAssistCodeSection {
+                assistCodeSection
+            }
+        }
+        .task(id: store.hubConfigurationID) {
+            localToolchains = await Task.detached(priority: .utility) {
+                Self.toolchainLabels(on: ProcessInfo.processInfo.environment["PATH"] ?? "")
+            }.value
+            await store.monitorWorkerNodes()
+        }
+        .sheet(isPresented: $pairing) { WorkerPairingSheet(store: store) }
+        .onChange(of: store.hubConfigurationID) {
+            pairing = false
+            hubActionError = nil
+            connectingPeerID = nil
+            lanConnectFeedback = nil
+            connectingAssist = false
+            assistConnectFeedback = nil
+        }
+        .onChange(of: assistCode) { _, updated in
+            if let split = NormalizedAssistInput.splitCombinedPaste(updated) {
+                assistCode = split.code
+                assistPasscode = split.passcode
+            }
+        }
+    }
+
+    private var workersSection: some View {
         SettingsSectionGroup(title: "工作机") {
             if !store.isPreview,
                (store.hubStatus != nil || store.backendCapabilities.contains(.hubStart)) {
@@ -36,8 +95,9 @@ struct WorkerNodesView: View {
             }
             SettingsRow(title: "算力节点", subtitle: "容量和健康状态每 5 秒更新") {
                 if store.backendCapabilities.contains(.hubEnroll) && store.backendCapabilities.contains(.hubNodes) {
-                    Button("配对新节点", systemImage: "dot.radiowaves.left.and.right") { pairing = true }
+                    Button("手动配对码", systemImage: "qrcode") { pairing = true }
                         .disabled(store.resolvedExecutableURL == nil)
+                        .help("生成二维码或 CLI 配对命令（配对新节点）")
                 }
             }
             if store.workerNodes?.contains(where: \.isLocal) != true {
@@ -54,29 +114,33 @@ struct WorkerNodesView: View {
                 SettingsRow(title: "尚无已配对的工作机") { EmptyView() }
             }
         }
-        .task(id: store.hubConfigurationID) {
-            localToolchains = await Task.detached(priority: .utility) {
-                Self.toolchainLabels(on: ProcessInfo.processInfo.environment["PATH"] ?? "")
-            }.value
-            await store.monitorWorkerNodes()
-        }
-        .sheet(isPresented: $pairing) { WorkerPairingSheet(store: store) }
-        .onChange(of: store.hubConfigurationID) { pairing = false }
     }
 
     @ViewBuilder
     private var hubServiceRow: some View {
         let running = store.hubStatus?.running == true
+        let activeRelay = store.hubStatus?.relayAddr?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRelay = store.hubStatus?.relayConnected == true || (activeRelay?.isEmpty == false)
         let subtitle: String = {
             if let err = hubActionError { return err }
             if running, let addr = store.hubStatus?.addr {
                 let transport = store.hubStatus?.transport == "tls" ? "SPKI TLS" : "Loopback"
+                if let activeRelay, !activeRelay.isEmpty {
+                    return "正在监听 \(addr) · \(transport) · 中继 \(activeRelay)"
+                }
                 return "正在监听 \(addr) · \(transport)"
             }
-            return "启动本地 Control Hub 后，远端 Windows / Linux 工作机即可主动连入领单"
+            return "启动本地 Control Hub 后，远端 macOS / Linux / Windows 工作机即可连入领单"
         }()
         SettingsRow(title: "Control Hub 服务", subtitle: subtitle) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                if hasRelay {
+                    let relayOnline = store.hubStatus?.relayConnected == true
+                    WorkerStatusCapsule(
+                        text: relayOnline ? "中继已连接" : (running ? "中继连接中" : "中继已配置"),
+                        tint: relayOnline ? .green : .orange
+                    )
+                }
                 (running ? WorkerHealth.online : .offline).pill
                 if running {
                     Button(togglingHub ? "正在停止…" : "停止 Hub") {
@@ -93,20 +157,315 @@ struct WorkerNodesView: View {
         }
     }
 
+    private var lanDiscoverySection: some View {
+        let subtitle: String = {
+            if store.scanningLanPeers {
+                return "正在扫描同一 Wi-Fi 下的 Qiao 工作机…"
+            }
+            if !store.discoveredLanPeers.isEmpty {
+                return "已发现 \(store.discoveredLanPeers.count) 台附近机器，点击右侧「连接」即可直接配对"
+            }
+            return "自动发现同一 Wi-Fi 下的 Qiao 工作机，无需手动复制配对码"
+        }()
+
+        return SettingsSectionGroup(title: "局域网发现（同一 Wi-Fi）") {
+            SettingsRow(title: "附近工作机", subtitle: subtitle) {
+                HStack(spacing: Space.s) {
+                    if store.scanningLanPeers {
+                        ProgressView().controlSize(.small)
+                    }
+                    SettingsActionPill(
+                        title: store.scanningLanPeers ? "正在扫描…" : "扫描附近机器",
+                        prominent: true
+                    ) {
+                        lanConnectFeedback = nil
+                        Task { await store.scanLanPeers() }
+                    }
+                    .disabled(store.scanningLanPeers || store.resolvedExecutableURL == nil)
+                }
+            }
+
+            if let scanError = store.lanScanError {
+                HStack(spacing: Space.s) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(scanError)
+                        .font(Typo.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                    Spacer(minLength: Space.s)
+                    SettingsActionPill(title: "重试") {
+                        Task { await store.scanLanPeers() }
+                    }
+                    .disabled(store.scanningLanPeers)
+                }
+                .padding(.horizontal, Space.l)
+                .padding(.vertical, Space.s)
+                .background(Color.red.opacity(Tint.subtle))
+            }
+
+            if let feedback = lanConnectFeedback {
+                connectionFeedbackRow(feedback) { lanConnectFeedback = nil }
+            }
+
+            ForEach(store.discoveredLanPeers) { peer in
+                DiscoveredLanPeerRow(
+                    peer: peer,
+                    isConnecting: connectingPeerID == peer.id,
+                    canConnect: connectingPeerID == nil
+                        && store.resolvedExecutableURL != nil
+                        && store.backendCapabilities.contains(.hubConnectLan)
+                ) {
+                    connectLanPeer(peer)
+                }
+            }
+
+            if store.discoveredLanPeers.isEmpty && store.lanScanError == nil {
+                HStack(spacing: Space.s) {
+                    Image(systemName: "wifi")
+                        .font(Typo.callout)
+                        .foregroundStyle(.secondary)
+                    Text(store.hasScannedLanPeers
+                         ? "未发现附近机器。请在同一 Wi-Fi 的另一台电脑运行 `qiao worker up` 后重试。"
+                         : "在同一 Wi-Fi 的另一台电脑运行 `qiao worker up`，再点击「扫描附近机器」。")
+                        .font(Typo.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, Space.l)
+                .padding(.vertical, Space.m)
+            }
+        }
+    }
+
+    private var assistCodeSection: some View {
+        let isDirectPreview = NormalizedAssistInput.normalize(code: assistCode, passcode: assistPasscode)?.kind == .direct
+        let runningRelay = store.hubStatus?.relayAddr?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let needsHubRelayApply = store.hubStatus?.running == true && normalizedRelayAddr != runningRelay
+
+        return SettingsSectionGroup(title: "跨网协助码连接") {
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(alignment: .bottom, spacing: Space.s) {
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        Text("协助码")
+                            .font(Typo.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        TextField("例如 482-917-305 或 QIAO-D1-...", text: $assistCode)
+                            .textFieldStyle(.roundedBorder)
+                            .font(Typo.callout.monospaced())
+                            .accessibilityLabel("协助码")
+                            .onSubmit { connectAssist() }
+                    }
+
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        Text("安全码")
+                            .font(Typo.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        TextField("6位安全码（直连码可留空）", text: $assistPasscode)
+                            .textFieldStyle(.roundedBorder)
+                            .font(Typo.callout.monospaced())
+                            .frame(width: 205)
+                            .accessibilityLabel("安全码")
+                            .onSubmit { connectAssist() }
+                    }
+
+                    if connectingAssist {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("连接中…")
+                                .font(Typo.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(height: 24)
+                    } else {
+                        SettingsActionPill(title: "连接", prominent: true) {
+                            connectAssist()
+                        }
+                        .disabled(
+                            assistCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || store.resolvedExecutableURL == nil
+                        )
+                    }
+                }
+
+                if isDirectPreview {
+                    Label("已识别直连协助码，无需安全码或中继服务器", systemImage: "bolt.horizontal.circle")
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("支持直接粘贴组合码（如 `QIAO-482917305-K7M4P9` 或 `482-917-305 K7M4P9`），系统会自动拆分。")
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, Space.l)
+            .padding(.vertical, Space.m)
+
+            if let feedback = assistConnectFeedback {
+                connectionFeedbackRow(feedback) { assistConnectFeedback = nil }
+            }
+
+            SettingsRow(
+                title: "中继服务器（跨 NAT 穿透）",
+                subtitle: "直连协助码（QIAO-D1-...）无需中继；跨 NAT 9 位协助码需自建中继：qiao relay start --bind 0.0.0.0:7445"
+            ) {
+                HStack(spacing: Space.s) {
+                    TextField("relay.example.com:7445", text: $relayAddr)
+                        .textFieldStyle(.roundedBorder)
+                        .font(Typo.mono)
+                        .frame(width: 210)
+                        .accessibilityLabel("中继服务器地址")
+                    if needsHubRelayApply {
+                        SettingsActionPill(title: togglingHub ? "应用中…" : "应用到 Hub") {
+                            restartHubWithCurrentRelay()
+                        }
+                        .disabled(togglingHub || store.resolvedExecutableURL == nil)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func connectionFeedbackRow(_ feedback: ConnectionFeedback, dismiss: @escaping () -> Void) -> some View {
+        switch feedback {
+        case .connected(let name, let sasCode, let modeLabel, let isRelayed):
+            HStack(spacing: Space.s) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("已连接 \(name)")
+                    .font(Typo.callout.weight(.medium))
+                if let modeLabel {
+                    WorkerStatusCapsule(text: modeLabel, tint: isRelayed ? .blue : .green)
+                }
+                if let sasCode, !sasCode.isEmpty {
+                    Text("验证码 \(sasCode)")
+                        .font(Typo.mono)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Palette.well, in: Capsule())
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: Space.s)
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
+            .padding(.horizontal, Space.l)
+            .padding(.vertical, Space.s)
+            .background(Color.green.opacity(Tint.subtle))
+
+        case .failed(let message):
+            HStack(spacing: Space.s) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+                Text(message)
+                    .font(Typo.callout)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                Spacer(minLength: Space.s)
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭错误提示")
+            }
+            .padding(.horizontal, Space.l)
+            .padding(.vertical, Space.s)
+            .background(Color.red.opacity(Tint.subtle))
+        }
+    }
+
     private func toggleHub(start: Bool) {
         guard !togglingHub else { return }
         togglingHub = true
         hubActionError = nil
+        let relay = normalizedRelayAddr.isEmpty ? nil : normalizedRelayAddr
         Task {
             defer { togglingHub = false }
             do {
                 if start {
-                    _ = try await store.startHub(bind: "0.0.0.0:7443", advertiseMDNS: false)
+                    _ = try await store.startHub(bind: "0.0.0.0:7443", advertiseMDNS: true, relay: relay)
                 } else {
                     try await store.stopHub()
                 }
             } catch {
                 hubActionError = error.localizedDescription
+            }
+        }
+    }
+
+    private func restartHubWithCurrentRelay() {
+        guard !togglingHub else { return }
+        togglingHub = true
+        hubActionError = nil
+        let relay = normalizedRelayAddr.isEmpty ? nil : normalizedRelayAddr
+        Task {
+            defer { togglingHub = false }
+            do {
+                try await store.stopHub()
+                _ = try await store.startHub(bind: "0.0.0.0:7443", advertiseMDNS: true, relay: relay)
+            } catch {
+                hubActionError = error.localizedDescription
+            }
+        }
+    }
+
+    private func connectLanPeer(_ peer: DiscoveredLanPeerWire) {
+        guard connectingPeerID == nil else { return }
+        connectingPeerID = peer.id
+        lanConnectFeedback = nil
+        Task {
+            defer { connectingPeerID = nil }
+            do {
+                let result = try await store.connectLanPeer(peer)
+                if result.connected {
+                    lanConnectFeedback = .connected(
+                        name: result.name ?? peer.name,
+                        sasCode: result.sasCode,
+                        modeLabel: nil,
+                        isRelayed: false
+                    )
+                } else {
+                    lanConnectFeedback = .failed("对方未确认连接请求或连接已取消，请重试。")
+                }
+            } catch {
+                lanConnectFeedback = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func connectAssist() {
+        let trimmedCode = assistCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !connectingAssist, !trimmedCode.isEmpty else { return }
+        connectingAssist = true
+        assistConnectFeedback = nil
+        let passcode = assistPasscode
+        let relay = normalizedRelayAddr.isEmpty ? nil : normalizedRelayAddr
+        Task {
+            defer { connectingAssist = false }
+            do {
+                let result = try await store.connectAssistCode(trimmedCode, passcode: passcode, relay: relay)
+                if result.connected {
+                    assistConnectFeedback = .connected(
+                        name: result.name ?? result.nodeID ?? "远端工作机",
+                        sasCode: result.sasCode,
+                        modeLabel: result.modeDisplayLabel,
+                        isRelayed: result.isRelayed
+                    )
+                    assistCode = ""
+                    assistPasscode = ""
+                } else {
+                    assistConnectFeedback = .failed("对方未确认连接或协助码已失效，请检查后重试。")
+                }
+            } catch {
+                assistConnectFeedback = .failed(error.localizedDescription)
             }
         }
     }
@@ -145,6 +504,96 @@ struct WorkerNodesView: View {
         return tools.compactMap { executable, label in
             directories.contains { BackendLocator.isExecutableFile(atPath: "\($0)/\(executable)") } ? label : nil
         }
+    }
+}
+
+enum LanPeerActionState: Equatable {
+    case pairedThisHub
+    case requiresRePair
+    case connecting
+    case connectable
+
+    init(peer: DiscoveredLanPeerWire, isConnecting: Bool) {
+        if peer.pairedThisHub {
+            self = .pairedThisHub
+        } else if peer.offerPort == 0 {
+            self = .requiresRePair
+        } else if isConnecting {
+            self = .connecting
+        } else {
+            self = .connectable
+        }
+    }
+}
+
+private struct DiscoveredLanPeerRow: View {
+    let peer: DiscoveredLanPeerWire
+    let isConnecting: Bool
+    let canConnect: Bool
+    let onConnect: () -> Void
+
+    var body: some View {
+        let capsules = Set(peer.tools + peer.labels).sorted()
+        let actionState = LanPeerActionState(peer: peer, isConnecting: isConnecting)
+        HStack(spacing: 14) {
+            Image(systemName: peer.os.symbol)
+                .font(.title2)
+                .frame(width: 32)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: Space.s) {
+                    Text(peer.name).font(Typo.bodyEmphasis)
+                    if peer.alreadyPaired && !peer.pairedThisHub {
+                        Text("已配对其他 Hub")
+                            .font(Typo.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Palette.well, in: Capsule())
+                    }
+                }
+                Text("\(peer.os.title) / \(peer.arch.rawValue) · \(peer.ip)")
+                    .font(Typo.caption)
+                    .foregroundStyle(.secondary)
+                if !capsules.isEmpty {
+                    WorkerCapsules(labels: capsules)
+                }
+            }
+            Spacer(minLength: Space.m)
+            switch actionState {
+            case .pairedThisHub:
+                WorkerStatusCapsule(text: "已配对", tint: .green)
+            case .requiresRePair:
+                WorkerStatusCapsule(text: "需重新配对", tint: .orange)
+                    .help("该机器已配对其他 Hub 或暂未开放配对端口。请在该机器运行 qiao worker up --re-pair 后重新扫描。")
+            case .connecting:
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在等待对方确认…")
+                        .font(Typo.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .connectable:
+                SettingsActionPill(title: "连接", prominent: true, action: onConnect)
+                    .disabled(!canConnect)
+            }
+        }
+        .padding(.horizontal, Space.l)
+        .padding(.vertical, Space.m)
+        .help(peer.offerPort > 0 ? "\(peer.deviceID) (\(peer.ip):\(peer.offerPort))" : "\(peer.deviceID) (\(peer.ip))")
+    }
+}
+
+private struct WorkerStatusCapsule: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.12), in: Capsule())
     }
 }
 

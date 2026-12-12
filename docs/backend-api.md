@@ -819,7 +819,21 @@ macOS 使用内核分配的进程代际和出生时的父进程代际。Linux �
 qiao hub init
 qiao hub start --bind 0.0.0.0:7443 --advertise-mdns --background
 qiao hub status
-# 在另一终端签发配对邀请，并通过可信渠道交给工作机。
+# 方式 A：零命令局域网发现 / 跨网协助码（推荐）
+# 在工作机（macOS / Linux / Windows）上运行：
+qiao worker up --name build-win --labels msvc --max-concurrency 2
+# 同 Wi-Fi 控制端扫描并直连（核对 6 位 SAS 验证码）：
+qiao hub scan --timeout-ms 2000
+qiao hub connect-lan <IP> <OFFER_PORT>
+# 跨局域网 / NAT 穿透：启动零信任盲中继并绑定 Hub，再使用 9 位协助码 + 6 位安全码连接：
+qiao relay start --bind 0.0.0.0:7445 --background
+qiao hub start --bind 0.0.0.0:7443 --relay <RELAY_HOST:7445> --background
+qiao worker up --relay <RELAY_HOST:7445>
+qiao hub connect-assist 482-917-305 --passcode K7M4P9 --relay <RELAY_HOST:7445>
+# 或使用无中继直连协助码（VPN / Tailscale / 可路由局域网）：
+qiao hub connect-assist "QIAO-D1-..."
+
+# 方式 B：手动配对 URI / 二维码
 qiao hub enroll --host hub.example.org --port 7443 --ttl-secs 300
 qiao worker pair "$PAIRING_URI" --name build-linux --labels gpu=cuda,docker --max-concurrency 2
 qiao worker connect --once
@@ -828,6 +842,10 @@ qiao worker connect
 qiao hub nodes
 qiao hub stop
 ```
+
+- **`qiao worker up`**：跨平台（macOS / Linux / Windows）零命令入口。首次启动时自动监听 UDP `7444`（IPv4 组播 `239.255.74.43` + 广播，可用 `--discovery-port` 修改）和临时 TCP Offer 端口，同时生成无中继直连协助码 `QIAO-D1-...`；配置 `--relay` 或 `QIAO_RELAY_ADDR` 时向盲中继注册 9 位协助码（仅上传零知识 `passcode_verifier`，明文安全码永不发给中继）。收到局域网 Offer 后核对 6 位 SAS（`--auto-approve` 可跳过终端确认），收到协助码 Offer 后使用本地安全码做端到端 HMAC 验签，再通过 SPKI 公钥固定 TLS 完成配对并进入心跳/作业循环。已配对工作机重跑 `worker up` 会直接上线（`--re-pair` 可重新配对到新 Hub，`--once` 配对并完成一次心跳后退出）。
+- **`qiao worker up --json-events`**：面向 Windows/Linux 桌面客户端的无终端模式。向 stdout 输出逐行 NDJSON 事件（`ready`、`offer_pending`、`paired`、`connected`、`error`）；未设置 `--auto-approve` 时，在收到局域网 Offer 后输出 `offer_pending`，并从 stdin 读取一行 `{"offer_id":"...","approve":true|false,"reason"?:"..."}` 决定放行或拒绝（EOF 或无效 JSON 严格拒接）。
+- **`qiao relay start|status|stop`**：零信任盲 TCP/TLS 中继服务（Unix），默认监听 `127.0.0.1:7445`。中继永不终结 TLS、不窥视隧道字节、不接收明文协助安全码；仅凭 `sha256(hub_secret)` 保护 `hub_id` 防劫持、凭 `sha256(tunnel_token)` 放行隧道、并对协助码实行 5 次输错自动锁定与一次性消费。Hub 在 `relay_identity.json`（`0600`）持久化稳定 `hub_id`/`hub_secret`/`tunnel_token`，重启后已通过中继配对的 Worker 无需重配；Worker 的 `worker.json` 持久化可选 `endpoint.relay`，直连不可达时自动经由本地回环 `LocalRelayProxy` 透明穿透中继并保持端到端 SPKI 校验。
 
 各子命令支持 `--state-dir <DIR>`（也可通过 `QIAO_HUB_STATE_DIR` 覆盖默认 Hub 状态目录）。macOS 默认使用 `~/Library/Application Support/Qiao/{Hub,Worker}`，Linux 使用 `$XDG_STATE_HOME/qiao/{Hub,Worker}`（缺省 `~/.local/state/qiao`），Windows 客户端使用 `%LOCALAPPDATA%\Qiao\Worker`。默认监听 `127.0.0.1:7443`。`--bind 127.0.0.1:0` 选择空闲端口。前台启动时输出一行含实际 `addr` 的 JSON；`--background` 在后台拉起 Hub 并写入 `hub.pid`，随后可通过 `hub status` 查看状态或 `hub stop` 停止。签发邀请可省略端口。mDNS 通过系统 Bonjour 或 Avahi 发布 `_qiao-hub._tcp`，只发布服务地址。
 
@@ -841,14 +859,17 @@ LAN 连接使用 HTTP/1.1 over TLS。Hub 使用系统 OpenSSL 生成私钥和自
 
 | request | result |
 | --- | --- |
-| `{"op":"hub_status"}` | `{"initialized","running","pid","addr","pin","transport","nodes_total","nodes_online"}` |
-| `{"op":"hub_start","bind":"0.0.0.0:7443","advertise_mdns":true}` | 后台启动 Hub（已运行时直接返回状态），`bind` 与 `advertise_mdns` 可省略 |
+| `{"op":"hub_status"}` | `{"initialized","running","pid","addr","pin","transport","nodes_total","nodes_online","relay_addr","relay_connected"}` |
+| `{"op":"hub_start","bind":"0.0.0.0:7443","advertise_mdns":true,"relay":"relay.example.com:7445"}` | 后台启动 Hub（已运行时直接返回状态），`bind`、`advertise_mdns` 与 `relay` 均可省略 |
 | `{"op":"hub_stop"}` | 停止后台 Hub 并返回停止后的状态 |
 | `{"op":"hub_nodes"}` | `{"nodes":[...]}`，含 `node_id,name,os,arch,tools,labels,online,last_seen_ms,used,max_concurrency,cooldown_until_ms,rtt_ms` |
 | `{"op":"hub_enroll","host":"buildhost.local","port":7443,"ttl_secs":300}` | 与 CLI 签发邀请相同。可省略 host、port 和 ttl_secs |
+| `{"op":"hub_scan","timeout_ms":2000}` | 扫描同一局域网内等待连接的 Worker，返回 `{"peers":[{device_id,name,os,arch,ip,offer_port,tools,labels,max_concurrency,already_paired,paired_this_hub,nonce}]}` |
+| `{"op":"hub_connect_lan","ip":"192.168.1.42","offer_port":54321,"device_id":"dev_..."}` | 向局域网 Worker 推送一次性配对 Offer 并返回 `{"connected":true,"node_id","name","sas_code","addr","mode":"lan"}`（`device_id`、`hub_host` 可省略） |
+| `{"op":"hub_connect_assist","assist_code":"482-917-305","passcode":"K7M4P9","relay":"relay.example.com:7445"}` | 支持中继协助码（`482-917-305` + `passcode` 或组合码 `QIAO-482917305-K7M4P9`）与无中继直连码（`QIAO-D1-...`），返回 `{"connected":true,"node_id","name","sas_code","mode":"relay"|"direct","addr"?,"relay_addr"?}` |
 | `{"op":"recipes","project":"/path/to/repo"}` | `{"recipes":[...]}`，每项包含可直接交给 `validate`、`submit` 的 `pipeline` |
 
-`hub_status`、`hub_start`、`hub_stop`、`hub_nodes`、`hub_enroll` 和 `hub_route` 支持可选的绝对路径 `state_dir`。`inventory` 在存在已配对节点时也会附加 `workers` 列表；`models` 与模型选择会聚合在线远端工作机上报的 `tool_models`（`source: "remote_hub"`）。
+`hub_status`、`hub_start`、`hub_stop`、`hub_nodes`、`hub_enroll`、`hub_scan`、`hub_connect_lan`、`hub_connect_assist` 和 `hub_route` 支持可选的绝对路径 `state_dir`，且前八项均可在创建运行数据库前调用。`inventory` 在存在已配对节点时也会附加 `workers` 列表；`models` 与模型选择会聚合在线远端工作机上报的 `tool_models`（`source: "remote_hub"`）。
 
 Hub 打开 `hub.sqlite` 前会解析上级目录的符号链接，包括 macOS 上的 `/var`。数据库文件本身必须是权限为 `0600` 的普通文件，指向数据库的符号链接会被拒绝。注册表尚未创建时，`hub_nodes` 返回空列表。
 

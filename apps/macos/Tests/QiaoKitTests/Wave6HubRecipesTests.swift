@@ -257,4 +257,283 @@ struct Wave6HubRecipesTests {
         #expect(remote.workerOS == "windows" && remote.workerArch == "x86_64")
         #expect(remote.checkReceipt?.exitCode == 0 && remote.checkReceipt?.os == .windows)
     }
+
+    @Test func lanScanConnectAndExtendedHubStatusWireDecode() throws {
+        // Backward-compatible HubStatusWire without relay fields
+        let legacyStatus = try JSONDecoder().decode(HubStatusWire.self, from: Data(#"""
+        {"initialized":true,"running":false,"pid":null,"addr":null,"pin":null,"transport":null,"nodes_total":0,"nodes_online":0}
+        """#.utf8))
+        #expect(legacyStatus.relayAddr == nil && legacyStatus.relayConnected == nil)
+
+        // Extended HubStatusWire with relay fields
+        let relayStatus = try JSONDecoder().decode(HubStatusWire.self, from: Data(#"""
+        {"initialized":true,"running":true,"pid":9001,"addr":"0.0.0.0:7443","pin":"sha256:def","transport":"tls",
+         "nodes_total":3,"nodes_online":2,"relay_addr":"relay.example.com:7445","relay_connected":true}
+        """#.utf8))
+        #expect(relayStatus.relayAddr == "relay.example.com:7445" && relayStatus.relayConnected == true)
+
+        // HubScanWire with explicit and defaulted pairing flags
+        let scanData = Data(#"""
+        {"peers":[
+          {"device_id":"dev-mac","name":"Studio Mac","os":"macos","arch":"aarch64","ip":"192.168.1.20","offer_port":7444,
+           "tools":["codex","claude"],"labels":["xcode"],"max_concurrency":4,"already_paired":true,"paired_this_hub":true},
+          {"device_id":"dev-win","name":"Win GPU","os":"windows","arch":"x86_64","ip":"192.168.1.33","offer_port":7444,
+           "tools":["codex"],"labels":["gpu=cuda","rust"],"max_concurrency":2}
+        ]}
+        """#.utf8)
+        let scan = try JSONDecoder().decode(HubScanWire.self, from: scanData)
+        #expect(scan.peers.count == 2)
+        #expect(scan.peers[0].id == "dev-mac-192.168.1.20-7444")
+        #expect(scan.peers[0].alreadyPaired && scan.peers[0].pairedThisHub)
+        #expect(scan.peers[1].id == "dev-win-192.168.1.33-7444")
+        #expect(scan.peers[1].os == .windows && scan.peers[1].arch == .x86_64)
+        #expect(!scan.peers[1].alreadyPaired && !scan.peers[1].pairedThisHub)
+        #expect(!scan.peers[0].canAcceptLanOffer && scan.peers[1].canAcceptLanOffer)
+
+        let otherHubPeer = DiscoveredLanPeerWire(
+            deviceID: "dev-other",
+            name: "Other Hub Box",
+            os: .linux,
+            arch: .x86_64,
+            ip: "192.168.1.99",
+            offerPort: 0,
+            alreadyPaired: true,
+            pairedThisHub: false
+        )
+        #expect(!otherHubPeer.canAcceptLanOffer)
+
+        // HubConnectResultWire for LAN direct, relay tunnel, and rejected attempts
+        let lanResult = try JSONDecoder().decode(HubConnectResultWire.self, from: Data(#"""
+        {"connected":true,"node_id":"node-win","name":"Win GPU","sas_code":"482 917","addr":"192.168.1.33:7444","mode":"lan","relay_addr":null}
+        """#.utf8))
+        #expect(lanResult.connected && lanResult.nodeID == "node-win" && lanResult.sasCode == "482 917")
+        #expect(!lanResult.isRelayed && lanResult.modeDisplayLabel == "直连")
+
+        let relayResult = try JSONDecoder().decode(HubConnectResultWire.self, from: Data(#"""
+        {"connected":true,"node_id":"node-remote","name":"Office Linux","sas_code":"113 509","addr":null,"mode":"relay","relay_addr":"relay.example.com:7445"}
+        """#.utf8))
+        #expect(relayResult.connected && relayResult.isRelayed && relayResult.modeDisplayLabel == "中继加密隧道")
+        #expect(relayResult.relayAddr == "relay.example.com:7445")
+
+        let rejected = try JSONDecoder().decode(HubConnectResultWire.self, from: Data(#"{"connected":false}"#.utf8))
+        #expect(!rejected.connected && rejected.nodeID == nil && rejected.sasCode == nil)
+    }
+
+    @Test func assistCodeInputNormalizesAndSplitsCombinedFormats() {
+        #expect(NormalizedAssistInput.normalize(code: "   ") == nil)
+
+        // Direct assist code preserves exact base64url payload case and omits passcode
+        let direct = NormalizedAssistInput.normalize(code: "  qiao-d1-AbCdEf_123-XyZ  ", passcode: "IGNORED")
+        #expect(direct == NormalizedAssistInput(kind: .direct, code: "QIAO-D1-AbCdEf_123-XyZ", passcode: nil))
+        #expect(NormalizedAssistInput.splitCombinedPaste("QIAO-D1-AbCdEf_123-XyZ") == nil)
+
+        // Combined formats split cleanly into XXX-XXX-XXX + 6-char uppercase passcode
+        let combinedSamples = [
+            "QIAO-482917305-K7M4P9",
+            "qiao-482-917-305-k7m4p9",
+            "482-917-305 K7M4P9",
+            "482-917-305/k7m4p9",
+            "482917305 k7m-4p9",
+            "482 917 305 K7M4P9"
+        ]
+        for sample in combinedSamples {
+            let parsed = NormalizedAssistInput.normalize(code: sample)
+            #expect(parsed == NormalizedAssistInput(kind: .relay, code: "482-917-305", passcode: "K7M4P9"))
+            let split = NormalizedAssistInput.splitCombinedPaste(sample)
+            #expect(split?.code == "482-917-305" && split?.passcode == "K7M4P9")
+        }
+
+        // Combined code with digit-leading passcode works because separator is present
+        let digitPasscode = NormalizedAssistInput.normalize(code: "QIAO-482917305-2K7M4P")
+        #expect(digitPasscode == NormalizedAssistInput(kind: .relay, code: "482-917-305", passcode: "2K7M4P"))
+
+        // Separate 9-digit code + separate passcode
+        let separate = NormalizedAssistInput.normalize(code: "482917305", passcode: "k7m 4p9")
+        #expect(separate == NormalizedAssistInput(kind: .relay, code: "482-917-305", passcode: "K7M4P9"))
+        #expect(NormalizedAssistInput.splitCombinedPaste("482-917-305") == nil)
+
+        // 10 consecutive digits without separator must NOT falsely split as 9-digit + passcode
+        let tenDigits = NormalizedAssistInput.normalize(code: "1234567890")
+        #expect(tenDigits == NormalizedAssistInput(kind: .relay, code: "1234567890", passcode: nil))
+        #expect(NormalizedAssistInput.splitCombinedPaste("1234567890") == nil)
+    }
+
+    @Test @MainActor func hubLanAndAssistIPCRequestsMatchContractAndDowngradeGracefully() async throws {
+        let root = try directory()
+        let suite = "qiao-wave6-lan-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { try? FileManager.default.removeItem(at: root); defaults.removePersistentDomain(forName: suite) }
+
+        let helper = root.appendingPathComponent("mock-hub")
+        try #"""
+        #!/usr/bin/perl
+        use JSON::PP;
+        exit 0 unless $ARGV[0] eq '--db';
+        my $legacy = -e "$0.legacy";
+        $|=1;
+        while (<STDIN>) {
+            my $f = decode_json($_);
+            my $r = $f->{request};
+            my $op = $r->{op};
+            open(my $log, '>>', "$ARGV[1].requests") or die $!;
+            print $log encode_json($r), "\n";
+            close($log);
+            my $reply;
+            if ($legacy && ($op eq 'hub_scan' || $op eq 'hub_connect_lan' || $op eq 'hub_connect_assist')) {
+                $reply = { error => { code => 'invalid_request', message => "unknown variant '$op'" } };
+            } elsif ($op eq 'hub_nodes') {
+                $reply = { result => { nodes => [] } };
+            } elsif ($op eq 'hub_status') {
+                $reply = { result => {
+                    initialized => JSON::PP::true, running => JSON::PP::true, pid => 1234,
+                    addr => '0.0.0.0:7443', pin => 'sha256:abc', transport => 'tls',
+                    nodes_total => 1, nodes_online => 1,
+                    relay_addr => 'relay.example.com:7445', relay_connected => JSON::PP::true
+                }};
+            } elsif ($op eq 'hub_start') {
+                $reply = { result => {
+                    initialized => JSON::PP::true, running => JSON::PP::true, pid => 1234,
+                    addr => ($r->{bind} // '0.0.0.0:7443'), pin => 'sha256:abc', transport => 'tls',
+                    nodes_total => 0, nodes_online => 0,
+                    relay_addr => $r->{relay}, relay_connected => defined($r->{relay}) ? JSON::PP::true : JSON::PP::false
+                }};
+            } elsif ($op eq 'hub_scan') {
+                $reply = { result => { peers => [{
+                    device_id => 'dev-linux', name => 'Build Linux', os => 'linux', arch => 'x86_64',
+                    ip => '192.168.1.50', offer_port => 7444, tools => ['codex'], labels => ['docker'],
+                    max_concurrency => 4, already_paired => JSON::PP::false, paired_this_hub => JSON::PP::false
+                }]}};
+            } elsif ($op eq 'hub_connect_lan') {
+                $reply = { result => {
+                    connected => JSON::PP::true, node_id => 'node-linux', name => 'Build Linux',
+                    sas_code => '654 321', addr => "$r->{ip}:$r->{offer_port}", mode => 'lan'
+                }};
+            } elsif ($op eq 'hub_connect_assist') {
+                $reply = { result => {
+                    connected => JSON::PP::true, node_id => 'node-office', name => 'Office Win',
+                    sas_code => '908 112', mode => 'relay', relay_addr => $r->{relay}
+                }};
+            } else {
+                $reply = { error => { code => 'invalid_request', message => "unknown variant '$op'" } };
+            }
+            print encode_json({ v => 1, id => $f->{id}, %$reply }), "\n";
+        }
+        """#.write(to: helper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+
+        defaults.set(helper.path, forKey: BackendLocator.userDefaultsKey)
+        let store = WorkbenchStore(customStorageRoot: root, persistsIndex: false, preferences: defaults)
+
+        // 1. hub_start omits relay when blank and sends relay when provided
+        let noRelay = try #require(try await store.startHub(bind: "0.0.0.0:7443", advertiseMDNS: true, relay: "   "))
+        #expect(noRelay.running && noRelay.relayAddr == nil)
+        let withRelay = try #require(try await store.startHub(bind: "0.0.0.0:7443", advertiseMDNS: true, relay: "relay.example.com:7445"))
+        #expect(withRelay.relayAddr == "relay.example.com:7445" && withRelay.relayConnected == true)
+
+        // 2. LAN scan + connect updates discoveredLanPeers and lastConnectionBanner
+        await store.scanLanPeers(timeoutMs: 1500)
+        #expect(store.hasScannedLanPeers && store.lanScanError == nil && store.discoveredLanPeers.count == 1)
+        let peer = try #require(store.discoveredLanPeers.first)
+        let closedPortPeer = DiscoveredLanPeerWire(
+            deviceID: "dev-other",
+            name: "Other Hub Box",
+            os: .linux,
+            arch: .x86_64,
+            ip: "192.168.1.99",
+            offerPort: 0,
+            alreadyPaired: true,
+            pairedThisHub: false
+        )
+        await #expect(throws: QiaoAPIError.self) {
+            _ = try await store.connectLanPeer(closedPortPeer)
+        }
+        let lanReply = try await store.connectLanPeer(peer)
+        #expect(lanReply.connected && lanReply.sasCode == "654 321")
+        #expect(store.discoveredLanPeers.first?.pairedThisHub == true)
+        #expect(store.lastConnectionBanner?.contains("654 321") == true)
+
+        // 3. Cross-LAN assist code normalizes combined paste & passes relay
+        let assistReply = try await store.connectAssistCode("QIAO-482917305-K7M4P9", passcode: nil, relay: "relay.example.com:7445")
+        #expect(assistReply.connected && assistReply.isRelayed && assistReply.modeDisplayLabel == "中继加密隧道")
+        #expect(store.lastConnectionBanner?.contains("Office Win") == true)
+        #expect(store.lastConnectionBanner?.contains("中继加密隧道") == true)
+
+        // Verify exact wire JSON payloads logged by mock helper
+        let logText = try String(contentsOfFile: root.appendingPathComponent("probe-nonexistent.sqlite.requests").path, encoding: .utf8)
+        let logged = try logText.split(separator: "\n").map {
+            try #require(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        let startRequests = logged.filter { ($0["op"] as? String) == "hub_start" }
+        #expect(startRequests.count == 2)
+        #expect(startRequests[0]["relay"] == nil && (startRequests[0]["advertise_mdns"] as? Bool) == true)
+        #expect((startRequests[1]["relay"] as? String) == "relay.example.com:7445")
+
+        let scanRequest = try #require(logged.first { ($0["op"] as? String) == "hub_scan" })
+        #expect((scanRequest["timeout_ms"] as? Int) == 1500)
+
+        let lanRequest = try #require(logged.first { ($0["op"] as? String) == "hub_connect_lan" })
+        #expect((lanRequest["ip"] as? String) == "192.168.1.50" && (lanRequest["offer_port"] as? Int) == 7444)
+        #expect((lanRequest["device_id"] as? String) == "dev-linux")
+
+        let assistRequest = try #require(logged.first { ($0["op"] as? String) == "hub_connect_assist" })
+        #expect((assistRequest["assist_code"] as? String) == "482-917-305")
+        #expect((assistRequest["passcode"] as? String) == "K7M4P9")
+        #expect((assistRequest["relay"] as? String) == "relay.example.com:7445")
+
+        // 4. Legacy helper gracefully downgrades new operations
+        try Data().write(to: URL(fileURLWithPath: helper.path + ".legacy"))
+        await store.reloadBackendConfiguration()
+        await store.scanLanPeers()
+        #expect(!store.backendCapabilities.contains(.hubScan))
+        #expect(store.lanScanError == nil && store.discoveredLanPeers.isEmpty)
+        await #expect(throws: QiaoAPIError.self) {
+            _ = try await store.connectLanPeer(peer)
+        }
+        #expect(!store.backendCapabilities.contains(.hubConnectLan))
+        await #expect(throws: QiaoAPIError.self) {
+            _ = try await store.connectAssistCode("482-917-305", passcode: "K7M4P9", relay: nil)
+        }
+        #expect(!store.backendCapabilities.contains(.hubConnectAssist))
+        await store.detach()
+    }
+
+    @Test func compiledHelperHandlesHubStatusScanAndAssistErrorsBeforeCreatingRunDatabase() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bin = try #require(BackendLocator.resolve(customPath: ""))
+        let db = root.appendingPathComponent("unused.sqlite")
+        let hub = root.appendingPathComponent("Hub")
+        let client = QiaoIPCClient(executableURL: bin, databaseURL: db)
+        defer { Task { await client.close() } }
+
+        // 1. hub_status decodes extended relay_addr / relay_connected cleanly on real binary
+        let status = try #require(try await client.hubStatus(stateDir: hub))
+        #expect(!status.initialized && !status.running)
+        #expect(status.relayAddr == nil && status.relayConnected != true)
+
+        // 2. hub_scan succeeds over real IPC and decodes HubScanWire cleanly
+        let scan = try #require(try await client.hubScan(timeoutMs: 250, stateDir: hub))
+        #expect(await client.supports(.hubScan))
+        _ = scan.peers
+
+        // 3. hub_connect_assist with an invalid code returns a real backend error (NOT unknown op downgrade)
+        var assistError: QiaoAPIError?
+        do {
+            _ = try await client.hubConnectAssist(
+                assistCode: "INVALID-ASSIST-CODE",
+                passcode: nil,
+                relay: nil,
+                stateDir: hub
+            )
+        } catch let error as QiaoAPIError {
+            assistError = error
+        }
+        let captured = try #require(assistError)
+        #expect(!captured.isUnsupportedOperation)
+        #expect(!captured.message.isEmpty)
+        #expect(await client.supports(.hubConnectAssist))
+
+        // Must not create a run database
+        #expect(!FileManager.default.fileExists(atPath: db.path))
+    }
 }

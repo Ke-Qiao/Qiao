@@ -45,9 +45,56 @@ private struct HubRequest: Encodable, Sendable {
     var ttlSecs: UInt32?
     var bind: String?
     var advertiseMDNS: Bool?
+    var relay: String?
 
     enum CodingKeys: String, CodingKey {
-        case op, host, port, bind, stateDir = "state_dir", ttlSecs = "ttl_secs", advertiseMDNS = "advertise_mdns"
+        case op, host, port, bind, relay
+        case stateDir = "state_dir"
+        case ttlSecs = "ttl_secs"
+        case advertiseMDNS = "advertise_mdns"
+    }
+}
+
+private struct HubScanRequest: Encodable, Sendable {
+    let op = "hub_scan"
+    let stateDir: String?
+    let timeoutMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case op
+        case stateDir = "state_dir"
+        case timeoutMs = "timeout_ms"
+    }
+}
+
+private struct HubConnectLanRequest: Encodable, Sendable {
+    let op = "hub_connect_lan"
+    let stateDir: String?
+    let ip: String
+    let offerPort: UInt16
+    let deviceID: String?
+    let hubHost: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, ip
+        case stateDir = "state_dir"
+        case offerPort = "offer_port"
+        case deviceID = "device_id"
+        case hubHost = "hub_host"
+    }
+}
+
+private struct HubConnectAssistRequest: Encodable, Sendable {
+    let op = "hub_connect_assist"
+    let stateDir: String?
+    let assistCode: String
+    let passcode: String?
+    let relay: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op, passcode, relay
+        case stateDir = "state_dir"
+        case assistCode = "assist_code"
     }
 }
 
@@ -745,16 +792,79 @@ public actor QiaoIPCClient {
         try await supportedCall(.hubStatus, HubRequest(op: "hub_status", stateDir: stateDir?.path))
     }
 
-    public func hubStart(bind: String = "0.0.0.0:7443", advertiseMDNS: Bool = false,
-                         stateDir: URL? = nil) async throws -> HubStatusWire? {
-        try await supportedCall(.hubStart, HubRequest(op: "hub_start", stateDir: stateDir?.path,
-                                                      bind: bind, advertiseMDNS: advertiseMDNS))
+    public func hubStart(
+        bind: String = "0.0.0.0:7443",
+        advertiseMDNS: Bool = false,
+        relay: String? = nil,
+        stateDir: URL? = nil
+    ) async throws -> HubStatusWire? {
+        let trimmedRelay = relay?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRelay = trimmedRelay?.isEmpty == false ? trimmedRelay : nil
+        do {
+            return try await supportedCall(
+                .hubStart,
+                HubRequest(
+                    op: "hub_start",
+                    stateDir: stateDir?.path,
+                    bind: bind,
+                    advertiseMDNS: advertiseMDNS,
+                    relay: effectiveRelay
+                )
+            )
+        } catch let error as QiaoAPIError where effectiveRelay != nil && error.code == "invalid_request"
+            && error.message.hasPrefix("unknown field `relay`") {
+            throw QiaoAPIError(code: "unsupported_relay", message: "当前 qiao 后端不支持中继服务器参数，请更新后端后重试。")
+        }
     }
 
     public func hubStop(stateDir: URL? = nil) async throws -> Bool {
         let res: HubStopResult? = try await supportedCall(.hubStop,
             HubRequest(op: "hub_stop", stateDir: stateDir?.path))
         return res?.stopped ?? false
+    }
+
+    public func hubScan(timeoutMs: UInt64 = 2000, stateDir: URL? = nil) async throws -> HubScanWire? {
+        try await supportedCall(.hubScan, HubScanRequest(stateDir: stateDir?.path, timeoutMs: timeoutMs))
+    }
+
+    public func hubConnectLan(
+        ip: String,
+        offerPort: UInt16,
+        deviceID: String? = nil,
+        hubHost: String? = nil,
+        stateDir: URL? = nil
+    ) async throws -> HubConnectResultWire? {
+        let trimmedDeviceID = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHubHost = hubHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await supportedCall(
+            .hubConnectLan,
+            HubConnectLanRequest(
+                stateDir: stateDir?.path,
+                ip: ip,
+                offerPort: offerPort,
+                deviceID: trimmedDeviceID?.isEmpty == false ? trimmedDeviceID : nil,
+                hubHost: trimmedHubHost?.isEmpty == false ? trimmedHubHost : nil
+            )
+        )
+    }
+
+    public func hubConnectAssist(
+        assistCode: String,
+        passcode: String? = nil,
+        relay: String? = nil,
+        stateDir: URL? = nil
+    ) async throws -> HubConnectResultWire? {
+        let trimmedPasscode = passcode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRelay = relay?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await supportedCall(
+            .hubConnectAssist,
+            HubConnectAssistRequest(
+                stateDir: stateDir?.path,
+                assistCode: assistCode,
+                passcode: trimmedPasscode?.isEmpty == false ? trimmedPasscode : nil,
+                relay: trimmedRelay?.isEmpty == false ? trimmedRelay : nil
+            )
+        )
     }
 
     public func recipes(project: String? = nil) async throws -> [RecipeWire]? {

@@ -42,6 +42,27 @@ scripts/build-cross.sh --offline
 
 Linux 构建指定 glibc 2.28，内置 SQLite。Linux 上验证 Git 包需要系统提供 zlib 1.2.9 或更新版本（`libz.so.1`），Hub 的 TLS 连接使用 OpenSSL 3（`libssl.so.3`）。
 
+### 零命令连接局域网 / 跨网工作机
+
+在另一台 macOS、Linux 或 Windows 工作机上无需手动复制配对 URI，直接启动：
+
+```sh
+# 同 Wi-Fi 自动发现 + 生成直连协助码（Windows 运行 qiao.exe worker up）
+qiao worker up --name win-build --labels msvc
+
+# 控制端扫描并连接（也可在 macOS Qiao.app 的「设置 → 工作机」一键扫描连接）
+qiao hub scan
+qiao hub connect-lan <IP> <OFFER_PORT>
+
+# 跨网 / NAT 穿透：部署零信任盲中继（中继永不解密 TLS，不接触明文安全码）
+qiao relay start --bind 0.0.0.0:7445 --background
+qiao hub start --bind 0.0.0.0:7443 --relay <RELAY_HOST:7445> --background
+qiao worker up --relay <RELAY_HOST:7445>
+qiao hub connect-assist QIAO-482917305-K7M4P9 --relay <RELAY_HOST:7445>
+```
+
+桌面客户端集成可使用 `qiao worker up --json-events`（通过 stdout 输出 NDJSON 生命周期事件、通过 stdin 确认或拒绝配对）。完整接口说明见[工作节点与中继接口](docs/backend-api.md#配对轮换和节点清单)。
+
 ## 先接一项任务
 
 下面的例子直接启动官方 AGY 做一个文本任务。Qiao 在临时空目录里执行，无需 Git 项目。用 `agy-cli` 指定原生执行器，旧模板的 `agy` 继续投递到原聊天。[原聊天 MCP 接入说明](docs/plugin.md)

@@ -134,11 +134,17 @@ pub struct Endpoint {
     pub local_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_local_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<qiao_protocol::discovery::RelayEndpointConfig>,
 }
 
 impl Endpoint {
     pub fn validate(&self) -> Result<()> {
-        validate_addr(&self.addr)?;
+        if self.addr.is_empty() {
+            ensure!(self.relay.is_some(), "missing Hub address");
+        } else {
+            validate_addr(&self.addr)?;
+        }
         ensure!(
             (1..=2).contains(&self.pins.len()) && self.pins.iter().all(|p| valid_pin(p)),
             "invalid SPKI pin"
@@ -159,6 +165,21 @@ impl Endpoint {
                         .parse::<SocketAddr>()
                         .is_ok_and(|s| s.ip().is_loopback()),
                 "HMAC fallback requires a literal loopback address"
+            );
+        }
+        if let Some(relay) = &self.relay {
+            ensure!(
+                !relay.relay_addr.trim().is_empty(),
+                "relay_addr must not be empty"
+            );
+            validate_addr(&relay.relay_addr).context("invalid relay address")?;
+            ensure!(
+                !relay.hub_id.trim().is_empty(),
+                "relay hub_id must not be empty"
+            );
+            ensure!(
+                !relay.tunnel_token.trim().is_empty(),
+                "relay tunnel_token must not be empty"
             );
         }
         Ok(())
@@ -191,6 +212,7 @@ pub fn parse_uri(uri: &str) -> Result<(Endpoint, String)> {
         pins,
         local_key: fields.remove("local_key").map(str::to_owned),
         next_local_key: fields.remove("next_local_key").map(str::to_owned),
+        relay: None,
     };
     endpoint.validate()?;
     let token = fields.remove("token").context("missing enrollment token")?;
@@ -447,6 +469,7 @@ fn validate_request(path: &str, token: &str) -> Result<()> {
 
 pub fn exchange(ep: &Endpoint, path: &str, token: &str, data: &Value) -> Result<Value> {
     ep.validate()?;
+    ensure!(!ep.addr.is_empty(), "missing Hub address for transport exchange");
     validate_request(path, token)?;
     #[cfg(unix)]
     {
@@ -479,6 +502,7 @@ pub fn exchange_bytes_download(
     claim_token: &str,
 ) -> Result<Vec<u8>> {
     ep.validate()?;
+    ensure!(!ep.addr.is_empty(), "missing Hub address for transport exchange");
     validate_request(path, token)?;
     validate_claim_token(claim_token)?;
     #[cfg(unix)]
@@ -514,6 +538,7 @@ pub fn exchange_bytes_upload(
     bytes: &[u8],
 ) -> Result<Value> {
     ep.validate()?;
+    ensure!(!ep.addr.is_empty(), "missing Hub address for transport exchange");
     validate_request(path, token)?;
     validate_claim_token(claim_token)?;
     ensure!(bytes.len() <= http::BUNDLE_LIMIT, "HTTP body too large");
@@ -864,7 +889,56 @@ mod tests {
             pins: vec![format!("sha256:{}", "a".repeat(64))],
             local_key: None,
             next_local_key: None,
+            relay: None,
         }
+    }
+
+    #[test]
+    fn endpoint_relay_validation_and_backward_compatibility() -> Result<()> {
+        // Legacy worker.json without `relay` field still deserializes and validates cleanly.
+        let legacy_json = serde_json::json!({
+            "addr": "192.168.1.10:7443",
+            "pins": [format!("sha256:{}", "a".repeat(64))],
+        });
+        let legacy: Endpoint = serde_json::from_value(legacy_json)?;
+        assert!(legacy.relay.is_none());
+        legacy.validate()?;
+
+        // Relay-only endpoint with empty direct `addr` is valid when relay fields are valid.
+        let relay_only = Endpoint {
+            addr: String::new(),
+            pins: vec![format!("sha256:{}", "b".repeat(64))],
+            local_key: None,
+            next_local_key: None,
+            relay: Some(qiao_protocol::discovery::RelayEndpointConfig {
+                relay_addr: "relay.example.com:7445".into(),
+                hub_id: "hub-01".into(),
+                tunnel_token: "tok_secret".into(),
+            }),
+        };
+        relay_only.validate()?;
+        let roundtrip: Endpoint = serde_json::from_str(&serde_json::to_string(&relay_only)?)?;
+        assert_eq!(roundtrip.relay, relay_only.relay);
+
+        // Missing both direct addr and relay is rejected.
+        let empty = Endpoint {
+            addr: String::new(),
+            pins: vec![format!("sha256:{}", "b".repeat(64))],
+            local_key: None,
+            next_local_key: None,
+            relay: None,
+        };
+        assert!(empty.validate().is_err());
+
+        // Invalid relay fields are rejected.
+        let mut bad_relay = relay_only.clone();
+        bad_relay.relay.as_mut().unwrap().tunnel_token = String::new();
+        assert!(bad_relay.validate().is_err());
+
+        let mut bad_relay_addr = relay_only;
+        bad_relay_addr.relay.as_mut().unwrap().relay_addr = "not-a-host-port".into();
+        assert!(bad_relay_addr.validate().is_err());
+        Ok(())
     }
 
     #[test]

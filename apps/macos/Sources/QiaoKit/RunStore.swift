@@ -502,6 +502,11 @@ public final class WorkbenchStore {
     public internal(set) var workerNodes: [HubNodeWire]?
     public internal(set) var hubStatus: HubStatusWire?
     public internal(set) var workerNodesError: String?
+    public internal(set) var discoveredLanPeers: [DiscoveredLanPeerWire] = []
+    public internal(set) var scanningLanPeers = false
+    public internal(set) var hasScannedLanPeers = false
+    public internal(set) var lanScanError: String?
+    public internal(set) var lastConnectionBanner: String?
     public internal(set) var hubConfigurationID = UUID()
     @ObservationIgnored var hubClient: QiaoIPCClient?
     @ObservationIgnored var refreshingWorkerNodes: UUID?

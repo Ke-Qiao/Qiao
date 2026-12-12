@@ -1,3 +1,4 @@
+import AppKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
@@ -197,6 +198,233 @@ struct Wave6HubRecipesUITests {
         #expect(MenuBarCompanionLabel.bridge(count: 3) === MenuBarCompanionLabel.bridge(count: 3))
         #expect(MenuBarCompanionLabel.bridge(count: 100) === MenuBarCompanionLabel.bridge(count: 250))
         #expect(MenuBarCompanionLabel.bridge(count: 0) !== MenuBarCompanionLabel.bridge(count: 1))
+    }
+
+    @Test func workerNodesViewHidesLiveSectionsInPreviewAndRendersCleanly() {
+        let previewStore = WorkbenchStore(preview: true, persistsIndex: false)
+        let previewView = WorkerNodesView(store: previewStore)
+        #expect(!previewView.showsLanDiscoverySection)
+        #expect(!previewView.showsAssistCodeSection)
+
+        let previewHost = NSHostingView(rootView: previewView.frame(width: 760))
+        previewHost.layoutSubtreeIfNeeded()
+        let previewSize = previewHost.fittingSize
+        #expect(previewSize.width > 0 && previewSize.height > 0)
+
+        let liveRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: liveRoot) }
+        let liveStore = WorkbenchStore(customStorageRoot: liveRoot, persistsIndex: false)
+        liveStore.hubStatus = HubStatusWire(
+            initialized: true,
+            running: true,
+            pid: 4242,
+            addr: "0.0.0.0:7443",
+            pin: "sha256:abc",
+            transport: "tls",
+            nodesTotal: 1,
+            nodesOnline: 1,
+            relayAddr: "relay.example.com:7445",
+            relayConnected: true
+        )
+        liveStore.discoveredLanPeers = [
+            DiscoveredLanPeerWire(
+                deviceID: "dev-win",
+                name: "Win GPU",
+                os: .windows,
+                arch: .x86_64,
+                ip: "192.168.1.33",
+                offerPort: 7444,
+                tools: ["codex"],
+                labels: ["rust", "gpu=cuda"],
+                maxConcurrency: 4,
+                alreadyPaired: false,
+                pairedThisHub: false
+            ),
+            DiscoveredLanPeerWire(
+                deviceID: "dev-linux",
+                name: "Linux CI",
+                os: .linux,
+                arch: .aarch64,
+                ip: "192.168.1.44",
+                offerPort: 7444,
+                tools: ["claude"],
+                labels: ["docker"],
+                maxConcurrency: 2,
+                alreadyPaired: true,
+                pairedThisHub: true
+            )
+        ]
+        let liveView = WorkerNodesView(store: liveStore)
+        #expect(liveView.showsLanDiscoverySection)
+        #expect(liveView.showsAssistCodeSection)
+
+        let liveHost = NSHostingView(rootView: liveView.frame(width: 760))
+        liveHost.layoutSubtreeIfNeeded()
+        let liveSize = liveHost.fittingSize
+        #expect(liveSize.width > 0 && liveSize.height > previewSize.height)
+
+        // Capability downgrades hide each new card independently
+        liveStore.backendCapabilities.remove(.hubScan)
+        #expect(!WorkerNodesView(store: liveStore).showsLanDiscoverySection)
+        #expect(WorkerNodesView(store: liveStore).showsAssistCodeSection)
+
+        liveStore.backendCapabilities.remove(.hubConnectAssist)
+        #expect(!WorkerNodesView(store: liveStore).showsAssistCodeSection)
+
+        // Settings search topic discovers LAN & Assist keywords
+        #expect(SettingsSearchTopic.workers.matches("局域网"))
+        #expect(SettingsSearchTopic.workers.matches("协助码"))
+        #expect(SettingsSearchTopic.workers.matches("中继"))
+
+        // Peer with offerPort == 0 (e.g. already paired to another Hub) must NOT show an active Connect button
+        let otherHubPeer = DiscoveredLanPeerWire(
+            deviceID: "dev-other",
+            name: "Other Hub Mac",
+            os: .macos,
+            arch: .aarch64,
+            ip: "192.168.1.88",
+            offerPort: 0,
+            tools: ["codex"],
+            labels: ["xcode"],
+            maxConcurrency: 2,
+            alreadyPaired: true,
+            pairedThisHub: false
+        )
+        #expect(LanPeerActionState(peer: otherHubPeer, isConnecting: false) == .requiresRePair)
+        #expect(LanPeerActionState(peer: liveStore.discoveredLanPeers[0], isConnecting: false) == .connectable)
+        #expect(LanPeerActionState(peer: liveStore.discoveredLanPeers[0], isConnecting: true) == .connecting)
+        #expect(LanPeerActionState(peer: liveStore.discoveredLanPeers[1], isConnecting: false) == .pairedThisHub)
+        liveStore.backendCapabilities.insert(.hubScan)
+        liveStore.backendCapabilities.insert(.hubConnectAssist)
+        liveStore.discoveredLanPeers.append(otherHubPeer)
+        let withOtherHubHost = NSHostingView(rootView: WorkerNodesView(store: liveStore).frame(width: 760))
+        withOtherHubHost.layoutSubtreeIfNeeded()
+        #expect(withOtherHubHost.fittingSize.height > liveSize.height)
+        liveStore.discoveredLanPeers.removeLast()
+
+        if let outputPath = ProcessInfo.processInfo.environment["QIAO_CAPTURE_WORKER_SCREENSHOT"],
+           !outputPath.isEmpty {
+            let previousRelay = UserDefaults.standard.object(forKey: "qiao.hub.relayAddr")
+            UserDefaults.standard.set("relay.example.com:7445", forKey: "qiao.hub.relayAddr")
+            defer {
+                if let previousRelay { UserDefaults.standard.set(previousRelay, forKey: "qiao.hub.relayAddr") }
+                else { UserDefaults.standard.removeObject(forKey: "qiao.hub.relayAddr") }
+            }
+            liveStore.resolvedExecutableURL = URL(fileURLWithPath: "/usr/bin/true")
+            liveStore.refreshingWorkerNodes = liveStore.hubConfigurationID
+            liveStore.workerNodes = [
+                try! JSONDecoder().decode(HubNodeWire.self, from: Data(#"""
+                {"node_id":"node-mac-studio","name":"MacBook Pro (本机)","os":"macos","arch":"aarch64",
+                 "tools":["codex","claude"],"labels":["xcode","rust"],"is_local":true,"online":true,
+                 "last_seen_ms":1700000000000,"used":1,"max_concurrency":4,"cooldown_until_ms":0,"rtt_ms":null}
+                """#.utf8)),
+                try! JSONDecoder().decode(HubNodeWire.self, from: Data(#"""
+                {"node_id":"node-win-office","name":"Office-RTX4090","os":"windows","arch":"x86_64",
+                 "tools":["codex"],"labels":["gpu=cuda","rust"],"is_local":false,"online":true,
+                 "last_seen_ms":1700000000000,"used":1,"max_concurrency":4,"cooldown_until_ms":0,"rtt_ms":14}
+                """#.utf8))
+            ]
+            // Avoid background IPC polling overwriting fixture state while rendering the screenshot
+            liveStore.backendCapabilities.insert(.hubScan)
+            liveStore.backendCapabilities.insert(.hubConnectAssist)
+            liveStore.backendCapabilities.insert(.hubConnectLan)
+            liveStore.backendCapabilities.insert(.hubStart)
+            liveStore.backendCapabilities.insert(.hubEnroll)
+            liveStore.backendCapabilities.insert(.hubNodes)
+
+            _ = NSApplication.shared
+            let screenshotSize = CGSize(width: 820, height: 860)
+            let content = VStack(spacing: 0) {
+                HStack(spacing: Space.m) {
+                    HStack(spacing: Space.xs) {
+                        ForEach(QiaoSettingsCategory.allCases) { category in
+                            let isActive = category == .workers
+                            Text(category.rawValue)
+                                .font(Typo.body.weight(isActive ? .semibold : .regular))
+                                .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                                .padding(.horizontal, Space.m)
+                                .padding(.vertical, Space.xs)
+                                .background(
+                                    isActive ? Palette.sidebarSelection : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+                                )
+                        }
+                    }
+                    Spacer(minLength: Space.m)
+                    HStack(spacing: Space.xs) {
+                        Image(systemName: "magnifyingglass")
+                            .font(Typo.callout.weight(.medium))
+                            .foregroundStyle(.tertiary)
+                        Text("查找设置")
+                            .font(Typo.body)
+                            .foregroundStyle(.tertiary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, Space.s)
+                    .padding(.vertical, Space.xs)
+                    .frame(width: 196)
+                    .background(Palette.well, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+                            .strokeBorder(Palette.tileStroke, lineWidth: 0.6)
+                    }
+                }
+                .padding(.horizontal, Space.l)
+                .padding(.vertical, Space.m)
+                .background(Palette.canvas)
+
+                Divider().overlay(Palette.hairline)
+
+                ScrollView {
+                    WorkerNodesView(store: liveStore)
+                        .padding(.horizontal, Space.xl)
+                        .padding(.top, Space.l)
+                        .padding(.bottom, Space.xl)
+                }
+            }
+            .frame(width: screenshotSize.width, height: screenshotSize.height)
+            .background(Palette.canvas)
+
+            let controller = NSHostingController(rootView: content)
+            let window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: screenshotSize),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentViewController = controller
+            window.appearance = NSAppearance(named: .aqua)
+            window.setContentSize(screenshotSize)
+            window.setFrameOrigin(NSPoint(x: -30_000, y: -30_000))
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil) }
+
+            let view = controller.view
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            view.layoutSubtreeIfNeeded()
+
+            let bounds = view.bounds
+            if !bounds.isEmpty,
+               let bitmap = NSBitmapImageRep(
+                   bitmapDataPlanes: nil,
+                   pixelsWide: Int(bounds.width * 2),
+                   pixelsHigh: Int(bounds.height * 2),
+                   bitsPerSample: 8,
+                   samplesPerPixel: 4,
+                   hasAlpha: true,
+                   isPlanar: false,
+                   colorSpaceName: .deviceRGB,
+                   bytesPerRow: 0,
+                   bitsPerPixel: 0
+               ) {
+                bitmap.size = bounds.size
+                view.cacheDisplay(in: bounds, to: bitmap)
+                if let png = bitmap.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+                }
+            }
+        }
     }
 }
 

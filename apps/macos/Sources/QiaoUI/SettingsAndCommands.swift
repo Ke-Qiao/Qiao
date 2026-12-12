@@ -88,7 +88,7 @@ enum SettingsSearchTopic: CaseIterable {
 
     private var keywords: String {
         switch self {
-        case .workers: "算力节点 配对 工作机 平台 槽位 标签 worker hub pairing QR"
+        case .workers: "算力节点 配对 工作机 平台 槽位 标签 局域网 发现 扫描 协助码 安全码 中继 跨网 worker hub pairing QR lan scan assist relay"
         case .developerMode: "常规 开发者模式 工程控制 Git 脚本 developer mode"
         case .menuBar: "常规 菜单栏 常驻 微控 menu bar companion"
         case .appearance: "常规 外观 浅色 深色 跟随系统 appearance theme light dark"

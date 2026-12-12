@@ -5,6 +5,7 @@ pub mod activity;
 pub mod collisions;
 pub mod coordination;
 pub mod crypto;
+pub mod discovery;
 pub mod hub;
 pub mod lineage;
 pub mod placement;

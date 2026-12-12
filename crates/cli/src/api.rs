@@ -70,6 +70,8 @@ pub(super) enum Operation {
         bind: Option<String>,
         #[serde(default)]
         advertise_mdns: bool,
+        #[serde(default)]
+        relay: Option<String>,
     },
     HubStop {
         state_dir: Option<PathBuf>,
@@ -79,6 +81,30 @@ pub(super) enum Operation {
         ttl_secs: Option<u32>,
         host: Option<String>,
         port: Option<u16>,
+    },
+    HubScan {
+        state_dir: Option<PathBuf>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        discovery_port: Option<u16>,
+    },
+    HubConnectLan {
+        state_dir: Option<PathBuf>,
+        ip: String,
+        offer_port: u16,
+        #[serde(default)]
+        device_id: Option<String>,
+        #[serde(default)]
+        hub_host: Option<String>,
+    },
+    HubConnectAssist {
+        state_dir: Option<PathBuf>,
+        assist_code: String,
+        #[serde(default)]
+        passcode: Option<String>,
+        #[serde(default)]
+        relay: Option<String>,
     },
     Recipes { project: Option<PathBuf> },
     Doctor,
@@ -582,13 +608,19 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             state_dir,
             bind,
             advertise_mdns,
+            relay,
         } => {
             let bind_addr: std::net::SocketAddr = bind
                 .as_deref()
                 .unwrap_or("0.0.0.0:7443")
                 .parse()
                 .context("invalid Hub bind address")?;
-            qiao::hub::start_background(state_dir.as_deref(), bind_addr, advertise_mdns)?
+            qiao::hub::start_background(
+                state_dir.as_deref(),
+                bind_addr,
+                advertise_mdns,
+                relay.as_deref(),
+            )?
         }
         Operation::HubStop { state_dir } => qiao::hub::stop_background(state_dir.as_deref())?,
         Operation::HubEnroll { state_dir, ttl_secs, host, port } => qiao::hub::enroll(
@@ -596,6 +628,44 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             ttl_secs.unwrap_or(qiao::hub::DEFAULT_TTL),
             host.as_deref().unwrap_or("127.0.0.1"),
             port,
+        )?,
+        Operation::HubScan {
+            state_dir,
+            timeout_ms,
+            discovery_port,
+        } => {
+            let port = discovery_port
+                .or_else(|| {
+                    std::env::var("QIAO_LAN_DISCOVERY_PORT")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                })
+                .unwrap_or(qiao_protocol::discovery::LAN_DISCOVERY_PORT);
+            qiao::hub::scan(state_dir.as_deref(), timeout_ms.unwrap_or(2000), port)?
+        }
+        Operation::HubConnectLan {
+            state_dir,
+            ip,
+            offer_port,
+            device_id,
+            hub_host,
+        } => qiao::hub::connect_lan(
+            state_dir.as_deref(),
+            &ip,
+            offer_port,
+            device_id.as_deref(),
+            hub_host.as_deref(),
+        )?,
+        Operation::HubConnectAssist {
+            state_dir,
+            assist_code,
+            passcode,
+            relay,
+        } => qiao::hub::connect_assist(
+            state_dir.as_deref(),
+            &assist_code,
+            passcode.as_deref(),
+            relay.as_deref(),
         )?,
         Operation::Recipes { project } => qiao::recipes::list(project.as_deref())?,
         Operation::Doctor => to_value(qiao_agents::discover())?,

@@ -78,6 +78,9 @@ enum Action {
     /// Manage the worker registry and issue one-time pairing invitations.
     #[command(subcommand)]
     Hub(qiao::hub::CommandLine),
+    /// Manage the zero-trust blind TCP/TLS Relay server for cross-LAN workers.
+    #[command(subcommand)]
+    Relay(qiao::relay::CommandLine),
     /// Pair a worker or maintain its heartbeat.
     #[command(subcommand)]
     Worker(qiao::worker::CommandLine),
@@ -750,7 +753,15 @@ fn main() -> Result<ExitCode> {
             Ok(())
         }
         Action::Hub(cmd) => print_json(&cmd.run()?),
-        Action::Worker(cmd) => print_json(&cmd.run()?),
+        Action::Relay(cmd) => print_json(&cmd.run()?),
+        Action::Worker(cmd) => {
+            let streams = cmd.streams_stdout();
+            let value = cmd.run()?;
+            if !streams {
+                print_json(&value)?;
+            }
+            Ok(())
+        }
         Action::Recipes(cmd) => print_json(&cmd.run()?),
         Action::Coord(cmd) => {
             if let Some(value) = coord::run_coord_command(&db, *cmd)? {

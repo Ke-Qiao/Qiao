@@ -1029,6 +1029,9 @@ public enum BackendCapability: String, CaseIterable, Sendable, Hashable {
     case hubStatus = "hub_status"
     case hubStart = "hub_start"
     case hubStop = "hub_stop"
+    case hubScan = "hub_scan"
+    case hubConnectLan = "hub_connect_lan"
+    case hubConnectAssist = "hub_connect_assist"
     case recipes
     case readiness
     case dispatchPlan

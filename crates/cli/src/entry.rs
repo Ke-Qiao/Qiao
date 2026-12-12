@@ -1,7 +1,9 @@
-// The desktop control plane uses Unix process and filesystem primitives.
-// Windows workers compile only the portable client and its dependencies.
+// The full Hub and SQLite control plane depend on Unix primitives.
 #[cfg(unix)]
 include!("main.rs");
+
+#[cfg(windows)]
+mod desktop;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -16,8 +18,18 @@ fn main() -> anyhow::Result<()> {
     enum Action {
         #[command(subcommand)]
         Worker(qiao::worker::CommandLine),
+        /// Run one local desktop request over stdin/stdout (JSON Lines).
+        Desktop,
     }
-    let Action::Worker(cmd) = Cli::parse().action;
-    println!("{}", serde_json::to_string_pretty(&cmd.run()?)?);
+    match Cli::parse().action {
+        Action::Worker(cmd) => {
+            let streams = cmd.streams_stdout();
+            let value = cmd.run()?;
+            if !streams {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
+        }
+        Action::Desktop => desktop::serve()?,
+    }
     Ok(())
 }
