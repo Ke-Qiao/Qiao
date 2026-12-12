@@ -8,7 +8,9 @@ use std::{
     ptr::null_mut,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, HANDLE, HLOCAL, LocalFree, STILL_ACTIVE},
+    Foundation::{
+        CloseHandle, FILETIME, HANDLE, HLOCAL, LocalFree, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     Security::{
         Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
         TokenUser,
@@ -18,7 +20,8 @@ use windows_sys::Win32::{
         SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64},
         Threading::{
             GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-            PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
         },
     },
 };
@@ -109,7 +112,9 @@ pub fn host_id() -> Result<String> {
     };
     if status == 0 && bytes >= 2 {
         let len = (bytes as usize / 2).saturating_sub(1);
-        let guid = String::from_utf16_lossy(&buf[..len]).trim().to_ascii_lowercase();
+        let guid = String::from_utf16_lossy(&buf[..len])
+            .trim()
+            .to_ascii_lowercase();
         if !guid.is_empty() {
             return Ok(guid);
         }
@@ -184,8 +189,8 @@ pub(crate) fn creation_time_from_handle(handle: HANDLE) -> Result<u64> {
     Ok(ticks)
 }
 
-pub(super) fn read(pid: u32) -> Result<Option<Row>> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+fn process_handle(pid: u32, extra: PROCESS_ACCESS_RIGHTS) -> Result<Option<OwnedWinHandle>> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | extra, 0, pid) };
     if handle.is_null() {
         let err = io::Error::last_os_error();
         // ERROR_INVALID_PARAMETER (87) is returned by OpenProcess when PID no longer exists;
@@ -195,13 +200,40 @@ pub(super) fn read(pid: u32) -> Result<Option<Row>> {
         }
         return Err(err).with_context(|| format!("OpenProcess({pid}) failed"));
     }
-    let _guard = OwnedWinHandle(handle);
-    let generation = creation_time_from_handle(handle)?;
-    let mut exit_code = 0u32;
-    if unsafe { GetExitCodeProcess(handle, &mut exit_code) } == 0 {
+    Ok(Some(OwnedWinHandle(handle)))
+}
+
+fn exit_recorded(handle: HANDLE) -> Result<bool> {
+    let mut code = 0u32;
+    if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
         return Err(io::Error::last_os_error()).context("GetExitCodeProcess failed");
     }
-    let zombie = exit_code != (STILL_ACTIVE as u32);
+    Ok(code != STILL_ACTIVE as u32)
+}
+
+/// Test all three on the same handle. During termination the exit code may
+/// already be set while the handle is unsignaled and locks are still held.
+/// Conversely, a terminated process can have the exit code STILL_ACTIVE.
+pub fn is_running(instance: ProcessInstance) -> Result<bool> {
+    let Some(handle) = process_handle(instance.pid, PROCESS_SYNCHRONIZE)? else {
+        return Ok(false);
+    };
+    if creation_time_from_handle(handle.0)? != instance.generation || exit_recorded(handle.0)? {
+        return Ok(false);
+    }
+    match unsafe { WaitForSingleObject(handle.0, 0) } {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        _ => Err(io::Error::last_os_error()).context("WaitForSingleObject failed"),
+    }
+}
+
+pub(super) fn read(pid: u32) -> Result<Option<Row>> {
+    let Some(handle) = process_handle(pid, 0)? else {
+        return Ok(None);
+    };
+    let generation = creation_time_from_handle(handle.0)?;
+    let zombie = exit_recorded(handle.0)?;
     Ok(Some(Row {
         instance: ProcessInstance { pid, generation },
         parent: 0,
@@ -214,7 +246,9 @@ pub(super) fn pids() -> Result<Vec<u32>> {
     // Primary containment on Windows is enforced via Job Object membership (`JobObjectBasicProcessIdList`).
     // For host-level `inspect(root, known)` after worker crash, check the current process + known PIDs;
     // unknown post-crash descendants without an open Job handle are conservatively treated via lease/reboot rules.
-    bail!("Windows post-crash global PID tree walk without an active Job Object handle is unsupported; rely on Job Object handle drain or boot_id fencing")
+    bail!(
+        "Windows post-crash global PID tree walk without an active Job Object handle is unsupported; rely on Job Object handle drain or boot_id fencing"
+    )
 }
 
 pub(super) fn classify(

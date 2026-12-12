@@ -60,6 +60,20 @@ internal sealed partial class Desktop
         var header=Split(H(Badge(step.Agent),T(Text.Name(step.Agent)+"  ·  "+step.Role,13,Ink,true).Gap(l:8)),
             IconBtn("\uE711","关闭检查器",()=>{SelectedStep=null;RenderBody();}));
         var title=V(header,T(step.Title,17,Ink,true,true).Gap(t:12),Pill(step.Status,StateColor(step.Status)).Left().Gap(t:9));
+        if(run.Status=="待保存" && step.Role=="编码" && step.Status=="已完成" && Text.IsDesktop(step.Agent))
+        {
+            var feedback=Field("","对这次改动有什么返工要求？",_=>{},2);
+            title.Children.Add(feedback.Shell.Gap(t:12));
+            title.Children.Add(Btn("在新副本中返工",()=>{
+                if(preview || saving) return;
+                if(!Tools.ContainsKey(step.Agent)){Alert("请先在设置中检查接单服务。");return;}
+                try {
+                    var revision=Engine.Revision(run,step,feedback.Input.Text);
+                    store.Runs.Insert(0,revision);
+                    _=Watch(revision);
+                } catch(InvalidOperationException e){ Alert(e.Message); }
+            }).Left().Gap(t:6));
+        }
         var details=Reader("结果\n\n"+(step.Answer==""?"尚无输出。":step.Answer)+"\n\n任务指令\n\n"+
             (step.Instruction==""?run.Goal:step.Instruction));
         var pane=Box(Above(title,details.Gap(t:14)),Inspector,14,16,Edge).Gap(0,5,18,4);

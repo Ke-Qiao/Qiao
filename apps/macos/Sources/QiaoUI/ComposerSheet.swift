@@ -61,6 +61,7 @@ struct ComposerSheet: View {
     @State private var projectPath = ""
     @State private var mode: ComposerOrchestrationMode = .autoDesign
     @State private var autoDispatch = DispatchWire.autoDefaults
+    @State private var planner = "agy-cli"
 
     // Inline horizontal custom pipeline state
     @State private var editorModel = PipelineEditorModel(pipeline: PipelinePresets.teamPipeline)
@@ -408,6 +409,16 @@ struct ComposerSheet: View {
                 inlineCustomPipelineSection
             case .autoDesign:
                 autoDesignPreviewCard
+                Picker("规划与汇报", selection: $planner) {
+                    ForEach(["agy-cli"] + TaskWire.desktopAgents, id: \.self) { agent in
+                        Text(RoleStyle.name(agent)).tag(agent)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: planner) { _, agent in
+                    autoDispatch.agents = TaskWire.desktopAgents.contains(agent)
+                        ? [agent] : AgentEnablementConfiguration.load().defaultDispatchAgents()
+                }
                 if !projectPath.isEmpty {
                     AutoDispatchSettings(dispatch: $autoDispatch)
                 }
@@ -542,11 +553,11 @@ struct ComposerSheet: View {
             ("text.document", "生成方案", "在对话中阅读完整方案"),
             ("bubble.left.and.text.bubble.right", "继续追问或转交落地", "补充细节，或选文件夹开始实施")
         ] : projectPath.isEmpty ? [
-            ("text.magnifyingglass", "读取目标", "AGY CLI 读取需求"),
-            ("wand.and.stars", "规划与执行", "AGY 自行安排步骤"),
+            ("text.magnifyingglass", "读取目标", "\(RoleStyle.name(planner)) 读取需求"),
+            ("wand.and.stars", "规划与执行", "助手自行安排步骤"),
             ("text.document", "交付结果", "在任务详情查看文本")
         ] : [
-            ("wand.and.stars", "拆分任务", "AGY CLI 安排分工和先后顺序"),
+            ("wand.and.stars", "拆分任务", "\(RoleStyle.name(planner)) 安排分工和先后顺序"),
             ("arrow.triangle.branch", "执行子任务", "助手分别完成代码改动"),
             ("checkmark.seal", "验证结果", "按所选方式检查改动"),
             ("text.document", "汇报结果", "总结改动和检查结果")
@@ -558,7 +569,7 @@ struct ComposerSheet: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
                 Text(startsConversation ? "自由规划对话（支持多轮追问，可随时转交文件夹落地）" :
-                        projectPath.isEmpty ? "AGY CLI 将根据目标规划并交付文本结果" : "AGY CLI 将根据目标拆分并分配任务")
+                        projectPath.isEmpty ? "\(RoleStyle.name(planner)) 将根据目标规划并交付文本结果" : "\(RoleStyle.name(planner)) 将根据目标拆分并分配任务")
                     .font(.callout.weight(.semibold))
             }
 
@@ -605,10 +616,10 @@ struct ComposerSheet: View {
 
     private var singleRoleStrip: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-        let roles = Set((store.inventory?.agents.map(\.id) ?? []) + ["agy"] + TaskWire.nativeAgents)
+        let roles = Set((store.inventory?.agents.map(\.id) ?? []) + ["agy"] + TaskWire.localAgents)
             .filter { canAssignSingleTask(to: $0) }.sorted()
 
-        return HStack(spacing: 8) {
+        return FlowLayout(spacing: 8) {
             Text("执行代理")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
@@ -636,8 +647,6 @@ struct ComposerSheet: View {
                 }
                 .buttonStyle(.plain)
             }
-
-            Spacer()
 
             TextField("自定义角色 ID", text: $singleAgent)
                 .font(.system(size: 12, design: .monospaced))
@@ -779,7 +788,7 @@ struct ComposerSheet: View {
     }
 
     static func canAssignSingleTask(to agent: String, appending: Bool, inventory: InventoryWire?) -> Bool {
-        if !appending && TaskWire.nativeAgents.contains(agent) { return true }
+        if !appending && TaskWire.localAgents.contains(agent) { return true }
         return canAssignInboxTask(to: agent, inventory: inventory)
     }
 
@@ -925,7 +934,9 @@ struct ComposerSheet: View {
                         title: title,
                         request: request,
                         projectPath: projectPath.isEmpty ? nil : projectPath,
-                        dispatch: autoDispatch.overrideForAutoRun(hasProject: !projectPath.isEmpty),
+                        dispatch: planner != "agy-cli" && !projectPath.isEmpty ? autoDispatch :
+                            autoDispatch.overrideForAutoRun(hasProject: !projectPath.isEmpty),
+                        planner: planner == "agy-cli" ? nil : planner,
                         checkCommand: projectPath.isEmpty ? [] : checkMode.arguments(checkCommand),
                         checkMode: projectPath.isEmpty ? .auto : checkMode,
                         workDirOverride: workDirOverride, previewOptions: previewOptions,
@@ -988,13 +999,13 @@ struct AutoDispatchSettings: View {
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: Space.s) {
-                HStack(spacing: Space.m) {
+                FlowLayout(spacing: Space.m) {
                     Text("编码助手")
-                    ForEach(DispatchWire.autoDefaults.agents, id: \.self) { agent in
+                    ForEach(TaskWire.localAgents, id: \.self) { agent in
                         Toggle(RoleStyle.name(agent), isOn: Binding(
                             get: { dispatch.agents.contains(agent) },
                             set: { enabled in
-                                dispatch.agents = DispatchWire.autoDefaults.agents.filter {
+                                dispatch.agents = TaskWire.localAgents.filter {
                                     $0 == agent ? enabled : dispatch.agents.contains($0)
                                 }
                             }
@@ -1004,7 +1015,7 @@ struct AutoDispatchSettings: View {
                 .toggleStyle(.checkbox)
                 Stepper("最多拆成 \(dispatch.maxTasks) 个编码子任务", value: $dispatch.maxTasks, in: 1...8)
                     .fixedSize()
-                Text("规划和汇报由 AGY CLI 负责，只有编码子任务计入上限。")
+                Text("只有编码子任务计入上限。桌面助手需提前在「代理与服务」中连接。")
                     .font(Typo.caption)
                     .foregroundStyle(.secondary)
             }

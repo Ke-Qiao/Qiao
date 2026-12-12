@@ -176,6 +176,7 @@ pub(super) enum Operation {
         dep_mode: Option<String>,
     },
     SubmitAuto {
+        planner: Option<String>,
         request: String,
         project: Option<PathBuf>,
         dispatch: Option<Dispatch>,
@@ -752,6 +753,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             )?)?
         }
         Operation::SubmitAuto {
+            planner,
             request,
             project,
             dispatch,
@@ -763,7 +765,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             depends_on_run,
             dep_mode,
         } => {
-            let mut pipeline = crate::templates::auto(project.is_some())?;
+            let mut pipeline = crate::templates::auto_with_planner(project.is_some(), planner.as_deref())?;
             if let Some(dispatch) = dispatch {
                 let limits = pipeline
                     .nodes

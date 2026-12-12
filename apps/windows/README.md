@@ -11,6 +11,12 @@
 
 设置和运行记录保存在 `%LOCALAPPDATA%\Qiao\Desktop`。主页的最近会话来自该运行库，不导入外部助手的聊天记录。运行目录包含项目副本、日志和补丁，可在「设置 → 会话发现」中打开。
 
+## 桌面助手自动接单
+
+正常退出旧版后，再启动验收目录的 `Qiao.Desktop.exe`。打开「设置 → 助手 → 桌面接单」配置 AGY 桌面，重启 Antigravity App 后刷新状态。依次测试接单、浏览器和桌面操作。新建运行时点「桌面助手」选择接单方，或在「验证选项」单独指定浏览器验收助手。使用真实助手会消耗宿主额度。
+
+详见[接单与验收指南](../../docs/desktop-agents.md)，发布包内也有同一份 `Desktop-Agents.md`。Codex 和 Claude 需要额外的触发器。
+
 ## 从源码构建
 
 需要 Windows x64、.NET 8 SDK、Rust 工具链和 Git。从仓库根目录运行以下 PowerShell 命令。
@@ -24,7 +30,35 @@
 
 `-Acceptance` 单独发布到 `dist\Acceptance` 和 `dist\Qiao-Windows-x64-Acceptance.zip`，避免覆盖日常使用的程序。
 
-`-Test` 会运行 Windows 可用的 Rust 组件测试、离屏 WPF 界面检查和端到端测试。后者使用临时项目、真实 Git 和 Rust CLI、本地模拟助手以及只监听回环地址的测试控制端，验证规划、并行修改、检查、取消、保存、配对、心跳和任务回传。测试不调用在线模型。
+`-Test` 会运行 Windows 可用的 Rust 组件测试、离屏 WPF 界面检查和端到端测试。后者使用临时项目、真实 Git 和 Rust CLI、本地模拟助手以及只监听回环地址的测试控制端，验证规划、并行修改、检查、取消、保存、配对、心跳和任务回传。桌面接单测试覆盖模拟 agentapi、真实 MCP stdio、重复领取、断开重连、返工、网页和窗口验收。测试不调用在线模型。
+
+## 无界面测试
+
+只测试任务引擎和接单协议时，在仓库根目录执行以下命令。需要 Windows x64、.NET 8 SDK、Rust 和 Git。测试使用临时项目，模拟厂商的助手和 AGY 的 `agentapi`，并运行真实的 Qiao、Git、MCP 和本机 HTTP 服务。它不创建 WPF 窗口，不调用 Computer Use 或在线模型。HTTP 测试只验证页面协议和验证码，无法证明宿主的内置浏览器能操作页面。
+
+~~~powershell
+cargo build --locked --release -p qiao
+dotnet build .\apps\windows\Tests\Qiao.Tests.csproj -c Release "-p:RestoreConfigFile=$PWD\apps\windows\NuGet.Config" -p:PreviewOnly=false
+dotnet .\apps\windows\Tests\bin\Release\net8.0-windows\Qiao.Tests.dll --headless
+~~~
+
+安装 Node.js 24 和 Codex 后，还可以在临时用户目录中运行 Codex App Server。第一条 Node 命令直接验证 MCP 工具，后面三种情况用回环地址上的模拟模型测试授权行为。脚本模拟触发器投递通知，不访问真实 Dot。临时授权只作用于该测试进程，用户的 Codex 配置保持原样。
+
+~~~powershell
+$helper = (Resolve-Path .\target\release\qiao.exe).Path
+$codex = (Get-Command codex.exe).Source
+node .\scripts\test-codex-host.mjs $helper $codex
+foreach ($mode in 'default', 'claim', 'both') {
+    node .\scripts\test-codex-host.mjs $helper $codex $mode
+    if ($LASTEXITCODE) { throw "Codex test failed ($mode)" }
+}
+~~~
+
+| 模式 | 预期行为 |
+| --- | --- |
+| `default` | 领取时请求授权。测试拒绝交互，Qiao 不得显示成功。 |
+| `claim` | 已授权领取，交付时仍请求授权。拒绝后不得产生成功回执。 |
+| `both` | 仅预先允许领取和交付，自动完成通知匹配、领取与验证码回传。 |
 
 ## 仅预览界面
 

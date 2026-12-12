@@ -16,12 +16,15 @@ fn main() -> anyhow::Result<()> {
     }
     #[derive(Subcommand)]
     enum Action {
+        /// Connect a desktop agent to the private local task queue.
+        App(qiao::app::Options),
         #[command(subcommand)]
         Worker(qiao::worker::CommandLine),
         /// Run one local desktop request over stdin/stdout (JSON Lines).
         Desktop,
     }
     match Cli::parse().action {
+        Action::App(options) => options.run()?,
         Action::Worker(cmd) => {
             let streams = cmd.streams_stdout();
             let value = cmd.run()?;

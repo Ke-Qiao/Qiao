@@ -7,6 +7,8 @@ internal sealed partial class Desktop
     void Launch()
     {
         var r=Draft;
+        if(Page=="主页") r.Mode="自主编排";
+        bool hasCode=r.Project!="" && (r.Mode!="自定义编排" || r.Steps.Any(s=>s.Role=="编码"));
         string validation()
         {
             if(string.IsNullOrWhiteSpace(r.Goal))return "请先描述希望完成的事情。";
@@ -19,17 +21,24 @@ internal sealed partial class Desktop
                 if(r.Steps.GroupBy(s=>s.Stage).Any(g=>g.Count()>3))return "每个阶段最多 3 个并行节点。";
                 if(r.Steps.Any(s=>!Tools.ContainsKey(s.Agent)))return "部分节点的助手不可用，请在节点属性中重新选择。";
             }
-            else if(!Tools.ContainsKey(r.Planner))return "请选择已安装的助手。";
+            else if(!Tools.ContainsKey(r.Planner))return Text.IsDesktop(r.Planner)
+                ? Text.Name(r.Planner)+" 未连接，请到「设置 → 助手」检查接单服务。":"请选择已安装的助手。";
             else if(r.Mode=="自主编排"&&r.Project!=""&&(r.Agents.Count==0||r.Agents.Any(id=>!Tools.ContainsKey(id))))
                 return "请在派发设置中选择已安装的编码助手。";
             if(r.Project!=""&&checkMode=="自定义命令"&&r.Check.Trim()=="")return "请填写检查命令或选择自动检查。";
+            if(hasCode&&r.BrowserAgent!="")
+            {
+                if(!Text.IsDesktop(r.BrowserAgent)||!Tools.ContainsKey(r.BrowserAgent))return "请先连接用于浏览器验收的桌面助手。";
+                if(string.IsNullOrWhiteSpace(r.BrowserTask))return "请在验证选项中填写浏览器验收要求。";
+            }
             return "";
         }
-        if(Page=="主页") r.Mode="自主编排";
         if(r.Planner=="") r.Planner=Preferred;
         launchError=validation();
         if(launchError!=""){RenderBody();return;}
         if (checkMode=="自动检查"||r.Project=="")r.Check="";
+        if(!hasCode)r.BrowserAgent="";
+        if(r.BrowserAgent=="")r.BrowserTask="";
         if(r.Mode=="自主编排")r.Steps.Clear();
         else if(r.Mode=="单项任务")
             r.Steps=[new Step {Stage=1,Title=r.Project==""?"文本任务":"实现",Role=r.Project==""?"文本":"编码",Agent=r.Planner}];
@@ -41,7 +50,7 @@ internal sealed partial class Desktop
             Pref.Projects=Pref.Projects.Take(25).ToList();
             if(!preview)store.Save();
         }
-        Draft=new() {Planner=Preferred,Agents=Text.Agents.Where(Tools.ContainsKey).ToList()};
+        Draft=new() {Planner=Preferred,Agents=DefaultAgents.ToList()};
         checkMode="自动检查"; dispatchOpen=false; moreChecks=false; editing=null;
         query="";filter="全部";
         store.Runs.Insert(0,r);
@@ -58,6 +67,7 @@ internal sealed partial class Desktop
                     r.Steps.Add(new() { Stage=4,Agent=r.Planner,Title="汇报",Role="汇报" });
                 }
             }
+            Engine.AddBrowserStep(r);
             r.Status="预览";
             r.Events.Add(new(DateTime.Now,"流程预览 · 未执行任务，未访问项目文件。"));
             OpenRun(r); return;

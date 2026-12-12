@@ -12,6 +12,8 @@ internal sealed class Preferences
     public bool Discover { get; set; } = true;
     public bool OpenLast { get; set; }
     public string Planner { get; set; } = "";
+    public string AgyProjectId { get; set; } = "";
+    public List<string> DesktopHosts { get; set; } = [];
     public string RelayAddr { get; set; } = "";
     public string WorkerName { get; set; } = "";
     public Dictionary<string, string> Binaries { get; set; } = [];
@@ -27,11 +29,15 @@ internal sealed class Step
     public string Agent { get; set; } = "codex";
     public string Instruction { get; set; } = "";
     public string Model { get; set; } = "";
+    public string ConversationKey { get; set; } = "";
+    public bool RequireBrowser { get; set; }
+    public bool RequireComputerUse { get; set; }
     public string Status { get; set; } = "等待中";
     public string Answer { get; set; } = "";
     public long Tokens { get; set; }
     public Step Draft() => new() { Stage = Stage, Role = Role, Title = Title,
-        Agent = Agent, Instruction = Instruction, Model = Model };
+        Agent = Agent, Instruction = Instruction, Model = Model, RequireBrowser = RequireBrowser,
+        RequireComputerUse = RequireComputerUse };
 }
 
 internal sealed record Entry(DateTime At, string Message);
@@ -47,6 +53,9 @@ internal sealed class Run
     public List<string> Agents { get; set; } = [];
     public int Limit { get; set; } = 3;
     public string Check { get; set; } = "";
+    public string BrowserAgent { get; set; } = "";
+    public string BrowserTask { get; set; } = "";
+    public string RevisionOf { get; set; } = "";
     public string Status { get; set; } = "等待中";
     public bool Archived { get; set; }
     public bool Pinned { get; set; }
@@ -63,10 +72,14 @@ internal sealed class Run
 
 internal static class Text
 {
-    public static readonly string[] Agents = ["agy-cli", "claude", "codex"];
+    public static readonly string[] CliAgents = ["agy-cli", "claude", "codex"];
+    public static readonly string[] DesktopAgents = ["agy-app", "codex-app", "claude-app"];
+    public static readonly string[] Agents = [..CliAgents, ..DesktopAgents];
+    public static bool IsDesktop(string id) => DesktopAgents.Contains(id);
     public static string Name(string id) => id switch
     {
         "codex" => "Codex", "agy-cli" => "AGY CLI", "claude" => "Claude",
+        "agy-app" => "AGY 桌面", "codex-app" => "Codex 桌面", "claude-app" => "Claude 桌面",
         "git" => "Git", "check" => "集成检查", _ => id
     };
     public static string Short(string s, int n)

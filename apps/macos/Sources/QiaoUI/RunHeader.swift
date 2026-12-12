@@ -347,7 +347,7 @@ struct RunHeader: View {
             })
         case "idle", "released", "completed":
             if snapshot.status != "completed",
-               snapshot.tasks.contains(where: { ($0.isNative || $0.isIntegrator) && $0.status == "queued" }) {
+               snapshot.tasks.contains(where: { ($0.isLocalAgent || $0.isIntegrator) && $0.status == "queued" }) {
                 alerts.append(Attention(id: "driver", symbol: "pause.circle", tint: .secondary,
                                         text: "启动后台执行器后，待处理的本地任务将开始运行。", actionTitle: store.savedRunConfig == nil ? "启动" : "恢复") {
                     if store.savedRunConfig == nil { ui.startingRun = run }

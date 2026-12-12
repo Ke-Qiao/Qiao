@@ -96,6 +96,11 @@ impl ConflictResolver {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
+    /// A desktop task must return an account of the actual browser interaction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_browser: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_computer_use: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_conflict: Option<ConflictResolver>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -489,7 +494,7 @@ impl Pipeline {
                     let w_svc = resolve_service_or_external_default(worker_id, registry)?;
                     // Text-first MCP services can still plan without a project. An explicit
                     // MCP coding assignment is checked against the pinned base at publication.
-                    let defaults_to_code = w_svc.adapter.transport == TransportKind::NativeCli
+                    let defaults_to_code = matches!(w_svc.adapter.transport, TransportKind::NativeCli | TransportKind::DesktopApp)
                         || !w_svc.capability.supported_roles.contains(&TaskRole::Plan);
                     if defaults_to_code
                         && w_svc
@@ -660,6 +665,11 @@ impl Pipeline {
 
             let svc = load_effective(&node.agent)?;
             let (role, output) = infer_role_and_output(&svc, node.role, node.dispatch.is_some())?;
+            let desktop = svc.adapter.transport == TransportKind::DesktopApp;
+            ensure!(!desktop || node.runs_on.as_ref().is_none_or(Placement::is_unconstrained),
+                "desktop assistants must run on the local host");
+            ensure!(!(node.require_browser || node.require_computer_use) || (desktop && matches!(role, TaskRole::Report | TaskRole::Code)),
+                "require_browser and require_computer_use need a desktop report or coding node");
             crate::contract_gate::validate_node(node, role)?;
             crate::write_scope::validate_node_scopes(
                 &node.expected_write_paths,
@@ -1066,6 +1076,15 @@ impl Inbox {
             .cloned())
     }
 
+    pub fn desktop_requirements(&self, id: i64) -> Result<(bool, bool)> {
+        let Some(template) = self.pipeline_template()? else {
+            return Ok((false, false));
+        };
+        Ok(self.task_template_node(&template, id)?.map_or((false, false), |node| {
+            (node.require_browser, node.require_computer_use)
+        }))
+    }
+
     pub fn task_node_timeouts(&self, id: i64) -> Result<(Option<u64>, Option<u64>)> {
         let Some(template) = self.pipeline_template()? else {
             return Ok((None, None));
@@ -1199,6 +1218,44 @@ mod tests {
     use super::*;
     fn flow(nodes: serde_json::Value) -> Pipeline {
         serde_json::from_value(json!({"nodes":nodes})).unwrap()
+    }
+
+    #[test]
+    fn desktop_nodes_are_local_host_managed_and_not_manual_mcp_claims() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for agent in qiao_protocol::DESKTOP_AGENT_IDS {
+            let mut db = Inbox::open(&tmp.path().join(agent))?;
+            let mut plan = flow(json!([{"id":"verify","agent":agent,"role":"report",
+                "instruction":"Inspect the test page","require_browser":true,"require_computer_use":true}]));
+            plan.worker_pool = Some(WorkerPoolPolicy::Auto);
+            plan.default_model = Some("cli-only-default".into());
+            plan.validate()?;
+            assert!(!plan.requires_project());
+            let id = db.submit_pipeline(&plan, "test", None)?["verify"];
+            db.set_model_policy(true)?;
+            assert_eq!(db.desktop_requirements(id)?, (true, true));
+            assert_eq!(db.ready_local_attempts()?, vec![(id, agent.to_owned(), 1)]);
+            assert!(db.ready_remote_eligible_attempts()?.is_empty());
+            assert!(db.external_ready_attempts()?.is_empty());
+            let task = db.claim_attempt(agent, id, 1)?.unwrap();
+            let token = task.token.unwrap();
+            assert_eq!(db.claimed_model(id, &token)?, None);
+            db.record_activity(id, &token, &qiao_protocol::activity::Observation {
+                kind: qiao_protocol::activity::ActivityKind::Message,
+                detail: Some("claimed".to_owned()), usage: None, tool_name: None,
+            })?;
+            db.finish(id, &token, "test result")?;
+            assert!(db.ready_local_attempts()?.is_empty());
+            plan.nodes[0].model = Some("unsupported".into());
+            assert!(plan.validate().is_err());
+            plan.nodes[0].model = None;
+            plan.nodes[0].runs_on = Some(serde_json::from_value(json!({"node":"remote"}))?);
+            assert!(plan.validate().is_err());
+            plan.nodes[0].runs_on = None;
+            plan.nodes[0].agent = "codex".into();
+            assert!(plan.validate().is_err());
+        }
+        Ok(())
     }
 
     #[test]

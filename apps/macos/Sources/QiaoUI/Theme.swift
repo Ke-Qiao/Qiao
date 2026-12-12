@@ -89,9 +89,9 @@ enum Tint {
 enum RoleStyle {
     static func tint(_ agent: String) -> Color {
         switch agent {
-        case "agy", "agy-cli": return .indigo
-        case "claude", "claude-desktop": return .orange
-        case "codex", "codex-mcp": return .teal
+        case "agy", "agy-cli", "agy-app": return .indigo
+        case "claude", "claude-desktop", "claude-app": return .orange
+        case "codex", "codex-mcp", "codex-app": return .teal
         case "cursor", "cursor-cli": return .cyan
         case "gemini-cli": return .blue
         case "opencode": return .mint
@@ -109,7 +109,7 @@ enum RoleStyle {
         switch agent {
         case "agy", "agy-cli": return "sparkle"
         case "claude": return "chevron.left.forwardslash.chevron.right"
-        case "claude-desktop": return "desktopcomputer"
+        case "agy-app", "codex-app", "claude-app", "claude-desktop": return "desktopcomputer"
         case "codex": return "terminal"
         case "codex-mcp": return "cable.connector"
         case "cursor": return "cursorarrow.rays"
@@ -130,6 +130,9 @@ enum RoleStyle {
     static func name(_ agent: String) -> String {
         switch agent {
         case "agy-cli": return "AGY CLI"
+        case "agy-app": return "AGY 桌面"
+        case "codex-app": return "Codex 桌面"
+        case "claude-app": return "Claude 桌面"
         case "agy": return "AGY"
         case "claude": return "Claude"
         case "claude-desktop": return "Claude Desktop"
@@ -294,7 +297,7 @@ extension WorkbenchStore {
 
     /// Native and integrator tasks only advance while the driver is alive; MCP tasks do not.
     func isStalledByDriver(_ task: TaskWire) -> Bool {
-        isDriverHalted && task.status == "claimed" && (task.isNative || task.isIntegrator)
+        isDriverHalted && task.status == "claimed" && (task.isLocalAgent || task.isIntegrator)
     }
 
     /// Live driver state for the selected run, folded into the persisted sidebar reasons.

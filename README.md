@@ -10,6 +10,12 @@
 
 Qiao 可以在普通文件夹或 Git 仓库上工作。默认由 Antigravity CLI（AGY）规划，按任务选择 Codex 或其他获准的 Agent 实现。Qiao 在隔离副本中合并并检查改动，AGY 给出人话总结和专业技术报告。三个 CLI 共用同一执行器，都可以规划、派工、编码、审查或汇报。编译、派单和测试都可在没有 hcom 和 Magpie 服务的环境中进行。
 
+## 在 Qiao 直接派给桌面助手
+
+首次连接支持 Sidecars 的 Antigravity App 后，选择「AGY 桌面」即可让 Qiao 自动开启对话、交付任务并收回结果。无需在宿主再发一次领取消息。可让桌面助手负责整项工作，也可保留 CLI 编码，在合并后单独安排浏览器验收。工具可用性和授权由宿主管理。Codex 和 Claude 桌面接单目前需要另配触发器。
+
+[首次连接、接单测试与返工](docs/desktop-agents.md) · [桌面编码及浏览器验收模板](examples/agy-app.json) · [可选的 Codex 事件服务](plugins/qiao-events/README.md)
+
 ## 构建
 
 需要 Rust、Cargo 和 Git。首发目标为 macOS。原生模型任务使用操作者已配置的 CLI 和额度，自动化测试只使用本地测试进程和临时仓库。

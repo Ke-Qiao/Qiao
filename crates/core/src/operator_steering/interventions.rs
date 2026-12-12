@@ -58,7 +58,7 @@ impl TakeoverTarget<'_> {
         ensure!(
             matches!(
                 svc.adapter.transport,
-                TransportKind::NativeCli
+                TransportKind::NativeCli | TransportKind::DesktopApp
                     | TransportKind::McpStdio
                     | TransportKind::McpStreamableHttp
             ) && svc

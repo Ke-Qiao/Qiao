@@ -123,6 +123,35 @@ struct PipelineTemplateStoreTests {
         #expect(PipelinePresets.teamPipeline.nodes.last?.role == "report")
     }
 
+    @Test("Desktop jobs keep their evidence requirements and use only a local driver")
+    func desktopTasksAndCapabilities() throws {
+        #expect(TaskWire.adapterKind(for: "agy") == "mcp")
+        #expect(TaskWire.adapterKind(for: "agy-cli") == "native")
+        for agent in TaskWire.desktopAgents {
+            #expect(TaskWire.adapterKind(for: agent) == "desktop_app")
+            let node = PipelineNodeWire(id: "verify", agent: agent, instruction: "Test", role: "report",
+                                        requireBrowser: true, requireComputerUse: true)
+            let pipeline = PipelineWire(nodes: [node])
+            let data = try JSONEncoder().encode(pipeline)
+            let text = String(decoding: data, as: UTF8.self)
+            #expect(text.contains("require_browser") && text.contains("require_computer_use"))
+            #expect(try JSONDecoder().decode(PipelineWire.self, from: data) == pipeline)
+            #expect(pipeline.needsDriver && !pipeline.requiresProject)
+            #expect(try PipelineDraftAnalyzer.validateStructure(pipeline).get() == 1)
+            let code = PipelineWire(nodes: [PipelineNodeWire(id: "edit", agent: agent, instruction: "Code")])
+            #expect(code.needsDriver && code.requiresProject)
+            var invalid = pipeline
+            invalid.nodes[0].runsOn = PlacementWire(node: "remote")
+            #expect((try? PipelineDraftAnalyzer.validateStructure(invalid).get()) == nil)
+            invalid = pipeline
+            invalid.nodes[0].model = "cli-only"
+            #expect((try? PipelineDraftAnalyzer.validateStructure(invalid).get()) == nil)
+            invalid = pipeline
+            invalid.nodes[0].agent = "codex"
+            #expect((try? PipelineDraftAnalyzer.validateStructure(invalid).get()) == nil)
+        }
+    }
+
     @Test("AGY handoff targets a run, task and attempt without changing legacy run bindings")
     @MainActor
     func agyCodingHandoffUsesManagedRunOrExplicitBinding() throws {

@@ -68,6 +68,8 @@ public struct DispatchWire: Codable, Sendable, Equatable, Hashable {
 }
 
 public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
+    public var requireBrowser: Bool?
+    public var requireComputerUse: Bool?
     public var id: String
     public var agent: String
     public var instruction: String
@@ -93,6 +95,8 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, agent, instruction, needs, dispatch, role, model, checks
+        case requireBrowser = "require_browser"
+        case requireComputerUse = "require_computer_use"
         case reasoningEffort = "reasoning_effort"
         case allowTakeover = "allow_takeover"
         case onConflict = "on_conflict"
@@ -121,8 +125,12 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         lockCreatedPaths: Bool? = nil,
         verifyRedCheck: [String]? = nil,
         runsOn: PlacementWire? = nil,
-        redispatchPolicy: RedispatchPolicyWire? = nil
+        redispatchPolicy: RedispatchPolicyWire? = nil,
+        requireBrowser: Bool? = nil,
+        requireComputerUse: Bool? = nil
     ) {
+        self.requireBrowser = requireBrowser
+        self.requireComputerUse = requireComputerUse
         self.id = id
         self.agent = agent
         self.instruction = instruction
@@ -161,10 +169,12 @@ public struct PipelineNodeWire: Codable, Sendable, Equatable, Hashable {
         verifyRedCheck = try c.decodeIfPresent([String].self, forKey: .verifyRedCheck)
         runsOn = try c.decodeIfPresent(PlacementWire.self, forKey: .runsOn)
         redispatchPolicy = try c.decodeIfPresent(RedispatchPolicyWire.self, forKey: .redispatchPolicy)
+        requireBrowser = try c.decodeIfPresent(Bool.self, forKey: .requireBrowser)
+        requireComputerUse = try c.decodeIfPresent(Bool.self, forKey: .requireComputerUse)
     }
 
     public var isCodingRole: Bool {
-        role.map { $0 == "code" } ?? (dispatch == nil && TaskWire.nativeAgents.contains(agent))
+        role.map { $0 == "code" } ?? (dispatch == nil && TaskWire.localAgents.contains(agent))
     }
 }
 
@@ -260,14 +270,14 @@ public struct PipelineWire: Codable, Sendable, Equatable, Hashable {
                 return true
             }
             if let dispatch = node.dispatch {
-                return dispatch.agents.contains { TaskWire.nativeAgents.contains($0) }
+                return dispatch.agents.contains { TaskWire.localAgents.contains($0) }
             }
             return false
         }
     }
 
     public var needsDriver: Bool {
-        hasIntegrator || nodes.contains { TaskWire.nativeAgents.contains($0.agent) || $0.dispatch?.agents.contains(where: TaskWire.nativeAgents.contains) == true }
+        hasIntegrator || nodes.contains { TaskWire.localAgents.contains($0.agent) || $0.dispatch?.agents.contains(where: TaskWire.localAgents.contains) == true }
     }
 
     public var hasIntegrator: Bool {
@@ -418,11 +428,15 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 
     public static let nativeAgents = ["codex", "claude", "agy-cli"]
+    public static let desktopAgents = ["agy-app", "codex-app", "claude-app"]
+    public static let localAgents = nativeAgents + desktopAgents
+    public var isDesktop: Bool { Self.desktopAgents.contains(agent) }
+    public var isLocalAgent: Bool { isNative || isDesktop }
 
     public var isNative: Bool { Self.nativeAgents.contains(agent) }
 
     public var isCodingRole: Bool {
-        role.map { $0 == "code" } ?? isNative
+        role.map { $0 == "code" } ?? isLocalAgent
     }
 
     public var isNativeCodingRole: Bool { isNative && isCodingRole }
@@ -446,6 +460,7 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
     public static func adapterKind(for agent: String) -> String {
         switch agent {
         case let agent where nativeAgents.contains(agent): return "native"
+        case let agent where desktopAgents.contains(agent): return "desktop_app"
         case "integrator": return "builtin"
         case "aider": return "discovery_only"
         default: return "mcp"

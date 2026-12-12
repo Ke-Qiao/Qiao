@@ -167,11 +167,12 @@ private struct SubmitOpPayload: Encodable, Sendable {
     var request: String
     let project: String?
     var dispatch: DispatchWire?
+    var planner: String?
     var contextCapsule: ContextCapsuleWire?
     var disablePlaybook: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case op, pipeline, request, project, dispatch, contextCapsule = "context_capsule", disablePlaybook = "disable_playbook"
+        case op, pipeline, request, project, dispatch, planner, contextCapsule = "context_capsule", disablePlaybook = "disable_playbook"
     }
 }
 
@@ -944,10 +945,12 @@ public actor QiaoIPCClient {
     public func submitAuto(
         request: String,
         projectPath: String?, dispatch: DispatchWire? = nil,
+        planner: String? = nil,
         contextCapsule: ContextCapsuleWire? = nil, disablePlaybook: Bool = false
     ) async throws -> [String: Int64] {
         do {
             return try await submit(SubmitOpPayload(op: "submit_auto", request: request, project: projectPath, dispatch: dispatch,
+                                                    planner: planner,
                                                     contextCapsule: contextCapsule, disablePlaybook: disablePlaybook ? true : nil))
         } catch let error as QiaoAPIError where dispatch != nil && error.code == "invalid_request"
             && (error.isUnsupportedOperation || error.message.hasPrefix("unknown field `dispatch`")) {

@@ -90,7 +90,7 @@ pub const DEFAULT_CONCURRENCY: u32 = 2;
 
 fn local_service_predicate(conn: &Connection) -> Result<&'static str> {
     Ok(if has_task_contracts(conn)? {
-        "COALESCE((SELECT json_extract(adapter_json,'$.transport') IN ('native_cli','builtin')
+        "COALESCE((SELECT json_extract(adapter_json,'$.transport') IN ('native_cli','desktop_app','builtin')
                    FROM qiao_run_services WHERE service_id=t.agent), t.agent IN ('codex','claude','integrator'))"
     } else {
         "t.agent IN ('codex','claude','integrator')"
@@ -266,6 +266,9 @@ enum DirectClaim {
 }
 
 fn remote_ready_check(conn: &Connection, agent: &str, id: i64, attempt: u32) -> Result<bool> {
+    if !qiao_protocol::NATIVE_AGENT_IDS.contains(&agent) {
+        return Ok(false);
+    }
     let local = local_service_predicate(conn)?;
     let model_ready = model_ready_predicate(conn)?;
     let attempt_expr = current_attempt_expr(conn)?;
@@ -513,7 +516,9 @@ impl Inbox {
             crate::state_machine::ensure_run_meta_and_default_policy(&tx)?;
             let standalone_agy = agent == "agy-cli" && self.service_adapter(agent)?
                 .is_none_or(|adapter| adapter.transport == crate::contracts::TransportKind::NativeCli);
-            let role = standalone_agy.then_some(crate::contracts::TaskRole::Report);
+            let desktop = qiao_protocol::DESKTOP_AGENT_IDS.contains(&agent)
+                && self.service_adapter(agent)?.is_none_or(|a| a.transport == crate::contracts::TransportKind::DesktopApp);
+            let role = (standalone_agy || desktop).then_some(crate::contracts::TaskRole::Report);
             crate::state_machine::ensure_default_service_and_contract_in_tx(
                 &tx, task.id, None, agent, role, false, false, None,
             )?;
@@ -635,7 +640,7 @@ impl Inbox {
                     AND c.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=f.id)))
                 AND EXISTS(SELECT 1 FROM inbox_tasks t
                 JOIN qiao_run_services s ON s.service_id=t.agent
-                WHERE json_extract(s.adapter_json,'$.transport') NOT IN ('builtin','native_cli')
+                WHERE json_extract(s.adapter_json,'$.transport') NOT IN ('builtin','native_cli','desktop_app')
                 AND (t.status='claimed' OR (t.status='queued' AND {DEPENDENCIES_READY}
                 AND NOT EXISTS(SELECT 1 FROM qiao_awaiting_model WHERE task_id=t.id))))"
             ),
@@ -692,7 +697,7 @@ impl Inbox {
             .prepare(&format!(
                 "SELECT t.id, t.agent, {attempt}
                  FROM inbox_tasks t
-                 WHERE t.status='queued' AND {local} AND t.agent<>'integrator'
+                 WHERE t.status='queued' AND {local} AND t.agent IN ('codex','claude','agy-cli')
                    AND {DEPENDENCIES_READY} AND {model_ready} AND {due}
                  ORDER BY t.id"
             ))?
@@ -1764,6 +1769,23 @@ mod tests {
         let view = Inbox::open_read_only(&path)?;
         assert_eq!(view.list()?.len(), 1);
         assert!(view.enqueue("codex", "write").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_desktop_reports_run_locally_but_legacy_aliases_remain_manual() -> Result<()> {
+        use crate::contracts::{TaskRole, default_custom_mcp_service};
+        let tmp = tempfile::tempdir()?;
+        let fresh = Inbox::open(&tmp.path().join("fresh"))?;
+        let id = fresh.enqueue("agy-app", "summary")?.id;
+        assert_eq!(fresh.task_contract(id)?.required_role, TaskRole::Report);
+        assert!(fresh.has_ready_task("agy-app")?);
+        let mut legacy = Inbox::open(&tmp.path().join("legacy"))?;
+        let custom = default_custom_mcp_service("agy-app");
+        legacy.register_run_service(&custom, &custom.default_grant)?;
+        let id = legacy.enqueue("agy-app", "older inbox")?.id;
+        assert!(legacy.ready_local_attempts()?.is_empty());
+        assert_eq!(legacy.external_ready_attempts()?, vec![(id, "agy-app".into(), 1)]);
         Ok(())
     }
 

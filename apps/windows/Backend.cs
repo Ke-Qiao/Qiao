@@ -33,15 +33,18 @@ internal sealed record WorkerStandbyEvent(
     bool RelayUnavailable = false,
     string Message = "");
 
+internal sealed record DesktopHost(bool Ready, bool Sidecar, bool Mcp, bool Waiting, bool Events, string Error);
+
 internal sealed class Backend(Preferences settings, string executable)
 {
     public string FileName => executable;
     public Dictionary<string, string> Tools { get; private set; } = [];
+    public Dictionary<string, DesktopHost> Hosts { get; } = [];
     public string Version { get; private set; } = "";
     public string Error { get; private set; } = "";
     public bool WorkerPaired { get; private set; }
-    public string Preferred => Tools.ContainsKey(settings.Planner) ? settings.Planner :
-        Text.Agents.FirstOrDefault(Tools.ContainsKey) ?? "codex";
+    public string Preferred => Text.IsDesktop(settings.Planner) || Tools.ContainsKey(settings.Planner) ? settings.Planner :
+        Text.CliAgents.FirstOrDefault(Tools.ContainsKey) ?? "codex";
     static readonly UTF8Encoding Utf8 = new(false);
     static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -114,11 +117,24 @@ internal sealed class Backend(Preferences settings, string executable)
             var inventory = await Request(new { op = "inventory" }, stop.Token);
             Tools = inventory.GetProperty("agents").EnumerateArray()
                 .Where(a => a.Prop("executable") != "").ToDictionary(a => a.Prop("id"), a => a.Prop("executable"));
+            Hosts.Clear();
+            if (inventory.TryGetProperty("desktop_agents", out var hosts))
+                foreach (var row in hosts.EnumerateArray())
+                {
+                    var id = row.Prop("id");
+                    if (!Text.IsDesktop(id)) continue;
+                    var host = new DesktopHost(OptBool(row,"ready"), OptBool(row,"sidecar"),
+                        OptBool(row,"mcp"), OptBool(row,"waiting"), OptBool(row,"events"), row.Prop("error"));
+                    Hosts[id] = host;
+                    // A scheduled MCP client can be between polls. AGY must have a live sidecar.
+                    if (host.Ready || (id!="agy-app" && host.Error=="" && settings.DesktopHosts.Contains(id)))
+                        Tools[id] = host.Ready ? "已连接" : "等待定时接单";
+                }
             Version = inventory.Prop("version");
             WorkerPaired = OptBool(inventory,"worker_paired");
             Error = "";
         }
-        catch (Exception ex) { Tools.Clear(); Version = ""; WorkerPaired=false; Error = ex.Message; }
+        catch (Exception ex) { Tools.Clear(); Hosts.Clear(); Version = ""; WorkerPaired=false; Error = ex.Message; }
     }
 
     ProcessStartInfo Start(params string[] args)
@@ -134,7 +150,7 @@ internal sealed class Backend(Preferences settings, string executable)
             git = FindGit();
         if (!string.IsNullOrEmpty(git) && File.Exists(git))
             info.Environment["PATH"] = Path.GetDirectoryName(git) + ";" + info.Environment["PATH"];
-        foreach (var agent in Text.Agents)
+        foreach (var agent in Text.CliAgents)
         {
             var key = "QIAO_" + agent.Split('-')[0].ToUpperInvariant() + "_BIN";
             if (settings.Binaries.TryGetValue(agent, out var bin) && Path.IsPathFullyQualified(bin))
@@ -149,20 +165,28 @@ internal sealed class Backend(Preferences settings, string executable)
     static IEnumerable<string> PathDirs() => (Environment.GetEnvironmentVariable("PATH") ?? "")
         .Split(';').Select(x => x.Trim('"')).Where(Path.IsPathFullyQualified);
 
-    public async Task<JsonElement> Request(object data, CancellationToken token, Action<JsonElement>? activity = null)
+    public async Task<JsonElement> Request(object data, CancellationToken token, Action<JsonElement>? activity = null,
+        bool graceful = false)
     {
         token.ThrowIfCancellationRequested();
         using var process = Process.Start(Start("desktop")) ?? throw new IOException("无法启动 qiao.exe");
         var errors = process.StandardError.ReadToEndAsync();
-        using var cancel = token.Register(() => Stop(process));
+        using var immediate = graceful ? default : token.Register(() => Stop(process));
         try
         {
             await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(data, Json));
+            using var cancel = !graceful ? default : token.Register(() => {
+                // Let the dispatcher revoke and erase the request before exiting.
+                try { process.StandardInput.Close(); }
+                catch (Exception ex) when (ex is IOException or InvalidOperationException) { Stop(process); }
+                _ = Task.Delay(3000).ContinueWith(_ => Stop(process), TaskScheduler.Default);
+            });
             JsonElement? result = null;
             while (await process.StandardOutput.ReadLineAsync() is { } line)
             {
                 using var doc = JsonDocument.Parse(line);
                 var row = doc.RootElement;
+                if (token.IsCancellationRequested && graceful) continue;
                 if (row.TryGetProperty("activity", out var e)) activity?.Invoke(e);
                 if (row.TryGetProperty("error", out var err)) throw new InvalidOperationException(err.ToString());
                 if (row.TryGetProperty("result", out var value)) result = value.Clone();

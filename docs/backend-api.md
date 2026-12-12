@@ -40,7 +40,7 @@
 | `sessions` | 无 | 当前数据库上已经连接的 MCP 客户端、角色及连接时间。客户端名称来自握手 |
 | `validate` | `pipeline` | 检查图中的依赖、环和集成节点接线，返回 `{"valid":true}` |
 | `submit` | `pipeline`、`request`（需求文字）、`project`（有编码、集成节点或允许派出编码任务时必填）、可选 `context_capsule` 和 `disable_playbook` | 保存模板和项目起点，返回初始节点名称到数字任务编号的映射。动态任务的编号随后出现在快照中 |
-| `submit_auto` | `request`（需求文字）、可选 `project`、`dispatch`、`context_capsule` 和 `disable_playbook` | 返回与 `submit` 相同的编号映射。有项目文件夹时使用[动态派工模板](../examples/dispatch.json)。可用 `"dispatch":{"agents":["claude"],"max_tasks":1}` 限制规划节点能派给哪些助手、最多创建几项子任务。省略时沿用模板默认值。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。未选择项目文件夹时创建一个原生文本节点，启动后在临时空目录中运行，此时传入派工限制会报错。 |
+| `submit_auto` | `request`（需求文字）、可选 `project`、`planner`、`dispatch`、`context_capsule` 和 `disable_playbook` | 返回与 `submit` 相同的编号映射。有项目文件夹时使用[动态派工模板](../examples/dispatch.json)。可用 `"dispatch":{"agents":["claude"],"max_tasks":1}` 限制规划节点能派给哪些助手、最多创建几项子任务。指定桌面规划助手时默认只派给该助手，其余情况沿用模板默认值。启动本地执行器时可从运行参数、节点或项目配置取得集成检查。未选择项目文件夹时创建一个本地文本节点，启动后在临时空目录中运行，此时传入派工限制会报错。 |
 | `enqueue` | `agent`、`instruction` | 向独立收件箱添加任务并返回任务。已提交管线会拒绝追加 |
 | `start` | 可选 `project`、`work_dir`、正整数 `concurrency`、`check_mode`、`check` 或 `checks`、`worktree_setup`、`check_idle_timeout_secs`、`check_wall_timeout_secs`、`snapshot_command`、`snapshot_dir`、`preview_command` | 启动后台驱动并返回取得锁的进程状态。可省略已绑定的项目。默认自动识别项目检查。单条命令保持 argv 边界，例如 `["cargo","test","--offline"]`。多步格式见下方项目配置。 |
 | `run_config` | 无 | 已保存的启动参数，含绝对路径 `project`、`work_dir`、可选 `check_mode` 和 `check`，以及生效的可选并发、超时、`checks`、`worktree_setup` 和视觉预览设置。未启动过返回 `null`。 |
@@ -141,7 +141,7 @@ qiao run --project "$REPO" --auto "规划并实现请求"
 qiao run --project "$REPO" --template ./my-pipeline.json "复查接口"
 ```
 
-每次 `run` 创建独立的 `<UTC时间>-<需求短名>-<随机后缀>/run.sqlite`，目录权限为 `0700`。普通输出返回 `database`、`run`、`tasks`、`work_dir`、`template`、检查设置和 `driver`。内置名称是 `team`、`dispatch`、`agy-code` 和只读代码审查 `review`，默认使用 `dispatch`。用户模板放在 `~/.config/qiao/templates/<名称>.json`，同名用户模板优先。其后查找内置模板，再查找项目的 `examples/<名称>.json`，也可直接传 JSON 路径。`--auto` 使用内置自动派工。`--model`、`--effort`、`--concurrency` 可为本次运行指定默认值。`run`、`start` 和 `drive` 支持 `--check-mode auto|ai-review-only|custom`。
+每次 `run` 创建独立的 `<UTC时间>-<需求短名>-<随机后缀>/run.sqlite`，目录权限为 `0700`。普通输出返回 `database`、`run`、`tasks`、`work_dir`、`template`、检查设置和 `driver`。内置名称是 `team`、`dispatch`、`agy-code`、`agy-app` 和只读代码审查 `review`，默认使用 `dispatch`。用户模板放在 `~/.config/qiao/templates/<名称>.json`，同名用户模板优先。其后查找内置模板，再查找项目的 `examples/<名称>.json`，也可直接传 JSON 路径。`--auto` 使用内置自动派工。`--model`、`--effort`、`--concurrency` 可为本次运行指定默认值。`run`、`start` 和 `drive` 支持 `--check-mode auto|ai-review-only|custom`。
 
 已有数据库可以用 `qiao --db "$DB" submit-auto [--project <项目文件夹>] "<需求>"` 提交自动模板，用 `qiao validate --file <模板.json>` 校验模板，用 `qiao --db "$DB" pipeline-template` 取回保存的模板。这三个入口与 `submit_auto`、`validate`、`pipeline_template` 共用处理函数。对绑定单库的 API 客户端，新建运行的顺序是选择新数据库、`submit` 或 `submit_auto`、`start`。
 
@@ -452,6 +452,33 @@ qiao --db "$DB" create-pr --project "$PROJECT" --task 3 --expect "$COMMIT" --rev
 
 `create_pr` 默认只预览。只有 `push:true`（CLI 为 `--push`）才会通过既有 `branch` 模式批准到本地目标分支，将指定提交推到 `origin`，并调用 `gh pr create --draft`。即使同时传入 `push:true`，`dry_run:true` 仍只预览。`base_branch` 默认使用绑定项目的分支短名，`commands` 保留参数边界，`body` 是提供给 `gh --body-file -` 的标准输入。网络操作在本地分支交付后执行。创建失败时，`recovery_command` 给出查询既有 PR 的参数；只有同仓库、同分支、同提交且标题和证据正文完全匹配的开放 PR 才会作为成功回执。
 
+## 桌面自动接单
+
+完整的[接入和验收步骤](desktop-agents.md)也适用于 Windows 客户端。桌面角色 `agy-app`、`codex-app`、`claude-app` 的执行器在本机运行，模型和工具权限由宿主管理。不能为此类节点指定 CLI 模型、推理深度或远端机器。旧版 `agy` 仍通过运行库 MCP 在原聊天领取。桌面队列使用独立的 `qiao_desktop` 服务。
+
+```json
+{"op":"submit_auto","project":"/Users/me/Desktop/site","request":"改进窄屏阅读体验","planner":"agy-app"}
+```
+
+`planner` 接受 `agy-cli`（默认）或一个桌面角色。它同时控制自动模板的规划和汇报，显式的 `dispatch.agents` 可覆盖执行池。命令行对应 `run --auto --planner agy-app` 或 `submit-auto --planner agy-app`。使用 `run --template agy-app` 可运行[编码、集成和浏览器验收模板](../examples/agy-app.json)。桌面的 `code` 和 `report` 节点支持布尔字段 `require_browser`、`require_computer_use`，默认均为 false。
+
+| 接口 | 用途 |
+| --- | --- |
+| `qiao app --host agy projects` | 只读列出本地项目和已有绑定的 `project_ids`，过滤宿主管理的服务项目。传入 `--with-names` 时同时返回按 ID 索引的 `project_names`。不返回项目目录或权限。 |
+| `qiao app --host agy\|codex\|claude status` | `sidecar` 表示 AGY 通知进程在线，`mcp` 表示 MCP 已握手，`waiting` 表示正在等候本机任务，`events` 表示本地事件源运行中。`ready` 只反映接单进程状态。 |
+| `qiao app --host HOST setup` | 默认仅预览。`--write` 写入，AGY 需要 `--project-id ID`。`--remove` 仅移除匹配的条目。`--config-dir` 可隔离配置。 |
+| `qiao app --host agy access --project-id ID` | 使用原项目 ID 检查独占的接单项目。返回 `configured`、`partial`、`blocked`、`preview`、`changed` 和两项 `rules`。只检查项目内的精确授权及冲突，不推断全局策略。单独确认后可选 `--grant` 或 `--revoke`，只增删领取和回传这两项授权。`--config-dir` 用于隔离配置。Windows 本地请求为 `{"op":"app_access","project_id":"…"}`，`grant` 和 `revoke` 默认均为 false。 |
+| `qiao app --host HOST probe [--browser]` | 在宿主创建真实测试任务，默认 300 秒超时。 |
+| `qiao app --host HOST mcp` | stdio，按宿主隔离，只提供下述接单工具。AGY 另由宿主启动 `app --host agy sidecar`，Codex 可接[事件服务](../plugins/qiao-events/README.md)，Claude Code 可加 `--channel`。 |
+
+通知只携带本机票据。非 AGY 的轮询连接可调用 `wait_for_job({wait_seconds,notice_id?})`，等待 0 到 30 秒，返回 `{ticket}`，空闲时为 null。Codex 事件给出的 `notice_id` 仅匹配对应任务。AGY 和 Claude Channel 的通知直接带票据，不提供轮询工具。
+
+1. `claim_job({ticket})` 原子领取，返回 `{ticket,token,task,deadline_ms,scope,delivery}`。任务包含 `cwd`、`instruction`、`edit`、`require_browser`、`require_computer_use`。禁止将凭据复制到日志、回答和项目文件中。
+2. `job_status({ticket,token})` 查询本次领取是否仍有效。原派发进程结束、超时或取消会使未完成的凭据失效。
+3. `finish_job({ticket,token,result,failed?,browser_evidence?,computer_evidence?})` 交回非空结果。成功必须带齐任务指定的证据。每项证据最多 16 KiB，正文与证据总量须小于 1 MiB 并留出格式开销。遇到阻碍应设 `failed=true`。相同交付可幂等重试，冲突结果会拒绝。
+
+Windows 的 `qiao.exe desktop` 每个进程只接收一行 JSON。调用方在运行期间保持 stdin 打开，关闭即取消等待。进度行 `activity.kind` 为 `desktop`，`detail` 是面向用户的领取、断线和交付状态。库存 `inventory` 新增 `desktop_agents`。可用 `{"op":"app_projects"}` 只读查询 AGY 的项目 ID，增加 `"with_names":true` 可同时取得本地项目名。写入和移除使用 `app_setup`，参数为 `agent`、布尔 `remove` 和可选 `project_id`。测试使用 `app_probe`，参数为 `agent` 和布尔 `browser`。桌面 `agent` 请求须提供稳定的 `thread_key`，不能传非空 `model`。Windows 窗口验收由 WPF 创建临时窗口，并使用带 `require_computer_use` 的 `agent` 请求。
+
 ## 配置宿主与诊断
 
 CLI 和 IPC 均接受 `agy`、`claude-desktop`、`cursor` 和 `codex` 四种宿主名。使用 `qiao setup <宿主> --library <Runs绝对路径>` 可生成宿主配置并验证 MCP 握手。`--agent <角色>` 可覆盖默认角色。省略 `--library` 时，macOS 使用 `~/Library/Application Support/Qiao/Runs`。
@@ -480,7 +507,7 @@ CLI 和 IPC 均接受 `agy`、`claude-desktop`、`cursor` 和 `codex` 四种宿�
 
 | 字段 | 含义 |
 | --- | --- |
-| `id`、`adapter` | 角色名与内置接入方式。`codex`、`claude` 和 `agy-cli` 为 `native`，原聊天 `agy` 和自定义外部角色为 `mcp`，Aider 为 `discovery_only`，集成节点为 `builtin` |
+| `id`、`adapter` | 角色名与内置接入方式。`codex`、`claude` 和 `agy-cli` 为 `native`，`agy-app`、`codex-app` 和 `claude-app` 为 `desktop_app`，原聊天 `agy` 和自定义外部角色为 `mcp`，Aider 为 `discovery_only`，集成节点为 `builtin` |
 | `executable`、`desktop_app` | 找到的本机 CLI 路径与 macOS 应用路径。各字段独立，缺失时为 `null`。非标准路径的 AGY CLI 可用 `QIAO_AGY_BIN` 指定 |
 | `tasks` | 选中运行分给此角色的任务编号和持久化状态，例如 `{"id":4,"status":"claimed"}`。领取状态在执行者意外断开后也会保留 |
 | `sessions` | 完成握手且连接仍存活的 MCP 宿主。托管运行还包含其所在运行库的在线宿主。`scope` 为 `run` 或 `library`。宿主名来自客户端自身。会话列表、执行器状态和任务记录各有独立的观测时间 |

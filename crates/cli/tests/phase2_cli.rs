@@ -471,7 +471,7 @@ fn templates_validate_auto_and_pipeline_template_share_the_api_shapes() -> Resul
     let absent = f.root.join("unused.db");
     let templates = f.cli(&absent, &["templates"])?;
     assert_eq!(templates, f.api(&absent, json!({"op":"templates"}))?);
-    for name in ["team", "review", "dispatch", "agy-code", "coding"] {
+    for name in ["team", "review", "dispatch", "agy-code", "agy-app", "coding"] {
         assert!(
             templates
                 .as_array()
@@ -519,6 +519,33 @@ fn templates_validate_auto_and_pipeline_template_share_the_api_shapes() -> Resul
     let db = f.start(&["--auto", "plan in project"])?;
     assert!(f.cli(&db, &["pipeline-template"])?["nodes"][0]["dispatch"].is_object());
     f.wait_state(&db, "failed")?;
+    Ok(())
+}
+
+#[test]
+fn desktop_auto_respects_the_requested_pool_and_offline_host() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.root.join("desktop-auto.sqlite");
+    f.api(&db, json!({
+        "op":"submit_auto","request":"desktop work","project":f.repo,
+        "planner":"agy-app", "dispatch":{"agents":["codex-app"],"max_tasks":1}
+    }))?;
+    let plan = f.api(&db, json!({"op":"pipeline_template"}))?;
+    assert_eq!(plan["nodes"][0]["agent"], "agy-app");
+    assert_eq!(plan["nodes"][0]["dispatch"]["agents"], json!(["codex-app"]));
+    assert_eq!(plan["nodes"][2]["agent"], "agy-app");
+
+    let db = f.root.join("desktop-text.sqlite");
+    let ids = f.cli(&db, &["submit-auto", "--planner", "agy-app", "desktop text"])?;
+    let output = f.cmd(Some(&db))
+        .env("QIAO_APP_HOME", f.root.join("empty-desktop-profile"))
+        .args(["drive", "--work-dir"]).arg(f.root.join("work"))
+        .output()?;
+    assert!(!output.status.success());
+    let task = Inbox::open_read_only(&db)?.get(ids["auto"].as_i64().unwrap())?;
+    assert_eq!(task.agent, "agy-app");
+    assert_eq!(task.status, "failed");
+    assert!(task.result.as_deref().is_some_and(|s| s.contains("未连接")));
     Ok(())
 }
 

@@ -1,4 +1,5 @@
 //! Headless worker and control-plane entry points shared by the CLI, IPC and transport tests.
+pub mod app;
 #[cfg(unix)]
 pub mod hub;
 pub mod lan;

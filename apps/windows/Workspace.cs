@@ -178,9 +178,24 @@ internal sealed class Workspace(string root, string git)
         await Git(Main, ct, "diff", "--check", first, "HEAD", "--");
     }
 
-    public async Task ValidateClean(CancellationToken ct)
+    public async Task Restore(Run prior, string path, CancellationToken ct)
     {
-        if ((await Git(Main, ct, "status", "--porcelain", "--untracked-files=all")).Length != 0)
+        if (prior.Status!="待保存" || prior.Changes.Count==0 || prior.Changes.Any(c=>baseline.GetValueOrDefault(c.File)!=c.Before))
+            throw new IOException("项目或交付状态已变化，已停止返工。");
+        var input=Path.Combine(root,"previous.patch");
+        File.Copy(path,input);
+        if (Hash(input)!=prior.PatchHash) throw new IOException("上一轮补丁校验失败。");
+        await Integrate([input],ct);
+        var restored=new Run();
+        await Review(restored,ct);
+        if (!restored.Changes.SequenceEqual(prior.Changes))
+            throw new IOException("恢复结果与上一轮不一致，已停止返工。");
+    }
+
+    public async Task ValidateClean(CancellationToken ct,string? expectedHead=null)
+    {
+        if ((expectedHead!=null && await Head(ct)!=expectedHead)
+            || (await Git(Main, ct, "status", "--porcelain", "--untracked-files=all")).Length != 0)
             throw new IOException("检查或只读步骤修改了工作副本，已停止交付。");
     }
 

@@ -10,7 +10,7 @@ internal sealed partial class Desktop
         if (mode!=null) Draft.Mode=mode;
         launchError="";
         if (Draft.Planner=="") Draft.Planner=Preferred;
-        if (Draft.Agents.Count==0) Draft.Agents.AddRange(Text.Agents.Where(Tools.ContainsKey));
+        if (Draft.Agents.Count==0) Draft.Agents.AddRange(DefaultAgents);
         if (Draft.Mode!="自主编排") InitNodes();
         Go("新建运行");
     }
@@ -29,14 +29,15 @@ internal sealed partial class Desktop
     void Reuse(Run r)
     {
         Draft=new() { Goal=r.Goal, Project=r.Project, Mode=r.Mode, Agents=[..r.Agents], Planner=r.Planner,
-            Limit=r.Limit, Check=r.Check, Steps=r.Mode=="自定义编排"?r.Steps.Where(s=>s.Role!="检查").Select(s=>s.Draft()).ToList():[] };
+            BrowserAgent=r.BrowserAgent, BrowserTask=r.BrowserTask,
+            Limit=r.Limit, Check=r.Check, Steps=r.Mode=="自定义编排"?r.Steps.Where(s=>s.Role is not ("检查" or "浏览器验收")).Select(s=>s.Draft()).ToList():[] };
         checkMode=r.Check!=""?"自定义命令":"自动检查";
         Compose();
     }
     FrameworkElement AgentPicker(string current, Action<string> set)
     {
         var strip=H();
-        foreach (var id in Text.Agents)
+        foreach (var id in Text.CliAgents)
         {
             var on=id==current;
             var row=H(Badge(id,20).Gap(r:5),T(Text.Name(id),12,on?Ink:Sub,on));
@@ -44,7 +45,30 @@ internal sealed partial class Desktop
             strip.Children.Add(ButtonOf(row,()=>{set(id); RenderBody();},on?Tile:Clear,9,4,16)
                 .Tip(Tools.ContainsKey(id)?Text.Name(id):"未找到 "+Text.Name(id)+"，可在设置中配置"));
         }
+        var app=Text.IsDesktop(current);
+        var button=H(Glyph("\uE7F4",13,app?Accent:Sub),T(app?Text.Name(current):"桌面助手",12,app?Ink:Sub,app).Gap(l:5),
+            Glyph("\uE70D",9,Sub).Gap(l:6));
+        if(app&&!Tools.ContainsKey(current)) button.Children.Add(Dot(Amber,6).Gap(l:5));
+        strip.Children.Add(ButtonOf(button,()=>DesktopMenu(current,id=>{set(id);RenderBody();}),app?Tile:Clear,9,6,16)
+            .Tip("选择通过宿主接单的桌面助手"));
         return Box(strip,Well,18,3).Left();
+    }
+    void DesktopMenu(string current,Action<string> set,bool allowNone=false)
+    {
+        var choices=Text.DesktopAgents.ToDictionary(
+            id=>Text.Name(id)+"  ·  "+Tools.GetValueOrDefault(id,"未连接"),id=>id);
+        if(allowNone) choices["关闭"]="";
+        Menu(choices.Keys,choices.FirstOrDefault(kv=>kv.Value==current).Key??"",name=>set(choices[name]));
+    }
+    void SelectPlanner(string id)
+    {
+        if (Draft.Mode=="自主编排" && id!=Draft.Planner)
+        {
+            if (Text.IsDesktop(id)) Draft.Agents=[id];
+            else if (Text.IsDesktop(Draft.Planner) && Draft.Agents.SequenceEqual([Draft.Planner]))
+                Draft.Agents=Text.CliAgents.Where(Tools.ContainsKey).ToList();
+        }
+        Draft.Planner=id;
     }
     FrameworkElement Dispatch()
     {
@@ -55,6 +79,7 @@ internal sealed partial class Desktop
         if(dispatchOpen)
         {
             var options=H();
+            var desktopOptions=H();
             foreach (var id in Text.Agents)
             {
                 var on=Draft.Agents.Contains(id);
@@ -64,11 +89,11 @@ internal sealed partial class Desktop
                     if (!Draft.Agents.Remove(id)) Draft.Agents.Add(id); RenderBody();
                 },on?BlueBg:Well,9,5,9,on?Wash(Accent,100):Clear).Gap(r:6);
                 if (!Tools.ContainsKey(id)) btn.Tip("未检测到此助手");
-                options.Children.Add(btn);
+                (Text.IsDesktop(id)?desktopOptions:options).Children.Add(btn);
             }
             var max=Segments(["1","2","3"],Draft.Limit.ToString(),n=>{Draft.Limit=int.Parse(n);RenderBody();});
             content.Children.Add(V(Rule(),Split(T("规划与汇报",12,Sub),AgentPicker(Draft.Planner==""?Preferred:Draft.Planner,
-                id=>Draft.Planner=id)).Gap(t:10),Split(T("编码助手",12,Sub),options).Gap(t:10),
+                SelectPlanner)).Gap(t:10),Split(T("编码助手",12,Sub),V(options,desktopOptions.Gap(t:6))).Gap(t:10),
                 Split(T("最大并行任务数",12,Sub),max).Gap(t:10)).Gap(14,0,14,12));
         }
         var controls=V(Box(content,Tile,11,0,Edge));
@@ -86,6 +111,14 @@ internal sealed partial class Desktop
             row.Children.Add(T("将在副本中执行输入的程序及参数。仅对信任的项目使用。",11.5,Sub,false,true).Gap(t:6));
         }
         else row.Children.Add(T("检查 Git 差异和副本状态。要运行项目测试，请填写自定义命令。",11.5,Sub,false,true).Gap(t:7));
+        row.Children.Add(Split(T("浏览器验收",12,Ink,true),
+            Btn((Draft.BrowserAgent==""?"关闭":Text.Name(Draft.BrowserAgent))+"  ▾",
+                ()=>DesktopMenu(Draft.BrowserAgent,id=>{ Draft.BrowserAgent=id;RenderBody(); },true))).Gap(t:10));
+        if(Draft.BrowserAgent!="")
+        {
+            row.Children.Add(Field(Draft.BrowserTask,"填写可访问的网址、要执行的操作和预期结果…",s=>Draft.BrowserTask=s,2).Shell.Gap(t:6));
+            row.Children.Add(T("集成检查后在桌面宿主中验收。请确保目标页面可访问，助手需交回操作记录。",11.5,Sub,false,true).Gap(t:5));
+        }
         return row;
     }
     static TextBlock Caption(string s) => T(s,12,Sub,true).Gap(t:17,b:8);
@@ -120,7 +153,7 @@ internal sealed partial class Desktop
         else
         {
             bool auto=Draft.Mode=="自主编排", project=Draft.Project!="";
-            var details=V(Split(T(auto?"规划助手":"执行助手",13,Ink,true),AgentPicker(Draft.Planner,id=>Draft.Planner=id)));
+            var details=V(Split(T(auto?"规划助手":"执行助手",13,Ink,true),AgentPicker(Draft.Planner,SelectPlanner)));
             if(auto)
             {
                 var previewNodes=project?new[]{"规划","并行编码","集成检查","汇报"}:new[]{"读取目标","规划与执行","交付文本"};
@@ -159,14 +192,28 @@ internal sealed partial class Desktop
             .Select(n=>"阶段 "+n),"阶段 "+s.Stage,v=>{s.Stage=int.Parse(v[3..]);CompactStages();RenderBody();}));
         var model=Field(s.Model,"模型（默认）",v=>s.Model=v);
         model.Shell.Width=154;
-        fields.Children.Add(Split(title.Shell,H(stage.Gap(10,0,10),model.Shell)).Gap(t:5));
-        fields.Children.Add(Split(T("执行助手",12,Sub),AgentPicker(s.Agent,id=>s.Agent=id)).Gap(t:10));
+        fields.Children.Add(Split(title.Shell,H(stage.Gap(10,0,10),Text.IsDesktop(s.Agent)?Pill("宿主选择模型"):model.Shell)).Gap(t:5));
+        fields.Children.Add(Split(T("执行助手",12,Sub),AgentPicker(s.Agent,id=>{
+            s.Agent=id;
+            if(Text.IsDesktop(id))s.Model="";
+            else s.RequireBrowser=s.RequireComputerUse=false;
+        })).Gap(t:10));
+        if(Text.IsDesktop(s.Agent))
+        {
+            fields.Children.Add(Split(T("需交回的操作记录",12,Sub),
+                H(Checkbox("宿主浏览器",s.RequireBrowser,v=>s.RequireBrowser=v),
+                  Checkbox("Computer Use",s.RequireComputerUse,v=>s.RequireComputerUse=v).Gap(l:14))).Gap(t:10));
+        }
         fields.Children.Add(Split(T("任务职责",12,Sub),Segments(["规划","编码","审查","汇报"],s.Role,v=>{
             if (s.Title==s.Role) s.Title=v; s.Role=v; RenderBody();
         })).Gap(t:9));
         fields.Children.Add(Field(s.Instruction,"补充这个节点的具体要求…",v=>s.Instruction=v,2).Shell.Gap(t:10));
         return Box(V(header.Gap(14,10,14,10),Rule(),graph,Rule(),fields.Gap(14,9,14,15)),Tile,13,0,Edge);
     }
+
+    FrameworkElement Checkbox(string label,bool value,Action<bool> set) =>
+        ButtonOf(H(Glyph(value?"\uE73E":"\uE739",13,value?Accent:Dim),T(label,12,Ink).Gap(l:6)),
+            ()=>{ set(!value); RenderBody(); },value?BlueBg:Well,10,7,9);
 
     void CompactStages()
     {

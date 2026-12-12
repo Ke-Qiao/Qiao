@@ -13,6 +13,8 @@ pub mod questions;
 pub mod redaction;
 
 pub const NATIVE_AGENT_IDS: [&str; 3] = ["codex", "claude", "agy-cli"];
+/// Local-only, host-managed sessions. These are never advertised as remote CLI tools.
+pub const DESKTOP_AGENT_IDS: [&str; 3] = ["agy-app", "codex-app", "claude-app"];
 
 /// Reasoning effort levels supported by Codex (`-c model_reasoning_effort="..."`).
 pub const VALID_REASONING_EFFORTS: &[&str] =

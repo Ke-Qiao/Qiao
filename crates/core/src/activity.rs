@@ -132,7 +132,7 @@ impl Inbox {
             &format!("SELECT 1+(SELECT COUNT(*) FROM qiao_attempts WHERE task_id=t.id) FROM inbox_tasks t
              JOIN qiao_run_services s ON s.service_id=t.agent
              WHERE t.id=?1 AND t.token=?2 AND t.status='claimed'
-               AND (json_extract(s.adapter_json,'$.transport')='native_cli' {resolver})"),
+               AND (json_extract(s.adapter_json,'$.transport') IN ('native_cli','desktop_app') {resolver})"),
             params![task,receipt], |r| r.get(0),
         ).optional()?.context("task no longer owns this native attempt")?;
         // Optional v4 metadata. Read-only clients can inspect older runs without migrating them.

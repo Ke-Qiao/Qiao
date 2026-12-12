@@ -72,16 +72,22 @@ internal sealed partial class Desktop
                     Pref.OpenLast=v=="上次运行";Persist();Fill();})));
             Group("常规","后端引擎",("qiao 可执行文件",preview?"界面预览模式，不会启动后端。":backend.FileName,
                 ()=>Pill(preview?"预览":backend.Version==""?"不可用":"v"+backend.Version,preview?Sub:backend.Version==""?Amber:Green)));
-            Group("助手","本机命令行工具",Text.Agents.Append("git").Select(id=>
+            if (settingsQuery==""&&selected=="助手" || settingsQuery!=""&&match("助手 桌面接单 AGY Antigravity 项目 ID Codex Claude 浏览器 验收 MCP Sidecar"))
+                result.Children.Add(DesktopHostsPanel());
+            Group("助手","本机命令行工具",Text.CliAgents.Append("git").Select(id=>
                 (Text.Name(id),Tools.GetValueOrDefault(id,"未找到可执行文件"),(Func<FrameworkElement>)(()=>{
                     var controls=H(Pill(Tools.ContainsKey(id)?"可用":"未找到",Tools.ContainsKey(id)?Green:Amber).Gap(r:10));
                     if(Pref.Binaries.ContainsKey(id))controls.Children.Add(IconBtn("\uE777","恢复自动发现",()=>ToolPath(id,true)));
                     controls.Children.Add(Btn("选择…",()=>ToolPath(id,false)));
                     return controls;
                 }))).ToArray());
-            Group("助手","派发偏好",("默认规划助手","新建运行使用，缺失时回退到可用的助手",()=>
-                AgentPicker(Pref.Planner==""?Preferred:Pref.Planner,id=>{Pref.Planner=id;Draft.Planner=id;Persist();})));
-            Group("模型","模型标识",Text.Agents.Select(id=>
+            Group("助手","派发偏好",("默认规划助手","选用桌面助手后，新建运行默认只派给它，断开时停止派单。",()=>
+                AgentPicker(Pref.Planner==""?Preferred:Pref.Planner,id=>{
+                    Pref.Planner=id;Draft.Planner=id;
+                    Draft.Agents=Text.IsDesktop(id)?[id]:Text.CliAgents.Where(Tools.ContainsKey).ToList();
+                    Persist();
+                })));
+            Group("模型","模型标识",Text.CliAgents.Select(id=>
                 (Text.Name(id),"留空时沿用本机助手的设置",(Func<FrameworkElement>)(()=>{
                     var entry=Field(Pref.Models.GetValueOrDefault(id,""),"默认模型",v=>Pref.Models[id]=v.Trim());
                     entry.Shell.Width=235;entry.Input.LostKeyboardFocus+=(_,_)=>Persist();

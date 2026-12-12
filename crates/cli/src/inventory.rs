@@ -48,6 +48,7 @@ impl Agent {
             id: id.to_owned(),
             adapter: match id {
                 id if NATIVE_AGENT_IDS.contains(&id) => "native",
+                id if qiao_protocol::DESKTOP_AGENT_IDS.contains(&id) => "desktop_app",
                 "integrator" => "builtin",
                 "aider" => "discovery_only",
                 _ => "mcp",
@@ -137,6 +138,7 @@ pub fn inspect(db: &Path) -> Result<Inventory> {
 pub(crate) fn with_sessions(db: Option<&Path>, live: Vec<Session>) -> Result<Inventory> {
     let mut agents: BTreeMap<String, Agent> = NATIVE_AGENT_IDS
         .into_iter()
+        .chain(qiao_protocol::DESKTOP_AGENT_IDS)
         .chain(["agy", "aider"])
         .map(|id| (id.to_owned(), Agent::new(id)))
         .collect();
@@ -145,7 +147,7 @@ pub(crate) fn with_sessions(db: Option<&Path>, live: Vec<Session>) -> Result<Inv
             let db = db.unwrap();
             let inbox = Inbox::open_read_only(db)?;
             let (project, tasks) = inbox.inventory_tasks()?;
-            for &id in &NATIVE_AGENT_IDS {
+            for id in NATIVE_AGENT_IDS.into_iter().chain(qiao_protocol::DESKTOP_AGENT_IDS) {
                 if !crate::backend::is_local(Some(&inbox), id)? {
                     agents.get_mut(id).unwrap().adapter = "mcp";
                 }
@@ -215,10 +217,13 @@ mod tests {
             adapters,
             [
                 ("agy", "mcp"),
+                ("agy-app", "desktop_app"),
                 ("agy-cli", "native"),
                 ("aider", "discovery_only"),
                 ("claude", "native"),
-                ("codex", "native")
+                ("claude-app", "desktop_app"),
+                ("codex", "native"),
+                ("codex-app", "desktop_app")
             ]
         );
         Ok(())

@@ -408,6 +408,17 @@ public enum PipelineDraftAnalyzer {
             if let message = node.runsOn?.validationMessage {
                 return .failure(QiaoAPIError(code: "invalid_placement", message: "节点「\(id)」的" + message))
             }
+            let desktop = TaskWire.desktopAgents.contains(node.agent)
+            if desktop, let placement = node.runsOn, placement != PlacementWire() {
+                return .failure(QiaoAPIError(code: "desktop_placement", message: "桌面节点「\(id)」只能在本机执行。"))
+            }
+            if desktop && (node.model != nil || node.reasoningEffort != nil) {
+                return .failure(QiaoAPIError(code: "desktop_model", message: "桌面节点「\(id)」的模型与推理深度由宿主选择。"))
+            }
+            if (node.requireBrowser == true || node.requireComputerUse == true)
+                && !(desktop && (node.isCodingRole || node.role == "report")) {
+                return .failure(QiaoAPIError(code: "desktop_tools", message: "节点「\(id)」需要由桌面助手负责编码或汇报才能要求宿主工具。"))
+            }
             nodeByID[id] = node
         }
 

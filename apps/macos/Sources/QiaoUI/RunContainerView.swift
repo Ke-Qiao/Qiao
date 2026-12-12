@@ -295,7 +295,7 @@ struct RunContainerView: View {
         let state = store.driverStatus?.state ?? "idle"
         guard !["running", "starting"].contains(state) else { return nil }
         let needsDriver = snapshot.tasks.contains {
-            ($0.isNative || $0.isIntegrator) && ["queued", "claimed"].contains($0.status)
+            ($0.isLocalAgent || $0.isIntegrator) && ["queued", "claimed"].contains($0.status)
         } || snapshot.tasks.contains { ParsedTaskInstruction.parse($0.instruction).isDispatchPlanner }
         guard needsDriver else { return nil }
         if store.savedRunConfig != nil {

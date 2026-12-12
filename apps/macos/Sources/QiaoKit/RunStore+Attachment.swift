@@ -406,7 +406,7 @@ extension WorkbenchStore {
             guard stillSelected() else { return }
         }
 
-        if task.isNative {
+        if task.isLocalAgent {
             await refreshTaskActivity(for: task, attempt: currentAttempt, using: client)
             guard stillSelected() else { return }
         }
@@ -438,7 +438,7 @@ extension WorkbenchStore {
             await refreshGuidance(taskID: task.id, using: client)
             guard activeClient === client, selectedTask == task else { return }
         }
-        if task.isNative {
+        if task.isLocalAgent {
             await refreshTaskActivity(for: task, attempt: attempt, using: client)
         }
         if task.isIntegrator {
@@ -450,7 +450,7 @@ extension WorkbenchStore {
     // MARK: - Native Agent Activity Stream (N1.2)
 
     func refreshTaskActivity(for task: TaskWire, attempt: UInt32, using client: QiaoIPCClient) async {
-        guard task.isNative, backendCapabilities.contains(.activity) else { return }
+        guard task.isLocalAgent, backendCapabilities.contains(.activity) else { return }
 
         let previous = taskActivityStreams[task.id]
         var stream = previous.flatMap { $0.attempt == attempt ? $0 : nil }

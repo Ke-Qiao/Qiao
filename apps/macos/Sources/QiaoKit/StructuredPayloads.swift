@@ -55,7 +55,7 @@ public enum ParsedTaskResult: Sendable, Equatable {
         guard let raw, !raw.isEmpty else { return .none }
         let data = Data(raw.utf8)
 
-        if status == "completed", role == "code" || role == "integrate" || (role == nil && (TaskWire.nativeAgents.contains(agent) || agent == "integrator")),
+        if status == "completed", role == "code" || role == "integrate" || (role == nil && (TaskWire.localAgents.contains(agent) || agent == "integrator")),
            let change = try? JSONDecoder().decode(GitChangeRecord.self, from: data) {
             return .gitChange(change)
         }

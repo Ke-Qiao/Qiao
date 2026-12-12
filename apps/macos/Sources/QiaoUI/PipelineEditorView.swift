@@ -91,13 +91,20 @@ struct PipelineEditorModel: Equatable, Sendable {
         if agent == "integrator" {
             nodes[index].dispatch = nil
             nodes[index].role = nil
-        } else if TaskWire.nativeAgents.contains(agent) {
+        } else if TaskWire.localAgents.contains(agent) {
             nodes[index].role = nodes[index].dispatch != nil ? "plan" : (["code", "integrate"].contains(previousRole) ? nil : previousRole)
         } else {
             nodes[index].role = previousRole == "review" ? "review" : nil
         }
         nodes[index].model = nil
         nodes[index].reasoningEffort = nil
+        if TaskWire.desktopAgents.contains(agent) {
+            nodes[index].runsOn = nil
+            nodes[index].redispatchPolicy = nil
+        } else {
+            nodes[index].requireBrowser = nil
+            nodes[index].requireComputerUse = nil
+        }
         if agent != "integrator" {
             nodes[index].definition.clearChecks()
             nodes[index].onConflict = nil
@@ -112,6 +119,10 @@ struct PipelineEditorModel: Equatable, Sendable {
 
     mutating func setRole(at index: Int, to role: String?) {
         nodes[index].role = role
+        if role == "plan" || role == "review" {
+            nodes[index].requireBrowser = nil
+            nodes[index].requireComputerUse = nil
+        }
         if let role, role != "plan" { nodes[index].dispatch = nil }
         clearContractIfIneligible(at: index)
     }
@@ -623,7 +634,8 @@ struct HorizontalPipelineEditorWorkspace: View {
         } else {
             let idx = safeSelectedIndex
             let node = model.nodes[idx]
-            let native = TaskWire.nativeAgents.contains(node.agent)
+            let native = TaskWire.localAgents.contains(node.agent)
+            let desktop = TaskWire.desktopAgents.contains(node.agent)
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     SectionLabel("选中节点属性（\(idx + 1) / \(model.nodes.count)）")
@@ -671,7 +683,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                             .foregroundStyle(.secondary)
 
                         FlowLayout(spacing: 6) {
-                            ForEach(["agy-cli", "claude", "codex", "integrator", "agy"], id: \.self) { presetRole in
+                            ForEach(["agy-cli", "claude", "codex", "integrator", "agy"] + TaskWire.desktopAgents, id: \.self) { presetRole in
                                 let active = node.agent == presetRole
                                 Button {
                                     model.setAgent(at: idx, to: presetRole)
@@ -710,7 +722,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                     }
                 }
 
-                if store.backendCapabilities.contains(.hubNodes) {
+                if !desktop && store.backendCapabilities.contains(.hubNodes) {
                     NodePlacementEditor(placement: $model.nodes[idx].definition.runsOn,
                                         pool: model.workerPool ?? .localOnly, agent: node.agent, workers: store.workerNodes ?? [])
                         .id(node.uid)
@@ -733,7 +745,20 @@ struct HorizontalPipelineEditorWorkspace: View {
                     .pickerStyle(.segmented)
                 }
 
-                if native {
+                if desktop {
+                    Text("由本机桌面宿主选择模型。请先在「代理与服务」里连接接单服务。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if node.definition.isCodingRole || node.role == "report" {
+                        Toggle("要求使用宿主浏览器并回传验收记录", isOn: Binding(
+                            get: { model.nodes[idx].requireBrowser == true },
+                            set: { model.nodes[idx].requireBrowser = $0 ? true : nil }
+                        ))
+                        Toggle("要求使用 Computer Use 并回传桌面操作记录", isOn: Binding(
+                            get: { model.nodes[idx].requireComputerUse == true },
+                            set: { model.nodes[idx].requireComputerUse = $0 ? true : nil }
+                        ))
+                    }
+                } else if native {
                     ModelMenu(
                         title: "执行模型", models: catalogs[node.agent]?.models ?? [],
                         selection: Binding(
@@ -826,7 +851,7 @@ struct HorizontalPipelineEditorWorkspace: View {
                 // Only a root planning node may dispatch.
                 if node.dependencyUIDs.isEmpty && (node.role == nil || node.role == "plan")
                     && node.agent != "integrator"
-                    && (!TaskWire.nativeAgents.contains(node.agent) || node.role == "plan" || node.dispatch != nil) {
+                    && (!TaskWire.localAgents.contains(node.agent) || node.role == "plan" || node.dispatch != nil) {
                     dispatchEditor(at: idx, node: node)
                 }
             }
@@ -908,7 +933,7 @@ struct HorizontalPipelineEditorWorkspace: View {
             .font(.callout)
 
             if isEnabled, let dispatch = node.dispatch {
-                let commonAgents = TaskWire.nativeAgents + ["agy"]
+                let commonAgents = TaskWire.localAgents + ["agy"]
                 let agents = commonAgents + dispatch.agents.filter { !commonAgents.contains($0) }
                 VStack(alignment: .leading, spacing: 8) {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), alignment: .leading)], alignment: .leading) {

@@ -136,8 +136,8 @@ internal sealed partial class Desktop
             Btn(Draft.Project==""?"开始规划":"自主编排",()=>{Draft.Mode="自主编排"; Launch();},"\uE945",true));
         var content=V(goal.Shell.Gap(3,3,3,7),Rule().Gap(b:12));
         if(Draft.Project!="") content.Children.Add(Dispatch());
-        else content.Children.Add(Box(Split(Glyph("\uE946",14).Gap(r:8),
-            T("未选项目时仅交付文本。需要修改文件，可以拖入文件夹或从下方选择。",12,Sub,false,true),true),Well,9,12));
+        else content.Children.Add(Split(T("文本任务",12,Sub,true),
+            AgentPicker(Draft.Planner==""?Preferred:Draft.Planner,SelectPlanner)));
         if(launchError!="") content.Children.Add(T(launchError,12,Red,false,true).Gap(t:8));
         content.Children.Add(Split(FolderPicker(),actions).Gap(t:14));
         list.Children.Add(Box(content,Tile,16,16,Edge).Gap(b:28));

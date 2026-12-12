@@ -414,6 +414,7 @@ extension WorkbenchStore {
         request: String,
         projectPath: String?,
         dispatch: DispatchWire? = nil,
+        planner: String? = nil,
         checkCommand: [String],
         checkMode: CheckMode? = nil,
         workDirOverride: String? = nil,
@@ -440,9 +441,10 @@ extension WorkbenchStore {
 
         do {
             _ = try await client.submitAuto(request: request, projectPath: normalizedProject, dispatch: dispatch,
+                                            planner: planner,
                                             contextCapsule: contextCapsule, disablePlaybook: disablePlaybook)
         } catch {
-            if Self.isUnsupportedOperationError(error) {
+            if planner == nil && dispatch?.agents.contains(where: TaskWire.desktopAgents.contains) != true && Self.isUnsupportedOperationError(error) {
                 let fallback = PipelinePresets.autoDesignFallbackPipeline(hasProject: normalizedProject != nil)
                 _ = try await client.submit(pipeline: fallback, request: request, projectPath: normalizedProject,
                                             contextCapsule: contextCapsule, disablePlaybook: disablePlaybook)
@@ -478,7 +480,7 @@ extension WorkbenchStore {
             if autoStartDriver {
                 // Older helpers assign unbound text tasks to their external MCP inbox.
                 let needsDriver = if normalizedProject == nil {
-                    try await client.snapshot().tasks.contains(where: \.isNative)
+                    try await client.snapshot().tasks.contains(where: \.isLocalAgent)
                 } else { true }
                 if needsDriver {
                     _ = try await client.start(projectPath: normalizedProject, workDirPath: workDirPath, check: record.checkCommand, checkMode: record.checkMode,
@@ -516,7 +518,7 @@ extension WorkbenchStore {
         title: String = "",
         contextCapsule: ContextCapsuleWire? = nil
     ) async throws {
-        if TaskWire.nativeAgents.contains(agent) {
+        if TaskWire.localAgents.contains(agent) {
             let pipeline = PipelineWire(nodes: [
                 PipelineNodeWire(id: "task", agent: agent, instruction: "根据用户需求交付文本结果。", role: "plan")
             ])

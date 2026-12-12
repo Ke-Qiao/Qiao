@@ -95,7 +95,7 @@ enum SettingsSearchTopic: CaseIterable {
         case .launch: "常规 启动时打开 默认页 主页 上次运行 launch destination last run home"
         case .motion: "常规 减弱动态效果 动画 脉冲 reduce motion animation"
         case .backend: "常规 后端引擎 qiao 可执行文件 路径 自动检测 backend executable path cargo"
-        case .adapters: "代理与服务 编码代理 运行时 后台执行器 环境诊断 重新检测 连接 安装 未设置 详情 版本 登录态 AGY CLI agy-cli Antigravity Claude Code Claude Desktop Codex Cursor Gemini OpenCode Aider DeepSeek Hermes Grok Pi DevEco agent doctor runtime setup"
+        case .adapters: "代理与服务 编码代理 运行时 后台执行器 环境诊断 重新检测 连接 安装 未设置 详情 版本 登录态 AGY CLI agy-cli Antigravity Claude Code Claude Desktop Codex Cursor Gemini OpenCode Aider DeepSeek Hermes Grok Pi DevEco agent doctor runtime setup 桌面接单 Sidecar 测试浏览器"
         case .workerProxy: "代理与服务 Worker 代理 跟随环境 直连 忽略环境代理 自定义代理 跳过代理 网络 HTTP HTTPS SOCKS5 SOCKS5H NO_PROXY config.toml"
         case .mcp: "代理与服务 MCP 接入服务 服务器 运行库 连接命令 配置 编码 规划 汇报 复制 AGY JSON library setup server"
         case .models: "模型 模型目录 来源 可选模型 应用 还原 角色 默认 偏好 推理深度 Magpie CLI JSON Codex Claude AGY agy-cli model catalog effort"
@@ -409,6 +409,7 @@ public struct QiaoSettingsView: View {
         let showMCP = matches(.mcp)
 
         if showAdapters {
+            DesktopHostSettings(store: store)
             AgentSettingsSection(
                 store: store,
                 catalogModels: catalogModelLists,
@@ -1533,7 +1534,7 @@ public struct QiaoCommands: Commands {
             Button("重新扫描本机 Agent 会话") { Task { await primaryStore.refreshExternalAgentProjects() } }
             Button("启动后台执行器…") { ui.startingRun = store.selectedRun }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(store.snapshot?.tasks.contains { $0.isNative || $0.isIntegrator || ParsedTaskInstruction.parse($0.instruction).isDispatchPlanner } != true)
+                .disabled(store.snapshot?.tasks.contains { $0.isLocalAgent || $0.isIntegrator || ParsedTaskInstruction.parse($0.instruction).isDispatchPlanner } != true)
             Button("恢复后台执行器") { Task { await store.resumeDriver() } }
                 .disabled(store.savedRunConfig == nil)
         }

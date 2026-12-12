@@ -54,6 +54,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Connect a desktop agent to the private local task queue.
+    App(qiao::app::Options),
     /// Replay recorded queue, work and dependency timing for this run.
     Timeline,
     /// Aggregate attempt outcomes, timing and token usage for a project.
@@ -145,6 +147,9 @@ enum Action {
     Gc(gc::Options),
     /// Submit the automatic planning template to this database.
     SubmitAuto {
+        /// Desktop planner and reporter. Also the default coding pool when selected.
+        #[arg(long)]
+        planner: Option<String>,
         #[arg(long)]
         capsule: Option<PathBuf>,
         #[arg(long)]
@@ -732,6 +737,7 @@ fn main() -> Result<ExitCode> {
     let explicit_db = db.is_some();
     let db = std::cell::LazyCell::new(|| db.unwrap_or_else(git::default_database));
     match command {
+        Action::App(options) => options.run(),
         Action::Timeline => print_json(&analytics::timeline(&db)?),
         Action::Analytics { project, library } => {
             print_json(&analytics::project(&project, &library)?)
@@ -841,6 +847,7 @@ fn main() -> Result<ExitCode> {
             Ok(())
         }
         Action::SubmitAuto {
+            planner,
             project,
             request,
             capsule,
@@ -859,6 +866,7 @@ fn main() -> Result<ExitCode> {
             print_json(&api::dispatch(
                 &db,
                 api::Operation::SubmitAuto {
+                    planner,
                     project,
                     request,
                     dispatch: None,
@@ -935,7 +943,7 @@ fn main() -> Result<ExitCode> {
             library,
         } => {
             qiao_core::inbox::validate_agent(&agent)?;
-            let inbox = (agent == "agy-cli"
+            let inbox = ((agent == "agy-cli" || qiao_protocol::DESKTOP_AGENT_IDS.contains(&agent.as_str()))
                 && library.is_none()
                 && coding_library.is_none()
                 && db.is_file())

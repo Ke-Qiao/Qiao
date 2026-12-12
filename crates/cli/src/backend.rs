@@ -320,11 +320,13 @@ pub(crate) fn check_native_processes(lineage: &NativeLineage) -> Result<ProcessC
 
 pub(crate) fn is_local(inbox: Option<&Inbox>, agent: &str) -> Result<bool> {
     use qiao_core::contracts::{NATIVE_AGENT_IDS, TransportKind};
-    if !NATIVE_AGENT_IDS.contains(&agent) {
+    let desktop = qiao_protocol::DESKTOP_AGENT_IDS.contains(&agent);
+    if !desktop && !NATIVE_AGENT_IDS.contains(&agent) {
         return Ok(agent == "integrator");
     }
     let adapter = inbox.map(|db| db.service_adapter(agent)).transpose()?.flatten();
-    Ok(adapter.is_none_or(|a| a.transport == TransportKind::NativeCli))
+    let expected = if desktop { TransportKind::DesktopApp } else { TransportKind::NativeCli };
+    Ok(adapter.is_none_or(|a| a.transport == expected))
 }
 
 fn has_claimed_worker(db: &Path, inbox: &Inbox, tasks: &[Task]) -> Result<bool> {

@@ -42,8 +42,8 @@ internal static class Ui
         "失败" or "已中断" => Red, "进行中" or "运行中" => Accent, "待保存" => Amber,
         "已完成" or "已保存" => Green, _ => Dim };
     public static Brush AgentColor(string agent) => agent switch {
-        "agy-cli" => Tone("6355EB", "ACA0FF"), "codex" => Tone("00899D", "38D6EA"),
-        "claude" => Tone("D56717", "FFAA64"), "check" => Green, _ => Sub };
+        "agy-cli" or "agy-app" => Tone("6355EB", "ACA0FF"), "codex" or "codex-app" => Tone("00899D", "38D6EA"),
+        "claude" or "claude-app" => Tone("D56717", "FFAA64"), "check" => Green, _ => Sub };
     public static Brush Wash(Brush brush, byte alpha = 27)
     {
         var c = ((SolidColorBrush)brush).Color;
@@ -236,7 +236,7 @@ internal static class Ui
     public static Border Badge(string agent, int size=25)
     {
         var color = AgentColor(agent);
-        var symbol=agent switch { "codex"=>"\uE756", "claude"=>"\uE943", "check"=>"\uE73E", _=>"\uE734" };
+        var symbol=Text.IsDesktop(agent) ? "\uE7F4" : agent switch { "codex"=>"\uE756", "claude"=>"\uE943", "check"=>"\uE73E", _=>"\uE734" };
         var badge=Box(Glyph(symbol,size*.55,color),Wash(color,34),7);
         badge.Width=badge.Height=size;
         badge.VerticalAlignment=VerticalAlignment.Center;

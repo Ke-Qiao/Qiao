@@ -727,6 +727,7 @@ dependencies = [
  "qiao-mcp",
  "qiao-protocol",
  "qiao-sys",
+ "rmcp",
  "serde",
  "serde_json",
  "tempfile",

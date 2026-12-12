@@ -1,0 +1,24 @@
+{
+  "nodes": [
+    {
+      "id": "implement",
+      "agent": "agy-app",
+      "role": "code",
+      "instruction": "在领取的隔离工作目录里实现用户的要求。不要提交或修改原项目。总结改动和验证结果。"
+    },
+    {
+      "id": "check",
+      "agent": "integrator",
+      "needs": ["implement"],
+      "instruction": "合入候选改动并运行项目检查。"
+    },
+    {
+      "id": "browser",
+      "agent": "agy-app",
+      "role": "report",
+      "needs": ["check"],
+      "require_browser": true,
+      "instruction": "使用宿主浏览器访问用户指定的验收网址，按要求操作。在 browser_evidence 记录地址、操作和可见结果。未提供可访问的网址、工具不可用或不符合预期时，使用 failed=true 说明阻碍。"
+    }
+  ]
+}

@@ -3,7 +3,7 @@ pub(crate) mod http;
 #[cfg(unix)]
 pub(crate) mod tls;
 #[cfg(windows)]
-mod windows_private;
+pub(crate) mod windows_private;
 use anyhow::{Context, Result, bail, ensure};
 use qiao_protocol::{
     crypto::{constant_time_eq, hex_encode, hmac_sha256, random_hex, sha256_hex},

@@ -566,6 +566,10 @@ struct TaskInspector: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                } else if task.isDesktop {
+                    Text("正在等待 \(RoleStyle.name(task.agent)) 通过 Qiao 接单服务回传结果。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else if task.isNative {
                     Text("后台正在运行 \(RoleStyle.name(task.agent))，完成后将在这里显示文本结果。")
                         .font(.caption)

@@ -335,7 +335,7 @@ impl Prepared {
             && !managed_worktree
             && !matches!(
                 adapter.transport,
-                TransportKind::NativeCli | TransportKind::Builtin
+                TransportKind::NativeCli | TransportKind::DesktopApp | TransportKind::Builtin
             );
         // Scrub decoded fields before serializing them into the review prompt. JSON
         // escaping would otherwise hide multiline values from the diagnostic scrubber.
@@ -448,7 +448,7 @@ impl Prepared {
                     if e.is::<super::SnapshotMergeConflict>()
                         && matches!(
                             adapter.transport,
-                            TransportKind::NativeCli | TransportKind::Builtin
+                            TransportKind::NativeCli | TransportKind::DesktopApp | TransportKind::Builtin
                         )
                         && matches!(
                             b.contract.required_role,

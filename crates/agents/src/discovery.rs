@@ -233,9 +233,9 @@ pub fn desktop_app(id: &str) -> Option<PathBuf> {
         return None;
     }
     let name = match id {
-        "agy" | "agy-cli" => "Antigravity",
-        "claude" | "claude-desktop" => "Claude",
-        "codex" | "codex-mcp" => "Codex",
+        "agy" | "agy-cli" | "agy-app" => "Antigravity",
+        "claude" | "claude-desktop" | "claude-app" => "Claude",
+        "codex" | "codex-mcp" | "codex-app" => "Codex",
         "cursor" | "cursor-cli" => "Cursor",
         "deepseek-harness" => "DeepSeek Harness",
         _ => return None,

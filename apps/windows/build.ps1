@@ -57,7 +57,8 @@ try {
         & $dotnet $tests (Join-Path $PSScriptRoot 'dist\Screenshots')
         if ($LASTEXITCODE -ne 0) { throw 'UI checks failed.' }
     }
-    $files = @('Qiao.Desktop.exe','Qiao.Desktop.dll','Qiao.Desktop.deps.json','Qiao.Desktop.runtimeconfig.json','qiao.exe') |
+    Copy-Item -LiteralPath (Join-Path $workspace 'docs\desktop-agents.md') -Destination (Join-Path $publish 'Desktop-Agents.md') -Force
+    $files = @('Qiao.Desktop.exe','Qiao.Desktop.dll','Qiao.Desktop.deps.json','Qiao.Desktop.runtimeconfig.json','qiao.exe','Desktop-Agents.md') |
         ForEach-Object { Join-Path $publish $_ }
     Compress-Archive -LiteralPath $files -DestinationPath (Join-Path $PSScriptRoot $archive) -Force
     Write-Output (Join-Path $publish 'Qiao.Desktop.exe')

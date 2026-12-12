@@ -23,6 +23,11 @@ internal static partial class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Length>0 && args[0] is "new-conversation" or "send-message")
+        {
+            Environment.ExitCode=FakeAgentApi(args);
+            return;
+        }
         if (args.Length>0 && args[0] is "exec" or "mcp" or "fixture-check")
         {
             Environment.ExitCode=FakeAgent(args);
@@ -118,6 +123,9 @@ internal static partial class Program
         Click("深色");
         Require(store.Settings.Appearance=="深色"&&Ui.Dark,"dark theme");
         Snapshot("settings-dark");
+        Click("助手");Snapshot("desktop-agents");
+        Require(Find<Button>(window).Any(b=>AutomationProperties.GetName(b)=="测试浏览器"&&!b.IsEnabled)
+            && Find<TextBlock>(window).Any(t=>t.Text=="桌面接单"),"desktop settings preview isolation");
         Click("算力节点");Snapshot("worker-dark");
         Require(
             Find<TextBlock>(window).Any(t=>t.Text.Contains("跨设备协作")) &&
@@ -168,6 +176,8 @@ internal static partial class Program
         Require(!Find<Button>(window).Any(b=>b.IsVisible&&AutomationProperties.GetName(b)=="主页"),"collapse sidebar");
         Click("显示侧栏");
         Click("设置  Ctrl+,");Layout();
+        Click("助手");Snapshot("desktop-agents-small");
+        Click("常规");Layout();
         var search=Find<TextBox>(window).Single(t=>AutomationProperties.GetName(t)=="查找设置");
         search.Text="外观";Layout();
         Require(Find<TextBlock>(window).Any(t=>t.Text=="外观") && !Find<TextBlock>(window).Any(t=>t.Text=="启动时打开"),"settings search");

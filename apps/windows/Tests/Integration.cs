@@ -177,6 +177,7 @@ internal static partial class Program
 
             if (headless)
             {
+                await CheckDesktopApps(root.FullName,backend,store,headless:true);
                 return;
             }
             // Non-preview window with a transient run library. Never touch the user's accounts.
@@ -199,6 +200,7 @@ internal static partial class Program
             }
             finally { window.Close(); }
             await CheckWorker(backend,root.FullName,timeout.Token);
+            await CheckDesktopApps(root.FullName,backend,store);
         }
         finally
         {

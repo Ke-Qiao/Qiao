@@ -10,6 +10,10 @@
 
 基于 Swift 6 与 SwiftUI 构建的 macOS 15+ 原生客户端。运行控制通过 `qiao --db <路径> api` 本地 JSON 协议完成。主页以只读方式发现本机 Agent 的项目和会话。
 
+## 桌面接单
+
+在设置中搜索「桌面接单」，可注册 Antigravity App 的接单服务并测试自动领取和浏览器交互。在新建运行中选择「AGY 桌面」，或在自定义编排里为单个桌面节点指定所需的宿主工具。旧模板的 `agy` 保留原聊天流程。Codex 和 Claude 桌面另需接单触发器。详见[连接与验收指南](../../docs/desktop-agents.md)。
+
 ## 环境要求
 
 - macOS 15.0 (Sequoia) 或更高版本

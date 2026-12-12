@@ -11,6 +11,7 @@ use std::{
 };
 
 const BUILTINS: &[(&str, &str)] = &[
+    ("agy-app", include_str!("../../../examples/agy-app.json")),
     ("agy-code", include_str!("../../../examples/agy-code.json")),
     ("dispatch", include_str!("../../../examples/dispatch.json")),
     ("review", include_str!("../../../examples/review.json")),
@@ -85,6 +86,23 @@ fn named(name: &str, project: &Path) -> Result<Pipeline> {
         .with_context(|| format!("load project template {name}"))
 }
 
+pub fn auto_with_planner(project: bool, planner: Option<&str>) -> Result<Pipeline> {
+    let mut flow = auto(project)?;
+    let Some(planner) = planner.filter(|id| *id != "agy-cli") else {
+        return Ok(flow);
+    };
+    ensure!(qiao_protocol::DESKTOP_AGENT_IDS.contains(&planner), "expected a desktop planner or agy-cli");
+    for node in &mut flow.nodes {
+        if node.agent == "agy-cli" {
+            node.agent = planner.to_owned();
+        }
+        if let Some(dispatch) = &mut node.dispatch {
+            dispatch.agents = vec![planner.to_owned()];
+        }
+    }
+    Ok(flow)
+}
+
 pub fn auto(project: bool) -> Result<Pipeline> {
     if project {
         Ok(serde_json::from_str(include_str!(
@@ -118,6 +136,9 @@ pub struct Run {
     dep_mode: Option<String>,
     #[arg(long)]
     auto: bool,
+    /// Desktop planner and reporter. Also the default coding pool when selected.
+    #[arg(long, requires = "auto")]
+    planner: Option<String>,
     #[arg(long)]
     library: Option<PathBuf>,
     #[arg(long)]
@@ -145,7 +166,7 @@ impl Run {
             .or(cfg.default_template.clone())
             .unwrap_or_else(|| "dispatch".into());
         let mut flow = if self.auto {
-            auto(true)?
+            auto_with_planner(true, self.planner.as_deref())?
         } else {
             named(&template, &root)?
         };
@@ -318,6 +339,27 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_automation_is_explicit_and_does_not_mix_in_cli_workers() -> Result<()> {
+        assert_eq!(auto_with_planner(true, None)?.nodes[0].agent, "agy-cli");
+        assert!(auto_with_planner(true, Some("other")).is_err());
+        for id in qiao_protocol::DESKTOP_AGENT_IDS {
+            let plan = auto_with_planner(true, Some(id))?;
+            plan.validate()?;
+            assert_eq!(plan.nodes[0].agent, id);
+            assert_eq!(plan.nodes[0].dispatch.as_ref().unwrap().agents, [id]);
+            assert_eq!(plan.nodes[2].agent, id);
+            let text = auto_with_planner(false, Some(id))?;
+            text.validate()?;
+            assert_eq!(text.nodes[0].agent, id);
+            assert!(!text.requires_project());
+        }
+        let example: Pipeline = serde_json::from_str(include_str!("../../../examples/agy-app.json"))?;
+        example.validate()?;
+        assert!(example.nodes[2].require_browser);
+        Ok(())
+    }
 
     #[test]
     fn resolves_project_examples_by_name_and_by_relative_path() -> Result<()> {

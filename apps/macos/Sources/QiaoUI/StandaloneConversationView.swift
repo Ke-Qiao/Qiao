@@ -270,7 +270,7 @@ struct ConversationReplyField: View {
     private var assistantWorking: Bool {
         guard let snapshot = store.snapshot, snapshot.status != "cancelled", !store.isDriverHalted else { return false }
         let driverRunning = ["starting", "running"].contains(store.driverStatus?.state ?? "")
-        return snapshot.tasks.contains { $0.status == "claimed" || ($0.isNative && $0.status == "queued" && driverRunning) }
+        return snapshot.tasks.contains { $0.status == "claimed" || ($0.isLocalAgent && $0.status == "queued" && driverRunning) }
     }
 
     var body: some View {

@@ -141,7 +141,7 @@ pub(crate) fn resolve_timeouts(
 
 fn local_roles(inbox: &Inbox) -> Result<Vec<&'static str>> {
     let mut roles = Vec::new();
-    for agent in NATIVE_AGENT_IDS {
+    for agent in NATIVE_AGENT_IDS.into_iter().chain(qiao_protocol::DESKTOP_AGENT_IDS) {
         if crate::backend::is_local(Some(inbox), agent)? {
             roles.push(agent);
         }
@@ -301,7 +301,8 @@ pub(super) fn native(
     worktree: Option<PathBuf>,
 ) -> Result<Option<Task>> {
     ensure!(
-        NATIVE_AGENT_IDS.contains(&agent) && crate::backend::is_local(Some(inbox), agent)?,
+        (NATIVE_AGENT_IDS.contains(&agent) || qiao_protocol::DESKTOP_AGENT_IDS.contains(&agent))
+            && crate::backend::is_local(Some(inbox), agent)?,
         "use an MCP host for role {agent}"
     );
     if worktree.is_none()
@@ -460,7 +461,12 @@ fn native_output(
         DEFAULT_NATIVE_IDLE_TIMEOUT_SECS,
         u64::from(DEFAULT_NATIVE_WALL_TIMEOUT_SECS),
     );
-    if let Some(id) = &model {
+    let desktop = qiao::app::Host::for_agent(agent);
+    if desktop.is_some() {
+        ensure!(adapter.as_ref().is_some_and(|a| a.transport == qiao_core::contracts::TransportKind::DesktopApp),
+            "not a registered desktop worker");
+        ensure!(model.is_none() && reasoning_effort.is_none(), "desktop assistant uses the host's model");
+    } else if let Some(id) = &model {
         qiao_agents::models::ensure_available_with_proxy(agent, id, &proxy, &cancel)
             .map_err(classify_native_error)?;
     }
@@ -503,6 +509,36 @@ fn native_output(
             }
             Ok(false)
         };
+        if let Some(host) = desktop {
+            use qiao::app::{Assignment, Bridge, Dispatch, Progress};
+            use qiao_protocol::activity::{ActivityKind, Observation};
+            let key = format!("{}:{}", inbox.run_uuid()?.context("missing run UUID")?, task.id);
+            let (require_browser, require_computer_use) = inbox.desktop_requirements(task.id)?;
+            return Bridge::new(host)?.dispatch(
+                Dispatch {
+                    thread_key: &key,
+                    assignment: Assignment {
+                        cwd: cwd.to_owned(),
+                        instruction,
+                        edit,
+                        require_browser,
+                        require_computer_use,
+                    },
+                    timeout: timeouts.wall,
+                },
+                &poll,
+                &|step| {
+                    if step == Progress::Claimed {
+                        inbox.record_operator_delivery(task.id, token, &guidance, true)?;
+                    }
+                    inbox.record_activity(task.id, token, &Observation {
+                        kind: ActivityKind::Message, usage: None, tool_name: None,
+                        detail: Some(step.message().to_owned()),
+                    })?;
+                    Ok(())
+                },
+            );
+        }
         let waiting = || inbox.has_pending_question(task.id, attempt);
         let question_owner = std::cell::RefCell::new(None);
         let ask = |input| {
@@ -564,9 +600,36 @@ fn native_output(
         });
     }
     let output = contract.required_output;
+    let inputs = || {
+        inbox
+            .worktree_inputs(task.id)?
+            .into_iter()
+            .map(|task| -> Result<git::Change> {
+                Ok(serde_json::from_str(task.result.as_deref().context("upstream task has no Git candidate")?)?)
+            })
+            .collect::<Result<Vec<_>>>()
+    };
     if output != RequiredOutput::GitCandidate {
         let empty;
+        let tree;
+        let mut pinned = None;
         let cwd = match project {
+            Some(project) if desktop.is_some() => {
+                // Desktop tools have their own sandbox. Never hand out the user's checkout.
+                let path = match target(task.id, attempt) {
+                    Some(path) => path,
+                    None => {
+                        let root = inbox.database_path()?.with_extension("worktrees");
+                        work_directory(&root, Some(project))?.join(format!("{}-read-{attempt}", task.id))
+                    }
+                };
+                tree = git::worktree_with_inputs_bound(project, &path, None, &inputs()?, &|p| {
+                    git::bind_owner(inbox, task.id, p)?;
+                    inbox.record_local_worktree(task.id, token, p)
+                })?;
+                pinned = Some((project, git::git(&tree, &["rev-parse", "--verify", "HEAD^{commit}"])?));
+                tree.as_path()
+            }
             Some(project) => project.git_root()?,
             None => {
                 empty = tempfile::tempdir()?;
@@ -574,6 +637,11 @@ fn native_output(
             }
         };
         let result = run_native(cwd, false, None, &[])?;
+        if let Some((project, base)) = pinned {
+            git::verify_review_tree(project, cwd, &base)?;
+        } else if desktop.is_some() {
+            ensure!(cwd.read_dir()?.next().is_none(), "read-only desktop task modified its directory");
+        }
         if output == RequiredOutput::DispatchPlan {
             inbox.preview_dispatch(task.id, agent, token, &result)?;
         }
@@ -598,17 +666,7 @@ fn native_output(
             None
         };
         let previous = crate::steering::prior_change(inbox, task.id, attempt_num)?;
-        let ancestors = inbox
-            .worktree_inputs(task.id)?
-            .into_iter()
-            .map(|task| -> Result<git::Change> {
-                Ok(serde_json::from_str(
-                    task.result
-                        .as_deref()
-                        .context("upstream task has no Git candidate")?,
-                )?)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let ancestors = inputs()?;
         let dir =
             git::worktree_with_inputs_bound(project, &path, previous.as_ref(), &ancestors, &|p| {
                 git::bind_owner(inbox, task.id, p)?;
@@ -688,7 +746,7 @@ fn native_output(
         return Ok(change_json);
     }
     ensure!(
-        inbox.project()?.is_none(),
+        desktop.is_none() && inbox.project()?.is_none(),
         "provide --worktree for a coding task or run drive"
     );
     run_native(project.git_root()?, false, None, &[])

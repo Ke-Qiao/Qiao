@@ -40,6 +40,9 @@ internal sealed partial class Desktop : Window
     internal readonly Dictionary<string, string> PreviewTools = [];
     Dictionary<string,string> Tools => preview ? PreviewTools : backend.Tools;
     string Preferred => preview ? "codex" : backend.Preferred;
+    // Do not add a desktop host to the automatic routing pool simply because it is online.
+    IEnumerable<string> DefaultAgents => Text.IsDesktop(Preferred)
+        ? [Preferred] : Text.CliAgents.Where(Tools.ContainsKey);
     readonly Dictionary<string,CancellationTokenSource> active = [];
     readonly Border body = new(), rail = new(), top = new();
     readonly Grid shell = new();
@@ -87,11 +90,12 @@ internal sealed partial class Desktop : Window
                 SelectProject(files[0]);
         };
         Closing+=(_,e)=>{
-            if (saving) { e.Cancel=true; return; }
-            if ((active.Count>0 || worker!=null) && !Confirm("关闭窗口会停止运行中的任务和 Worker 连接。确定退出？"))
+            if (saving || configuringHost) { e.Cancel=true; return; }
+            if ((active.Count>0 || worker!=null || probingHost!=null) && !Confirm("关闭窗口会停止运行中的任务和 Worker 连接。确定退出？"))
             { e.Cancel=true; return; }
             foreach (var item in active.Values) item.Cancel();
             worker?.Cancel();
+            probingHost?.Cancel();
         };
         Loaded+=async (_,_)=>{
             if (preview) return;
@@ -119,7 +123,7 @@ internal sealed partial class Desktop : Window
         initialized=true;
         if (firstTools && Draft.Agents.Count==0)
         {
-            Draft.Agents.AddRange(Text.Agents.Where(Tools.ContainsKey));
+            Draft.Agents.AddRange(DefaultAgents);
             Draft.Planner=Preferred;
         }
         Render();

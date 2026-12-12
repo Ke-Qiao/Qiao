@@ -19,11 +19,13 @@ mod windows;
 #[cfg(target_os = "windows")]
 use windows as os;
 
-pub use os::{boot_id, containment_capability, host_id, observer_id};
+#[cfg(target_os = "windows")]
+pub(crate) use os::creation_time_from_handle;
 #[cfg(target_os = "linux")]
 pub(crate) use os::delegated_cgroup_root;
 #[cfg(target_os = "windows")]
-pub(crate) use os::creation_time_from_handle;
+pub use os::is_running;
+pub use os::{boot_id, containment_capability, host_id, observer_id};
 
 /// Instances belong to exactly one boot. The caller compares boot IDs first.
 pub struct Inspection {
@@ -143,6 +145,25 @@ mod tests {
         })?;
         assert_eq!(calls, 4);
         assert!(result.live.is_empty() && result.unresolved.is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_an_exited_process_even_when_exit_code_is_still_active() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        let me = identify_native(std::process::id())?.unwrap();
+        assert!(is_running(me)?);
+        let shell = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap();
+        let mut child = std::process::Command::new(shell.join("System32").join("cmd.exe"))
+            .args(["/d", "/c", "exit 259"])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .spawn()?;
+        let instance = identify_native(child.id())?.unwrap();
+        assert_eq!(child.wait()?.code(), Some(259));
+        assert!(!is_running(instance)?);
         Ok(())
     }
 

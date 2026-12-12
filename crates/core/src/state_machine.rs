@@ -828,7 +828,7 @@ pub(crate) fn require_direct_transport(tx: &Transaction<'_>, agent: &str) -> Res
     )?;
     let adapter: crate::contracts::AdapterBinding = serde_json::from_str(&raw)?;
     let direct = match adapter.transport {
-        TransportKind::NativeCli | TransportKind::Builtin => true,
+        TransportKind::NativeCli | TransportKind::DesktopApp | TransportKind::Builtin => true,
         TransportKind::McpStdio => {
             adapter.lease_ttl_secs.is_none() && adapter.max_wall_time_secs.is_none()
         }
@@ -847,7 +847,7 @@ pub(crate) fn service_uses_local_worker(conn: &Connection, agent: &str) -> Resul
         return Ok(legacy);
     }
     Ok(conn.query_row(
-        "SELECT COALESCE((SELECT json_extract(adapter_json,'$.transport') IN ('native_cli','builtin')
+        "SELECT COALESCE((SELECT json_extract(adapter_json,'$.transport') IN ('native_cli','desktop_app','builtin')
          FROM qiao_run_services WHERE service_id=?1), ?2)",
         params![agent, legacy],
         |r| r.get(0),
@@ -2226,7 +2226,7 @@ impl Inbox {
                         serde_json::from_str(&adapter_raw)?;
                     if !matches!(
                         adapter.transport,
-                        TransportKind::NativeCli | TransportKind::Builtin
+                        TransportKind::NativeCli | TransportKind::DesktopApp | TransportKind::Builtin
                     ) {
                         let expired: bool = read.query_row(
                             "SELECT EXISTS(SELECT 1 FROM qiao_claim_leases WHERE task_id=?1 AND active=1
@@ -3000,9 +3000,9 @@ impl Inbox {
         ensure!(
             !matches!(
                 caller.service.adapter.transport,
-                TransportKind::NativeCli | TransportKind::Builtin
+                TransportKind::NativeCli | TransportKind::DesktopApp | TransportKind::Builtin
             ),
-            "native_cli and builtin attempts are governed by NativeLineage, not payload re-materialization"
+            "local attempts cannot re-materialize external payloads"
         );
         // Windows 2 and 3: no usable marker. Fence the old generation before rebuilding.
         let new_gen = gen_now
@@ -3299,7 +3299,7 @@ impl Inbox {
                         && contract.required_role == TaskRole::Code
                         && tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM qiao_run_services WHERE service_id=?1 AND
-                         json_extract(adapter_json,'$.transport') IN ('native_cli','mcp_stdio'))",
+                         json_extract(adapter_json,'$.transport') IN ('native_cli','desktop_app','mcp_stdio'))",
                             [&assigned_agent],
                             |r| r.get::<_, bool>(0),
                         )?;

@@ -39,7 +39,7 @@ enum QueuedLocalState: Equatable {
     case cooldown(RetryWait), upstream, halted, ready
 
     init?(task: TaskWire, waitingOnDependencies: Set<Int64>, driverHalted: Bool, now: Date = .now) {
-        guard task.status == "queued", task.isNative || task.isIntegrator else { return nil }
+        guard task.status == "queued", task.isLocalAgent || task.isIntegrator else { return nil }
         if let wait = RetryWait(task: task, now: now) {
             self = .cooldown(wait)
         } else if waitingOnDependencies.contains(task.id) {
@@ -93,9 +93,9 @@ extension DriverStatusWire {
 
 extension SnapshotWire {
     var hasResumableLocalQueue: Bool {
-        let local = tasks.filter { $0.isNative || $0.isIntegrator }
+        let local = tasks.filter { $0.isLocalAgent || $0.isIntegrator }
         guard local.contains(where: { $0.status == "queued" }) else { return false }
-        if readyTasks.contains(where: { $0.isNative || $0.isIntegrator }) { return true }
+        if readyTasks.contains(where: { $0.isLocalAgent || $0.isIntegrator }) { return true }
         // A stopped claim with only downstream work still needs inspection.
         return !tasks.contains(where: { $0.status == "failed" }) && !local.contains(where: { $0.status == "claimed" })
     }

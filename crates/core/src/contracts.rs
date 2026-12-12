@@ -129,6 +129,7 @@ pub enum ExecutionLocus {
 #[serde(rename_all = "snake_case")]
 pub enum TransportKind {
     NativeCli,
+    DesktopApp,
     Builtin,
     McpStdio,
     LoopbackHttp,
@@ -139,6 +140,7 @@ pub enum TransportKind {
 #[serde(rename_all = "snake_case")]
 pub enum WakeupMode {
     LocalSpawn,
+    AppSidecar,
     McpEventsWebhook,
     ConnectorPoll,
     ManualTrigger,
@@ -484,6 +486,16 @@ impl RegisteredService {
                 "native_cli workers are governed by NativeLineage, not timed leases"
             );
         }
+        if self.adapter.transport == TransportKind::DesktopApp {
+            ensure!(
+                qiao_protocol::DESKTOP_AGENT_IDS.contains(&self.id.as_str())
+                    && self.adapter.locus == ExecutionLocus::LocalPairedAgent
+                    && self.adapter.model_control == ModelControl::HostManaged
+                    && self.adapter.heartbeat_owner == HeartbeatOwner::None
+                    && self.adapter.lease_ttl_secs.is_none(),
+                "desktop_app requires a supported, local, host-managed desktop service"
+            );
+        }
         self.default_grant.enforce_ceiling(&self.id, &self.ceiling)?;
         ensure!(
             self.default_grant
@@ -625,6 +637,9 @@ pub fn builtin_services() -> BTreeMap<String, RegisteredService> {
         spec_native("codex", "Codex CLI", true),
         spec_native("claude", "Claude Code", true),
         spec_native("agy-cli", "Antigravity CLI", true),
+        spec_desktop("agy-app", "Antigravity App"),
+        spec_desktop("codex-app", "Codex Desktop"),
+        spec_desktop("claude-app", "Claude Desktop"),
         spec_integrator(),
         spec_agy(),
         spec_chatgpt_web(),
@@ -655,11 +670,26 @@ pub(crate) fn legacy_service(agent: &str) -> RegisteredService {
     match agent {
         "codex" => spec_native("codex", "Codex CLI", false),
         "claude" => spec_native("claude", "Claude Code", false),
-        "agy-cli" => default_custom_mcp_service(agent),
+        "agy-cli" | "agy-app" | "codex-app" | "claude-app" => default_custom_mcp_service(agent),
         _ => builtin_services()
             .remove(agent)
             .unwrap_or_else(|| default_custom_mcp_service(agent)),
     }
+}
+
+fn spec_desktop(id: &str, name: &str) -> RegisteredService {
+    let mut service = spec_native(id, name, true);
+    let adapter = &mut service.adapter;
+    adapter.transport = TransportKind::DesktopApp;
+    adapter.locus = ExecutionLocus::LocalPairedAgent;
+    adapter.model_control = ModelControl::HostManaged;
+    adapter.wakeup_mode = if id == "agy-app" {
+        WakeupMode::AppSidecar
+    } else {
+        WakeupMode::ConnectorPoll
+    };
+    adapter.idle_timeout_secs = None;
+    service
 }
 
 fn spec_native(id: &str, name: &str, supports_planning: bool) -> RegisteredService {
@@ -987,7 +1017,7 @@ pub fn infer_role_and_output(
     }
     let role = match explicit_role {
         Some(role) => role,
-        None if service.adapter.transport == TransportKind::NativeCli => TaskRole::Code,
+        None if matches!(service.adapter.transport, TransportKind::NativeCli | TransportKind::DesktopApp) => TaskRole::Code,
         None if service.capability.supported_roles.contains(&TaskRole::Plan) => TaskRole::Plan,
         None if service.capability.supported_roles.contains(&TaskRole::Code) => TaskRole::Code,
         None => TaskRole::Report,
@@ -1013,7 +1043,12 @@ mod tests {
     #[test]
     fn builtin_services_validate_and_grok_bot_remains_host_managed() -> Result<()> {
         let map = builtin_services();
-        assert_eq!(map.len(), 8);
+        assert_eq!(map.len(), 8 + qiao_protocol::DESKTOP_AGENT_IDS.len());
+        for id in qiao_protocol::DESKTOP_AGENT_IDS {
+            assert_eq!(map[id].adapter.transport, TransportKind::DesktopApp);
+            assert_eq!(map[id].adapter.model_control, ModelControl::HostManaged);
+            assert_eq!(legacy_service(id).adapter.transport, TransportKind::McpStdio);
+        }
         for svc in map.values() {
             svc.validate()?;
         }

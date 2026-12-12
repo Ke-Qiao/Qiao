@@ -506,7 +506,7 @@ impl Inbox {
              SELECT id,(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=?1),?3,?4,?5
              FROM inbox_tasks WHERE id=?1 AND token=?2 AND status='claimed'
              AND agent IN (SELECT service_id FROM qiao_run_services
-                 WHERE json_extract(adapter_json,'$.transport') IN ('native_cli','builtin'))
+                 WHERE json_extract(adapter_json,'$.transport') IN ('native_cli','desktop_app','builtin'))
              AND (NOT ?6 OR agent='integrator')",
             params![id, token, cwd.to_str().context("expected a UTF-8 working directory")?, std::process::id(), native_pid, log.is_some()],
         )?;
