@@ -1,5 +1,7 @@
 //! The Hub has one private registry for all runs. Token redemption and slot admission each
 //! use a single SQLite write transaction, including across processes and Hub restarts.
+mod jobs;
+pub use jobs::{HubJobRecord, JobEnqueueReceipt};
 use crate::inbox::has_table;
 use anyhow::{Context, Result, ensure};
 use qiao_protocol::{

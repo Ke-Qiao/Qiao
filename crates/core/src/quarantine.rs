@@ -1,6 +1,11 @@
 //! Audit a worker delta in a disposable object database. The source repository is only
 //! read. The returned overlay contains exact Git modes and object IDs, never rewritten data.
+mod bundle;
 mod pack;
+pub use bundle::{
+    MaterializedCandidate, SanitizedSnapshot, export_sanitized_snapshot,
+    verify_and_materialize_bundle,
+};
 use crate::{
     export::{ExportPolicy, normalize_path},
     frozen_git,
@@ -29,7 +34,7 @@ pub enum FileModes<'a> {
     },
 }
 
-fn regular(entry: &OverlayEntry) -> bool {
+pub(super) fn regular(entry: &OverlayEntry) -> bool {
     matches!(entry.mode.as_str(), "100644" | "100755")
 }
 
@@ -84,7 +89,7 @@ pub fn verify_three_tree_overlay(
     )
 }
 
-fn audit_overlay(
+pub(super) fn audit_overlay(
     policy: &ExportPolicy,
     real: &Tree,
     exported: &Tree,
@@ -171,7 +176,7 @@ fn audit_overlay(
     Ok(result)
 }
 
-fn manifest(root: &Path, commit: &str) -> Result<Tree> {
+pub(super) fn manifest(root: &Path, commit: &str) -> Result<Tree> {
     let tree = frozen_git::tree_of(root, commit)?;
     Ok(frozen_git::entries(root, &tree)?
         .into_iter()
@@ -268,6 +273,17 @@ pub fn verify_quarantined_bundle(
     );
     let delta = manifest(root, &candidate)?;
     let result = audit_overlay(policy, &real, &exported, &delta, writable, modes)?;
+    check_eol_flips(root, exported_commit, &exported, &delta, policy)?;
+    Ok(result)
+}
+
+pub(super) fn check_eol_flips(
+    root: &Path,
+    exported_commit: &str,
+    exported: &Tree,
+    delta: &Tree,
+    policy: &ExportPolicy,
+) -> Result<()> {
     for (name, new) in delta.iter().filter(|(p, e)| exported.get(*p) != Some(*e)) {
         ensure!(regular(new), "unsupported delta entry");
         // Read the unmodified blob through the same bounded Git object path as frozen exports.
@@ -313,5 +329,5 @@ pub fn verify_quarantined_bundle(
             }
         }
     }
-    Ok(result)
+    Ok(())
 }

@@ -223,4 +223,38 @@ struct Wave6HubRecipesTests {
                                                       sessions: nil, failedAttemptNumbers: [:]))
         #expect(second.first?.sidebarStatus.attentionTasks == [.init(kind: .review, taskID: task.id)])
     }
+
+    @Test func hubStatusAndRemoteWorkerWireDecode() throws {
+        let statusData = Data(#"""
+        {"initialized":true,"running":true,"pid":4242,"addr":"0.0.0.0:7443","pin":"sha256:abc","transport":"tls","nodes_total":2,"nodes_online":1}
+        """#.utf8)
+        let status = try JSONDecoder().decode(HubStatusWire.self, from: statusData)
+        #expect(status.initialized && status.running && status.pid == 4242)
+        #expect(status.addr == "0.0.0.0:7443" && status.transport == "tls")
+        #expect(status.nodesTotal == 2 && status.nodesOnline == 1)
+
+        let taskData = Data(#"""
+        {"id":3,"agent":"codex","instruction":"Check","status":"completed","result":"ok","role":"review",
+         "remote_worker":{
+           "worker_node_id":"node-1234","worker_name":"win-box","worker_os":"windows","worker_arch":"x86_64",
+           "hub_job_id":"job-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+           "check_receipt":{
+             "candidate_commit_oid":"1111111111111111111111111111111111111111",
+             "review_revision":1,
+             "exported_test_tree_oid":"2222222222222222222222222222222222222222",
+             "worker_node_id":"node-1234",
+             "os":"windows",
+             "arch":"x86_64",
+             "containment_level":"strict_job_object",
+             "exit_code":0,
+             "log_sha256":"3333333333333333333333333333333333333333333333333333333333333333"
+           }
+         }}
+        """#.utf8)
+        let task = try JSONDecoder().decode(TaskWire.self, from: taskData)
+        let remote = try #require(task.remoteWorker)
+        #expect(remote.workerNodeID == "node-1234" && remote.workerName == "win-box")
+        #expect(remote.workerOS == "windows" && remote.workerArch == "x86_64")
+        #expect(remote.checkReceipt?.exitCode == 0 && remote.checkReceipt?.os == .windows)
+    }
 }

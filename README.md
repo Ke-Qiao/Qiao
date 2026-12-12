@@ -26,6 +26,22 @@ macOS 原生客户端单独构建，见[macOS 客户端说明](apps/macos/README
 
 **在 AGY 原聊天里做前端或后端。** 将实现节点的 Agent 设为 `agy`（原聊天），角色设为编码（`"role":"code"`），给节点起一个好认的名字，例如 `backend`。在官方 AGY 聊天里点名这次运行和节点后，AGY 通过 MCP 拿到独立 Git 工作目录，改代码、测试并交回实际变更。原聊天可用同一张领取凭据调用 `code_status`，确认交付是否入库，并查看 Qiao 独立复测的状态和提交号。[编码模板](examples/agy-code.json) · [连接与点名示例](docs/plugin.md#在原聊天中完成编码任务)
 
+### 交叉编译 Linux 和 Windows 后端
+
+在 macOS 上可构建两个 Linux 完整后端（CLI、Hub、Worker）和一个 Windows x86-64 Worker。已验证的工具组合是 Rust 1.94.1、Zig 0.17.1 和 cargo-zigbuild 0.24.1。离线构建需要预先缓存 `Cargo.lock` 中的依赖。
+
+```sh
+# 准备工具链时运行一次
+rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu
+
+scripts/build-cross.sh --offline
+(cd "${CARGO_TARGET_DIR:-target}/dist" && shasum -a 256 -c SHA256SUMS.txt)
+```
+
+脚本将 Zig 缓存和临时文件放在 Cargo 构建目录的 `.zig-cache/` 下，按目标生成 `<目标>/qiao` 或 `<目标>/qiao.exe`，用 `file` 核对格式后写入校验清单。用 `--targets` 指定逗号分隔的目标，用 `--out-dir` 更改交付目录。安装 `x86_64-pc-windows-msvc` 后可加 `--check-msvc` 检查 MSVC 编译。
+
+Linux 构建指定 glibc 2.28，内置 SQLite。Linux 上验证 Git 包需要系统提供 zlib 1.2.9 或更新版本（`libz.so.1`），Hub 的 TLS 连接使用 OpenSSL 3（`libssl.so.3`）。
+
 ## 先接一项任务
 
 下面的例子直接启动官方 AGY 做一个文本任务。Qiao 在临时空目录里执行，无需 Git 项目。用 `agy-cli` 指定原生执行器，旧模板的 `agy` 继续投递到原聊天。[原聊天 MCP 接入说明](docs/plugin.md)

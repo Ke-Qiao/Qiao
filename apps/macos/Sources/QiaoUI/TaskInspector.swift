@@ -198,6 +198,32 @@ struct TaskInspector: View {
                     }
                 }
                 .padding(.top, 2)
+                if let remote = task.remoteWorker {
+                    HStack(spacing: 6) {
+                        let osIcon = WorkerOS(rawValue: remote.workerOS)?.symbol ?? "server.rack"
+                        let osTitle = WorkerOS(rawValue: remote.workerOS)?.title ?? remote.workerOS
+                        Label("\(remote.workerName) · \(osTitle)/\(remote.workerArch)", systemImage: osIcon)
+                            .labelStyle(CompactLabelStyle())
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Palette.well, in: Capsule())
+                            .help("远端工作节点 \(remote.workerNodeID) · Job \(remote.hubJobID)")
+                        if let receipt = remote.checkReceipt {
+                            let passed = receipt.exitCode == 0
+                            Label(passed ? "跨端验证通过" : "跨端验证失败 (\(receipt.exitCode))",
+                                  systemImage: passed ? "checkmark.seal.fill" : "xmark.seal.fill")
+                                .labelStyle(CompactLabelStyle())
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(passed ? Color.green : Color.red)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background((passed ? Color.green : Color.red).opacity(Tint.fill), in: Capsule())
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
             Spacer(minLength: Space.xs)
             if store.developerMode, task.status == "claimed", runIsLive, let runID = store.selectedRunID {

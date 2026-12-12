@@ -15,6 +15,8 @@ pub struct Inventory {
     project: Option<Project>,
     driver: Option<Driver>,
     agents: Vec<Agent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    workers: Vec<qiao_protocol::hub::HubNode>,
 }
 
 #[derive(Serialize)]
@@ -179,10 +181,15 @@ pub(crate) fn with_sessions(db: Option<&Path>, live: Vec<Session>) -> Result<Inv
             .sessions
             .push(session);
     }
+    let workers = qiao::network::state_dir(None, "Hub")
+        .ok()
+        .and_then(|dir| qiao_core::hub_store::HubStore::inspect(&dir, qiao::network::now_ms()).ok())
+        .unwrap_or_default();
     Ok(Inventory {
         project,
         driver,
         agents: agents.into_values().collect(),
+        workers,
     })
 }
 

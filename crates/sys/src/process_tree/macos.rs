@@ -1,4 +1,6 @@
-use super::{ContainmentLevel, Inspection, ProcessInstance, Row};
+#[cfg(target_os = "macos")]
+use super::ContainmentLevel;
+use super::{Inspection, ProcessInstance, Row};
 use std::collections::BTreeMap;
 
 #[cfg(target_os = "macos")]

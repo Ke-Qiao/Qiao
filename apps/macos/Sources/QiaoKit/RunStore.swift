@@ -500,6 +500,7 @@ public final class WorkbenchStore {
     @ObservationIgnored var nextCoordCheck: ContinuousClock.Instant?
     public internal(set) var taskGuidance: [Int64: [GuidanceEntryWire]] = [:]
     public internal(set) var workerNodes: [HubNodeWire]?
+    public internal(set) var hubStatus: HubStatusWire?
     public internal(set) var workerNodesError: String?
     public internal(set) var hubConfigurationID = UUID()
     @ObservationIgnored var hubClient: QiaoIPCClient?

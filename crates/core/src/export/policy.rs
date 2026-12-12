@@ -144,6 +144,29 @@ impl crate::Inbox {
         };
         ExportPolicy::for_sharing(policy)
     }
+
+    /// Return the run's frozen export policy together with its SHA-256 digest.
+    pub fn active_export_policy(&self) -> Result<(ExportPolicy, String)> {
+        use crate::state_machine::{DEFAULT_EXPORT_POLICY_TOML, SCRUBBER_VERSION};
+        if crate::inbox::has_table(&self.conn, "qiao_export_policies")? {
+            let row: Option<(i64, String, String)> = rusqlite::OptionalExtension::optional(
+                self.conn.query_row(
+                    "SELECT scrubber_version, policy_toml, policy_digest
+                     FROM qiao_export_policies
+                     ORDER BY policy_id DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ),
+            )?;
+            if let Some((version, body, digest)) = row {
+                let policy = ExportPolicy::stored(version, &body, &digest)?;
+                return Ok((policy, digest));
+            }
+        }
+        let digest = crate::crypto::sha256_hex(DEFAULT_EXPORT_POLICY_TOML.as_bytes());
+        let policy = ExportPolicy::parse(SCRUBBER_VERSION, DEFAULT_EXPORT_POLICY_TOML)?;
+        Ok((policy, digest))
+    }
 }
 
 /// Portable repository-relative spelling. Do not resolve `..` (or symlinks).

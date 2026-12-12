@@ -25,9 +25,15 @@ struct WorkerNodesView: View {
     let store: WorkbenchStore
     @State private var pairing = false
     @State private var localToolchains: [String] = []
+    @State private var togglingHub = false
+    @State private var hubActionError: String?
 
     var body: some View {
         SettingsSectionGroup(title: "工作机") {
+            if !store.isPreview,
+               (store.hubStatus != nil || store.backendCapabilities.contains(.hubStart)) {
+                hubServiceRow
+            }
             SettingsRow(title: "算力节点", subtitle: "容量和健康状态每 5 秒更新") {
                 if store.backendCapabilities.contains(.hubEnroll) && store.backendCapabilities.contains(.hubNodes) {
                     Button("配对新节点", systemImage: "dot.radiowaves.left.and.right") { pairing = true }
@@ -56,6 +62,53 @@ struct WorkerNodesView: View {
         }
         .sheet(isPresented: $pairing) { WorkerPairingSheet(store: store) }
         .onChange(of: store.hubConfigurationID) { pairing = false }
+    }
+
+    @ViewBuilder
+    private var hubServiceRow: some View {
+        let running = store.hubStatus?.running == true
+        let subtitle: String = {
+            if let err = hubActionError { return err }
+            if running, let addr = store.hubStatus?.addr {
+                let transport = store.hubStatus?.transport == "tls" ? "SPKI TLS" : "Loopback"
+                return "正在监听 \(addr) · \(transport)"
+            }
+            return "启动本地 Control Hub 后，远端 Windows / Linux 工作机即可主动连入领单"
+        }()
+        SettingsRow(title: "Control Hub 服务", subtitle: subtitle) {
+            HStack(spacing: 10) {
+                (running ? WorkerHealth.online : .offline).pill
+                if running {
+                    Button(togglingHub ? "正在停止…" : "停止 Hub") {
+                        toggleHub(start: false)
+                    }
+                    .disabled(togglingHub || store.resolvedExecutableURL == nil)
+                } else {
+                    Button(togglingHub ? "正在启动…" : "启动 Hub") {
+                        toggleHub(start: true)
+                    }
+                    .disabled(togglingHub || store.resolvedExecutableURL == nil)
+                }
+            }
+        }
+    }
+
+    private func toggleHub(start: Bool) {
+        guard !togglingHub else { return }
+        togglingHub = true
+        hubActionError = nil
+        Task {
+            defer { togglingHub = false }
+            do {
+                if start {
+                    _ = try await store.startHub(bind: "0.0.0.0:7443", advertiseMDNS: false)
+                } else {
+                    try await store.stopHub()
+                }
+            } catch {
+                hubActionError = error.localizedDescription
+            }
+        }
     }
 
     // hub_nodes lists registrations. The controller's scheduler slots belong to a run.

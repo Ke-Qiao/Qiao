@@ -392,6 +392,7 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var retryReason: String?
     public var autoRetriesUsed: UInt32?
     public var autoRetriesMax: UInt32?
+    public var remoteWorker: RemoteWorkerWire?
 
     enum CodingKeys: String, CodingKey {
         case id, agent, instruction, status, token, result, role, conflict
@@ -401,6 +402,7 @@ public struct TaskWire: Codable, Sendable, Equatable, Hashable, Identifiable {
         case retryReason = "retry_reason"
         case autoRetriesUsed = "auto_retries_used"
         case autoRetriesMax = "auto_retries_max"
+        case remoteWorker = "remote_worker"
     }
 
     init(id: Int64, agent: String, instruction: String, status: String, token: String?, result: String?, role: String? = nil, nodeKey: String? = nil, conflict: MergeConflictWire? = nil) {
@@ -1024,6 +1026,9 @@ public struct ApproveResponseWire: Codable, Sendable, Equatable {
 public enum BackendCapability: String, CaseIterable, Sendable, Hashable {
     case hubNodes = "hub_nodes"
     case hubEnroll = "hub_enroll"
+    case hubStatus = "hub_status"
+    case hubStart = "hub_start"
+    case hubStop = "hub_stop"
     case recipes
     case readiness
     case dispatchPlan

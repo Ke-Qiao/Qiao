@@ -3,15 +3,24 @@ pub mod host;
 
 use crate::{
     crypto::{constant_time_eq, sha256_hex},
-    lineage::ContainmentLevel,
+    lineage::{CleanupStatus, ContainmentLevel},
     placement::{Placement, TargetArch, TargetOs, WorkerPoolPolicy},
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub const HEARTBEAT_TTL_MS: i64 = 30_000;
+pub const DEFAULT_JOB_LEASE_MS: i64 = 30_000;
 pub const MAX_CONCURRENCY: u32 = 256;
+
+pub fn valid_job_id(s: &str) -> bool {
+    s.strip_prefix("job-")
+        .is_some_and(|h| hex_of_len(h, 32))
+}
 
 pub fn valid_label(s: &str) -> bool {
     (1..=64).contains(&s.len())
@@ -235,4 +244,95 @@ pub struct HubLeaseRecord {
     pub fence_token: i64,
     pub expires_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+/// Execution mode for a job dispatched to a remote Worker node via the Hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteJobKind {
+    /// Run a native editing agent in a materialized sanitized worktree and return a delta bundle.
+    AgentEdit,
+    /// Run a native read-only agent (plan/review/report), optionally with a snapshot and check receipt.
+    AgentReadonly,
+    /// Run a deterministic check command directly via the Worker supervisor and return a CheckReceipt.
+    CheckOnly,
+}
+
+/// Frozen job specification prepared by the macOS controller for a remote Worker attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteJobSpec {
+    pub kind: RemoteJobKind,
+    pub agent: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    pub idle_timeout_secs: u64,
+    pub wall_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_commit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_binding: Option<CheckBinding>,
+}
+
+/// Lease-bound job assignment issued to an authenticated Worker by `POST /v1/jobs/poll`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteJobAssignment {
+    pub job_id: String,
+    pub reservation_id: String,
+    pub claim_token: String,
+    pub run_uuid: String,
+    pub task_id: i64,
+    pub attempt: u32,
+    pub lease_ttl_ms: i64,
+    pub spec: RemoteJobSpec,
+}
+
+/// Operator steering guidance delivered to a running remote job during heartbeat.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteJobGuidance {
+    pub seq: i64,
+    pub content: String,
+}
+
+/// Response from `POST /v1/jobs/<job_id>/heartbeat`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteJobHeartbeatReply {
+    pub job_id: String,
+    pub hb_seq: u64,
+    pub ttl_remaining_ms: i64,
+    pub cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance: Vec<RemoteJobGuidance>,
+}
+
+/// Final execution envelope uploaded to `POST /v1/jobs/<job_id>/complete`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteJobResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub filemode_native: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub explicit_mode_changes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub has_delta_bundle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_receipt: Option<CheckReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_log: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_level: Option<ContainmentLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_status: Option<CleanupStatus>,
 }

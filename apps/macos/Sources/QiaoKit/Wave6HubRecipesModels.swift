@@ -107,6 +107,64 @@ public struct HubEnrollWire: Codable, Equatable, Sendable {
     public var expiresAt: Date { Date(timeIntervalSince1970: Double(expiresAtMs) / 1000) }
 }
 
+public struct HubStatusWire: Codable, Equatable, Sendable {
+    public let initialized: Bool
+    public let running: Bool
+    public let pid: Int32?
+    public let addr: String?
+    public let pin: String?
+    public let transport: String?
+    public let nodesTotal: Int
+    public let nodesOnline: Int
+
+    enum CodingKeys: String, CodingKey {
+        case initialized, running, pid, addr, pin, transport
+        case nodesTotal = "nodes_total"
+        case nodesOnline = "nodes_online"
+    }
+}
+
+public struct CheckReceiptWire: Codable, Hashable, Equatable, Sendable {
+    public let candidateCommitOID: String
+    public let reviewRevision: Int64
+    public let exportedTestTreeOID: String
+    public let workerNodeID: String
+    public let os: WorkerOS
+    public let arch: WorkerArch
+    public let containmentLevel: String
+    public let exitCode: Int32
+    public let logSha256: String
+
+    enum CodingKeys: String, CodingKey {
+        case os, arch
+        case candidateCommitOID = "candidate_commit_oid"
+        case reviewRevision = "review_revision"
+        case exportedTestTreeOID = "exported_test_tree_oid"
+        case workerNodeID = "worker_node_id"
+        case containmentLevel = "containment_level"
+        case exitCode = "exit_code"
+        case logSha256 = "log_sha256"
+    }
+}
+
+public struct RemoteWorkerWire: Codable, Hashable, Equatable, Sendable {
+    public let workerNodeID: String
+    public let workerName: String
+    public let workerOS: String
+    public let workerArch: String
+    public let hubJobID: String
+    public let checkReceipt: CheckReceiptWire?
+
+    enum CodingKeys: String, CodingKey {
+        case workerNodeID = "worker_node_id"
+        case workerName = "worker_name"
+        case workerOS = "worker_os"
+        case workerArch = "worker_arch"
+        case hubJobID = "hub_job_id"
+        case checkReceipt = "check_receipt"
+    }
+}
+
 public struct RecipeWire: Codable, Hashable, Identifiable, Sendable {
     public enum Source: String, Codable, Sendable { case builtin, repo }
     public let id: String

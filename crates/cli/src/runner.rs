@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 #[path = "conflict_resolver.rs"]
 mod conflict;
+mod remote;
 pub(crate) use conflict::resolve_conflict;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -155,7 +156,7 @@ pub(super) fn has_ready_work(inbox: &Inbox) -> Result<bool> {
             return Ok(true);
         }
     }
-    Ok(false)
+    Ok(!inbox.ready_remote_eligible_attempts()?.is_empty())
 }
 
 pub(super) fn failed_task(task: &Task) -> anyhow::Error {
@@ -1191,19 +1192,26 @@ pub(super) fn drive(
         .is_none()
         .then(|| background::stop_marker(db))
         .transpose()?;
+    let hub_dir = qiao::network::state_dir(None, "Hub").ok();
     thread::scope(|scope| {
         let mut active = BTreeMap::<i64, ScopedJoinHandle<'_, Result<()>>>::new();
+        let mut active_remote = BTreeSet::<i64>::new();
         let hook_enabled =
             std::env::var_os("QIAO_ON_EXTERNAL_READY").is_some_and(|s| !s.is_empty());
         let mut external_ready = BTreeSet::new();
         let mut other_claims = Vec::new();
         let mut last_seq = None;
         let mut retry_at = None;
+        let mut waiting_for_remote = false;
+        let mut last_remote_poll = Instant::now();
         let mut idle_since = Instant::now();
         loop {
             // Process database events even while another native process is working.
             let seq = reader.latest_event_seq()?;
+            let remote_poll_due =
+                waiting_for_remote && last_remote_poll.elapsed() >= Duration::from_millis(400);
             let mut changed = last_seq != Some(seq)
+                || remote_poll_due
                 || retry_at.is_some_and(|at| qiao_core::state_machine::now_epoch_ms() >= at);
             let finished: Vec<_> = active
                 .iter()
@@ -1211,6 +1219,7 @@ pub(super) fn drive(
                 .map(|(&id, _)| id)
                 .collect();
             for id in finished {
+                active_remote.remove(&id);
                 active
                     .remove(&id)
                     .unwrap()
@@ -1227,6 +1236,10 @@ pub(super) fn drive(
             }
             if changed {
                 last_seq = Some(seq);
+                if remote_poll_due {
+                    last_remote_poll = Instant::now();
+                }
+                waiting_for_remote = false;
                 retry_at = reader.retry_wakeup_ms()?;
                 ensure!(!reader.is_cancelled()?, "run cancelled");
                 if reader.advance_auto_heal(git::validate_commit)? {
@@ -1258,9 +1271,43 @@ pub(super) fn drive(
                     crate::adversarial_review::require_approval(&reader)?;
                     return Ok(true);
                 }
+                // Route ready native tasks across paired remote Hub workers when placement or pool selects one.
+                if let Some(ref hub_path) = hub_dir {
+                    for (id, role, attempt) in reader.ready_remote_eligible_attempts()? {
+                        if active.contains_key(&id) || !roles.contains(&role.as_str()) {
+                            continue;
+                        }
+                        let (pool, placement, _) = reader.node_placement(id)?;
+                        if !placement.allows_remote(pool) {
+                            continue;
+                        }
+                        match qiao::hub::select_node_for_task(&reader, Some(hub_path), id)? {
+                            Some(node) if !node.is_local => {
+                                let settings = &settings;
+                                let hub_clone = hub_path.clone();
+                                active_remote.insert(id);
+                                active.insert(
+                                    id,
+                                    scope.spawn(move || {
+                                        remote::execute_remote_attempt(
+                                            db, &role, id, attempt, &node, &hub_clone, settings,
+                                        )
+                                    }),
+                                );
+                                idle_since = Instant::now();
+                            }
+                            None => {
+                                waiting_for_remote = true;
+                                last_remote_poll = Instant::now();
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
                 // Each claim enforces its own dependencies. A failed branch may have a ready sibling.
                 for (id, role, attempt) in reader.ready_local_attempts()? {
-                    if active.len() + other_claims.len() >= limit as usize {
+                    let local_active = active.len().saturating_sub(active_remote.len());
+                    if local_active + other_claims.len() >= limit as usize {
                         break;
                     }
                     if active.contains_key(&id) || !roles.contains(&role.as_str()) {

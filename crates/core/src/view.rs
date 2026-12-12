@@ -350,6 +350,7 @@ impl Inbox {
                 task.auto_retries_used = Some(row.get("retries_used")?);
                 task.auto_retries_max = Some(self.effective_retry_policy(task.id)?.max_retries);
             }
+            task.remote_worker = Inbox::latest_remote_attempt_in(&self.conn, task.id)?;
             tasks.push(task);
         }
         Ok(tasks)

@@ -1,19 +1,9 @@
 //! Bound both zlib output and reconstructed delta sizes before Git sees an untrusted pack.
 use anyhow::{Context, Result, ensure};
-use std::ffi::{c_int, c_ulong};
 
 const MAX_PACK: usize = 64 * 1024 * 1024;
 const MAX_OBJECTS: u32 = 50_000;
 const MAX_INFLATED: usize = 256 * 1024 * 1024;
-#[link(name = "z")]
-unsafe extern "C" {
-    fn uncompress2(
-        dest: *mut u8,
-        dest_len: *mut c_ulong,
-        src: *const u8,
-        src_len: *mut c_ulong,
-    ) -> c_int;
-}
 
 fn byte(data: &mut &[u8]) -> Result<u8> {
     let (b, rest) = data.split_first().context("truncated pack")?;
@@ -70,22 +60,9 @@ fn validate_pack(mut data: &[u8], hash_bytes: usize) -> Result<()> {
             _ => anyhow::bail!("unknown pack object kind"),
         }
         let mut out = vec![0; len.max(1)];
-        let mut capacity = out.len() as c_ulong;
-        let mut consumed = data.len() as c_ulong;
-        // The two slices cover the exact input and output sizes advertised to zlib.
-        let rc = unsafe {
-            uncompress2(
-                out.as_mut_ptr(),
-                &mut capacity,
-                data.as_ptr(),
-                &mut consumed,
-            )
-        };
-        ensure!(
-            rc == 0 && capacity as usize == len && consumed > 0,
-            "invalid zlib pack object"
-        );
-        data = &data[consumed as usize..];
+        let (consumed, written) = qiao_sys::zlib::decompress(data, &mut out)?;
+        ensure!(written == len && consumed > 0, "invalid zlib pack object");
+        data = &data[consumed..];
         reconstructed += if kind >= 6 {
             let mut header = &out[..len];
             delta_size(&mut header)?;

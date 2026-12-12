@@ -104,6 +104,41 @@ pub fn select_model(
     inbox.select_model_and_effort(task, expected_attempt, model_choice, effort_choice)
 }
 
+/// Aggregate local CLI model catalog with models advertised by currently online remote Hub nodes.
+pub fn models_catalog(agent: &str) -> Result<qiao_agents::models::ModelCatalog> {
+    let remote = qiao::network::state_dir(None, "Hub")
+        .ok()
+        .and_then(|dir| {
+            qiao_core::hub_store::HubStore::inspect_online_models(
+                &dir,
+                agent,
+                qiao::network::now_ms(),
+            )
+            .ok()
+        })
+        .unwrap_or_default();
+    match qiao_agents::models::catalog_with_proxy(
+        agent,
+        &crate::config::worker_proxy()?,
+        &|| Ok(false),
+    ) {
+        Ok(mut catalog) => {
+            for m in remote {
+                if !catalog.models.contains(&m) {
+                    catalog.models.push(m);
+                }
+            }
+            Ok(catalog)
+        }
+        Err(_) if !remote.is_empty() => Ok(qiao_agents::models::ModelCatalog {
+            agent: agent.to_owned(),
+            source: "remote_hub",
+            models: remote,
+        }),
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn model_choice<'a>(
     inbox: &Inbox,
     task: i64,
@@ -116,12 +151,30 @@ pub(crate) fn model_choice<'a>(
     );
     Ok(match model {
         Some(model) => {
-            qiao_agents::models::ensure_available_with_proxy(
-                &inbox.get(task)?.agent,
+            let agent = inbox.get(task)?.agent;
+            let local_ok = qiao_agents::models::ensure_available_with_proxy(
+                &agent,
                 model,
                 &crate::config::worker_proxy()?,
                 &|| Ok(false),
-            )?;
+            );
+            if let Err(err) = local_ok {
+                qiao_agents::models::validate_model_id(model)?;
+                let remote_has = qiao::network::state_dir(None, "Hub")
+                    .ok()
+                    .and_then(|dir| {
+                        qiao_core::hub_store::HubStore::inspect_online_models(
+                            &dir,
+                            &agent,
+                            qiao::network::now_ms(),
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|list| list.iter().any(|m| m == model));
+                if !remote_has {
+                    return Err(err);
+                }
+            }
             ModelChoice::Set(model)
         }
         None if default_model => ModelChoice::Default,

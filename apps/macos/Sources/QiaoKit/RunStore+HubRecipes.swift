@@ -6,6 +6,7 @@ extension WorkbenchStore {
         hubClient = nil
         hubConfigurationID = UUID()
         workerNodes = nil
+        hubStatus = nil
         workerNodesError = nil
     }
 
@@ -39,8 +40,10 @@ extension WorkbenchStore {
         defer { if refreshingWorkerNodes == configuration { refreshingWorkerNodes = nil } }
         do {
             let nodes = try await hubOperation(.hubNodes) { try await $0.hubNodes() }
+            let status = try? await hubOperation(.hubStatus) { try await $0.hubStatus() }
             guard configuration == hubConfigurationID else { return }
             workerNodes = nodes
+            hubStatus = status
             workerNodesError = nil
         } catch is CancellationError {
         } catch {
@@ -60,6 +63,18 @@ extension WorkbenchStore {
 
     public func enrollWorker(host: String?, port: UInt16?, ttlSecs: UInt32? = nil) async throws -> HubEnrollWire? {
         try await hubOperation(.hubEnroll) { try await $0.hubEnroll(host: host, port: port, ttlSecs: ttlSecs) }
+    }
+
+    public func startHub(bind: String = "0.0.0.0:7443", advertiseMDNS: Bool = false) async throws -> HubStatusWire? {
+        let status = try await hubOperation(.hubStart) { try await $0.hubStart(bind: bind, advertiseMDNS: advertiseMDNS) }
+        if let status { hubStatus = status }
+        await refreshWorkerNodes()
+        return status
+    }
+
+    public func stopHub() async throws {
+        _ = try await hubOperation(.hubStop) { try await $0.hubStop() }
+        await refreshWorkerNodes()
     }
 
     public func recipes(project: String?) async throws -> [RecipeWire]? {

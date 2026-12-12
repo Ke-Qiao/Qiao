@@ -886,11 +886,7 @@ fn main() -> Result<ExitCode> {
                 &["database", "status", "request_summary", "latest_activity"],
             )
         }
-        Action::Models { agent } => print_json(&qiao_agents::models::catalog_with_proxy(
-            &agent,
-            &config::worker_proxy()?,
-            &|| Ok(false),
-        )?),
+        Action::Models { agent } => print_json(&backend::models_catalog(&agent)?),
         Action::ModelPolicy { mode } => {
             let policy = if let Some(mode) = mode {
                 let mut inbox = backend::existing(&db)?;

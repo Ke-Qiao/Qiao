@@ -13,6 +13,17 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct RemoteAttemptInfo {
+    pub worker_node_id: String,
+    pub worker_name: String,
+    pub worker_os: String,
+    pub worker_arch: String,
+    pub hub_job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_receipt: Option<qiao_protocol::hub::CheckReceipt>,
+}
+
 #[derive(Serialize)]
 pub struct Task {
     pub id: i64,
@@ -38,6 +49,8 @@ pub struct Task {
     pub auto_retries_used: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_retries_max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_worker: Option<RemoteAttemptInfo>,
 }
 
 enum Failure<'a> {
@@ -97,8 +110,13 @@ fn concurrency_limit(conn: &Connection) -> Result<u32> {
 }
 
 fn available_slots(conn: &Connection, local: &str) -> Result<u32> {
+    let not_remote = if has_table(conn, "qiao_remote_attempts")? {
+        "AND NOT EXISTS(SELECT 1 FROM qiao_remote_attempts r WHERE r.task_id=t.id AND r.attempt=(SELECT COUNT(*)+1 FROM qiao_attempts WHERE task_id=t.id))"
+    } else {
+        ""
+    };
     Ok(concurrency_limit(conn)?.saturating_sub(conn.query_row(
-        &format!("SELECT COUNT(*) FROM inbox_tasks t WHERE t.status='claimed' AND {local}"),
+        &format!("SELECT COUNT(*) FROM inbox_tasks t WHERE t.status='claimed' AND {local} {not_remote}"),
         [],
         |r| r.get(0),
     )?))
@@ -242,8 +260,30 @@ pub(crate) fn has_task_contracts(conn: &Connection) -> Result<bool> {
 enum DirectClaim {
     Next,
     Offered(i64, u32),
+    Remote(i64, u32),
     ManagedCode(i64, u32),
     ConflictResolution(i64, u32),
+}
+
+fn remote_ready_check(conn: &Connection, agent: &str, id: i64, attempt: u32) -> Result<bool> {
+    let local = local_service_predicate(conn)?;
+    let model_ready = model_ready_predicate(conn)?;
+    let attempt_expr = current_attempt_expr(conn)?;
+    let due = retry_due_predicate(conn)?;
+    let found: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT t.id FROM inbox_tasks t
+                 WHERE t.id=?1 AND t.agent=?2 AND t.status='queued'
+                   AND {local} AND t.agent<>'integrator'
+                   AND {DEPENDENCIES_READY} AND {model_ready} AND {due}
+                   AND ({attempt_expr})=?3"
+            ),
+            params![id, agent, attempt],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 impl DirectClaim {
@@ -258,6 +298,9 @@ impl DirectClaim {
                         .map(|(i, _, n)| (i, n)));
                 }
                 Ok(find_ready(conn, agent, None, Some(false))?.filter(|&p| p == (id, attempt)))
+            }
+            Self::Remote(id, attempt) => {
+                Ok(remote_ready_check(conn, agent, id, attempt)?.then_some((id, attempt)))
             }
             Self::ManagedCode(id, attempt) => {
                 Ok(find_ready(conn, agent, Some(id), Some(true))?.filter(|&p| p == (id, attempt)))
@@ -635,6 +678,141 @@ impl Inbox {
         let offers = local_offers(&tx)?;
         tx.commit()?;
         Ok(offers)
+    }
+
+    /// Return all ready native-agent attempts regardless of local placement filters so the
+    /// scheduler can route remote-placed or `worker_pool=auto` tasks to paired Hub workers.
+    pub fn ready_remote_eligible_attempts(&self) -> Result<Vec<(i64, String, u32)>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let local = local_service_predicate(&tx)?;
+        let model_ready = model_ready_predicate(&tx)?;
+        let attempt = current_attempt_expr(&tx)?;
+        let due = retry_due_predicate(&tx)?;
+        let rows = tx
+            .prepare(&format!(
+                "SELECT t.id, t.agent, {attempt}
+                 FROM inbox_tasks t
+                 WHERE t.status='queued' AND {local} AND t.agent<>'integrator'
+                   AND {DEPENDENCIES_READY} AND {model_ready} AND {due}
+                 ORDER BY t.id"
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Claim a ready attempt on behalf of an authenticated remote Hub Worker node without
+    /// consuming a local concurrency slot, recording the remote node assignment durably.
+    pub fn claim_remote_attempt(
+        &mut self,
+        agent: &str,
+        id: i64,
+        attempt: u32,
+        node: &qiao_protocol::hub::HubNode,
+        job_id: &str,
+    ) -> Result<Option<Task>> {
+        ensure!(id > 0 && attempt > 0, "task and attempt must be positive");
+        let Some((mut task, ())) =
+            self.claim_ready(agent, DirectClaim::Remote(id, attempt), |_| Ok(()))?
+        else {
+            return Ok(None);
+        };
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS qiao_remote_attempts(
+                task_id INTEGER NOT NULL,
+                attempt INTEGER NOT NULL,
+                worker_node_id TEXT NOT NULL,
+                worker_name TEXT NOT NULL,
+                worker_os TEXT NOT NULL,
+                worker_arch TEXT NOT NULL,
+                hub_job_id TEXT NOT NULL,
+                check_receipt_json TEXT,
+                check_log TEXT,
+                PRIMARY KEY(task_id, attempt)
+             )",
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO qiao_remote_attempts(
+                task_id, attempt, worker_node_id, worker_name, worker_os, worker_arch, hub_job_id
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                id,
+                attempt,
+                node.node_id,
+                node.name,
+                node.capabilities.os.as_str(),
+                node.capabilities.arch.as_str(),
+                job_id,
+            ],
+        )?;
+        task.remote_worker = Some(RemoteAttemptInfo {
+            worker_node_id: node.node_id.clone(),
+            worker_name: node.name.clone(),
+            worker_os: node.capabilities.os.as_str().to_owned(),
+            worker_arch: node.capabilities.arch.as_str().to_owned(),
+            hub_job_id: job_id.to_owned(),
+            check_receipt: None,
+        });
+        Ok(Some(task))
+    }
+
+    /// Persist a verified merged-candidate `CheckReceipt` and log for a remote attempt.
+    pub fn record_remote_check_receipt(
+        &mut self,
+        task_id: i64,
+        attempt: u32,
+        receipt: &qiao_protocol::hub::CheckReceipt,
+        check_log: Option<&str>,
+    ) -> Result<()> {
+        if !has_table(&self.conn, "qiao_remote_attempts")? {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE qiao_remote_attempts SET check_receipt_json=?3, check_log=?4
+             WHERE task_id=?1 AND attempt=?2",
+            params![
+                task_id,
+                attempt,
+                serde_json::to_string(receipt)?,
+                check_log
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Read the latest remote worker metadata recorded for `task_id` (if any).
+    pub(crate) fn latest_remote_attempt_in(
+        conn: &Connection,
+        task_id: i64,
+    ) -> Result<Option<RemoteAttemptInfo>> {
+        if !has_table(conn, "qiao_remote_attempts")? {
+            return Ok(None);
+        }
+        let row: Option<(String, String, String, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT worker_node_id, worker_name, worker_os, worker_arch, hub_job_id, check_receipt_json
+                 FROM qiao_remote_attempts
+                 WHERE task_id=?1
+                 ORDER BY attempt DESC LIMIT 1",
+                [task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((node_id, name, os, arch, job_id, receipt_raw)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(RemoteAttemptInfo {
+            worker_node_id: node_id,
+            worker_name: name,
+            worker_os: os,
+            worker_arch: arch,
+            hub_job_id: job_id,
+            check_receipt: receipt_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+        }))
     }
 
     pub fn local_slot_usage(&self) -> Result<(u32, u32)> {
@@ -1505,6 +1683,7 @@ pub(crate) fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         retry_reason: None,
         auto_retries_used: None,
         auto_retries_max: None,
+        remote_worker: None,
     })
 }
 

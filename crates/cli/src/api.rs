@@ -62,6 +62,18 @@ pub(super) enum Operation {
         state_dir: Option<PathBuf>,
     },
     HubNodes { state_dir: Option<PathBuf> },
+    HubStatus {
+        state_dir: Option<PathBuf>,
+    },
+    HubStart {
+        state_dir: Option<PathBuf>,
+        bind: Option<String>,
+        #[serde(default)]
+        advertise_mdns: bool,
+    },
+    HubStop {
+        state_dir: Option<PathBuf>,
+    },
     HubEnroll {
         state_dir: Option<PathBuf>,
         ttl_secs: Option<u32>,
@@ -565,6 +577,20 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
         Operation::FollowUps{after_id,limit}=>to_value(Inbox::open_read_only(db)?.list_follow_ups(after_id,limit)?)?,
         Operation::HubRoute { task, state_dir } => qiao::hub::route(db, state_dir.as_deref(), task)?,
         Operation::HubNodes { state_dir } => qiao::hub::nodes(state_dir.as_deref())?,
+        Operation::HubStatus { state_dir } => qiao::hub::status(state_dir.as_deref())?,
+        Operation::HubStart {
+            state_dir,
+            bind,
+            advertise_mdns,
+        } => {
+            let bind_addr: std::net::SocketAddr = bind
+                .as_deref()
+                .unwrap_or("0.0.0.0:7443")
+                .parse()
+                .context("invalid Hub bind address")?;
+            qiao::hub::start_background(state_dir.as_deref(), bind_addr, advertise_mdns)?
+        }
+        Operation::HubStop { state_dir } => qiao::hub::stop_background(state_dir.as_deref())?,
         Operation::HubEnroll { state_dir, ttl_secs, host, port } => qiao::hub::enroll(
             state_dir.as_deref(),
             ttl_secs.unwrap_or(qiao::hub::DEFAULT_TTL),
@@ -601,11 +627,7 @@ pub(super) fn dispatch(db: &Path, op: Operation) -> Result<Value> {
             let library = crate::project_library(project.as_deref(), library)?;
             to_value(crate::project_runs::list(project.as_deref(), &library)?)?
         }
-        Operation::Models { agent } => to_value(qiao_agents::models::catalog_with_proxy(
-            &agent,
-            &crate::config::worker_proxy()?,
-            &|| Ok(false),
-        )?)?,
+        Operation::Models { agent } => to_value(backend::models_catalog(&agent)?)?,
         Operation::ModelPolicy => to_value(Inbox::open_read_only(db)?.model_policy()?)?,
         Operation::SetModelPolicy { require_choice } => {
             let mut inbox = backend::existing(db)?;

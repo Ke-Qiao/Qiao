@@ -644,7 +644,8 @@ impl Pipeline {
             }
             if let Some(steps) = &node.checks {
                 ensure!(
-                    node.agent == "integrator",
+                    node.agent == "integrator"
+                        || (node.role == Some(TaskRole::Review) && node.runs_on.is_some()),
                     "only integrator nodes accept checks"
                 );
                 validate_checks(steps)?;

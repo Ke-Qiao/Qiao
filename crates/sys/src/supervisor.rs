@@ -57,11 +57,41 @@ impl ExecutionTimeouts {
 
 pub struct InvocationOutcome {
     pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
     stderr_tail: String,
     exit_error: Option<String>,
     proxy_active: bool,
     pub containment: ContainmentLevel,
     pub cleanup: CleanupStatus,
+}
+
+/// Execute a deterministic check command under the platform supervisor (Windows Job Object,
+/// Linux cgroup v2/setsid, or macOS process group) without requiring callers to manage a Tokio runtime.
+pub fn run_check_command_sync(
+    argv: &[String],
+    cwd: &Path,
+    timeouts: ExecutionTimeouts,
+    cancel: &dyn Fn() -> Result<bool>,
+) -> Result<InvocationOutcome> {
+    let (program, args) = argv
+        .split_first()
+        .context("check command cannot be empty")?;
+    ensure!(!program.trim().is_empty(), "check command cannot be empty");
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(collect_with_timeouts(
+        &mut cmd,
+        cwd,
+        b"",
+        timeouts,
+        cancel,
+        None,
+        None,
+    ))
 }
 
 pub const DIAGNOSTIC_LIMIT: usize = 2048;
@@ -796,13 +826,14 @@ async fn collect(
             },
         )
         .await?;
+        let exit_code = status.code().unwrap_or(1);
         let exit_error = (!status.success()).then(|| {
             format!(
                 "agent CLI exited with {status}; {}",
                 failure_hint_with_proxy(&out, &stderr_bytes, proxy_active)
             )
         });
-        Ok((out, exit_error.or(delivery_error)))
+        Ok((out, exit_code, exit_error.or(delivery_error)))
     };
     let cancelled = async {
         loop {
@@ -848,11 +879,13 @@ async fn collect(
     let cleanup = CleanupStatus::VerifiedEmpty;
 
     let stderr_tail = network_diagnostic(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
-    let (stdout, exit_error) =
+    let (stdout, exit_code, exit_error) =
         result.map_err(|e| worker_error(&format!("{e:#}"), "", &stderr_tail, "", proxy_active))?;
     check_cancel(cancel)?;
     Ok(InvocationOutcome {
         stdout,
+        stderr: stderr_bytes,
+        exit_code,
         stderr_tail,
         exit_error,
         proxy_active,
@@ -933,7 +966,10 @@ async fn collect(
     is_waiting_for_user: Option<&dyn Fn() -> Result<bool>>,
     on_event: Option<&mut InteractiveHandler<'_>>,
 ) -> Result<InvocationOutcome> {
-    use crate::win_cmd::{encode_batch_command_line, encode_msvcrt_command_line, is_batch_script};
+    use crate::win_cmd::{
+        encode_batch_command_line, encode_msvcrt_command_line, is_batch_script,
+        resolve_windows_executable,
+    };
     use std::{
         collections::BTreeMap,
         ffi::{OsStr, OsString, c_void},
@@ -941,7 +977,7 @@ async fn collect(
         mem::size_of,
         os::windows::{
             ffi::OsStrExt,
-            io::{AsRawHandle, OwnedHandle},
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
         },
         ptr::{null, null_mut},
     };
@@ -1035,18 +1071,6 @@ async fn collect(
         }
     }
 
-    struct RawWinHandle(HANDLE);
-    unsafe impl Send for RawWinHandle {}
-    impl Drop for RawWinHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
     struct ProcAttrList {
         buf: Vec<u8>,
     }
@@ -1105,20 +1129,7 @@ async fn collect(
         })
         .collect::<Result<_>>()?;
 
-    let sys_root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
-    let (app_path, cmd_line) = if is_batch_script(program) {
-        encode_batch_command_line(sys_root.as_deref(), program, &args)?
-    } else {
-        let prog_str = program
-            .to_str()
-            .context("non-UTF8 Windows executable path")?;
-        (
-            program.to_path_buf(),
-            encode_msvcrt_command_line(prog_str, &args)?,
-        )
-    };
-
-    // Build UTF-16 environment block preserving parent variables unless overridden/removed.
+    // Build effective environment map first so executable resolution uses the child's PATH/PATHEXT/SystemRoot.
     let mut env_map: BTreeMap<String, (OsString, OsString)> = std::env::vars_os()
         .map(|(k, v)| (k.to_string_lossy().to_ascii_uppercase(), (k, v)))
         .collect();
@@ -1133,6 +1144,27 @@ async fn collect(
             }
         }
     }
+
+    let path_env = env_map.get("PATH").map(|(_, v)| v.as_os_str());
+    let pathext_env = env_map.get("PATHEXT").map(|(_, v)| v.as_os_str());
+    let sys_root = env_map
+        .get("SYSTEMROOT")
+        .map(|(_, v)| std::path::PathBuf::from(v));
+
+    let resolved_program =
+        resolve_windows_executable(program, cwd, path_env, pathext_env)?;
+    let (app_path, cmd_line) = if is_batch_script(&resolved_program) {
+        encode_batch_command_line(sys_root.as_deref(), &resolved_program, &args)?
+    } else {
+        let prog_str = resolved_program
+            .to_str()
+            .context("non-UTF8 Windows executable path")?;
+        (
+            resolved_program.clone(),
+            encode_msvcrt_command_line(prog_str, &args)?,
+        )
+    };
+
     let mut env_block: Vec<u16> = Vec::new();
     for (_, (k, v)) in env_map {
         env_block.extend(k.encode_wide());
@@ -1232,13 +1264,16 @@ async fn collect(
     if spawned == 0 {
         return Err(io::Error::last_os_error()).context("CreateProcessW with Job Object failed");
     }
-    let proc_handle = RawWinHandle(pi.hProcess);
-    let thread_handle = RawWinHandle(pi.hThread);
+    // A successful CreateProcessW gives the caller ownership of both handles.
+    let proc_handle = unsafe { OwnedHandle::from_raw_handle(pi.hProcess) };
+    let thread_handle = unsafe { OwnedHandle::from_raw_handle(pi.hThread) };
     let pid = pi.dwProcessId;
 
     // Verify containment fail-closed before resuming instruction 0 (F17).
     let mut in_job = 0i32;
-    if unsafe { IsProcessInJob(proc_handle.0, job.0, &mut in_job) } == 0 || in_job == 0 {
+    if unsafe { IsProcessInJob(proc_handle.as_raw_handle(), job.0, &mut in_job) } == 0
+        || in_job == 0
+    {
         let _ = job.terminate_and_drain(Duration::from_secs(2));
         bail!(
             "refusing to start uncontained Windows process (nested Job hierarchy rejected containment)"
@@ -1246,16 +1281,17 @@ async fn collect(
     }
 
     // Record identity while the child is still suspended at instruction 0.
-    let _creation_ticks = crate::process_tree::creation_time_from_handle(proc_handle.0)?;
+    let _creation_ticks =
+        crate::process_tree::creation_time_from_handle(proc_handle.as_raw_handle())?;
     if let Some(on_start) = on_start
         && let Err(err) = on_start(pid).context("record native task process")
     {
         let _ = job.terminate_and_drain(Duration::from_secs(2));
-        let _ = unsafe { WaitForSingleObject(proc_handle.0, 2_000) };
+        let _ = unsafe { WaitForSingleObject(proc_handle.as_raw_handle(), 2_000) };
         return Err(err);
     }
 
-    if unsafe { ResumeThread(thread_handle.0) } == u32::MAX {
+    if unsafe { ResumeThread(thread_handle.as_raw_handle()) } == u32::MAX {
         let err = io::Error::last_os_error();
         let _ = job.terminate_and_drain(Duration::from_secs(2));
         return Err(err).context("ResumeThread failed");
@@ -1267,11 +1303,10 @@ async fn collect(
     let stderr = tokio::fs::File::from_std(std::fs::File::from(OwnedHandle::from(stderr_rx)));
 
     let mut wait_task = tokio::task::spawn_blocking(move || -> Result<u32> {
-        let wait_proc = proc_handle;
-        let rc = unsafe { WaitForSingleObject(wait_proc.0, INFINITE) };
+        let rc = unsafe { WaitForSingleObject(proc_handle.as_raw_handle(), INFINITE) };
         ensure!(rc == WAIT_OBJECT_0, "WaitForSingleObject failed ({rc})");
         let mut code = 1u32;
-        if unsafe { GetExitCodeProcess(wait_proc.0, &mut code) } == 0 {
+        if unsafe { GetExitCodeProcess(proc_handle.as_raw_handle(), &mut code) } == 0 {
             return Err(io::Error::last_os_error()).context("GetExitCodeProcess failed");
         }
         Ok(code)
@@ -1312,7 +1347,7 @@ async fn collect(
                 failure_hint_with_proxy(&out, &stderr_bytes, proxy_active)
             )
         });
-        Ok((out, exit_error.or(delivery_error)))
+        Ok((out, exit_code as i32, exit_error.or(delivery_error)))
     };
     let cancelled = async {
         loop {
@@ -1334,11 +1369,13 @@ async fn collect(
         let _ = tokio::time::timeout(Duration::from_secs(2), wait_task).await;
     }
     let stderr_tail = network_diagnostic(&String::from_utf8_lossy(&stderr_bytes), DIAGNOSTIC_LIMIT);
-    let (stdout, exit_error) =
+    let (stdout, exit_code, exit_error) =
         result.map_err(|e| worker_error(&format!("{e:#}"), "", &stderr_tail, "", proxy_active))?;
     check_cancel(cancel)?;
     Ok(InvocationOutcome {
         stdout,
+        stderr: stderr_bytes,
+        exit_code,
         stderr_tail,
         exit_error,
         proxy_active,

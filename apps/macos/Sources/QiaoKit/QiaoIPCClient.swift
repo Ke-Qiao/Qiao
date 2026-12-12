@@ -43,11 +43,15 @@ private struct HubRequest: Encodable, Sendable {
     var host: String?
     var port: UInt16?
     var ttlSecs: UInt32?
+    var bind: String?
+    var advertiseMDNS: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case op, host, port, stateDir = "state_dir", ttlSecs = "ttl_secs"
+        case op, host, port, bind, stateDir = "state_dir", ttlSecs = "ttl_secs", advertiseMDNS = "advertise_mdns"
     }
 }
+
+private struct HubStopResult: Decodable { let stopped: Bool; let running: Bool }
 
 private struct RecipesRequest: Encodable, Sendable {
     let op = "recipes"
@@ -735,6 +739,22 @@ public actor QiaoIPCClient {
                           stateDir: URL? = nil) async throws -> HubEnrollWire? {
         try await supportedCall(.hubEnroll, HubRequest(op: "hub_enroll", stateDir: stateDir?.path,
                                                        host: host, port: port, ttlSecs: ttlSecs))
+    }
+
+    public func hubStatus(stateDir: URL? = nil) async throws -> HubStatusWire? {
+        try await supportedCall(.hubStatus, HubRequest(op: "hub_status", stateDir: stateDir?.path))
+    }
+
+    public func hubStart(bind: String = "0.0.0.0:7443", advertiseMDNS: Bool = false,
+                         stateDir: URL? = nil) async throws -> HubStatusWire? {
+        try await supportedCall(.hubStart, HubRequest(op: "hub_start", stateDir: stateDir?.path,
+                                                      bind: bind, advertiseMDNS: advertiseMDNS))
+    }
+
+    public func hubStop(stateDir: URL? = nil) async throws -> Bool {
+        let res: HubStopResult? = try await supportedCall(.hubStop,
+            HubRequest(op: "hub_stop", stateDir: stateDir?.path))
+        return res?.stopped ?? false
     }
 
     public func recipes(project: String? = nil) async throws -> [RecipeWire]? {

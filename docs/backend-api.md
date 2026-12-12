@@ -817,16 +817,19 @@ macOS 使用内核分配的进程代际和出生时的父进程代际。Linux �
 
 ```sh
 qiao hub init
-qiao hub start --bind 0.0.0.0:7443 --advertise-mdns
+qiao hub start --bind 0.0.0.0:7443 --advertise-mdns --background
+qiao hub status
 # 在另一终端签发配对邀请，并通过可信渠道交给工作机。
 qiao hub enroll --host hub.example.org --port 7443 --ttl-secs 300
 qiao worker pair "$PAIRING_URI" --name build-linux --labels gpu=cuda,docker --max-concurrency 2
 qiao worker connect --once
+qiao worker connect --poll-once
 qiao worker connect
 qiao hub nodes
+qiao hub stop
 ```
 
-各子命令支持 `--state-dir <DIR>`。macOS 默认使用 `~/Library/Application Support/Qiao/{Hub,Worker}`，Linux 使用 `$XDG_STATE_HOME/qiao/{Hub,Worker}`（缺省 `~/.local/state/qiao`），Windows 客户端使用 `%LOCALAPPDATA%\Qiao\Worker`。默认监听 `127.0.0.1:7443`。`--bind 127.0.0.1:0` 选择空闲端口。启动时输出一行含实际 `addr` 的 JSON，随后签发邀请可省略端口。mDNS 通过系统 Bonjour 或 Avahi 发布 `_qiao-hub._tcp`，只发布服务地址。
+各子命令支持 `--state-dir <DIR>`（也可通过 `QIAO_HUB_STATE_DIR` 覆盖默认 Hub 状态目录）。macOS 默认使用 `~/Library/Application Support/Qiao/{Hub,Worker}`，Linux 使用 `$XDG_STATE_HOME/qiao/{Hub,Worker}`（缺省 `~/.local/state/qiao`），Windows 客户端使用 `%LOCALAPPDATA%\Qiao\Worker`。默认监听 `127.0.0.1:7443`。`--bind 127.0.0.1:0` 选择空闲端口。前台启动时输出一行含实际 `addr` 的 JSON；`--background` 在后台拉起 Hub 并写入 `hub.pid`，随后可通过 `hub status` 查看状态或 `hub stop` 停止。签发邀请可省略端口。mDNS 通过系统 Bonjour 或 Avahi 发布 `_qiao-hub._tcp`，只发布服务地址。
 
 `hub init` 返回 `pin`、`staged_pin` 和 `transport`。`hub enroll` 返回 `pairing_uri`、`expires_at_ms`、`addr` 和 `pin`。URI 格式为 `qiao-pair://v1?addr=HOST:PORT&pin=sha256:HEX&token=TOKEN`。有效期为 1–3600 秒，默认 300 秒，一次成功配对即消费。配对成功时终端仅显示节点 ID、名称和指纹。长期 bearer 保存在工作机私有的 `worker.json`，Hub 保存凭据摘要。Unix 状态目录和凭据分别使用 0700、0600 权限。Windows 工作机给凭据设置所有者专用的 ACL。邀请和这个文件都属于凭据。
 
@@ -838,26 +841,36 @@ LAN 连接使用 HTTP/1.1 over TLS。Hub 使用系统 OpenSSL 生成私钥和自
 
 | request | result |
 | --- | --- |
+| `{"op":"hub_status"}` | `{"initialized","running","pid","addr","pin","transport","nodes_total","nodes_online"}` |
+| `{"op":"hub_start","bind":"0.0.0.0:7443","advertise_mdns":true}` | 后台启动 Hub（已运行时直接返回状态），`bind` 与 `advertise_mdns` 可省略 |
+| `{"op":"hub_stop"}` | 停止后台 Hub 并返回停止后的状态 |
 | `{"op":"hub_nodes"}` | `{"nodes":[...]}`，含 `node_id,name,os,arch,tools,labels,online,last_seen_ms,used,max_concurrency,cooldown_until_ms,rtt_ms` |
 | `{"op":"hub_enroll","host":"buildhost.local","port":7443,"ttl_secs":300}` | 与 CLI 签发邀请相同。可省略 host、port 和 ttl_secs |
 | `{"op":"recipes","project":"/path/to/repo"}` | `{"recipes":[...]}`，每项包含可直接交给 `validate`、`submit` 的 `pipeline` |
 
-`hub_nodes`、`hub_enroll` 和 `hub_route` 支持可选的绝对路径 `state_dir`。前两个操作分别读取和写入全局 Hub 状态。
+`hub_status`、`hub_start`、`hub_stop`、`hub_nodes`、`hub_enroll` 和 `hub_route` 支持可选的绝对路径 `state_dir`。`inventory` 在存在已配对节点时也会附加 `workers` 列表；`models` 与模型选择会聚合在线远端工作机上报的 `tool_models`（`source: "remote_hub"`）。
 
 Hub 打开 `hub.sqlite` 前会解析上级目录的符号链接，包括 macOS 上的 `/var`。数据库文件本身必须是权限为 `0600` 的普通文件，指向数据库的符号链接会被拒绝。注册表尚未创建时，`hub_nodes` 返回空列表。
 
 ### Hub HTTP/1.1
 
-所有写操作接受 JSON。消息头上限为 8 KiB，正文上限为 128 KiB。每个连接处理一条请求。除配对外，所有端点要求 `Authorization: Bearer qnode_<64hex>`。服务端根据 bearer 取得唯一的节点身份。正文里的 `node_id` 如存在，必须与认证结果相等。
+除二进制 Bundle 端点外，所有写操作接受 JSON。消息头上限为 8 KiB，JSON 正文上限为 512 KiB，Bundle 二进制正文上限为 64 MiB。每个连接处理一条请求。除配对外，所有端点要求 `Authorization: Bearer qnode_<64hex>`。服务端根据 bearer 取得唯一的节点身份。JSON 正文里的 `node_id` 如存在，必须与认证结果相等；作业端点还需提供 `claim_token`（二进制端点通过 `X-Qiao-Claim-Token` 请求头传递）以实施节点 + 租约围栏。
 
 | 方法和路径 | 正文与结果 |
 | --- | --- |
 | `POST /v1/pair` | `{token,name,capabilities}` → `{node_id,bearer,pin,next_pin,local_key,next_local_key}`。密钥字段仅在回环模式下有值。`capabilities` 为 `{os,arch,labels,tools,max_concurrency}`。并发上限范围 1–256 |
-| `POST /v1/nodes/heartbeat` | `{capabilities,hb_seq,rtt_ms?,cooldown_until_ms?,active_reservations?}` → `{node_id,hb_seq,ttl_remaining_ms}`。冷却用 Unix 毫秒时间。30 秒无心跳则离线。客户端从发送时刻计算剩余时间 |
+| `POST /v1/nodes/heartbeat` | `{capabilities,hb_seq,rtt_ms?,cooldown_until_ms?,active_reservations?,tool_models?}` → `{node_id,hb_seq,ttl_remaining_ms}`。冷却用 Unix 毫秒时间。30 秒无心跳则离线。`tool_models` 上报该工作机各工具可用模型列表。客户端从发送时刻计算剩余时间 |
 | `GET /v1/nodes` | 与 `hub_nodes` 返回相同的节点清单 |
 | `POST /v1/slots/reserve` | `{run_uuid,task_id,attempt?,redispatch_policy?}` → `{reservation_id}`。默认 attempt 为 1。Hub 用一个跨运行事务检查节点容量、冷却和已占槽位，活跃请求重试返回原 ID |
 | `POST /v1/slots/release` | `{reservation_id,stopped?}` → `{released:true}`。严格模式需要该节点监管器的 `stopped:{cleanup_status:"verified_empty",containment_level:...}` |
 | `POST /v1/receipts` | `{reservation_id,receipt}` 或 `{reservation_id,bundle_digest}` → `{registered:true}`。只接收该节点与槽位绑定的登记，同一内容可重放，冲突重放被拒绝 |
+| `POST /v1/jobs/poll` | `{}` → `{"job": RemoteJobAssignment | null}`。仅拉取分派给当前认证节点且未认领的排队作业，返回绑定租约的 `claim_token` 与完整 `RemoteJobSpec` |
+| `GET /v1/jobs/<job_id>/snapshot` | 携带 `X-Qiao-Claim-Token` → 返回脱敏孤儿基线 `snapshot.bundle` 原始字节（`application/octet-stream`） |
+| `POST /v1/jobs/<job_id>/heartbeat` | `{claim_token,hb_seq}` → `{lease_remaining_ms,cancel_requested,guidance}`。续租并下发取消标记与增量人工指导 |
+| `POST /v1/jobs/<job_id>/activity` | `{claim_token,observations}` → `{recorded}`。批量上报远端实时观测事件与 token 用量 |
+| `POST /v1/jobs/<job_id>/bundle` | 携带 `X-Qiao-Claim-Token` 与原始 Git delta bundle 字节 → `{bundle_sha256}`。按租约校验并原子持久化 `delta.bundle` |
+| `POST /v1/jobs/<job_id>/complete` | `{claim_token,result}` → `{accepted:true,replayed}`。提交最终 `RemoteJobResult`（含输出、候选提交/SHA、可选 `CheckReceipt` 及日志），支持幂等重放，冲突重放返回 409 |
+| `POST /v1/jobs/<job_id>/stopped` | `{claim_token,cleanup_status,containment_level}` → `{stopped:true}`。取消或租约超时后的清理确认，用于 `require_verified_stop` 严格模式释放槽位 |
 
 预留独立于工作机当前进程，Hub 重启后从私有 SQLite 账本读取。心跳只为明确上报且仍有效的预留续租。`fenced_lease` 在过期后释放容量。`require_verified_stop` 在到期后停止接收新结果，继续占用容量直至收到对应旧预留的严格停机确认。预留仅表示容量。运行服务授权、任务 claim 和审查批准各有自己的凭据与校验。
 
@@ -865,7 +878,7 @@ Hub 打开 `hub.sqlite` 前会解析上级目录的符号链接，包括 macOS �
 
 候选 Bundle 使用冻结孤儿提交作为唯一前置，唯一候选引用为 `refs/heads/qiao-candidate`。`verify_quarantined_bundle` 先检查 64 MiB 压缩边界、50,000 个对象和 256 MiB 解压/重建边界，控制主机使用系统 zlib 预检对象，再由 Git 在私有临时对象库中解包。三树检查以真实基线为底，仅叠加冻结清单允许的改动。省略项和经脱敏的只读项须保留原模式及对象 ID。路径大小写冲突与文件/目录替换均被拒绝。对于不能原生保存执行位的文件系统，审计调用方传入 `FileModes::Inherit` 和显式模式改动。已有普通文件默认继承真实基线的执行位。校验返回对象清单，原仓库的引用和工作树保持原值。
 
-`worker connect` 当前负责上报节点和心跳。远端原生程序执行、上传完整 Bundle 以及把检查收据用于最终批准，需要运行调度器接入这些接口。单独运行 `cross-platform-gate` 配方不会生成三个平台的检查凭证。
+运行调度器已打通端到端远端执行：当任务放置条件命中在线远端节点时，控制端自动导出脱敏孤儿基线 `S_base` 并入队到 Hub，远端 `worker connect` 认领后在隔离链接 worktree 中执行原生编码/审查工具或受监管检查命令、实时回传活动与人工指导、上传增量 Bundle 与 `CheckReceipt`；控制端在隔离区审计并物化为真实基线上的 `T_cand`，校验 `C_merged` 检查收据并将远端节点与收据信息写入快照的 `Task.remote_worker`（运行库 `qiao_remote_attempts`）。审查节点在配置 `runs_on` 时也可声明 `checks`，用于跨平台验证门禁（如 `cross-platform-gate`）。
 
 ## 仓库配方
 
